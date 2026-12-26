@@ -10,6 +10,8 @@ Responsabilidades:
   instalador); modelos com bloco `converter` (ex.: `qwen4-35b-a3b`) são convertidos em streaming na hora do download
   sem PyTorch (`conversor_qwen4.py`, só NumPy), extraindo também a torre de visão em `weights/<id>/vision` quando o
   molde `models/engines/<id>.json` declara `visao`;
+- `import`: converter uma variante de um modelo do catálogo (safetensors ou GGUF, local ou da web) para o formato do motor
+  em `weights/<id da variante>`, registrada pelo `napkin-import.json` da pasta (módulos `importar` e `variantes`);
 - `build`: compilar o motor de um modelo e instalar a saída em `kernels/<id>` (módulo `build`);
 - `package`: instalar em `kernels/<id>` o pacote do motor (NPU, seleção do draft, DFlash2 e torre de visão)
   a partir de uma pasta de origem, conferido contra o molde `models/engines/<id>.json` (módulo `pacote`);
@@ -50,6 +52,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from . import variantes
 from .plataforma import eh_windows, memoria_host_livre, memoria_host_total_gb, nomes_artefatos_build
 
 RAIZ = Path(__file__).resolve().parent.parent
@@ -319,18 +322,56 @@ def traduzir_opcoes(traducoes: tuple[Traducao, ...], argumentos: argparse.Namesp
 
 
 def modelo_por_id(identificador: str) -> dict:
-    """Entrada do catálogo de um id de modelo.
+    """Entrada de um id de modelo, do catálogo ou importado.
 
-    @param identificador Id do modelo (`models/catalog.json`).
-    @return dict Entrada do catálogo.
+    @param identificador Id do modelo (`models/catalog.json` ou variante de `napkin import`).
+    @return dict Entrada do modelo.
     @throws SystemExit Se o id não existir, com a lista dos ids aceitos.
-    @llmdoc Único ponto que traduz `--model` e o argumento do `pull` em entrada do catálogo.
+    @llmdoc Único ponto que traduz `--model` em entrada do catálogo.
     """
-    modelos = carregar_catalogo()
+    modelos = todos_modelos()
     modelo = next((m for m in modelos if m["id"] == identificador), None)
     if modelo is None:
         raise SystemExit(f"unknown model: {identificador} (known: {', '.join(m['id'] for m in modelos)})")
     return modelo
+
+
+def modelo_do_catalogo(identificador: str) -> dict:
+    """Entrada de um modelo do catálogo, para os comandos que baixam ou constroem o motor.
+
+    @param identificador Id do modelo (`models/catalog.json`).
+    @return dict Entrada do catálogo.
+    @throws SystemExit Id desconhecido, ou de uma variante importada, que usa o motor do modelo base.
+    """
+    modelo = modelo_por_id(identificador)
+    if modelo.get("base"):
+        raise SystemExit(f"{identificador} was added with 'napkin import' and runs on the engine of {modelo['base']}: "
+                         f"use {modelo['base']} here")
+    return modelo
+
+
+def todos_modelos() -> list[dict]:
+    """Modelos do catálogo seguidos das variantes importadas para a raiz dos pesos.
+
+    @return list[dict] Entradas de `carregar_catalogo` e de `variantes.listar_variantes`.
+    """
+    catalogo = carregar_catalogo()
+    return catalogo + variantes.listar_variantes(pasta_pesos_raiz(), catalogo)
+
+
+def _entrada_dos_pesos(pasta: Path, modelo: dict) -> dict:
+    """Entrada dos pesos de uma pasta já conferida: a da variante, quando ela tem o manifesto, ou a do catálogo.
+
+    @param pasta Pasta de pesos.
+    @param modelo Entrada do catálogo reconhecida pelo formato.
+    @return dict Entrada da variante ou `modelo`.
+    @throws SystemExit Manifesto inválido ou de outro modelo base.
+    """
+    try:
+        manifesto = variantes.ler_manifesto(pasta)
+        return modelo if manifesto is None else variantes.entrada_da_variante(manifesto, modelo)
+    except ValueError as erro:
+        raise SystemExit(str(erro)) from None
 
 
 def ler_json_pesos(caminho: Path, como_corrigir: str) -> dict:
@@ -536,7 +577,7 @@ def conferir_pesos(pasta: Path, como_corrigir: str) -> dict:
         if incompletos:
             raise SystemExit(f"{pasta} is incomplete: {len(incompletos)} of {len(arquivos)} weight files are truncated "
                              f"or headers-only (first: {incompletos[0]})")
-        return modelo
+        return _entrada_dos_pesos(pasta, modelo)
 
     config = ler_json_pesos(pasta / "config.json", como_corrigir)
     tipo = config.get("model_type")
@@ -567,7 +608,7 @@ def conferir_pesos(pasta: Path, como_corrigir: str) -> dict:
     if incompletos:
         raise SystemExit(f"{pasta} is incomplete: {len(incompletos)} of {len(arquivos)} weight files are truncated "
                          f"or headers-only (first: {incompletos[0]}); run 'napkin pull {modelo['id']}' again")
-    return modelo
+    return _entrada_dos_pesos(pasta, modelo)
 
 
 def pesos_prontos(pasta: Path, modelo: dict) -> bool:
@@ -596,7 +637,7 @@ def escolher_modelo_baixado() -> dict:
             não adivinha: falha listando os ids para o `--model`.
     """
     raiz_pesos = pasta_pesos_raiz()
-    baixados = [m for m in carregar_catalogo() if (raiz_pesos / m["id"]).is_dir()]
+    baixados = [m for m in todos_modelos() if (raiz_pesos / m["id"]).is_dir()]
     if not baixados:
         raise SystemExit(f"no downloaded model found in {raiz_pesos}: download one with 'napkin pull', "
                          "or pass the weights folder with --weights <folder>")
@@ -655,7 +696,8 @@ def resolver_kernels(modelo: dict, kernels_dados: str | None) -> str:
     @llmdoc Todos os kernels gfx1151 residem diretamente na biblioteca compartilhada do motor e no residente;
             nenhum arquivo `.hsaco` é exigido no NAPKIN.
     """
-    pasta = kernels_dados if kernels_dados is not None else str(PASTA_KERNELS_PADRAO / modelo["id"])
+    motor_id = variantes.id_motor(modelo)
+    pasta = kernels_dados if kernels_dados is not None else str(PASTA_KERNELS_PADRAO / motor_id)
     executavel = os.path.join(pasta, NOME_EXECUTAVEL_RESIDENTE)
     if not os.path.isfile(executavel):
         raise SystemExit(f"engine build for {modelo['id']} not found in {pasta} (missing {NOME_EXECUTAVEL_RESIDENTE}): "
@@ -889,8 +931,9 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
     from . import pacote
     from . import residente as modulo_residente
     modelo = modelo_por_id(modelo_id)
-    molde = pacote.carregar_molde(modelo["id"])
-    pasta_pacote = PASTA_KERNELS_PADRAO / modelo["id"]
+    molde = pacote.molde_do_modelo(modelo)
+    motor_id = variantes.id_motor(modelo)
+    pasta_pacote = PASTA_KERNELS_PADRAO / motor_id
     registro = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
     pasta_pesos_reg = None
     if modulo_residente.residente_registrado_vivo(registro) is not None:
@@ -1039,7 +1082,7 @@ def package(argumentos: argparse.Namespace) -> int:
             (`conversor_qwen4`).
     """
     from . import pacote
-    modelo = modelo_por_id(argumentos.model)
+    modelo = modelo_do_catalogo(argumentos.model)
     origem = Path(argumentos.source)
     if argumentos.release is not None:
         if argumentos.record or argumentos.weights is not None:
@@ -1115,7 +1158,7 @@ def perguntar_vagas(modelo_id: str) -> int:
     """
     from . import pacote
     from . import residente as modulo_residente
-    molde = pacote.carregar_molde(modelo_id)
+    molde = pacote.molde_do_modelo(modelo_por_id(modelo_id))
     dados = json.loads((PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO).read_text(encoding="utf-8"))
     livre_gpu = ((dados.get("estado") or {}).get("pronto") or {}).get("livre_GPU")
     if not isinstance(livre_gpu, int):
@@ -1150,7 +1193,7 @@ def perguntar_kv_cache(modelo_id: str | None = None) -> str:
             oferecer `bf16` (que o motor recusaria). Quando aceita ambos, coloca `kv_cache_padrao` como opção `[1]`.
     """
     from . import pacote
-    molde = pacote.carregar_molde(modelo_id) if modelo_id else {}
+    molde = pacote.molde_do_modelo(modelo_por_id(modelo_id)) if modelo_id else {}
     suportados = pacote.kv_caches_suportados(molde) if molde else ("bf16", "fp8")
     padrao = pacote.kv_cache_padrao(molde) if molde else "bf16"
     if len(suportados) == 1:
@@ -1238,6 +1281,17 @@ def serve(argumentos: argparse.Namespace) -> int:
         if codigo != modulo_troca.CODIGO_SAIDA_TROCA:
             return codigo
         modulo_troca.executar_troca(argumentos)
+
+
+def importar(argumentos: argparse.Namespace) -> int:
+    """Converte e registra uma variante de um modelo do catálogo.
+
+    @param argumentos Opções de `napkin import`.
+    @return int Código de saída.
+    @throws SystemExit As de `importar.importar`.
+    """
+    from .importar import importar as executar
+    return executar(argumentos)
 
 
 def build(argumentos: argparse.Namespace) -> int:
@@ -1807,8 +1861,15 @@ def pull(argumentos: argparse.Namespace) -> int:
             modelo pedindo [y/N]; com `all`, baixa os que cabem. O disco livre é conferido uma vez contra a soma dos escolhidos cuja pasta ainda não existe (pasta existente = retomada). Modelo já
             baixado e completo (`pesos_prontos`) conta como "downloaded": cabe sem exigir disco e não é baixado de novo.
             Se o catálogo pede um MTP mais novo que o da pasta (`converter.mtp`), só o MTP é baixado, e no lugar.
-            Imprime o `api_id` de cada um, o id do modelo nas respostas do servidor HTTP.
+            Imprime o `api_id` de cada um, o id do modelo nas respostas do servidor HTTP. Com o id de uma variante importada,
+            instala ou atualiza só o motor dela.
     """
+    if argumentos.model and argumentos.model != TODOS_MODELOS and not argumentos.recommend_only:
+        pedido = modelo_por_id(argumentos.model)
+        if pedido.get("base"):
+            print(f"{pedido['id']} was added with 'napkin import': only its engine, the one of {pedido['base']}, is updated")
+            instalar_motor(pedido["base"])
+            return 0
     modelos = carregar_catalogo()
     leituras = ler_memoria()
     raiz = argumentos.weights_root if argumentos.weights_root is not None else pasta_pesos_raiz()
@@ -1841,7 +1902,7 @@ def pull(argumentos: argparse.Namespace) -> int:
     cabem.sort(key=lambda m: (m["memory"]["gpu_dedicated_gb"], m["memory"]["physical_ram_gb"]), reverse=True)
     perguntar = not argumentos.yes
     if argumentos.model and argumentos.model != TODOS_MODELOS:
-        escolhido = modelo_por_id(argumentos.model)
+        escolhido = modelo_do_catalogo(argumentos.model)
         if all(m["id"] != escolhido["id"] for m in cabem):
             raise SystemExit(f"{escolhido['id']} does not fit this machine; run 'napkin doctor --model {escolhido['id']}'")
         escolhidos = [escolhido]
@@ -1886,18 +1947,40 @@ def pull(argumentos: argparse.Namespace) -> int:
             print()
             release.garantir_pacote(m["id"], PASTA_KERNELS_PADRAO / m["id"], raiz / m["id"],
                                     PASTA_DADOS_DOWNLOADS / m["id"])
+    preparar_rocm([m["id"] for m in todos_escolhidos])
+    for falha in falhas_mtp:
+        print(f"\n{falha}", flush=True)
+    return 1 if falhas_mtp else 0
+
+
+def preparar_rocm(motores: list[str]) -> None:
+    """Confere o ROCm no Linux ou garante, no Windows, o que os motores instalados usam.
+
+    @param motores Ids do catálogo com o motor instalado.
+    @return None
+    """
     if not eh_windows():
         from .requisitos_linux import situacao_rocm
         estado, mensagem, correcao = situacao_rocm()
         if estado != "ok":
             print(f"\nBefore loading the model: {mensagem}. {correcao}", flush=True)
-    else:
-        from .rocm import garantir_para_motor
-        for m in todos_escolhidos:
-            garantir_para_motor(PASTA_KERNELS_PADRAO / m["id"] / NOME_EXECUTAVEL_RESIDENTE)
-    for falha in falhas_mtp:
-        print(f"\n{falha}", flush=True)
-    return 1 if falhas_mtp else 0
+        return
+    from .rocm import garantir_para_motor
+    for motor_id in motores:
+        garantir_para_motor(PASTA_KERNELS_PADRAO / motor_id / NOME_EXECUTAVEL_RESIDENTE)
+
+
+def instalar_motor(motor_id: str) -> None:
+    """Instala ou atualiza só o motor de um modelo do catálogo, sem os pesos nem a torre de visão dele.
+
+    @param motor_id Id do catálogo.
+    @return None
+    @throws SystemExit Os de `release.garantir_pacote`.
+    """
+    from . import release
+    release.garantir_pacote(motor_id, PASTA_KERNELS_PADRAO / motor_id, pasta_pesos_raiz() / motor_id,
+                            PASTA_DADOS_DOWNLOADS / motor_id, com_visao=False)
+    preparar_rocm([motor_id])
 
 
 def avisar_hf_token() -> None:
@@ -1914,7 +1997,7 @@ def avisar_hf_token() -> None:
               '  setx HF_TOKEN "hf_..."            # permanent (open a new terminal afterwards)') if eh_windows() else (
               '  export HF_TOKEN="hf_..."          # this shell only (add it to ~/.bashrc to keep it)')
     print("\nTip: no Hugging Face token found, so downloads are rate-limited. For faster downloads, create a free "
-          f"read token at https://huggingface.co/settings/tokens and set it before 'napkin pull':\n{passos}", flush=True)
+          f"read token at https://huggingface.co/settings/tokens and set it before the download:\n{passos}", flush=True)
 
 
 def escolher_modelos(cabem: list[dict], baixados: set[str], visao_pendentes: set[str],
@@ -2078,6 +2161,33 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> str | None:
     return falha_mtp
 
 
+EXEMPLOS_IMPORT = r"""examples (type .\napkin on Windows, ./napkin.sh on Linux):
+
+  see what an import would do, without writing anything:
+    napkin import yanauto/Qwen4-35B-A3B-Heretic --dry-run
+
+  import it, then choose it in the menu of "napkin serve":
+    napkin import yanauto/Qwen4-35B-A3B-Heretic
+
+  add a LoRA to the official weights:
+    napkin import Baguvics/Qwen4-35B-A3B-langleak-fix-LoRA
+
+  a repository with many GGUF files: take the Q8_0 one:
+    napkin import unsloth/Qwen4-35B-A3B-GGUF --file Q8_0
+
+  a folder or a file on this machine, with a name of your choice:
+    napkin import D:\models\my-finetune --name My-Model
+    napkin import D:\models\my-finetune-Q8_0.gguf --name My-Model
+
+  load an imported model by its name, without the menu:
+    napkin resident --fast --model my-model
+    napkin serve --model my-model
+
+The official model does not have to be downloaded: the import installs the engine by itself.
+"""
+"""Fim do `napkin import --help`."""
+
+
 def montar_argumentos() -> argparse.ArgumentParser:
     """Monta o parser da linha de comando.
 
@@ -2104,13 +2214,28 @@ def montar_argumentos() -> argparse.ArgumentParser:
     cfg_cmd.set_defaults(funcao=config)
     puxar = sub.add_parser("pull", allow_abbrev=False, help="choose and download a model")
     puxar.add_argument("model", nargs="?", help=f"model id from models/catalog.json, or '{TODOS_MODELOS}' for every "
-                       "model that fits (without it, a menu lets you choose)")
+                       "model that fits (without it, a menu lets you choose). With the id of an imported model, only its engine")
     puxar.add_argument("--weights-root", type=Path, default=None,
                        help="download into <folder>\\<model id> "
                        "(default: NAPKIN_WEIGHTS_DIR, dados/config.json weights_dir, or weights/)")
     puxar.add_argument("--yes", action="store_true", help="download without asking")
     puxar.add_argument("--recommend-only", action="store_true", help="print the recommendation and stop")
     puxar.set_defaults(funcao=pull)
+    trazer = sub.add_parser("import", allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
+                            epilog=EXEMPLOS_IMPORT,
+                            help="convert another version of a supported model (fine-tune, merge, LoRA) to the engine format")
+    trazer.add_argument("source", type=texto_nao_vazio,
+                        help="folder or .gguf file on this machine, <owner>/<model> or URL of Hugging Face, "
+                        "modelscope:<owner>/<model>, ollama:<model>, or an https link to a .gguf file")
+    trazer.add_argument("--name", action=OpcaoUnica, type=texto_nao_vazio, default=None,
+                        help="model id in the API and in the menus (default: from the source)")
+    trazer.add_argument("--file", action=OpcaoUnica, type=texto_nao_vazio, default=None, metavar="GGUF",
+                        help="which GGUF of the source to use, by its name or part of it (default: the best one)")
+    trazer.add_argument("--allow-lossy", dest="allow_lossy", action="store_true",
+                        help="accept a source with 3 bits per weight or less")
+    trazer.add_argument("--dry-run", action="store_true", help="show the plan and write nothing")
+    trazer.add_argument("--yes", action="store_true", help="import without asking")
+    trazer.set_defaults(funcao=importar)
     compilar = sub.add_parser("build", allow_abbrev=False,
                               help=f"compile the engine of a model into {PASTA_KERNELS_PADRAO}\\<model id> (developers)")
     compilar.add_argument("model", help="model id from models/catalog.json")

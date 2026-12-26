@@ -92,6 +92,51 @@ The weights can be on another drive:
 
 The environment variable `NAPKIN_WEIGHTS_DIR` comes before this setting.
 
+## Importing other versions of the models
+
+`napkin import` takes another version of one of the three models, such as a fine-tune, a merge or a LoRA, and converts it to the exact
+format of the engine. The variant runs on the engine of its base model, with the same speed features.
+
+```powershell
+.\napkin import <owner>/<model> --dry-run             # shows the plan and writes nothing
+.\napkin import <owner>/<model>                       # asks before it starts
+.\napkin import <owner>/<model> --file Q8_0           # one of the GGUF files of the source, by part of its name
+.\napkin import D:\models\my-finetune --name My-Model
+```
+
+You do not need to download the official model. The import installs the engine if it is missing, and the plan shows its size. If the
+official model is on the disk, everything the source shares with it is copied from there. If not, the import reads those parts from Hugging
+Face while it converts, and does not keep the official model.
+
+The source can be:
+
+- a Hugging Face repository, as `<owner>/<model>`, `<owner>/<model>@<revision>` or its URL;
+- a folder, a `.safetensors` file or a `.gguf` file on this machine;
+- `modelscope:<owner>/<model>`, `ollama:<model>`, or an https link to a `.gguf` file.
+
+| Format of the source | Result |
+| :--- | :--- |
+| BF16 or F16, in safetensors or GGUF | The best: the same conversion as the official weights |
+| GGUF Q8_0, FP8, MXFP4, MLX with 8 bits | Practically the same |
+| GGUF with 4 to 6 bits, NVFP4, AWQ, packed INT4, MLX with 4 to 6 bits | Works, with a warning: the loss of the source adds to the one of the engine format |
+| 3 bits or less | Refused, unless you pass `--allow-lossy` |
+| LoRA in safetensors, trained on the official model | Added to the official BF16 weights |
+| EXL3, PyTorch `.bin`, GPTQ, bitsandbytes, LoRA in GGUF, DoRA | Refused, with the reason |
+
+A variant takes the same disk space and the same GPU memory as its base model, whatever the size of the source. The number of layers, the
+hidden size and the number of experts must be the ones of the base model, so a pruned model does not work. Neither does a changed vocabulary.
+Settings such as the RoPE base or the number of active experts are fixed in the engine: the import warns when the source has other ones.
+In MLX, Mistral 5 Nano is read with the tensor names of `mlx-vlm`, which `mlx-community` uses.
+
+The plan says where three parts come from. The MTP weights, the vision tower and the n-gram table come from the source when it has them in good
+condition, and from the base model when it does not. The chat template is always the one of the base model, because the server knows it.
+
+An interrupted import continues when you run the same command again. The result is the folder `<weights folder>\<variant id>`, and the variant
+appears in `napkin serve`, in the chat and in the API, even with the server running. To remove a variant, unload it and delete its folder.
+
+After an update of NAPKIN, `napkin pull <variant id>` updates the engine of the variant and downloads no weights. `napkin pull all` would also
+download the official models.
+
 ## Loading and serving
 
 ```powershell

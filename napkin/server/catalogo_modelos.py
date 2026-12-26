@@ -167,6 +167,59 @@ MODELOS_CATALOGO: tuple[dict[str, Any], ...] = (
     },
 )
 
+_variantes_lidas: tuple[Any, tuple[dict[str, Any], ...]] = (None, ())
+"""Última leitura das variantes do catálogo público: marca do arquivo (caminho, `mtime`) e entradas."""
+
+
+def _entradas_de_variantes(variantes: Any) -> tuple[dict[str, Any], ...]:
+    """Entradas públicas das variantes importadas, uma por modo do modelo base.
+
+    @param variantes Lista `variantes` do catálogo público: `{id, api_id, base, pasta}` de cada uma.
+    @return tuple[dict] Cópias das entradas do modelo base com o id, o nome e a família da variante, e `base` com a família
+            do modelo que dá o motor.
+    @throws ValueError Variante fora da forma ou de um modelo base desconhecido.
+    """
+    entradas: list[dict[str, Any]] = []
+    for variante in variantes or ():
+        if not isinstance(variante, dict) or not all(isinstance(variante.get(c), str)
+                                                     for c in ("id", "api_id", "base", "pasta")):
+            raise ValueError(f"public switch catalog: imported model is malformed: {variante!r}")
+        moldes = [m for m in MODELOS_CATALOGO if m["family"] == variante["base"]]
+        if not moldes:
+            raise ValueError(f"public switch catalog: unknown base model {variante['base']!r}")
+        for molde in moldes:
+            identificador = id_no_modo_gdn(variante["api_id"], molde["gdn_mxfp4_mode"], variante["base"])
+            entradas.append(dict(molde, id=identificador, name=identificador, family=variante["id"], base=variante["base"],
+                                 pasta=variante["pasta"],
+                                 aliases=(identificador.lower(),), description=f"Imported · {molde['description']}"))
+    return tuple(entradas)
+
+
+def modelos_catalogo() -> tuple[dict[str, Any], ...]:
+    """Modelos que o servidor conhece: os fixos e as variantes importadas do catálogo público.
+
+    @return tuple[dict] MODELOS_CATALOGO seguido das variantes.
+    @llmdoc As variantes são relidas quando o arquivo do catálogo muda, então um `napkin import` com o servidor no ar aparece
+            sem reinício, e a que teve a pasta apagada some. Catálogo ilegível mantém a última leitura e o motivo sai no stderr, uma vez por mudança.
+    """
+    global _variantes_lidas
+    caminho = _caminho_catalogo_padrao()
+    try:
+        marca = (str(caminho), caminho.stat().st_mtime_ns) if caminho.is_file() else None
+    except OSError:
+        marca = None
+    if marca != _variantes_lidas[0]:
+        entradas: tuple[dict[str, Any], ...] = ()
+        if marca is not None:
+            try:
+                entradas = _entradas_de_variantes(json.loads(caminho.read_text(encoding="utf-8")).get("variantes"))
+            except (OSError, ValueError, AttributeError) as erro:
+                print(f"napkin.server: cannot read the imported models of {caminho}: {erro}", file=sys.stderr, flush=True)
+                entradas = _variantes_lidas[1]
+        _variantes_lidas = (marca, entradas)
+    return MODELOS_CATALOGO + tuple(v for v in _variantes_lidas[1] if Path(v["pasta"]).is_dir())
+
+
 MENSAGEM_MOTOR_OCUPADO = ("The engine has a generation or queue in progress; wait for it to finish before switching "
                           "models.")
 
@@ -201,7 +254,7 @@ def recusa_modelo_legado(modelo: Any) -> str | None:
     """
     if not isinstance(modelo, str) or modelo.strip().lower() != MODELO_LEGADO:
         return None
-    validos = ", ".join(item["id"] for item in MODELOS_CATALOGO)
+    validos = ", ".join(item["id"] for item in modelos_catalogo())
     return (f"model: '{modelo}' is a retired model id; use one of the model ids listed by GET /v1/models: "
             f"{validos}")
 
@@ -226,7 +279,7 @@ def _familia_do_id(identificador: str) -> str | None:
     @return str | None Família, ou None para id fora do catálogo.
     """
     alvo = identificador.strip().lower()
-    return next((item["family"] for item in MODELOS_CATALOGO if item["id"].lower() == alvo), None)
+    return next((item["family"] for item in modelos_catalogo() if item["id"].lower() == alvo), None)
 
 
 def recusa_modelo_nao_servido(modelo: Any, estado: dict,
@@ -343,7 +396,7 @@ def resolver_entrada_catalogo(identificador: str | None) -> dict[str, Any] | Non
     chave = str(identificador or "").strip().lower()
     if not chave or chave == "mk395":
         return None
-    for item in MODELOS_CATALOGO:
+    for item in modelos_catalogo():
         if chave in (item["id"].lower(), item["name"].lower(), *item["aliases"]):
             return dict(item)
     return None
@@ -445,7 +498,7 @@ def id_modelo_ativo(motor_ou_estado: Any) -> str:
             entrada = resolver_entrada_catalogo(texto)
             if entrada is not None:
                 if modo_gdn != 0 and entrada["gdn_mxfp4_mode"] == 0:
-                    return id_no_modo_gdn(entrada["id"], modo_gdn)
+                    return id_no_modo_gdn(entrada["id"], modo_gdn, entrada.get("base"))
                 return entrada["id"]
         if primeiro_fallback is not None:
             return primeiro_fallback
@@ -460,7 +513,7 @@ def _id_publico(familia: str, modo: str) -> str | None:
     @return str | None Id público (`Qwen4-35B-A3B-fast`), ou None sem entrada.
     """
     rapido = modo == "fast"
-    return next((m["id"] for m in MODELOS_CATALOGO
+    return next((m["id"] for m in modelos_catalogo()
                  if m["family"] == familia and (m["gdn_mxfp4_mode"] != 0) == rapido), None)
 
 
@@ -508,7 +561,7 @@ def _perfis_do_catalogo_publico(dados: dict[str, Any]) -> dict[str, dict[str, An
     producoes = dados["producoes"]
     padroes = dados[CHAVE_PRODUCAO_PADRAO]
     resultado: dict[str, dict[str, Any]] = {}
-    for base in MODELOS_CATALOGO:
+    for base in modelos_catalogo():
         padrao = padroes.get(base["id"])
         perfis: list[dict[str, Any]] = []
         indisponiveis: list[dict[str, Any]] = []
@@ -652,7 +705,7 @@ class ControladorTrocaModelo:
         if cache is not None:
             return cache[2]
         resultado = {base["id"]: {"profiles": [], "unavailable": [], "default_production": None, "dll_por_producao": {}}
-                     for base in MODELOS_CATALOGO}
+                     for base in modelos_catalogo()}
         self._leitura_vazia = (agora, resultado)
         return resultado
 
@@ -753,9 +806,9 @@ class ControladorTrocaModelo:
                 ou padrão) e, dentro dela e depois nas outras, o perfil de menor contexto que cabe e, no empate, o de
                 mais vagas; o empate que sobra fica com a ordem de MODELOS_CATALOGO. Lê os perfis do cache.
         """
-        familia = next((m["family"] for m in MODELOS_CATALOGO if m["id"] == modelo), None)
+        familia = next((m["family"] for m in modelos_catalogo() if m["id"] == modelo), None)
         candidatos: list[tuple[int, int, int, int, str, dict[str, Any]]] = []
-        for ordem, base in enumerate(MODELOS_CATALOGO):
+        for ordem, base in enumerate(modelos_catalogo()):
             if base["id"] == modelo:
                 continue
             for perfil in self.perfis_do_modelo(base["id"], somente_cache=True):
@@ -1061,7 +1114,7 @@ class ControladorTrocaModelo:
         itens: list[dict[str, Any]] = []
         encontrou_ativo = False
 
-        for base in MODELOS_CATALOGO:
+        for base in modelos_catalogo():
             eh_ativo = ativo_id.lower() == base["id"].lower() and _modo_pertence_a_entrada(ativo_modo, base)
             if eh_ativo:
                 encontrou_ativo = True
@@ -1384,7 +1437,7 @@ class ControladorTrocaModelo:
         else:
             entrada = resolver_entrada_catalogo(alvo)
         if entrada is None:
-            permitidos = ", ".join(item["id"] for item in MODELOS_CATALOGO)
+            permitidos = ", ".join(item["id"] for item in modelos_catalogo())
             raise ModelSwitchError(400, f"Unknown model: {alvo!r}. Available models: {permitidos}.")
         if pedido_perfil is None and vagas is None and contexto is None:
             return entrada, None

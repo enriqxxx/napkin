@@ -65,11 +65,13 @@ def interpretar_modo_gdn_mxfp4(valor: object) -> int:
     raise ValueError("invalid gdn_mxfp4 mode: %r" % (valor,))
 
 
-def id_no_modo_gdn(id_base: str, modo: int) -> str:
+def id_no_modo_gdn(id_base: str, modo: int, modelo_base: str | None = None) -> str:
     """Computa o ID público do modelo para um código `gdn_mxfp4` (0..6).
 
     @param id_base ID base do modelo no modo padrão INT8 (ex.: `Qwen3.8-Flash-Next` ou `Qwen4-35B-A3B`).
     @param modo Código numérico de `NOMES_MODO_GDN_MXFP4` (0..6).
+    @param modelo_base Modelo do catálogo que dá o motor de uma variante importada, cujos modos valem para ela; None usa
+           `id_base`.
     @return str `id_base` no modo 0; `<id_base>-fast` nos modos `-fast` oficiais do modelo (`1` ou `6` para
             Flash-Next, `3` para Qwen4-35B-A3B, `6` para Mistral-5-Nano); `<id_base>-fast-<nome>` para outros modos parciais.
     @throws ValueError Se `modo` estiver fora de `NOMES_MODO_GDN_MXFP4`.
@@ -79,7 +81,7 @@ def id_no_modo_gdn(id_base: str, modo: int) -> str:
         raise ValueError("gdn_mxfp4 mode outside %s: %r" % (sorted(NOMES_MODO_GDN_MXFP4), modo))
     if modo == 0:
         return id_base
-    chave = id_base.strip().lower()
+    chave = (modelo_base or id_base).strip().lower()
     modos_oficiais = MODOS_FAST_OFICIAIS_POR_MODELO.get(
         chave,
         (MODO_FAST_PADRAO_POR_MODELO.get(chave, 1),),

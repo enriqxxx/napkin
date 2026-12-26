@@ -89,6 +89,7 @@ from llm_http_server.contract import (REFUSAL_CONTEXT_EXCEEDED, REFUSAL_ENGINE, 
 from llm_http_server.reasoning import MISTRAL_THINKING_END, THINKING_END
 from llm_http_server.tools import PreparedTools, parse_events, prepare_tools, validate_history
 
+from ...variantes import ler_manifesto
 from .base import MODELO_PADRAO, id_no_modo_gdn, interpretar_modo_gdn_mxfp4
 from .bancada_windows import (NOME_GPU, ErroSonda, ErroSondaFechada, PossePOSIX, PosseWindows, SondaPOSIX,
                               SondaWindows)
@@ -2177,6 +2178,7 @@ def identificar_modelo_ativo(pasta_pesos: str, motor_dll: str | None, vagas: int
     @llmdoc Lê `<pasta_pesos>/config.json` apenas uma vez na inicialização do `MotorReal`, sem tocar GPU nem
             alterar o SHA-256 de `motor-real.json`. Família fora das conhecidas leva o nome da pasta dos pesos.
             Quando `gdn_mxfp4_modo != 0`, o `id` e o `nome` recebem o sufixo `-fast` mantendo `familia_ui` na base.
+            Pasta de uma variante importada (`napkin-import.json`) dá o `id` da variante, com `familia_ui` do modelo base.
     """
     familia = None
     arquitetura = None
@@ -2204,13 +2206,17 @@ def identificar_modelo_ativo(pasta_pesos: str, motor_dll: str | None, vagas: int
         id_base = "Qwen4-35B-A3B"
     else:
         id_base = _nome_e_pasta_caminho(pasta_pesos)[0]
+    familia_ui = id_base.lower().replace(" ", "-")
+    variante = ler_manifesto(caminho_cfg.parent)
+    if variante is not None:
+        id_base, familia_ui = variante["api_id"], variante["base"]
     modo_gdn = interpretar_modo_gdn_mxfp4(gdn_mxfp4_modo)
-    id_canonico = id_no_modo_gdn(id_base, modo_gdn) if modo_gdn else id_base
+    id_canonico = id_no_modo_gdn(id_base, modo_gdn, familia_ui) if modo_gdn else id_base
     dll_nome, dll_pasta = _nome_e_pasta_caminho(motor_dll)
     return {
         "id": id_canonico,
         "name": id_canonico,
-        "ui_family": id_base.lower().replace(" ", "-"),
+        "ui_family": familia_ui,
         "family": familia,
         "architecture": arquitetura,
         "layers": camadas,

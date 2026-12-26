@@ -522,13 +522,28 @@ def _instalar_binarios_release(modelo_id: str, extraido: Path, pasta_pacote: Pat
     limpar_marcador_troca(marcador_troca, staging)
 
 
-def garantir_pacote(modelo_id: str, pasta_pacote: Path, pasta_pesos: Path, pasta_downloads: Path) -> None:
+def situacao_do_motor(modelo_id: str) -> str:
+    """Diz o que instalar o motor que falta vai baixar.
+
+    @param modelo_id Id do catálogo.
+    @return str Em inglês: o tamanho, ou por que os binários publicados não servem e o que fazer.
+    """
+    release = (pacote.carregar_molde(modelo_id).get("release") or {}).get(sistema_atual())
+    recusa = _recusa_binarios(release)
+    if recusa:
+        return f"not installed. The prebuilt one cannot be used ({recusa}): build it with 'napkin build {modelo_id}'"
+    return f"not installed, {sum(p['bytes'] for p in release['partes']) / 1e6:,.0f} MB to download"
+
+
+def garantir_pacote(modelo_id: str, pasta_pacote: Path, pasta_pesos: Path, pasta_downloads: Path, *,
+                    com_visao: bool = True) -> None:
     """Baixa e instala o pacote do motor de um modelo quando ele falta ou está desatualizado em `kernels\\<id>`.
 
     @param modelo_id Id do catálogo.
     @param pasta_pacote Pasta `kernels\\<id>`.
     @param pasta_pesos Pasta dos pesos (para a torre de visão).
     @param pasta_downloads Pasta dos temporários (`dados\\downloads\\<id>`).
+    @param com_visao Falso instala só o motor, sem a torre de visão do modelo oficial.
     @return None
     @throws SystemExit Residente ativo bloqueando substituição, disco insuficiente, falha de download, SHA-256
             diferente ou falha da instalação.
@@ -547,7 +562,11 @@ def garantir_pacote(modelo_id: str, pasta_pacote: Path, pasta_pesos: Path, pasta
     from .build import exigir_sem_residente_em_uso
 
     molde = pacote.carregar_molde(modelo_id)
-    faltas = pacote.conferir_pacote(molde, pasta_pacote, pasta_pesos=pasta_pesos)
+    faltas = pacote.conferir_pacote(molde if com_visao else {**molde, "visao": None}, pasta_pacote, pasta_pesos=pasta_pesos)
+    if faltas and faltas == [molde.get("visao")]:
+        # O motor de uma variante é instalado sem a torre, que sai dos pesos e não do pacote.
+        pacote.instalar_visao(molde, pasta_pacote, pasta_pesos)
+        faltas = []
     releases = molde.get("release")
     if not releases:
         if not faltas:
@@ -560,7 +579,7 @@ def garantir_pacote(modelo_id: str, pasta_pacote: Path, pasta_pesos: Path, pasta
     recusa = _recusa_binarios(release)
     if recusa:
         _instalar_sem_binarios(modelo_id, molde, release or next(iter(releases.values())), recusa, faltas,
-                               pasta_pacote, pasta_pesos, pasta_downloads)
+                               pasta_pacote, pasta_pesos, pasta_downloads, com_visao)
         return
     diferentes = [n for n, sha in release["binarios"].items()
                   if not (pasta_pacote / n).is_file() or pacote.sha256_arquivo(pasta_pacote / n) != sha]
@@ -589,10 +608,10 @@ def garantir_pacote(modelo_id: str, pasta_pacote: Path, pasta_pesos: Path, pasta
             erro = erro_de_carga(extraido / nomes_artefatos_build()[0]) if pasta_hip() is not None else None
             if erro:
                 _instalar_sem_binarios(modelo_id, molde, release, f"they do not load on this system ({erro})", faltas,
-                                       pasta_pacote, pasta_pesos, pasta_downloads)
+                                       pasta_pacote, pasta_pesos, pasta_downloads, com_visao)
                 return
         _instalar_binarios_release(modelo_id, extraido, pasta_pacote, release["binarios"])
-    pacote.instalar_pacote(modelo_id, extraido, pasta_pacote, pasta_pesos)
+    pacote.instalar_pacote(modelo_id, extraido, pasta_pacote, pasta_pesos, com_visao=com_visao)
     shutil.rmtree(extraido)
 
 
@@ -611,7 +630,7 @@ def _recusa_binarios(release: dict | None) -> str | None:
 
 
 def _instalar_sem_binarios(modelo_id: str, molde: dict, fonte: dict, recusa: str, faltas: list[str],
-                           pasta_pacote: Path, pasta_pesos: Path, pasta_downloads: Path) -> None:
+                           pasta_pacote: Path, pasta_pesos: Path, pasta_downloads: Path, com_visao: bool) -> None:
     """Instala só os arquivos do pacote que não dependem do sistema e indica o `napkin build` para os binários.
 
     @param modelo_id Id do catálogo.
@@ -622,6 +641,7 @@ def _instalar_sem_binarios(modelo_id: str, molde: dict, fonte: dict, recusa: str
     @param pasta_pacote Pasta `kernels\\<id>`.
     @param pasta_pesos Pasta dos pesos.
     @param pasta_downloads Pasta dos temporários.
+    @param com_visao Falso instala sem a torre de visão.
     @return None
     @llmdoc Nada é baixado quando só falta a biblioteca do motor ou o modelo não tem artefatos. Um build deste clone é
             mantido sem aviso, porque a alternativa indicada já foi feita.
@@ -629,9 +649,9 @@ def _instalar_sem_binarios(modelo_id: str, molde: dict, fonte: dict, recusa: str
     if any(f != nomes_artefatos_build()[0] for f in faltas):
         if molde["artefatos"]:
             extraido = _baixar_e_extrair(modelo_id, molde, fonte, pasta_downloads)
-            pacote.instalar_pacote(modelo_id, extraido, pasta_pacote, pasta_pesos)
+            pacote.instalar_pacote(modelo_id, extraido, pasta_pacote, pasta_pesos, com_visao=com_visao)
         else:
-            pacote.instalar_pacote(modelo_id, pasta_pacote, pasta_pacote, pasta_pesos)
+            pacote.instalar_pacote(modelo_id, pasta_pacote, pasta_pacote, pasta_pesos, com_visao=com_visao)
     shutil.rmtree(pasta_downloads / "extraido", ignore_errors=True)
     if build_local(pasta_pacote):
         print(f"Engine package of {modelo_id} ready in {pasta_pacote}, with your own engine build")

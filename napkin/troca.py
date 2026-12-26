@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import variantes
 from .plataforma import memoria_host_livre
 
 RAIZ = Path(__file__).resolve().parent.parent
@@ -85,7 +86,7 @@ def modelo_carregado() -> tuple[str, str] | None:
 
 
 def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool: int | None = None,
-                      usar_yarn: bool = False) -> Path:
+                      usar_yarn: bool = False, livre_host: int | None = None) -> Path:
     """Grava o catálogo da troca para o servidor que vai subir.
 
     @param vagas_atuais Vagas do servidor que vai subir: o perfil padrão de cada modelo é o de mesmas vagas com o maior
@@ -93,10 +94,11 @@ def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool
     @param kv_cache Formato do KV cache da sessão viva (`"bf16"`/`"fp8"` ou None = padrão de cada molde).
     @param kv_pool Capacidade do pool KV da sessão viva em tokens (`--kv-pool`), aplicada apenas ao modelo carregado.
     @param usar_yarn Verdadeiro quando `--yarn` está ativo na sessão viva, aplicado apenas ao modelo carregado.
+    @param livre_host RAM livre antes de o motor subir; None mede agora.
     @return Path CAMINHO_CATALOGO.
     @throws SystemExit Sem residente vivo, ou registro sem a memória livre da GPU.
-    @llmdoc Entra cada modelo com os pesos em `weights\\<id>`, o molde e o motor instalado completo
-            (`pacote.conferir_pacote`), nos modos `normal` e, com `fast_mode` no catálogo, `fast`. No modelo e modo
+    @llmdoc Entra cada modelo, do catálogo ou importado, com os pesos em `weights\\<id>`, o molde e o motor instalado
+            completo (`pacote.conferir_pacote`), nos modos `normal` e, com `fast_mode` no catálogo, `fast`. No modelo e modo
             carregados, cada combinação medida leva `cabe` pelo mesmo critério do `serve` (`pacote.escolher_combinacao`
             com a GPU livre do registro, a RAM livre agora e as flags ativas de KV/pool/YaRN) e, sem caber, o motivo;
             nos outros, `cabe` fica None (e `--kv-pool`/`--yarn` do modelo carregado não vazam para outros modelos): a
@@ -112,18 +114,22 @@ def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool
     if not isinstance(livre_gpu, int):
         raise SystemExit("the resident registry has no free GPU memory (estado.pronto.livre_GPU): restart the "
                          "resident with this version")
-    livre_host = memoria_host_livre()
+    livre_host = memoria_host_livre() if livre_host is None else livre_host
     producoes: dict[str, dict[str, Any]] = {}
     padroes: dict[str, str] = {}
     raiz_pesos = cli.pasta_pesos_raiz()
-    for modelo in cli.carregar_catalogo():
-        modelo_id = modelo["id"]
-        if not (raiz_pesos / modelo_id).is_dir() or not pacote.caminho_molde(modelo_id).is_file():
+    variantes_oferecidas: list[dict[str, str]] = []
+    for modelo in cli.todos_modelos():
+        modelo_id, motor_id = modelo["id"], variantes.id_motor(modelo)
+        if not (raiz_pesos / modelo_id).is_dir() or not pacote.caminho_molde(motor_id).is_file():
             continue
-        molde = pacote.carregar_molde(modelo_id)
-        pasta_pacote = cli.PASTA_KERNELS_PADRAO / modelo_id
+        molde = pacote.molde_do_modelo(modelo)
+        pasta_pacote = cli.PASTA_KERNELS_PADRAO / motor_id
         if pacote.conferir_pacote(molde, pasta_pacote):
             continue
+        if modelo.get("base"):
+            variantes_oferecidas.append({"id": modelo_id, "api_id": modelo["api_id"], "base": motor_id,
+                                         "pasta": str(raiz_pesos / modelo_id)})
         suportados = pacote.kv_caches_suportados(molde)
         kv_efetivo = kv_cache if (kv_cache is not None and kv_cache in suportados) else pacote.kv_cache_padrao(molde)
         eh_modelo_carregado = (modelo_id == carregado[0])
@@ -153,8 +159,28 @@ def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool
                 mesmas = [o for o in oferecidas if o[0] == vagas_atuais]
                 padroes[f"{modelo_id}:{modo}"] = max(mesmas or oferecidas, key=lambda o: (o[1], o[0]))[2]
     pacote.gravar_json(CAMINHO_CATALOGO, {"formato": FORMATO_CATALOGO_PUBLICO, "producoes": producoes,
-                                          "padroes": padroes})
+                                          "padroes": padroes, "variantes": variantes_oferecidas,
+                                          "sessao": {"vagas": vagas_atuais, "kv_cache": kv_cache, "kv_pool": kv_pool,
+                                                     "yarn": usar_yarn, "livre_host": livre_host}})
     return CAMINHO_CATALOGO
+
+
+def atualizar_catalogo() -> bool:
+    """Regrava o catálogo da troca com as opções da sessão que o gravou, para o servidor no ar ver os modelos de agora.
+
+    @return bool Falso quando não há o que atualizar: sem residente vivo ou sem catálogo com a sessão.
+    @throws SystemExit As de `escrever_catalogo`.
+    @llmdoc O servidor relê o arquivo quando ele muda, então a variante recém-importada aparece no menu sem reinício. A RAM livre é
+            a medida antes de o motor subir: a de agora já desconta o motor, que a troca devolve.
+    """
+    if not CAMINHO_CATALOGO.is_file() or modelo_carregado() is None:
+        return False
+    sessao = json.loads(CAMINHO_CATALOGO.read_text(encoding="utf-8")).get("sessao")
+    if not isinstance(sessao, dict):
+        return False
+    escrever_catalogo(sessao["vagas"], kv_cache=sessao["kv_cache"], kv_pool=sessao["kv_pool"], usar_yarn=sessao["yarn"],
+                      livre_host=sessao["livre_host"])
+    return True
 
 
 def _gravar_fase(estado: dict[str, Any] | None, fase: str, **campos: Any) -> None:
@@ -200,7 +226,7 @@ def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: i
         if codigo != 0:
             raise SystemExit(f"the resident of {modelo_id} did not start (code {codigo})")
     _gravar_fase(estado, "subindo_destino")
-    molde_destino = pacote.carregar_molde(modelo_id)
+    molde_destino = pacote.molde_do_modelo(cli.modelo_por_id(modelo_id))
     suportados = pacote.kv_caches_suportados(molde_destino)
     padrao_destino = pacote.kv_cache_padrao(molde_destino)
     if argumentos.kv_cache is not None and argumentos.kv_cache not in suportados:

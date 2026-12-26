@@ -47,7 +47,7 @@ import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import numpy as np
 
@@ -84,7 +84,7 @@ E8M0_MAXIMO_KERNEL = 240
 """Maior código E8M0 admitido pelos kernels MXFP4 do motor."""
 
 TAMANHO_DTYPE = {
-    "BF16": 2, "F16": 2, "F32": 4, "F64": 8, "U8": 1, "I8": 1, "I16": 2, "I32": 4, "I64": 8,
+    "BF16": 2, "F16": 2, "F32": 4, "F64": 8, "U8": 1, "I8": 1, "I16": 2, "I32": 4, "U32": 4, "I64": 8,
     "F8_E4M3": 1, "F8_E5M2": 1, "BOOL": 1,
 }
 """Bytes por elemento dos dtypes safetensors aceitos."""
@@ -289,32 +289,36 @@ class Plano:
     descartados: list[TensorFonte] = field(default_factory=list)
 
 
-class Fonte:
-    """Leitura por faixa de bytes de uma revisão fixa de um repositório do Hugging Face."""
+class FonteHTTP:
+    """Leitura por faixa de bytes dos arquivos sob uma URL raiz."""
 
-    def __init__(self, repositorio: str, revisao: str) -> None:
+    def __init__(self, raiz: str, *, token: str = "") -> None:
         """Inicializa a fonte HTTP Range.
 
-        @param repositorio Repositório do Hugging Face (`<dono>/<nome>`).
-        @param revisao Commit de 40 dígitos hexadecimais.
+        @param raiz URL que antecede o nome de cada arquivo.
+        @param token Token enviado em `Authorization: Bearer`, ou vazio.
         @return None
-        @throws ValueError Revisão que não é um commit completo.
-        @llmdoc Envia `Authorization: Bearer <HF_TOKEN>` quando `HF_TOKEN` ou `HUGGING_FACE_HUB_TOKEN` existir. O teto
-                de CONEXOES_PADRAO é um semáforo global em `ler`: vários shards lidos ao mesmo tempo dividem as mesmas
-                conexões.
+        @llmdoc O teto de CONEXOES_PADRAO é um semáforo global em `ler`: vários shards lidos ao mesmo tempo dividem as
+                mesmas conexões.
         """
-        if not re.fullmatch(r"[0-9a-f]{40}", revisao):
-            raise ValueError(f"source revision must be a 40-hex commit: {revisao}")
-        self.repositorio, self.revisao = repositorio, revisao
-        self.raiz = f"https://huggingface.co/{repositorio}/resolve/{revisao}"
+        self.raiz = raiz
         self.tentativas = 8
+        self._avisou_cota = False
         self.tempo_limite = 120
         self.conexoes = CONEXOES_PADRAO
         self.bytes_lidos = 0
         self._trava = threading.Lock()
         self._vagas_http = threading.BoundedSemaphore(self.conexoes)
-        self._token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
+        self._token = token
         self._abridor = urllib.request.build_opener(_RedirecionadorSemAuth())
+
+    def url(self, relativo: str) -> str:
+        """URL de um arquivo da fonte.
+
+        @param relativo Caminho relativo à raiz.
+        @return str URL com o caminho codificado.
+        """
+        return f"{self.raiz}/{quote(relativo)}"
 
     def _abrir(
         self,
@@ -338,7 +342,8 @@ class Fonte:
         @throws urllib.error.HTTPError Erros 4xx não transitórios.
         @throws RuntimeError Tentativas esgotadas ou cancelamento sinalizado por `cancelar`.
         @llmdoc Usa `_RedirecionadorSemAuth` (não vaza `Authorization` para CDNs de redirecionamento) e valida
-                status e `Content-Range` antes de chamar `resp.read()`. Backoff 2, 4, 8… até 60 s, interrompível
+                status e `Content-Range` antes de chamar `resp.read()`. Backoff 2, 4, 8… até 60 s, ou o prazo que o servidor
+                informa num 429, interrompível
                 imediatamente por `cancelar.wait()`. Com `cancelar` ativo, lê o corpo em fatias de 1 MiB para abortar
                 e liberar memória sem aguardar o fim de um pedaço de 64 MiB.
         """
@@ -351,6 +356,7 @@ class Fonte:
         for tentativa in range(self.tentativas):
             if cancelar is not None and cancelar.is_set():
                 raise RuntimeError(f"HTTP request cancelled: {url}")
+            cota_s = 0
             try:
                 req = urllib.request.Request(url, headers=base_cab)
                 with self._abridor.open(req, timeout=self.tempo_limite) as resp:
@@ -389,10 +395,19 @@ class Fonte:
                 if erro.code != 429 and erro.code < 500:
                     raise
                 ultimo = erro
+                if erro.code == 429:
+                    # O Hugging Face diz em quantos segundos a cota de requisições volta.
+                    prazo = erro.headers.get("Retry-After") or ""
+                    cota = re.search(r"\bt=(\d+)", erro.headers.get("RateLimit") or "")
+                    cota_s = int(prazo) if prazo.isdigit() else int(cota.group(1)) if cota else 0
+                    if cota_s > 20 and not self._avisou_cota:
+                        self._avisou_cota = True
+                        print(f"\nThe server limits requests: waiting {cota_s} s. With a Hugging Face token in HF_TOKEN the "
+                              "limit is higher.", file=sys.stderr, flush=True)
             except (_ErroRespostaHTTP, urllib.error.URLError, http.client.HTTPException,
                     ConnectionError, TimeoutError, OSError) as erro:
                 ultimo = erro
-            espera = min(60, 2 ** (tentativa + 1))
+            espera = max(min(60, 2 ** (tentativa + 1)), min(cota_s, 600))
             if cancelar is not None:
                 if cancelar.wait(espera):
                     raise RuntimeError(f"HTTP request cancelled: {url}")
@@ -427,7 +442,7 @@ class Fonte:
             raise RuntimeError(f"read cancelled: {relativo}@{inicio}")
         if tamanho == 0:
             return b""
-        url = f"{self.raiz}/{relativo}"
+        url = self.url(relativo)
         with self._vagas_http:
             if cancelar is not None and cancelar.is_set():
                 raise RuntimeError(f"read cancelled: {relativo}@{inicio}")
@@ -450,7 +465,7 @@ class Fonte:
         @throws RuntimeError Status diferente de 200.
         @llmdoc Conta os bytes lidos no total da execução.
         """
-        status, _, dados = self._abrir(f"{self.raiz}/{relativo}")
+        status, _, dados = self._abrir(self.url(relativo))
         if status != 200:
             raise RuntimeError(f"{relativo}: HTTP status {status}")
         self._contar(len(dados))
@@ -478,6 +493,32 @@ class Fonte:
                     pendentes.append(leitor.submit(self.ler, relativo, *faixas[proxima]))
                     proxima += 1
                 yield atual
+
+
+def token_hugging_face() -> str:
+    """Token do Hugging Face do ambiente.
+
+    @return str `HF_TOKEN` ou `HUGGING_FACE_HUB_TOKEN`, ou vazio.
+    """
+    return os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
+
+
+class Fonte(FonteHTTP):
+    """Leitura por faixa de bytes de uma revisão fixa de um repositório do Hugging Face."""
+
+    def __init__(self, repositorio: str, revisao: str) -> None:
+        """Inicializa a fonte do repositório.
+
+        @param repositorio Repositório do Hugging Face (`<dono>/<nome>`).
+        @param revisao Commit de 40 dígitos hexadecimais.
+        @return None
+        @throws ValueError Revisão que não é um commit completo.
+        @llmdoc Envia `Authorization: Bearer <HF_TOKEN>` quando `HF_TOKEN` ou `HUGGING_FACE_HUB_TOKEN` existir.
+        """
+        if not re.fullmatch(r"[0-9a-f]{40}", revisao):
+            raise ValueError(f"source revision must be a 40-hex commit: {revisao}")
+        super().__init__(f"https://huggingface.co/{repositorio}/resolve/{revisao}", token=token_hugging_face())
+        self.repositorio, self.revisao = repositorio, revisao
 
     def listar(self) -> list[str]:
         """Lista os arquivos da revisão fixada pela API do Hugging Face.

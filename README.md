@@ -110,6 +110,8 @@ installation, see [Updating](#updating).
   are most of the model, are the same in both.
 - With `--kv-cache fp8` and `--kv-pool`, the Qwen models take longer contexts. See
   [Slots, context and memory](docs/GUIDE.md#slots-context-and-memory).
+- **Fine-tunes, merges and LoRA** of these models work too: `napkin import <owner>/<model>` converts them to the format of the engine,
+  from safetensors, GGUF, NVFP4, AWQ or MLX. See [Importing other versions](docs/GUIDE.md#importing-other-versions-of-the-models).
 
 ## Use it
 
@@ -134,6 +136,13 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 .\napkin resident --stop                                              # frees the memory
 ```
 
+**Import a fine-tune, a merge or a LoRA** of one of the three models. The official model does not have to be downloaded:
+
+```powershell
+.\napkin import <owner>/<model> --dry-run                             # shows the plan and writes nothing
+.\napkin import <owner>/<model>                                       # converts it; then choose it in napkin serve
+```
+
 | Route | What it is |
 | :--- | :--- |
 | `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/models` | OpenAI API |
@@ -153,6 +162,7 @@ git pull
 .\napkin pull all              # downloads only what changed in the engines and the weights
 ```
 
+If you only use imported models, run `napkin pull <variant id>` instead of `pull all`: it updates the engine and downloads no weights.
 On Linux, use `./napkin.sh` and `./installer/install.sh`. The [changelog](CHANGELOG.md) says what changes in each version.
 
 ## How it works
@@ -174,7 +184,7 @@ On Linux, use `./napkin.sh` and `./installer/install.sh`. The [changelog](CHANGE
 
 | | |
 | :--- | :--- |
-| [Guide](docs/GUIDE.md) | Requirements, Linux, ROCm, slots and memory, network, API details, Claude Code |
+| [Guide](docs/GUIDE.md) | Requirements, Linux, ROCm, importing models, slots and memory, network, API details, Claude Code |
 | [Building](docs/BUILDING.md) | Compile the engine yourself and run the tests |
 | [Benchmarks](BENCHMARKS.md) | Every measurement and its conditions |
 | [Architecture](ARCHITECTURE.md) | Subsystems and the precision of each layer |

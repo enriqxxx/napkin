@@ -47,6 +47,7 @@ import urllib.error
 from pathlib import Path
 
 from .plataforma import nomes_artefatos_build, normalizar_caminho_molde
+from .variantes import id_motor
 
 RAIZ = Path(__file__).resolve().parent.parent
 CATALOGO = RAIZ / "models" / "catalog.json"
@@ -378,6 +379,17 @@ def carregar_molde(modelo_id: str) -> dict:
     return molde
 
 
+def molde_do_modelo(modelo: dict) -> dict:
+    """Molde de uma entrada do catálogo ou de uma variante importada.
+
+    @param modelo Entrada de `cli.todos_modelos`.
+    @return dict O molde do modelo que dá o motor. O da variante leva o id dela em `modelo`, e `variante` verdadeiro.
+    @throws SystemExit As de `carregar_molde`.
+    """
+    molde = carregar_molde(id_motor(modelo))
+    return {**molde, "modelo": modelo["id"], "variante": True} if modelo.get("base") else molde
+
+
 def combinacoes(molde: dict, *, incluir_yarn: bool = False) -> list[tuple[int, int]]:
     """Combinações (vagas, contexto) que o molde permite.
 
@@ -648,7 +660,7 @@ def reescrever_e3(arquivo: Path) -> None:
 
 
 def instalar_pacote(modelo_id: str, origem: Path, pasta_pacote: Path, pasta_pesos: Path,
-                    modelo: dict | None = None) -> int:
+                    modelo: dict | None = None, *, com_visao: bool = True) -> int:
     """Instala o pacote do motor de um modelo em `kernels\\<id>` a partir de uma pasta de origem.
 
     @param modelo_id Id do catálogo.
@@ -656,6 +668,7 @@ def instalar_pacote(modelo_id: str, origem: Path, pasta_pacote: Path, pasta_peso
     @param pasta_pacote Pasta `kernels\\<id>` (a do build do modelo).
     @param pasta_pesos Pasta dos pesos do modelo (para a torre de visão).
     @param modelo Entrada do catálogo do modelo (opcional; lida de `models/catalog.json` quando omitida).
+    @param com_visao Falso instala só o motor: a variante importada traz a própria torre de visão.
     @return int 0.
     @throws SystemExit Molde sem artefatos, artefato ausente na origem, SHA-256 diferente, `.e3` sem binário ou falha
             ao garantir a torre de visão.
@@ -687,16 +700,28 @@ def instalar_pacote(modelo_id: str, origem: Path, pasta_pacote: Path, pasta_peso
     print(flush=True)
     for e3 in sorted(reescrever):
         reescrever_e3(pasta_pacote / e3)
-    if molde.get("visao"):
-        visao = _caminho_relativo(pasta_pacote, molde["visao"])
-        formato_visao = molde.get("formato_visao", "qwen")
-        _garantir_torre_visao(modelo_id, visao, pasta_pesos, modelo=modelo, formato_visao=formato_visao)
+    if molde.get("visao") and com_visao:
+        instalar_visao(molde, pasta_pacote, pasta_pesos, modelo)
     conteudo = {"modelo": modelo_id, "versao_molde": molde["versao"], "artefatos": len(artefatos), "bytes": total,
                 "origem": str(origem), "instalado_em": datetime.datetime.now().isoformat(timespec="seconds")}
     recibo.write_text(json.dumps(conteudo, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Engine package of {modelo_id} installed in {pasta_pacote} ({len(artefatos)} artifacts, "
           f"{total / 1e9:.2f} GB)", flush=True)
     return 0
+
+
+def instalar_visao(molde: dict, pasta_pacote: Path, pasta_pesos: Path, modelo: dict | None = None) -> None:
+    """Instala só a torre de visão do modelo oficial num pacote.
+
+    @param molde Molde do modelo, com `visao`.
+    @param pasta_pacote Pasta `kernels\\<id>`.
+    @param pasta_pesos Pasta dos pesos do modelo.
+    @param modelo Entrada do catálogo (opcional; lida de `models/catalog.json` quando omitida).
+    @return None
+    @throws SystemExit Os de `_garantir_torre_visao`.
+    """
+    _garantir_torre_visao(molde["modelo"], _caminho_relativo(pasta_pacote, molde["visao"]), pasta_pesos, modelo=modelo,
+                          formato_visao=molde.get("formato_visao", "qwen"))
 
 
 def resolver_shard_visao(molde: dict, pasta_pacote: Path,
@@ -710,14 +735,16 @@ def resolver_shard_visao(molde: dict, pasta_pacote: Path,
     @llmdoc Fonte única de resolução: se o shard existir em `pasta_pacote`, ele vence e DEVE ser válido (um shard
             truncado em `kernels/<id>` nunca é ignorado em favor de outro caminho). Somente quando `pasta_pacote` não
             possui o arquivo e o modelo é nativo sem artefatos (`motor_nativo == "mistral5"`), recorre à subpasta de
-            visão dentro de `pasta_pesos`.
+            visão dentro de `pasta_pesos`. A variante importada tem a própria torre em `pasta_pesos`, e só ela vale: a de
+            `kernels/<id>` é a do modelo do catálogo.
     """
     formato_visao = molde.get("formato_visao", "qwen")
     candidato_pacote = _caminho_relativo(pasta_pacote, molde["visao"])
-    if candidato_pacote.is_file():
+    variante = bool(molde.get("variante"))
+    if candidato_pacote.is_file() and not variante:
         ok, motivo = validar_shard_visao(candidato_pacote, formato=formato_visao)
         return candidato_pacote, ok, motivo
-    if molde.get("motor_nativo") == "mistral5" and not molde["artefatos"]:
+    if variante or (molde.get("motor_nativo") == "mistral5" and not molde["artefatos"]):
         if pasta_pesos is None:
             from .cli import pasta_pesos_raiz
             base_pesos = pasta_pesos_raiz() / molde["modelo"]

@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .cli import (NOME_DLL_MOTOR, NOME_EXECUTAVEL_RESIDENTE, PASTA_DADOS_RESIDENTE, PASTA_KERNELS_PADRAO, RAIZ,
-                  modelo_por_id)
+                  modelo_do_catalogo)
 from . import rocm
 from .plataforma import eh_windows
 from .residente import NOME_REGISTRO, gravar_texto_atomico, residente_registrado_vivo
@@ -838,7 +838,7 @@ def build(modelo_id: str, ensaio: bool, sem_perguntar: bool = False) -> int:
             pastas das ferramentas, os argv anonimizados (`anonimizar`) e o SHA-256 de cada saída pública.
     """
     from concurrent.futures import ThreadPoolExecutor
-    modelo = modelo_por_id(modelo_id)
+    modelo = modelo_do_catalogo(modelo_id)
     macros = modelo.get("build_macros")
     if not isinstance(macros, list) or not all(isinstance(m, str) for m in macros):
         raise SystemExit(f"{modelo['id']}: 'build_macros' missing or invalid in models/catalog.json")

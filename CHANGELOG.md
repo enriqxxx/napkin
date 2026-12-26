@@ -2,6 +2,35 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
+## Unreleased
+
+`napkin import` converts other versions of the three models, such as a fine-tune, a merge or a LoRA, to the format of the engine.
+
+### Before you update
+
+- **Run the installer after `git pull`.** `napkin import` needs one more Python package, `gguf`.
+
+### Importing models
+
+- `napkin import <source>` shows the plan, asks and converts. The result has the same formats as its base model, and uses the same
+  engine and the same options. It appears in `napkin serve`, in the chat and in the API.
+- The source can be a folder or a file on this machine, a repository of Hugging Face or ModelScope, a model of Ollama or an https
+  link to a `.gguf` file.
+- It reads safetensors in BF16, FP8, MXFP4, NVFP4, AWQ and packed INT4, and also GGUF, MLX and LoRA. A source with 3 bits or less
+  needs `--allow-lossy`. EXL3, GPTQ, bitsandbytes and PyTorch `.bin` are refused, with the reason.
+- The official model does not have to be on the disk. The import installs the engine if it is missing, and reads from Hugging Face
+  only what the source lacks or shares with the official model. If the official model is there, those parts are copied from it.
+- An interrupted import continues when you run the same command again.
+- `napkin pull <variant id>` updates the engine of an imported model and downloads no weights.
+- A variant takes as much disk space as its base model. A pruned model or one with another vocabulary does not work.
+- `napkin import --help` has examples, and every option and format is in
+  [the guide](docs/GUIDE.md#importing-other-versions-of-the-models).
+
+### Fixes
+
+- When Hugging Face limits the requests, the download of Qwen4-35B-A3B in `napkin pull` waits for the time that the server
+  gives. Before, it could give up too early.
+
 ## 2.8.0 (2026-12-25)
 
 Qwen4-35B-A3B decodes faster with the MTP weights that Qwen published on December 7 and 8. The engines are the ones of 2.7.0,

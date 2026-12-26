@@ -8,6 +8,9 @@
       "name": "Qwen3.8-Flash-Next (AMD Quark MXFP4)",
       "huggingface": "amd/Qwen3.8-Flash-Next-Quark-MXFP4-PLEFP8",
       "model_type": "qwen4_exp",
+      "dimensions": {"layers": 48, "hidden": 2560, "experts": 512},
+      "official": {"huggingface": "Qwen/Qwen3.8-Flash-Next", "revision": "812d96e10a0dd82b69d749e68693698cf6c36daa"},
+      "ngram_scale": "3951",
       "status": "production",
       "memory": {
         "gpu_dedicated_gb": 64,
@@ -25,6 +28,9 @@
       "name": "Qwen4-35B-A3B (AMD Quark MXFP4)",
       "huggingface": "amd/Qwen4-35B-A3B-Quark-MXFP4",
       "model_type": "qwen4_moe",
+      "dimensions": {"layers": 40, "hidden": 2048, "experts": 256},
+      "official": {"huggingface": "Qwen/Qwen4-35B-A3B", "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8"},
+      "ngram_scale": "3ba8",
       "status": "production",
       "memory": {
         "gpu_dedicated_gb": 64,
@@ -54,6 +60,8 @@
       "huggingface": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
       "revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
       "model_type": "nemochonk",
+      "dimensions": {"layers": 44, "gguf_layers": 40, "hidden": 3072, "experts": 512},
+      "official": {"huggingface": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07"},
       "status": "production",
       "memory": {
         "gpu_dedicated_gb": 64,
