@@ -50,8 +50,6 @@ namespace megakernel::lote_real_m16 {
 
 /** Quantidade de passos especulativos do draft unido (d1, d2, d3). */
 inline constexpr int DRAFT_PASSOS_MTP = 3;
-/** Largura de faixa estreita da cabeça podada. */
-inline constexpr int DRAFT_PODADA_ESTREITA = 384;
 /** Grupos de 256 threads do refino da base da cabeça podada, cada um com uma parte do argmax. */
 inline constexpr int DRAFT_REFINO_GRUPOS = 40;
 /** Quantidade de CTAs por vaga usados pela cauda privada VALU sem LDS (40 em B=1 = 40 CUs; 160 em B=4 = 4×40). */
@@ -60,12 +58,7 @@ inline constexpr int DRAFT_CAUDA_PARTES_VALU = 40;
 inline constexpr int DRAFT_PODADA_PARTES_MAX = DRAFT_REFINO_GRUPOS + DRAFT_CAUDA_PARTES_VALU;
 using dimensoes_modelo::DRAFT_PODADA_BASE;
 using dimensoes_modelo::DRAFT_PODADA_CAUDA;
-/** Partes de DRAFT_PODADA_ESTREITA linhas da cauda no draft adaptativo. */
-inline constexpr int DRAFT_CAUDA_PARTES = DRAFT_PODADA_CAUDA / DRAFT_PODADA_ESTREITA;
-static_assert(DRAFT_CAUDA_PARTES * DRAFT_PODADA_ESTREITA == DRAFT_PODADA_CAUDA &&
-                  DRAFT_PODADA_BASE % 256 == 0 &&
-                  DRAFT_CAUDA_PARTES <= DRAFT_CAUDA_PARTES_VALU,
-              "pruned head partition does not close");
+static_assert(DRAFT_PODADA_BASE % 256 == 0 && DRAFT_PODADA_CAUDA > 0, "pruned head partition does not close");
 /** Partes da atenção QSA do draft (idêntico a draft-passo-m1x3-podada.tsv: 65 × 2 × 16 = 2080 >= 2051). */
 inline constexpr int QSA_PARTES_DRAFT = 65;
 /** Tiles de 16 tokens por parte na atenção QSA do draft. */
@@ -145,7 +138,6 @@ struct ArenaDraftM16 {
     f3moe::TabelaSlots* moe_tabela;     ///< TabelaSlots unificada do passo
     uint16_t* moe_h;                    ///< BF16 [V * 11][640]
     float* moe_y_slot;                  ///< F32 [V * 11][2560]
-    uint32_t* cabeca_x_f16;             ///< U32 [V][1280]
     float* argmax_val;                  ///< F32 [V][DRAFT_PODADA_PARTES_MAX]
     int64_t* argmax_idx;                ///< I64 [V][DRAFT_PODADA_PARTES_MAX]
     uint64_t bytes_usados;              ///< total fatiado na ArenaM8B
@@ -210,7 +202,6 @@ inline ArenaDraftM16 fatiar_arena_draft_m16(uint64_t base, uint64_t capacidade_b
     a.moe_tabela = reinterpret_cast<f3moe::TabelaSlots*>(pegar(sizeof(f3moe::TabelaSlots)));
     a.moe_h = reinterpret_cast<uint16_t*>(pegar(vu * f3moe::LINHAS_TOKEN * f3moe::INTER * sizeof(uint16_t)));
     a.moe_y_slot = reinterpret_cast<float*>(pegar(vu * f3moe::LINHAS_TOKEN * f3moe::OCULTO * sizeof(float)));
-    a.cabeca_x_f16 = reinterpret_cast<uint32_t*>(pegar(vu * (dimensoes_modelo::OCULTO / 2u) * sizeof(uint32_t)));
     a.argmax_val = reinterpret_cast<float*>(pegar(vu * DRAFT_PODADA_PARTES_MAX * sizeof(float)));
     a.argmax_idx = reinterpret_cast<int64_t*>(pegar(vu * DRAFT_PODADA_PARTES_MAX * sizeof(int64_t)));
     a.bytes_usados = (off + ALINHAMENTO_ARENA - 1u) & ~(ALINHAMENTO_ARENA - 1u);
@@ -459,8 +450,8 @@ static __global__ void __launch_bounds__(256) draft_somar_prologo_normar_hc_lote
  * @param saida_f32 destino F32 (ou hc_inject F32 [M][4] quando MODO == GEMV_HC_BAIXO)
  * @param saida_bf16 destino BF16 (hc_silu BF16 [M][320] quando MODO == GEMV_HC_BAIXO)
  * @return void
- * @llmdoc Grid (ceil(N / (ONDAS_BLK * R))) × (ONDAS_BLK * 32). Reproduz exatamente densa_w8a16_valu_lote_m16 (δ = 0)
- *   para qualquer M (inclusive M = 1..4 nos passos de draft e M = R·V no re-draft).
+ * @llmdoc Grid (ceil(N / (ONDAS_BLK * R))) × (ONDAS_BLK * 32). Reproduz exatamente a soma em árvore de `soma_wave32`
+ *   de `densa_w8a16_valu_sem_lds_lote_m16` (δ = 0) para qualquer M (inclusive M = 1..4 nos passos de draft e M = R·V no re-draft).
  */
 template <int M, int K, int MODO, int ONDAS_BLK = 4>
 __global__ void __launch_bounds__(ONDAS_BLK * 32) draft_densa_w8a16_valu_m16(const int8_t* __restrict__ W,
@@ -601,17 +592,17 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) draft_densa_w8a16_valu_sem_lds
 #pragma unroll
         for (int m = 0; m < M; ++m) acc[r][m] = 0.0f;
 
+    const uint4* ptr_x[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+        ptr_x[m] = reinterpret_cast<const uint4*>(x + size_t(m) * K) + 2 * lane;
+
     const f3_gdn::v4i32* ptr_w[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const int ln = min(linha0 + r, N - 1);
         ptr_w[r] = reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K)) + lane;
     }
-    const uint4* ptr_x[M];
-#pragma unroll
-    for (int m = 0; m < M; ++m)
-        ptr_x[m] = reinterpret_cast<const uint4*>(x + size_t(m) * K) + 2 * lane;
-
     f3_gdn::v4i32 w_prox[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r]);
@@ -1169,32 +1160,6 @@ __global__ void __launch_bounds__(256) draft_hc_combinar_normar_pos_moe_m16(
 // ===== 5) Cabeça Podada (Base Comum 1× + Cauda Privada) + Argmax Final (δ = 0) =====
 
 /**
- * Converte a ativação final do draft BF16 [V][2560] para o leiaute F16 permutado de f3s::unidade_int8_linhas.
- *
- * @param x entrada BF16 [V][2560]
- * @param x_f16 saída U32 [V][1280]
- * @return void
- * @llmdoc Grid (V) × 256. Mesma permutação SUB = 16 de f3s::carregar_ativacao_linhas (δ = 0).
- */
-static __global__ void __launch_bounds__(256) draft_cabeca_converter_x_f16(const uint16_t* __restrict__ x,
-                                                                    uint32_t* __restrict__ x_f16) {
-    constexpr int K = dimensoes_modelo::OCULTO;
-    const uint32_t m = blockIdx.x;
-    const uint32_t* src = reinterpret_cast<const uint32_t*>(x + uint64_t(m) * K);
-    uint32_t* dst = x_f16 + uint64_t(m) * (K / 2);
-    for (uint32_t i = threadIdx.x; i < uint32_t(K / 2); i += 256u) {
-        const uint32_t par = src[i];
-        const float a = __uint_as_float(par << 16);
-        const float b = __uint_as_float(par & 0xFFFF0000u);
-        const ::f3s::meio2 h = {(_Float16)a, (_Float16)b};
-        const uint32_t k = 2u * i;
-        const uint32_t c = k / 16u;
-        const uint32_t j = (k % 16u) / 8u;
-        dst[(j * (K / 16u) + c) * 4u + (k % 8u) / 2u] = __builtin_bit_cast(uint32_t, h);
-    }
-}
-
-/**
  * Diz se uma linha da cauda privada, e com ela todas as seguintes, só repete a anterior.
  *
  * @param mapa IDs da cauda: crescentes e distintos, completados com cópias do último
@@ -1204,113 +1169,17 @@ static __global__ void __launch_bounds__(256) draft_cabeca_converter_x_f16(const
 __device__ __forceinline__ bool cauda_repetida(const int32_t* mapa, uint32_t linha) { return linha > 0u && mapa[linha] == mapa[linha - 1u]; }
 
 /**
- * Cauda privada guiada pelo texto, em DRAFT_CAUDA_PARTES partes por vaga (δ = 0).
- *
- * @tparam V número de vagas (1..4)
- * @param banco ponteiros das vagas (cada vaga lê sua própria cabeca_{peso,escala,mapa} na cauda)
- * @param x_f16 ativação F16 permutada U32 [V][1280]
- * @param argmax_val saída parcial de valores F32 [V][partes_podadas]
- * @param argmax_idx saída parcial de IDs originais I64 [V][partes_podadas]
- * @return void
- * @llmdoc Grid (DRAFT_CAUDA_PARTES, V) × 128. Reproduz exatamente executar_head_faixa_w8a16_m<1> na cauda privada (δ = 0). Os pares de
- *   linhas vão intercalados entre as ondas, que param nas cópias do fim da cauda.
- */
-template <int V>
-__global__ void __launch_bounds__(128) draft_cabeca_cauda_privada_lote_m16(BancoVagasDraftM16<V> banco,
-                                                                           const uint32_t* __restrict__ x_f16,
-                                                                           float* __restrict__ argmax_val,
-                                                                           int64_t* __restrict__ argmax_idx) {
-    constexpr int K = dimensoes_modelo::OCULTO;
-    __shared__ __attribute__((aligned(16))) uint32_t x_lds[K / 2];
-    __shared__ int32_t lds_chave[4];
-    __shared__ uint32_t lds_indice[4];
-    __shared__ float lds_valor[4];
-
-    const uint32_t tid = threadIdx.x;
-    const uint32_t faixa_cauda = blockIdx.x;
-    const uint32_t v = blockIdx.y;
-    const uint32_t faixa = uint32_t(banco.partes_comuns) + faixa_cauda;
-
-    for (uint32_t i = tid; i < uint32_t(K / 2); i += 128u) x_lds[i] = x_f16[uint64_t(v) * (K / 2) + i];
-    __syncthreads();
-
-    const uint32_t* xs1[1] = {x_lds};
-    const uint8_t* w = banco.vagas[v].cabeca_cauda_peso;
-    const float* esc = banco.vagas[v].cabeca_cauda_escala;
-    const int32_t* mapa = banco.vagas[v].cabeca_cauda_mapa;
-
-    const uint32_t lane = tid & 31u;
-    const uint32_t onda = tid >> 5;
-    const uint32_t r = uint32_t(::f3s::indice_borboleta<2>(int(lane)));
-
-    int32_t chave = INT32_MIN;
-    uint32_t indice = UINT32_MAX;
-    float valor = -INFINITY;
-
-#pragma unroll 1
-    for (uint32_t base = 2u * (faixa_cauda + onda * gridDim.x); base < uint32_t(DRAFT_PODADA_CAUDA); base += 8u * gridDim.x) {
-        if (cauda_repetida(mapa, base)) break;
-        float acc[2];
-        ::f3s::unidade_int8_linhas<K, 2, 1>(w + uint64_t(base) * K, xs1, int(lane), acc);
-        ::f3s::reduzir_borboleta<2>(acc, int(lane));
-        const uint32_t col = base + r;
-        const float val = acc[0] * esc[col];
-        const int32_t kv = u6_chave(val);
-        if (u6_melhor(kv, col, chave, indice)) {
-            chave = kv;
-            indice = col;
-            valor = val;
-        }
-    }
-
-    for (int d = 16; d > 0; d >>= 1) {
-        const int32_t ok = __shfl_down(chave, d, 32);
-        const uint32_t oi = __shfl_down(indice, d, 32);
-        const float ov = __shfl_down(valor, d, 32);
-        if (u6_melhor(ok, oi, chave, indice)) {
-            chave = ok;
-            indice = oi;
-            valor = ov;
-        }
-    }
-    if (lane == 0u) {
-        lds_chave[onda] = chave;
-        lds_indice[onda] = indice;
-        lds_valor[onda] = valor;
-    }
-    __syncthreads();
-
-    if (tid == 0u) {
-        int32_t bc = lds_chave[0];
-        uint32_t bi = lds_indice[0];
-        float bv = lds_valor[0];
-#pragma unroll
-        for (uint32_t i = 1u; i < 4u; ++i) {
-            if (u6_melhor(lds_chave[i], lds_indice[i], bc, bi)) {
-                bc = lds_chave[i];
-                bi = lds_indice[i];
-                bv = lds_valor[i];
-            }
-        }
-        const uint32_t pos_out = v * uint32_t(banco.partes_podadas) + faixa;
-        argmax_val[pos_out] = bv;
-        argmax_idx[pos_out] = (bi != UINT32_MAX) ? int64_t(mapa[bi]) : 0;   // grupo sem linha
-    }
-}
-
-/**
  * Cauda privada guiada pelo texto em VALU FP32 sem LDS, lendo hc_mix BF16 direto com 40 CTAs/vaga (40 CUs exatas).
  *
  * @tparam V número de vagas (1..4)
  * @param banco ponteiros das vagas (cada vaga lê sua própria cabeca_cauda_{peso,escala,mapa})
- * @param x ativação BF16 direta [V][OCULTO] (arena_.hc_mix, sem draft_cabeca_converter_x_f16)
+ * @param x ativação BF16 direta [V][OCULTO] (arena_.hc_mix, sem conversão prévia para F16)
  * @param n_cauda número total de linhas da cauda privada da vaga (ex.: 4224)
  * @param argmax_val saída parcial de valores F32 [V][partes_podadas]
  * @param argmax_idx saída parcial de IDs originais I64 [V][partes_podadas]
  * @return void
- * @llmdoc Grid (DRAFT_CAUDA_PARTES_VALU = 40, V) × 128 (4 waves/CTA). Elimina draft_cabeca_converter_x_f16, x_lds e
- *   sub-ocupação 11/40 em B=1 (e tail 44/40 em B=4): 40 CTAs em B=1 e 160 CTAs em B=4 (= 4×40), 1 barreira no fim. As linhas vão
- *   intercaladas entre as ondas, que param nas cópias do fim da cauda.
+ * @llmdoc Grid (DRAFT_CAUDA_PARTES_VALU = 40, V) × 128 (4 waves/CTA): 40 CTAs em B=1 e 160 CTAs em B=4 (= 4×40),
+ *   sem `x_lds`, 1 barreira no fim. As linhas vão intercaladas entre as ondas, que param nas cópias do fim da cauda.
  */
 template <int V>
 __global__ void __launch_bounds__(128) draft_cabeca_cauda_valu_sem_lds_lote_m16(BancoVagasDraftM16<V> banco,
@@ -1547,7 +1416,7 @@ __global__ void __launch_bounds__(256) draft_hc_cima_wmma_m16(const int8_t* __re
                                                               uint16_t* __restrict__ misturado) {
     static_assert(M >= 1 && M <= 12, "draft_hc_cima_wmma_m16: M in 1..12");
     const CodigoAquecido<2> codigo;
-    corpo_hc_cima_wmma_m16<M>(W, escala, x, normado, misturado);
+    corpo_hc_cima_wmma_m16<M, false>(W, escala, x, normado, misturado);
     codigo.soltar();
 }
 

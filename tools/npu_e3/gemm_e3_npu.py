@@ -35,28 +35,30 @@ PILHA = 0xD00
 """Pilha das unidades (a mesma do teto e da conferência da NPU-PORTOES)."""
 
 
-def ocupacao_l1(modo, mc, ma, k, n):
-    """Bytes de L1 do desenho: A e B com buffer duplo, C simples, mais a pilha.
+def ocupacao_l1(modo, mc, ma, k, n, rtp_universal=False):
+    """Bytes de L1 do desenho: A e B com buffer duplo, C simples, RTP opcional, mais a pilha.
 
     @param modo: chave de MODOS
     @param mc: linhas do C da L1
     @param ma: linhas do sub-ladrilho de A
     @param k: k por chamada
     @param n: colunas
+    @param rtp_universal: verdadeiro quando cada unidade reserva 8 bytes para `[ladrilhos, passos_k]` via RTP
     @return: int bytes
     @llmdoc bfp16ebs8 = 9 bytes por 8 valores.
     """
     termos, bytes_c = MODOS[modo][2], MODOS[modo][3]
-    return 2 * (ma * k * termos * 9 // 8) + 2 * (k * n * 9 // 8) + mc * n * bytes_c + PILHA
+    bytes_rtp = 8 if rtp_universal else 0
+    return 2 * (ma * k * termos * 9 // 8) + 2 * (k * n * 9 // 8) + mc * n * bytes_c + bytes_rtp + PILHA
 
 
-def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1):
-    """Desenho especializado.
+def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1, *, rtp_universal=False, grupos_moe=1):
+    """Desenho especializado (denso quando `grupos_moe == 1` ou MoE agrupado quando `grupos_moe > 1`).
 
     @param modo: chave de MODOS
-    @param m_tok: M
+    @param m_tok: M por especialista (ou M total quando `grupos_moe == 1`)
     @param k_tot: K
-    @param n_tot: N
+    @param n_tot: N por especialista (ou N total quando `grupos_moe == 1`)
     @param mc: linhas do C da L1 por unidade
     @param ma: linhas do A por chamada (mc múltiplo de ma)
     @param k: k por chamada (= fatia de K do modo C BF16)
@@ -65,6 +67,10 @@ def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1):
         (K × n) fica na memtile da coluna e é reenviada às unidades uma vez por grupo de linhas (repeat_count da
         memtile), lida da DDR uma vez só; os grupos andam coluna por coluna, o C da memtile fica simples e o A
         vai da DDR direto às unidades (sem memtile)
+    @param rtp_universal: verdadeiro para parametrizar `(ladrilhos_por_unidade, passos_k)` via `Buffer(use_write_rtp=True)`
+        e `WorkerRuntimeBarrier`, com `A` direto da DDR às unidades (`A_L3L1`, sem memtile)
+    @param grupos_moe: quantidade de especialistas independentes encadeados num único `run` (`>= 1`; `> 1` exige
+        `rtp_universal=True` e `passos_l2="r"`)
     @return: CallableDesign especializado
     @throws ValueError: forma fora das restrições ou L1 estourada
     @llmdoc O import de aie.* fica aqui dentro (só o Windows tem o ironenv).
@@ -73,7 +79,18 @@ def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1):
     import aie.iron.kernels as kernels
     from aie.dialects.aiex import v8bfp16ebs8
     from aie.helpers.taplib import TensorAccessPattern as Padrao
-    from aie.iron import ExternalFunction, In, ObjectFifo, Out, Program, Runtime, TaskGroup, Worker
+    from aie.iron import (
+        Buffer,
+        ExternalFunction,
+        In,
+        ObjectFifo,
+        Out,
+        Program,
+        Runtime,
+        TaskGroup,
+        Worker,
+        WorkerRuntimeBarrier,
+    )
     from aie.iron.controlflow import range_
     from ml_dtypes import bfloat16
 
@@ -81,11 +98,14 @@ def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1):
     rho = mc // ma
     b_residente = passos_l2 == "r"
     passos_l2 = 1 if b_residente else int(passos_l2)
+    grupos_moe = int(grupos_moe)
+    if grupos_moe < 1 or (grupos_moe > 1 and not (rtp_universal and b_residente)):
+        raise ValueError(f"grupos_moe={grupos_moe} exige rtp_universal=True e passos_l2='r'")
     if (mc % ma or ma % 16 or n % 16 or k % 16 or m_tok % (LINHAS * mc) or n_tot % (COLUNAS * n)
             or k_tot % (k * passos_l2)):
         raise ValueError(f"forma {m_tok}x{k_tot}x{n_tot} ou ladrilho {mc}/{ma}x{k}x{n} fora das restrições")
-    if ocupacao_l1(modo, mc, ma, k, n) > L1_TOTAL:
-        raise ValueError(f"L1 estourada: {ocupacao_l1(modo, mc, ma, k, n)} bytes")
+    if ocupacao_l1(modo, mc, ma, k, n, rtp_universal=rtp_universal) > L1_TOTAL:
+        raise ValueError(f"L1 estourada: {ocupacao_l1(modo, mc, ma, k, n, rtp_universal=rtp_universal)} bytes")
     dout = bfloat16
     mlir_aie_env = os.environ.get("MLIR_AIE_REPO", "").strip()
     if not mlir_aie_env:
@@ -112,7 +132,7 @@ def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1):
     passos_k = k_tot // k
     grupos_linha = m_tok // (LINHAS * mc)
     grupos_coluna = n_tot // (COLUNAS * n)
-    ladrilhos_por_unidade = grupos_linha * grupos_coluna
+    ladrilhos_por_unidade = grupos_moe * grupos_linha * grupos_coluna
 
     @iron.jit(aiecc_flags=["--dynamic-objFifos"])
     def gemm_e3(A: In, B: In, C: Out):
@@ -137,8 +157,8 @@ def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1):
         fifos_a, fifos_a1, fifos_b, fifos_b1, fifos_c = [], [], [], [], []
         fifos_c1 = [[] for _ in range(LINHAS)]
         for linha in range(LINHAS):
-            if b_residente:
-                # Com a faixa de B ocupando a memtile, o A vai da DDR direto às 8 unidades da linha (sem memtile).
+            if b_residente or rtp_universal:
+                # Com a faixa de B ocupando a memtile ou no modo universal RTP (64x16x128x128), o A vai da DDR direto às 8 unidades da linha.
                 f = ObjectFifo(a_l1, name=f"A_L3L1_{linha}", depth=2)
                 fifos_a.append(f)
                 fifos_a1.append(f)
@@ -163,52 +183,91 @@ def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1):
             for i in range(LINHAS):
                 fifos_c1[i].append(partes[i])
 
-        def nucleo(in_a, in_b, out_c, f_zerar, f_mm):
-            for _ in range_(ladrilhos_por_unidade) if ladrilhos_por_unidade > 1 else range(1):
-                elem_c = out_c.acquire(1)
-                f_zerar(elem_c)
-                for _ in range_(passos_k):
-                    elem_b = in_b.acquire(1)
-                    for sub in range(rho):
-                        elem_a = in_a.acquire(1)
-                        f_mm(elem_a, elem_b, elem_c, sub)
-                        in_a.release(1)
-                    in_b.release(1)
-                out_c.release(1)
+        if rtp_universal:
+            rtp_t = np.ndarray[(2,), np.dtype[np.int32]]
+            barreira = WorkerRuntimeBarrier(initial_value=0)
+            rtps = [[Buffer(rtp_t, name=f"rtp_{i}_{j}", use_write_rtp=True) for j in range(COLUNAS)]
+                    for i in range(LINHAS)]
 
-        workers = [Worker(nucleo, [fifos_a1[i].cons(), fifos_b1[j].cons(), fifos_c1[i][j].prod(), zerar, matmul],
-                          stack_size=PILHA) for i in range(LINHAS) for j in range(COLUNAS)]
+            def nucleo_rtp(rtp_cfg, bar, in_a, in_b, out_c, f_zerar, f_mm):
+                bar.wait_for_value(1)
+                n_tiles = rtp_cfg[0]
+                pk = rtp_cfg[1]
+                bar.release_with_value(-1)
+                for _ in range_(n_tiles):
+                    elem_c = out_c.acquire(1)
+                    f_zerar(elem_c)
+                    for _ in range_(pk):
+                        elem_b = in_b.acquire(1)
+                        for sub in range(rho):
+                            elem_a = in_a.acquire(1)
+                            f_mm(elem_a, elem_b, elem_c, sub)
+                            in_a.release(1)
+                        in_b.release(1)
+                    out_c.release(1)
+
+            workers = [Worker(nucleo_rtp, [rtps[i][j], barreira, fifos_a1[i].cons(), fifos_b1[j].cons(),
+                                           fifos_c1[i][j].prod(), zerar, matmul],
+                              stack_size=PILHA) for i in range(LINHAS) for j in range(COLUNAS)]
+        else:
+            barreira = None
+            rtps = None
+
+            def nucleo(in_a, in_b, out_c, f_zerar, f_mm):
+                for _ in range_(ladrilhos_por_unidade) if ladrilhos_por_unidade > 1 else range(1):
+                    elem_c = out_c.acquire(1)
+                    f_zerar(elem_c)
+                    for _ in range_(passos_k):
+                        elem_b = in_b.acquire(1)
+                        for sub in range(rho):
+                            elem_a = in_a.acquire(1)
+                            f_mm(elem_a, elem_b, elem_c, sub)
+                            in_a.release(1)
+                        in_b.release(1)
+                    out_c.release(1)
+
+            workers = [Worker(nucleo, [fifos_a1[i].cons(), fifos_b1[j].cons(), fifos_c1[i][j].prod(), zerar, matmul],
+                              stack_size=PILHA) for i in range(LINHAS) for j in range(COLUNAS)]
+
         blocos_a_faixa = mc * k_tot * termos // 8
         blocos_b_faixa = n * k_tot // 8
-        total_a = m_tok * k_tot * termos // 8
-        total_b = n_tot * k_tot // 8
-        total_c = m_tok * n_tot
+        total_a = grupos_moe * m_tok * k_tot * termos // 8
+        total_b = grupos_moe * n_tot * k_tot // 8
+        total_c = grupos_moe * m_tok * n_tot
+        c_por_exp = m_tok * n_tot
 
         def sequencia(a, b, c, prods_a, prods_b, cons_c):
+            if rtp_universal:
+                for i in range(LINHAS):
+                    for j in range(COLUNAS):
+                        rtps[i][j][0] = ladrilhos_por_unidade
+                        rtps[i][j][1] = passos_k
+                barreira.set(1)
             pendentes = []
-            for g in range(grupos_linha * grupos_coluna):
-                if b_residente:
-                    gc, gl = g // grupos_linha, g % grupos_linha
-                else:
-                    gl, gc = g // grupos_coluna, g % grupos_coluna
-                tg = TaskGroup()
-                for linha in range(LINHAS):
-                    faixa = gl * LINHAS + linha
-                    prods_a[linha].fill(a, tap=Padrao((total_a,), faixa * blocos_a_faixa, [blocos_a_faixa], [1]),
-                                        group=tg, wait=False)
-                for coluna in range(COLUNAS) if (gl == 0 or not b_residente) else ():
-                    faixa = gc * COLUNAS + coluna
-                    prods_b[coluna].fill(b, tap=Padrao((total_b,), faixa * blocos_b_faixa, [blocos_b_faixa], [1]),
-                                         group=tg, wait=False)
-                for coluna in range(COLUNAS):
-                    inicio = gl * LINHAS * mc * n_tot + (gc * COLUNAS + coluna) * 8 * n
-                    cons_c[coluna].drain(c, tap=Padrao((total_c,), inicio, [LINHAS * mc // 8, 8, n],
-                                                       [8 * n_tot, n, 1]), group=tg, wait=True)
-                pendentes.append(tg)
-                if len(pendentes) == 4:
-                    pendentes[0].finish()
-                    pendentes[1].finish()
-                    pendentes = pendentes[2:]
+            for e in range(grupos_moe):
+                for g in range(grupos_linha * grupos_coluna):
+                    if b_residente:
+                        gc, gl = g // grupos_linha, g % grupos_linha
+                    else:
+                        gl, gc = g // grupos_coluna, g % grupos_coluna
+                    tg = TaskGroup()
+                    for linha in range(LINHAS):
+                        faixa = (e * grupos_linha + gl) * LINHAS + linha
+                        prods_a[linha].fill(a, tap=Padrao((total_a,), faixa * blocos_a_faixa, [blocos_a_faixa], [1]),
+                                            group=tg, wait=False)
+                    for coluna in range(COLUNAS) if (gl == 0 or not b_residente) else ():
+                        faixa = (e * grupos_coluna + gc) * COLUNAS + coluna
+                        prods_b[coluna].fill(b, tap=Padrao((total_b,), faixa * blocos_b_faixa, [blocos_b_faixa], [1]),
+                                             group=tg, wait=False)
+                    for coluna in range(COLUNAS):
+                        inicio = e * c_por_exp + gl * LINHAS * mc * n_tot + (gc * COLUNAS + coluna) * 8 * n
+                        cons_c[coluna].drain(c, tap=Padrao((total_c,), inicio, [LINHAS * mc // 8, 8, n],
+                                                           [8 * n_tot, n, 1]), group=tg, wait=True)
+                    pendentes.append(tg)
+                    if len(pendentes) == 4:
+                        pendentes[0].finish()
+                        pendentes[1].finish()
+                        pendentes = pendentes[2:]
             for tg in pendentes:
                 tg.finish()
 
@@ -222,19 +281,23 @@ def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1):
     return gemm_e3.specialize()
 
 
-def nome_artefato(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2):
+def nome_artefato(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2, *, rtp_universal=False, grupos_moe=1):
     """Nome do xclbin.
 
     @param modo: chave de MODOS
-    @param m_tok: M
+    @param m_tok: M por especialista (ou M total quando `grupos_moe == 1`)
     @param k_tot: K
-    @param n_tot: N
+    @param n_tot: N por especialista (ou N total quando `grupos_moe == 1`)
     @param mc: linhas do C
     @param ma: linhas do A
     @param k: k
     @param n: n
     @param passos_l2: passos por objeto da memtile, ou "r" (B residente)
+    @param rtp_universal: verdadeiro para marcar o sufixo `_urtp` do xclbin universal parametrizado por RTP
+    @param grupos_moe: quantidade de especialistas agrupados (`1` = denso sem prefixo `G`)
     @return: str
     @llmdoc Inclui tudo o que muda o binário.
     """
-    return f"e3_{modo}_M{m_tok}_K{k_tot}_N{n_tot}_c{mc}a{ma}k{k}n{n}_l{passos_l2}"
+    sufixo = "_urtp" if rtp_universal else ""
+    prefixo_g = f"_G{int(grupos_moe)}" if int(grupos_moe) > 1 else ""
+    return f"e3_{modo}{prefixo_g}_M{m_tok}_K{k_tot}_N{n_tot}_c{mc}a{ma}k{k}n{n}_l{passos_l2}{sufixo}"

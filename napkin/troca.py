@@ -86,7 +86,7 @@ def modelo_carregado() -> tuple[str, str] | None:
 
 
 def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool: int | None = None,
-                      usar_yarn: bool = False, livre_host: int | None = None) -> Path:
+                      usar_yarn: bool = False, livre_host: int | None = None, no_npu: bool = False) -> Path:
     """Grava o catálogo da troca para o servidor que vai subir.
 
     @param vagas_atuais Vagas do servidor que vai subir: o perfil padrão de cada modelo é o de mesmas vagas com o maior
@@ -95,6 +95,7 @@ def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool
     @param kv_pool Capacidade do pool KV da sessão viva em tokens (`--kv-pool`), aplicada apenas ao modelo carregado.
     @param usar_yarn Verdadeiro quando `--yarn` está ativo na sessão viva, aplicado apenas ao modelo carregado.
     @param livre_host RAM livre antes de o motor subir; None mede agora.
+    @param no_npu Verdadeiro quando a sessão do `napkin serve` subiu com `--no-npu`.
     @return Path CAMINHO_CATALOGO.
     @throws SystemExit Sem residente vivo, ou registro sem a memória livre da GPU.
     @llmdoc Entra cada modelo, do catálogo ou importado, com os pesos em `weights\\<id>`, o molde e o motor instalado
@@ -127,6 +128,14 @@ def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool
         pasta_pacote = cli.PASTA_KERNELS_PADRAO / motor_id
         if pacote.conferir_pacote(molde, pasta_pacote):
             continue
+        bloqueio_npu_win: str | None = None
+        if cli.eh_windows() and (molde.get("lote") or {}).get("lote_rota") == "NPU_entrada":
+            try:
+                cli.validar_politica_npu_modelo(modelo, molde, no_npu=no_npu,
+                                                estado_residente=registro.get("estado") if modelo_id == carregado[0] else None,
+                                                avisar_posix=False)
+            except SystemExit as erro_npu:
+                bloqueio_npu_win = str(erro_npu)
         if modelo.get("base"):
             variantes_oferecidas.append({"id": modelo_id, "api_id": modelo["api_id"], "base": motor_id,
                                          "pasta": str(raiz_pesos / modelo_id)})
@@ -141,7 +150,9 @@ def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool
                                                               kv_pool_tokens=pool_efetivo,
                                                               incluir_yarn=yarn_efetivo):
                 cabe, motivo = None, None
-                if carregado == (modelo_id, modo):
+                if bloqueio_npu_win is not None:
+                    cabe, motivo = False, bloqueio_npu_win
+                elif carregado == (modelo_id, modo):
                     try:
                         pacote.escolher_combinacao(molde, vagas, contexto, livre_gpu, livre_host,
                                                    kv_cache=kv_efetivo, kv_pool_tokens=pool_efetivo,
@@ -161,7 +172,7 @@ def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool
     pacote.gravar_json(CAMINHO_CATALOGO, {"formato": FORMATO_CATALOGO_PUBLICO, "producoes": producoes,
                                           "padroes": padroes, "variantes": variantes_oferecidas,
                                           "sessao": {"vagas": vagas_atuais, "kv_cache": kv_cache, "kv_pool": kv_pool,
-                                                     "yarn": usar_yarn, "livre_host": livre_host}})
+                                                     "yarn": usar_yarn, "livre_host": livre_host, "no_npu": no_npu}})
     return CAMINHO_CATALOGO
 
 
@@ -179,7 +190,7 @@ def atualizar_catalogo() -> bool:
     if not isinstance(sessao, dict):
         return False
     escrever_catalogo(sessao["vagas"], kv_cache=sessao["kv_cache"], kv_pool=sessao["kv_pool"], usar_yarn=sessao["yarn"],
-                      livre_host=sessao["livre_host"])
+                      livre_host=sessao["livre_host"], no_npu=bool(sessao.get("no_npu", False)))
     return True
 
 
@@ -216,6 +227,11 @@ def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: i
     """
     from . import cli, pacote
     from . import residente as modulo_residente
+    modelo_alvo = cli.modelo_por_id(modelo_id)
+    molde_destino = pacote.molde_do_modelo(modelo_alvo)
+    cli.validar_politica_npu_modelo(modelo_alvo, molde_destino,
+                                    no_npu=bool(getattr(argumentos, "no_npu", False)),
+                                    avisar_posix=False)
     if modelo_carregado() != (modelo_id, modo):
         _gravar_fase(estado, "pausando_atual")
         if modulo_residente.parar_residente(cli.PASTA_DADOS_RESIDENTE) != 0:
@@ -226,7 +242,6 @@ def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: i
         if codigo != 0:
             raise SystemExit(f"the resident of {modelo_id} did not start (code {codigo})")
     _gravar_fase(estado, "subindo_destino")
-    molde_destino = pacote.molde_do_modelo(cli.modelo_por_id(modelo_id))
     suportados = pacote.kv_caches_suportados(molde_destino)
     padrao_destino = pacote.kv_cache_padrao(molde_destino)
     if argumentos.kv_cache is not None and argumentos.kv_cache not in suportados:

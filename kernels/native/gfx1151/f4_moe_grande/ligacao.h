@@ -15,6 +15,7 @@
  */
 #pragma once
 #include <algorithm>
+#include <functional>
 #include <string>
 #include "../dimensoes_modelo.h"
 #include "interface.h"
@@ -659,6 +660,81 @@ inline void ligar_controle_porta(uint32_t tokens, const Saidas& s, Agrupamento& 
 }
 
 /**
+ * Recorta do miolo comprovadamente livre de `s.parcelas` (entre `faixas_porta` e `copia_ativacao_FP16`) os buffers
+ * lineares de desempacotamento `C_dn` e `PlanoMoENPU` da camada.
+ * @param tokens tokens do bloco (`e.tokens`)
+ * @param s saídas com `s.parcelas` reservado
+ * @param a agrupamento (recebe `plano_moe_npu`, `lotes_max_moe_npu` e `m_tile_moe_npu` quando `lotes_max > 0`)
+ * @param com_shared verdadeiro para reservar `c_dn_shared` (`[tokens, OCULTO]` BF16)
+ * @param lotes_max teto de lotes de 8 slots cedidos à NPU (`0 .. MAX_LOTES_MOE_NPU`)
+ * @param m_tile altura física de cada slot (`256` ou `512`)
+ * @return AreasVRAMMoENPU ponteiros alinhados a 256 B em VRAM
+ * @throws std::invalid_argument caso o miolo livre de `s.parcelas` não comporte as áreas pedidas
+ */
+inline AreasVRAMMoENPU ligar_areas_moe_npu(uint32_t tokens, const Saidas& s, Agrupamento& a,
+                                           [[maybe_unused]] bool com_shared, uint32_t lotes_max, uint32_t m_tile,
+                                           [[maybe_unused]] uint32_t linhas_shared_cap = 0u,
+                                           const uint32_t* mascara_cache = nullptr) {
+    exigir_ponteiro(s.parcelas, 16);
+    if (lotes_max > MAX_LOTES_MOE_NPU || (lotes_max > 0u && m_tile != 256u && m_tile != 512u))
+        throw std::invalid_argument("Large MoE: invalid NPU batch count or M_tile");
+    const auto alinhar256 = [](size_t b) { return ((b + 255u) / 256u) * 256u; };
+    const size_t ini_livre = alinhar256(
+        deslocamento_faixas_porta(tokens) * sizeof(float) + size_t(a.capacidade_faixas) * sizeof(FaixaEspecialista));
+    const size_t fim_livre = deslocamento_ativacao_FP16(tokens);
+    uint8_t* const base = reinterpret_cast<uint8_t*>(s.parcelas);
+    size_t cur = ini_livre;
+
+    AreasVRAMMoENPU out{};
+    out.contadores_gpu = reinterpret_cast<uint32_t*>(s.parcelas + deslocamento_contadores_acumulador(tokens));
+    if (com_shared || lotes_max > 0u) {
+        const size_t b_yn = alinhar256(size_t(tokens) * size_t(OCULTO) * sizeof(uint16_t));
+        if (cur + b_yn > fim_livre)
+            throw std::invalid_argument("Large MoE: insufficient free partials slack for fused BF16 NPU MoE output");
+        out.y_moe_npu = reinterpret_cast<uint16_t*>(base + cur);
+        cur += b_yn;
+    }
+    if (com_shared) {
+        const size_t b_sh = alinhar256(size_t(tokens) * sizeof(float));
+        if (cur + b_sh > fim_livre)
+            throw std::invalid_argument("Large MoE: insufficient free partials slack for shared_expert gates");
+        out.compartilhado_salvo = reinterpret_cast<float*>(base + cur);
+        cur += b_sh;
+    }
+    if (lotes_max > 0u) {
+        const size_t linhas_roti = size_t(lotes_max) * SLOTS_POR_LOTE_MOE_NPU * size_t(m_tile);
+        const size_t b_cr = alinhar256(linhas_roti * size_t(OCULTO) * sizeof(uint16_t));
+        const size_t b_pl = alinhar256(sizeof(PlanoMoENPU));
+        const size_t b_ps = alinhar256(linhas_roti * sizeof(float));
+        const size_t b_ln = alinhar256(size_t(tokens) * size_t(PARCELAS) * sizeof(uint32_t));
+        if (cur + b_cr + b_pl + b_ps + b_ln > fim_livre)
+            throw std::invalid_argument("Large MoE: insufficient free partials slack for routed NPU MoE");
+        out.c_dn_roti = reinterpret_cast<uint16_t*>(base + cur);
+        cur += b_cr;
+        out.plano = reinterpret_cast<PlanoMoENPU*>(base + cur);
+        cur += b_pl;
+        out.pesos_roti = reinterpret_cast<float*>(base + cur);
+        cur += b_ps;
+        out.linhas_salvas = reinterpret_cast<uint32_t*>(base + cur);
+        cur += b_ln;
+        a.linhas = out.linhas_salvas;
+        a.plano_moe_npu = out.plano;
+        a.lotes_max_moe_npu = lotes_max;
+        a.m_tile_moe_npu = m_tile;
+        for (uint32_t w = 0u; w < PALAVRAS_MASCARA_MOE_NPU; ++w) {
+            a.mascara_cache_moe_npu[w] = mascara_cache ? mascara_cache[w] : 0u;
+        }
+    } else {
+        a.plano_moe_npu = nullptr;
+        a.lotes_max_moe_npu = 0u;
+        for (uint32_t w = 0u; w < PALAVRAS_MASCARA_MOE_NPU; ++w) {
+            a.mascara_cache_moe_npu[w] = 0u;
+        }
+    }
+    return out;
+}
+
+/**
  * Enfileira porta/expansão e redução GPU sobre a CSR já enfileirada.
  * @param e entradas do bloco
  * @param a CSR produzida por enfileirar_agrupamento
@@ -672,7 +748,8 @@ inline void ligar_controle_porta(uint32_t tokens, const Saidas& s, Agrupamento& 
  *   de faixas própria (faixas_porta); a redução, a lista por especialista crescente.
  *   Confere antes de lançar o acumulador que o lançador escolheu (exigir_acumulador_reducao).
  */
-inline void enfileirar_aritmetica(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo) {
+inline void enfileirar_aritmetica(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo,
+    const std::function<void()>* entre_porta_e_reducao = nullptr) {
     const GradeAritmetica grade = obter_grade_aritmetica();
     exigir_aritmetica(b,s);
     exigir_acumulador_reducao(e,a,s);
@@ -682,7 +759,8 @@ inline void enfileirar_aritmetica(Entrada e, Agrupamento a, Bancos b, Saidas s, 
     porta.faixas = a.faixas_porta;
     hipLaunchKernelGGL(calcular_porta_expansao,dim3(grade.portaExpansao),dim3(TAMANHO_BLOCO_PORTA),0,fluxo,e,porta,b,s);
     exigir_HIP(hipGetLastError());
-    hipLaunchKernelGGL(calcular_reducao,dim3(grade.reducao),dim3(TAMANHO_BLOCO_REDUCAO),0,fluxo,a,b,s);
+    if(entre_porta_e_reducao && *entre_porta_e_reducao) (*entre_porta_e_reducao)();
+    hipLaunchKernelGGL(calcular_reducao,dim3(grade.reducao),dim3(TAMANHO_BLOCO_REDUCAO),0,fluxo,a,b,s,e.tokens);
     exigir_HIP(hipGetLastError());
 }
 
@@ -704,80 +782,51 @@ inline void enfileirar_aritmetica(Entrada e, Agrupamento a, Bancos b, Saidas s, 
  *   ligar_MoE_segmentos do prefill grande) o aponta para as parcelas, que a combinação fundida lê; só enfileirar e
  *   enfileirar_segmentos o trocam pela saída na própria cópia de s.
  */
-inline void enfileirar_sem_combinacao(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo) {
+inline void enfileirar_sem_combinacao(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo,
+    const std::function<void(const Agrupamento&)>* apos_agrupamento = nullptr,
+    const std::function<void()>* entre_porta_e_reducao = nullptr) {
     (void)exigir_agrupamento(e,a);
     exigir_aritmetica(b,s);
     (void)obter_grade_aritmetica();
     ligar_controle_porta(e.tokens,s,a);
     enfileirar_agrupamento(e,a,fluxo);
-    enfileirar_aritmetica(e,a,b,s,fluxo);
+    if(apos_agrupamento && *apos_agrupamento) (*apos_agrupamento)(a);
+    enfileirar_aritmetica(e,a,b,s,fluxo,entre_porta_e_reducao);
 }
 
 /**
  * Enfileira CSR e aritmética do bloco, com a soma das parcelas em s.saida.
- * @param e entradas de top-k completas ou enfileiradas antes no mesmo stream
- * @param a buffers disjuntos dimensionados por orcar
- * @param b bancos imutáveis da camada, com escalas admitidas pela F3
- * @param s saídas dimensionadas por orcar
- * @param fluxo stream único do executor
- * @return void
- * @throws std::invalid_argument em ponteiro/capacidade/grade fora do contrato
- * @throws std::runtime_error em falha HIP de lançamento ou de leitura dos atributos
- * @llmdoc Não aceita sobreposição de buffers. Chamar iniciar antes da primeira
- *   camada e concluir depois da última; este lançamento não limpa falhas anteriores.
- *   Erro de dado impede kernels seguintes de escrever saída. Valida tudo, inclusive
- *   as grades residentes da aritmética, antes do primeiro lançamento. A soma das parcelas sai da própria redução,
- *   que acumula direto em s.saida (acumulador apontado para a saída nesta cópia local de s).
  */
-inline void enfileirar(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo) {
+inline void enfileirar(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo,
+    const std::function<void(const Agrupamento&)>* apos_agrupamento = nullptr,
+    const std::function<void()>* entre_porta_e_reducao = nullptr) {
     s.acumulador = s.saida;
-    enfileirar_sem_combinacao(e,a,b,s,fluxo);
+    enfileirar_sem_combinacao(e,a,b,s,fluxo,apos_agrupamento,entre_porta_e_reducao);
 }
 
 /**
  * Enfileira a CSR por segmentos e a aritmética de produção, sem somar as parcelas (MoE de N linhas do executor M8B).
- * @param e entradas de top-k completas ou enfileiradas antes no mesmo stream
- * @param a buffers disjuntos, com faixas de capacidade capacidade_faixas_segmentos(e.tokens, tokensSegmento)
- * @param b bancos imutáveis da camada
- * @param s saídas dimensionadas por orcar
- * @param fluxo stream único do executor
- * @param tokensSegmento tokens de cada segmento (2048 no executor M8B)
- * @return void
- * @throws std::invalid_argument em ponteiro/capacidade/grade/segmento fora do contrato
- * @throws std::runtime_error em falha HIP de lançamento ou de leitura dos atributos
- * @llmdoc Igual a enfileirar_sem_combinacao, só com enfileirar_agrupamento_segmentos no lugar de
- *   enfileirar_agrupamento: porta/expansão e redução são os kernels de produção, que só leem da faixa o bit pequeno,
- *   a quantidade, a primeira linha e o especialista.
  */
 inline void enfileirar_sem_combinacao_segmentos(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo,
-    uint32_t tokensSegmento) {
+    uint32_t tokensSegmento, const std::function<void(const Agrupamento&)>* apos_agrupamento = nullptr,
+    const std::function<void()>* entre_porta_e_reducao = nullptr) {
     (void)exigir_agrupamento(e,a);
     exigir_aritmetica(b,s);
     (void)obter_grade_aritmetica();
     ligar_controle_porta(e.tokens,s,a);
     enfileirar_agrupamento_segmentos(e,a,fluxo,tokensSegmento);
-    enfileirar_aritmetica(e,a,b,s,fluxo);
+    if(apos_agrupamento && *apos_agrupamento) (*apos_agrupamento)(a);
+    enfileirar_aritmetica(e,a,b,s,fluxo,entre_porta_e_reducao);
 }
 
 /**
  * Enfileira a CSR por segmentos e a aritmética com o acumulador na saída (camada anterior à PLE no M8B).
- * @param e entradas de top-k completas ou enfileiradas antes no mesmo stream
- * @param a buffers disjuntos, com faixas de capacidade capacidade_faixas_segmentos(e.tokens, tokensSegmento)
- * @param b bancos imutáveis da camada
- * @param s saídas dimensionadas por orcar, com a saída F32 [M][OCULTO]
- * @param fluxo stream único do executor
- * @param tokensSegmento tokens de cada segmento (2048 no executor M8B)
- * @return void
- * @throws std::invalid_argument em ponteiro/capacidade/grade/segmento fora do contrato
- * @throws std::runtime_error em falha HIP de lançamento ou de leitura dos atributos
- * @llmdoc Igual a enfileirar (redução no acumulador), só com a CSR por segmentos:
- *   a camada 0 do prefill não funde a combinação e precisa da saída F32 do MoE para a combinação HC simples ou para a
- *   combinação dentro da PLE.
  */
 inline void enfileirar_segmentos(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo,
-    uint32_t tokensSegmento) {
+    uint32_t tokensSegmento, const std::function<void(const Agrupamento&)>* apos_agrupamento = nullptr,
+    const std::function<void()>* entre_porta_e_reducao = nullptr) {
     s.acumulador = s.saida;
-    enfileirar_sem_combinacao_segmentos(e,a,b,s,fluxo,tokensSegmento);
+    enfileirar_sem_combinacao_segmentos(e,a,b,s,fluxo,tokensSegmento,apos_agrupamento,entre_porta_e_reducao);
 }
 
 /**

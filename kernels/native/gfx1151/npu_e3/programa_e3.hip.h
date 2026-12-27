@@ -102,6 +102,8 @@ struct DonoAlocacaoE3 {
 
 /** @llmdoc Blocos M2048 máximos de um prompt único na entrada: 128 × 2048 = 262144 tokens de contexto. */
 inline constexpr uint32_t BLOCOS_ENTRADA_E3_MAX = 128;
+/** @llmdoc Comandos E3 máximos de um prompt único (até `BLOCOS_ENTRADA_E3_MAX` sub-blocos × `CAMADAS_GDN_MODELO` camadas GDN). */
+inline constexpr uint32_t COMANDOS_ENTRADA_E3_MAX = BLOCOS_ENTRADA_E3_MAX * CAMADAS_GDN_MODELO;
 /** Capacidade privada da entrada GDN, com donos integrais e contagem finita.
  * @llmdoc Só o coordenador emite após conferir política, artefatos v2 e faixas
  *   reais. Não existe construtor público, flag de força nem autorização global.
@@ -125,29 +127,28 @@ class AdmissaoNormalEntradaE3 final {
         throw std::invalid_argument("E3 session admission without full owner/range");
   }
   /** Acrescenta à capacidade os comandos do prefixo de uma nova requisição da sessão aberta.
-   * @param quantidade blocos M2048 do prefixo da requisição, de1 a BLOCOS_ENTRADA_E3_MAX
+   * @param quantidade comandos E3 (`blocos * camadas_NPU`) do prefixo da requisição, de 1 a COMANDOS_ENTRADA_E3_MAX
    * @return void
-   * @throws std::invalid_argument quantidade fora de1..BLOCOS_ENTRADA_E3_MAX ou estouro do contador
+   * @throws std::invalid_argument quantidade fora de 1..COMANDOS_ENTRADA_E3_MAX ou estouro do contador
    * @llmdoc O coordenador só chama com todos os comandos anteriores consumidos e
-   *   antes do primeiro bloco da requisição; o contador nunca reinicia. O teto por requisição é o do prompt
-   *   único (128 comandos, contexto de 262144 tokens). */
+   *   antes do primeiro bloco da requisição; o contador nunca reinicia. */
   void ampliar_sessao(uint32_t quantidade) {
     const uint32_t atual=comandos.load();
-    if(quantidade<1 || quantidade>BLOCOS_ENTRADA_E3_MAX || atual>UINT32_MAX-quantidade)
-      throw std::invalid_argument("E3 session expansion outside1..128 commands or with overflow");
+    if(quantidade<1 || quantidade>COMANDOS_ENTRADA_E3_MAX || atual>UINT32_MAX-quantidade)
+      throw std::invalid_argument("E3 session expansion outside 1..COMANDOS_ENTRADA_E3_MAX commands or with overflow");
     comandos.store(atual+quantidade);
   }
   /** Devolve os comandos de uma requisição da sessão aberta recusada antes do primeiro bloco.
-   * @param quantidade os mesmos blocos M2048 somados por ampliar_sessao no cabeçalho dela, de1 a
-   *   BLOCOS_ENTRADA_E3_MAX
+   * @param quantidade os mesmos comandos somados por ampliar_sessao no cabeçalho dela, de 1 a
+   *   COMANDOS_ENTRADA_E3_MAX
    * @return void
-   * @throws std::invalid_argument quantidade fora de1..BLOCOS_ENTRADA_E3_MAX ou maior que a capacidade atual
+   * @throws std::invalid_argument quantidade fora de 1..COMANDOS_ENTRADA_E3_MAX ou maior que a capacidade atual
    * @llmdoc O coordenador só chama sem nenhum comando da requisição submetido (identidade igual aos
    *   consumidos anteriores); a capacidade volta exatamente ao valor de antes do cabeçalho. */
   void recolher_sessao(uint32_t quantidade) {
     const uint32_t atual=comandos.load();
-    if(quantidade<1 || quantidade>BLOCOS_ENTRADA_E3_MAX || quantidade>atual)
-      throw std::invalid_argument("E3 session collection outside 1..128 commands or above capacity");
+    if(quantidade<1 || quantidade>COMANDOS_ENTRADA_E3_MAX || quantidade>atual)
+      throw std::invalid_argument("E3 session collection outside 1..COMANDOS_ENTRADA_E3_MAX commands or above capacity");
     comandos.store(atual-quantidade);
   }
 public:
@@ -269,7 +270,9 @@ class ControleSessaoE3 {
   bool prova_falhou = false;
   uint64_t identidade_comando = 0;
   uint64_t comando_sincronizado = 0;  ///< ordinal cujo FROM_DEVICE terminou sem erro
-  uint64_t comandos_consumidos = 0;  ///< ordinal cujo consumidor HIP foi comprovado
+  uint64_t comandos_consumidos = 0;   ///< ordinal cujo consumidor HIP foi comprovado
+  uint64_t comando_consumo_pendente = 0;   ///< ordinal cujo consumidor HIP foi gravado e aguarda prova na próxima espera
+  uint64_t geracao0_consumo_pendente = 0;  ///< geração do fluxo 0 que comprova `comando_consumo_pendente`
   std::exception_ptr falha;
   std::exception_ptr falha_diagnostico;
   std::string origem;
@@ -363,6 +366,11 @@ class ControleSessaoE3 {
     if (codigo != hipSuccess) { prova_falhou = true; verificar_orquestracao_HIP(codigo); }
     if (fluxos[0].comprovada < geracao0) fluxos[0].comprovada = geracao0;
     if (fluxos[1].comprovada < geracao1) fluxos[1].comprovada = geracao1;
+    if (comando_consumo_pendente && fluxos[0].comprovada >= geracao0_consumo_pendente) {
+      if (comandos_consumidos < comando_consumo_pendente) comandos_consumidos = comando_consumo_pendente;
+      comando_consumo_pendente = 0;
+      geracao0_consumo_pendente = 0;
+    }
     soltar_lotes_comprovados();
   }
 
@@ -556,6 +564,7 @@ protected:
     publicacao_pronta = false;
     identidade_comando = 0;
     comando_sincronizado = comandos_consumidos = 0;
+    comando_consumo_pendente = geracao0_consumo_pendente = 0;
     controle_B_unico.reiniciar();
     estado = EstadoOperacaoE3::VAZIO;
   }
@@ -785,35 +794,71 @@ public:
     if (enfileirado(0)) gravar(0);
   }
 
-  /** Confere o reuso antes de qualquer escrita de preparo nos BOs densos.
+  /** Confere o reuso em ping-pong `(A[2], C[2])` antes de escrever no par `identidade_comando & 1`.
    * @return void
-   * @throws std::logic_error plano esgotado ou comando/consumidor anterior pendente
-   * @llmdoc Chamado dentro do escopo, antes dos kernels que reescrevem A/B/C.
-   *   O evento de entrada atual ainda não foi consumido; não autoriza reuso sozinho. */
+   * @throws std::logic_error plano esgotado, mais de um consumidor publicado pendente ou transferência/run aberto
+   * @llmdoc Com 2 pares de BOs `(A[0..1], C[0..1])`, o par `identidade_comando & 1` teve seu último uso em
+   *   `identidade_comando - 1 <= comandos_consumidos` (já comprovado). No máximo o comando imediatamente anterior
+   *   (`identidade_comando`, no par oposto) pode estar publicado em `fluxos[0]` e será comprovado em `esperar_lote`
+   *   antes de `submeter_NPU`. */
   void validar_reuso_denso() const {
     exigir_escopo();
     const auto previstos = obter_admissao_normal()->obter_comandos_previstos();
-    if (identidade_comando >= previstos || identidade_comando != comandos_consumidos ||
-        comando_sincronizado != comandos_consumidos || usuario_pendente() || publicado(0) || publicado(1))
-      throw std::logic_error("E3 dense reuse without available plan and proven prior consumption");
+    if (identidade_comando >= previstos || identidade_comando > comandos_consumidos + 1 ||
+        comando_sincronizado != identidade_comando || usuario_pendente())
+      throw std::logic_error("E3 dense reuse without available plan and proven slot consumption");
   }
 
-  /** Comprova o consumidor HIP do C antes de permitir outra operação.
+  /** Publica o consumidor HIP de C no evento do fluxo 0 sem bloquear o host (ping-pong `(A[2], C[2])`).
    * @return void
-   * @throws std::exception prova XRT/FROM_DEVICE ausente ou falha na espera HIP
-   * @llmdoc Uma espera do evento após consumir_Y e união da faixa GPU. Erro da
-   *   própria espera marca fatal; leases e BOs seguem no mesmo owner retido. */
-  void concluir_consumo_denso() {
+   * @throws std::exception prova XRT/FROM_DEVICE ausente ou falha HIP ao gravar evento
+   * @llmdoc Une `fluxo_GPU` ao `fluxo_NPU` e grava `fluxos[0].evento`, que `encadear_publicacao` encadeia por
+   *   `hipStreamWaitEvent` no fluxo do pipeline enquanto a GPU ainda executa. A prova host (`esperar_fluxo0`) ocorre
+   *   no `esperar_lote` da operação seguinte ou em `comprovar_consumo_pendente` no fim da requisição. */
+  void publicar_consumo_denso() {
     exigir_escopo();
     if (!identidade_comando || comando_sincronizado != identidade_comando ||
         estado_ERT != ERT_CMD_STATE_COMPLETED || !runs_em_voo.empty() ||
-        transferencia_pendente || start_pendente || comandos_consumidos + 1 != identidade_comando)
-      throw std::logic_error("E3 dense consumption without COMPLETED/FROM_DEVICE of the expected command");
+        transferencia_pendente || start_pendente || comandos_consumidos + 1 != identidade_comando ||
+        comando_consumo_pendente != 0)
+      throw std::logic_error("E3 dense publication without COMPLETED/FROM_DEVICE of the expected command");
     unir_fluxo1();
+    if (enfileirado(0)) gravar(0);
+    if (usuario_pendente())
+      throw std::logic_error("E3 dense publication still has an unrecorded user");
+    comando_consumo_pendente = identidade_comando;
+    geracao0_consumo_pendente = fluxos[0].gravada;
+  }
+
+  /** Comprova sincronamente qualquer consumidor HIP publicado ainda pendente (chamado no fim da requisição).
+   * @return EstadoOperacaoE3 QUIESCENTE quando comprovado
+   * @llmdoc Não toca XRT; apenas aguarda `fluxos[0].evento` caso o último comando da requisição esteja publicado. */
+  EstadoOperacaoE3 comprovar_consumo_pendente() noexcept {
+    if (controle.test_and_set(std::memory_order_acquire)) return estado.load();
+    try {
+      if (!montada || escopo || estado.load() != EstadoOperacaoE3::QUIESCENTE || usuario_pendente())
+        throw std::logic_error("E3 pending consumption check outside a quiescent session");
+      if (comando_consumo_pendente || publicado(0) || publicado(1)) {
+        unir_fluxo1();
+        esperar_fluxo0();
+      }
+      if (comando_consumo_pendente || comandos_consumidos != identidade_comando || publicado(0) || publicado(1))
+        throw std::logic_error("E3 pending consumption was not proven");
+    } catch (...) {
+      if (!falha) falha = std::current_exception();
+      estado = obter_falha_fatal() ? EstadoOperacaoE3::INDETERMINADO : EstadoOperacaoE3::QUIESCENTE_COM_FALHA;
+    }
+    const auto res = estado.load();
+    devolver_controle();
+    return res;
+  }
+
+  /** Compatibilidade síncrona (publica + comprova imediatamente). */
+  void concluir_consumo_denso() {
+    publicar_consumo_denso();
     esperar_fluxo0();
-    if (usuario_pendente() || publicado(0) || publicado(1))
+    if (comandos_consumidos != identidade_comando || publicado(0) || publicado(1))
       throw std::logic_error("E3 dense consumption still has an unproven HIP user");
-    comandos_consumidos = identidade_comando;
   }
 
   /** Executa transferência XRT sob latch anterior à chamada.
@@ -894,6 +939,63 @@ public:
    * @return bool start parcial, sync XRT que lançou, erro ERT ou erro de espera
    * @llmdoc Dono e leases permanecem retidos. */
   bool obter_falha_fatal() const noexcept { return transferencia_pendente || start_pendente || prova_falhou; }
+
+  /** Registra falha fatal originada no pipeline zero-drain do `shared_expert` sem alterar `identidade_comando`.
+   * @param ex exceção capturada no trabalhador XRT
+   * @param orig rótulo da etapa XRT onde ocorreu a falha
+   * @param ert estado ERT observado, quando aplicável
+   * @return void
+   * @llmdoc Marca `prova_falhou` e `INDETERMINADO` sob a trava serial para obrigar retenção da sessão e dos donos. */
+  void registrar_falha_fatal_shared(std::exception_ptr ex, const char *orig,
+                                    ert_cmd_state ert = ERT_CMD_STATE_NEW) noexcept {
+    const char *msg = "unknown";
+    std::string msg_buf;
+    if (ex) {
+      try { std::rethrow_exception(ex); }
+      catch (const std::exception &e) { msg_buf = e.what(); msg = msg_buf.c_str(); }
+      catch (...) { msg = "non-std exception"; }
+    }
+    std::fprintf(stderr, "FALHA-XRT-E3 origem=%s ert=%d erro=\"%s\"\n",
+                 orig ? orig : "shared_XRT", static_cast<int>(ert), msg);
+    std::fflush(stderr);
+    while (controle.test_and_set(std::memory_order_acquire)) {}
+    prova_falhou = true;
+    admissao = false;
+    origem = orig ? orig : "shared_XRT";
+    if (ert != ERT_CMD_STATE_NEW) estado_ERT = ert;
+    if (!falha) falha = ex;
+    estado = EstadoOperacaoE3::INDETERMINADO;
+    devolver_controle();
+  }
+
+  /** Registra a conclusão comprovada de um lote de comandos do pipeline lookahead denso zero-drain.
+   * @param comandos_lote quantidade de comandos do plano finito comprovados neste lote (`> 0`)
+   * @return void
+   * @throws std::logic_error sessão fora de QUIESCENTE ou contagem acima de `comandos_previstos`
+   * @llmdoc Chamado somente após `moe_grande::concluir` (consumidor GPU sincronizado) e `aguardar_lookahead_denso_ocioso`
+   *   (todos os `xrt::run` em `ERT_CMD_STATE_COMPLETED` e `FROM_DEVICE` concluídos), mantendo o invariante acumulado
+   *   `identidade_comando == comando_sincronizado == comandos_consumidos <= comandos_previstos` da sessão E3. */
+  void registrar_lote_lookahead_concluido(uint64_t comandos_lote) {
+    if (!comandos_lote) return;
+    while (controle.test_and_set(std::memory_order_acquire)) {}
+    try {
+      const auto previstos = obter_admissao_normal()->obter_comandos_previstos();
+      if (!montada || escopo || estado.load() != EstadoOperacaoE3::QUIESCENTE ||
+          identidade_comando != comandos_consumidos || comando_sincronizado != comandos_consumidos ||
+          identidade_comando + comandos_lote > previstos)
+        throw std::logic_error("lookahead dense E3 batch completion outside the finite session plan");
+      identidade_comando += comandos_lote;
+      comando_sincronizado = identidade_comando;
+      comandos_consumidos = identidade_comando;
+      estado_ERT = ERT_CMD_STATE_COMPLETED;
+      origem = "lookahead_denso_XRT";
+    } catch (...) {
+      devolver_controle();
+      throw;
+    }
+    devolver_controle();
+  }
+
   /** Copia todo o diagnóstico da última operação ou montagem.
    * @return ResultadoOperacaoE3 estado, falhas, origem, ordinal e ERT
    * @llmdoc Chamar após o retorno da operação, nunca durante um escopo. */

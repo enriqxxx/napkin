@@ -177,10 +177,60 @@ struct FaixaEspecialista {
     uint32_t pequeno;
 };
 
+/** Máximo de lotes agrupados de 8 slots de especialistas roteados cedidos à NPU XDNA 2 por camada. */
+constexpr uint32_t MAX_LOTES_MOE_NPU = 16u;
+/** Slots de especialista por lote agrupado na NPU XDNA 2 (`moe_G8_*`). */
+constexpr uint32_t SLOTS_POR_LOTE_MOE_NPU = 8u;
+/** Máximo de slots de especialistas roteados cedidos à NPU XDNA 2 por camada (`16 * 8 = 128`). */
+constexpr uint32_t MAX_SLOTS_MOE_NPU = MAX_LOTES_MOE_NPU * SLOTS_POR_LOTE_MOE_NPU;
+/** Palavras `uint32_t` necessárias para representar o conjunto `0 .. ROTEADOS - 1` (`8` para `256`, `16` para `512`). */
+constexpr uint32_t PALAVRAS_MASCARA_MOE_NPU = (uint32_t(ROTEADOS) + 31u) / 32u;
+
+/**
+ * Descritor de um slot (`M_tile = 256` ou `512` linhas) atribuído ao pipeline agrupado da NPU XDNA 2.
+ * @llmdoc Quando `quantidade == 0`, o slot é preenchimento de cauda do último lote ativo de 8 slots (`idx_pool = 0`).
+ */
+struct SlotMoENPU {
+    uint32_t especialista;
+    uint32_t csr_inicio;
+    uint32_t quantidade;
+    uint32_t idx_pool;
+};
+
+/**
+ * Plano device gerado na própria CTA de `prefixar_grupos_preparar_faixas*` para cessão zero-drain de especialistas
+ * roteados quentes à NPU XDNA 2 sem sincronizar o host.
+ */
+struct alignas(64) PlanoMoENPU {
+    uint32_t mascara_roti[PALAVRAS_MASCARA_MOE_NPU];
+    uint32_t num_lotes_ativos;
+    uint32_t num_slots_ativos;
+    uint32_t m_tile;
+    uint32_t pares_cedidos;
+    uint32_t slot_base_exp[ROTEADOS];
+    SlotMoENPU slots[MAX_SLOTS_MOE_NPU];
+};
+
+/**
+ * Regiões temporárias em VRAM recortadas do miolo livre de `Saidas::parcelas` (`0 B` extras de VRAM) para o MoE NPU.
+ * @llmdoc Preenchido por `ligar_areas_moe_npu` entre `faixas_porta` e `copia_ativacao_FP16`.
+ */
+struct AreasVRAMMoENPU {
+    uint16_t* c_dn_roti = nullptr;
+    uint16_t* y_moe_npu = nullptr;
+    PlanoMoENPU* plano = nullptr;
+    float* pesos_roti = nullptr;
+    uint32_t* contadores_gpu = nullptr;
+    float* compartilhado_salvo = nullptr;
+    uint32_t* linhas_salvas = nullptr;
+};
+
 /**
  * Entradas do agrupamento.
  * @llmdoc x é BF16 natural; indices/pesos seguem a ordem do top-k; compartilhado contém
- *   sigmoid(logit), não o logit. IDs por token são distintos em [0,512).
+ *   sigmoid(logit), não o logit. IDs por token são distintos em [0,ROTEADOS). Quando
+ *   `inicio_compartilhado_gpu > 0`, os tokens `[0, inicio_compartilhado_gpu)` têm o
+ *   `shared_expert` executado em paralelo na NPU XDNA 2 e ficam fora da rota `ROTEADOS` na GPU.
  */
 struct Entrada {
     const uint16_t* x;
@@ -188,6 +238,7 @@ struct Entrada {
     const float* pesos;
     const float* compartilhado;
     uint32_t tokens;
+    uint32_t inicio_compartilhado_gpu = 0;
 };
 
 /**
@@ -229,6 +280,10 @@ struct Agrupamento {
     uint32_t capacidade_faixas;
     uint32_t* bilhete_porta = nullptr;  ///< bilhete dinâmico da porta, zerado em dispersar_rotas; o lançador o preenche
     FaixaEspecialista* faixas_porta = nullptr;  ///< as mesmas faixas na ordem da porta; o lançador o preenche
+    PlanoMoENPU* plano_moe_npu = nullptr;  ///< plano opcional em VRAM para cessão de especialistas quentes à NPU
+    uint32_t lotes_max_moe_npu = 0u;       ///< teto de lotes de 8 slots cedidos à NPU (`0` = todos roteados na GPU)
+    uint32_t m_tile_moe_npu = 512u;        ///< altura física de cada slot (`256` ou `512`)
+    uint32_t mascara_cache_moe_npu[PALAVRAS_MASCARA_MOE_NPU]{}; ///< máscara dos especialistas pré-sincronizados em `B_pool`
 };
 
 /**

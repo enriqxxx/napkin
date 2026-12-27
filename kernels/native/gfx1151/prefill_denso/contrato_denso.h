@@ -37,6 +37,7 @@
 #include <stdexcept>
 #include "../dimensoes_modelo.h"
 #include "../leiaute_densas.h"
+#include "../modelos/propriedades_modelo.h"
 
 namespace megakernel::prefill_denso {
 
@@ -66,6 +67,8 @@ struct ParametrosDensos {
     const float* escalaAB = nullptr;      ///< F32 [linhasAB] das portas GDN b|a em modo sem_ab (nulo nos demais).
     int inicioAB = 0;                     ///< Primeira coluna de saída (GDN_LINHA_PORTAS) sobrescrita por pesoAB.
     int linhasAB = 0;                     ///< Quantidade de colunas (2 * GDN_CABECAS_V) sobrescritas por pesoAB.
+    int deslocamentoColunaSaida = 0;      ///< Coluna inicial somada a `n` quando `mapaColunaSaida == 0` (0 = identidade).
+    uint8_t mapaColunaSaida = 0;          ///< 0 = `deslocamentoColunaSaida + n`, 1 = `mapear_linha_qsa_int8_seletivo`, 2 = `mapear_linha_qsa_mxfp4_seletivo`.
 };
 
 /**
@@ -104,14 +107,38 @@ struct PlanoDenso {
  */
 inline bool forma_densa_existente(int n, int k) {
     return ((n == int(dimensoes_modelo::GDN_LINHAS_ENTRADA) ||
+             n == int(dimensoes_modelo::GDN_LINHAS_ENTRADA) - int(dimensoes_modelo::GDN_DIM_V) ||
+             n == int(dimensoes_modelo::GDN_CANAIS_CONV) ||
+             n == int(dimensoes_modelo::GDN_DIM_V) ||
              n == int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) ||
-             n == int(dimensoes_modelo::HC_LARGURA)) &&
+             n == int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) - int(dimensoes_modelo::GDN_DIM_V) ||
+             (int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) > 2 * int(dimensoes_modelo::GDN_DIM_V) &&
+              n == int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) - 2 * int(dimensoes_modelo::GDN_DIM_V)) ||
+             (int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) > 2 * int(dimensoes_modelo::GDN_DIM_V) + 1024 &&
+              n == int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) - 2 * int(dimensoes_modelo::GDN_DIM_V) - 1024) ||
+             n == int(dimensoes_modelo::HC_LARGURA) ||
+             n == propriedades_modelo::GDN_LINHAS_QK_INT8 ||
+             n == propriedades_modelo::GDN_LINHAS_VZ_MXFP4 ||
+             n == propriedades_modelo::GDN_LINHAS_VZ_MXFP4 - int(dimensoes_modelo::GDN_DIM_V) ||
+             n == propriedades_modelo::QSA_LINHAS_INT8_SELETIVO ||
+             n == propriedades_modelo::QSA_LINHAS_INT8_SELETIVO - int(dimensoes_modelo::ATENCAO_DIM) ||
+             n == int(dimensoes_modelo::INDEXADOR_LINHAS) ||
+             n == propriedades_modelo::QSA_LINHAS_MXFP4_SELETIVO ||
+             n == propriedades_modelo::QSA_LINHAS_MXFP4_SELETIVO - int(dimensoes_modelo::ATENCAO_DIM)) &&
             k == int(dimensoes_modelo::OCULTO)) ||
            (n == int(dimensoes_modelo::OCULTO) &&
             (k == int(dimensoes_modelo::SAIDA_MISTURADOR) ||
              k == int(dimensoes_modelo::GDN_DIM_V) ||
              k == int(dimensoes_modelo::ATENCAO_DIM) ||
-             k == int(dimensoes_modelo::OCULTO)));
+             k == int(dimensoes_modelo::OCULTO))) ||
+           (int(dimensoes_modelo::OCULTO) > 1024 && n == int(dimensoes_modelo::OCULTO) - 1024 &&
+            (k == int(dimensoes_modelo::SAIDA_MISTURADOR) ||
+             k == int(dimensoes_modelo::GDN_DIM_V) ||
+             k == int(dimensoes_modelo::ATENCAO_DIM))) ||
+           (int(dimensoes_modelo::OCULTO) > 2048 && n == int(dimensoes_modelo::OCULTO) - 2048 &&
+            (k == int(dimensoes_modelo::SAIDA_MISTURADOR) ||
+             k == int(dimensoes_modelo::GDN_DIM_V) ||
+             k == int(dimensoes_modelo::ATENCAO_DIM)));
 }
 
 /**
@@ -383,7 +410,24 @@ constexpr DivisaoSaidaDensa dividir_saida_densa(int m, int n, bool mxfp4) {
 inline PlanoDenso validar_densa(const ParametrosDensos& dados, ModoSaidaDensa modo,
                                uint64_t capacidadeParciais, uint64_t capacidadeContadores) {
     const PlanoDenso p = planejar_densa(modo, dados.m, dados.n, dados.k);
-    if (dados.pesoMXFP4) {
+    if (dados.pesoMXFP4 && dados.peso) {
+        if (!dados.escala || !dados.escalaE8M0 || !dados.x ||
+            ((reinterpret_cast<uintptr_t>(dados.peso) | reinterpret_cast<uintptr_t>(dados.pesoMXFP4) |
+              reinterpret_cast<uintptr_t>(dados.x)) & 15u) ||
+            (reinterpret_cast<uintptr_t>(dados.escala) & 3u) ||
+            (dados.n % 16 != 0) || (dados.k % 32 != 0) || p.partesK != 1 ||
+            (modo != ModoSaidaDensa::F32 && modo != ModoSaidaDensa::F32_GDN_BLOCADA))
+            throw std::invalid_argument("selective MXFP4 dense input missing, misaligned or outside the S1/F32/N16 contract");
+        if (dados.pesoAB) {
+            if (!dados.escalaAB || (reinterpret_cast<uintptr_t>(dados.pesoAB) & 15u) ||
+                (reinterpret_cast<uintptr_t>(dados.escalaAB) & 3u) || dados.linhasAB <= 0 ||
+                dados.inicioAB <= 0 || (dados.inicioAB % 16 != 0) ||
+                dados.inicioAB + dados.linhasAB != dados.n || (dados.k % 256 != 0))
+                throw std::invalid_argument("invalid INT8 tail of b/a gates in the selective MXFP4 launch");
+        } else if (dados.escalaAB) {
+            throw std::invalid_argument("escalaAB without pesoAB in the selective MXFP4 launch");
+        }
+    } else if (dados.pesoMXFP4) {
         if (!dados.escalaE8M0 || !dados.x ||
             ((reinterpret_cast<uintptr_t>(dados.pesoMXFP4) | reinterpret_cast<uintptr_t>(dados.x)) & 15u) ||
             (dados.n % 16 != 0) || (dados.k % 32 != 0) || p.partesK != 1 ||

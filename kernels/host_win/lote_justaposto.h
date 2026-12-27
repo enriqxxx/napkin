@@ -1130,8 +1130,10 @@ struct PlanoTextoLote {
      * @return uint32_t tokens de uma linha `bloco`, ou 1 para um `passo`
      * @throws Não lança.
      * @llmdoc Mesma conta de `plano_prefill_reaproveitado` do servidor. Com base múltipla de BLOCO (ou 0), as linhas
-     *   começam em múltiplos de BLOCO: o MoE decide a rota de cada especialista por segmento de BLOCO tokens, então o
-     *   prompt dá os mesmos bits em qualquer divisão dessas. A cauda de LINHA_COM_GUARDA tokens ou mais vai na mesma linha
+     *   começam em múltiplos de BLOCO: sem `MOE_M8C`, o MoE decide a rota de cada especialista por segmento de BLOCO
+     *   tokens (mesmos bits em qualquer divisão); com `MOE_M8C` ativo, linhas com 4096 ou mais tokens cheios antes da
+     *   cauda (4096, 6144 ou 8192) unificam esses sub-blocos cheios num segmento CSR único (mesmos bits entre chamadas com a
+     *   mesma partição de pedaços de 8192, podendo variar entre VALU <= 8 e WMMA em retomadas de 2048/4096). A cauda de LINHA_COM_GUARDA tokens ou mais vai na mesma linha
      *   dos blocos cheios que couberem; a menor vai sozinha, em `passo` abaixo de CAUDA_MINIMA. Com a base na guarda fina,
      *   as linhas vão cheias, e a penúltima cede BLOCO tokens quando a última ficaria sem lugar para a guarda.
      */
@@ -1300,6 +1302,23 @@ public:
         if(!linha.empty() && linha.back()=='\r') linha.pop_back();
         const size_t espaco=linha.find(' ');
         const std::string comando=linha.substr(0,espaco);
+        if(comando=="bloco" && espaco!=std::string::npos) {
+            const char* p=linha.data()+espaco+1;
+            const char* const fim=linha.data()+linha.size();
+            while(p<fim && (*p==' ' || *p=='\t' || *p=='\r' || *p=='\n' || *p=='\v' || *p=='\f')) ++p;
+            if(p<fim && *p>='0' && *p<='9') {
+                long long sFast=-1;
+                const auto res=std::from_chars(p,fim,sFast);
+                if(res.ec==std::errc{} && res.ptr>p &&
+                   (res.ptr==fim || *res.ptr==' ' || *res.ptr=='\t' || *res.ptr=='\r' || *res.ptr=='\n' ||
+                    *res.ptr=='\v' || *res.ptr=='\f') &&
+                   sFast>=0 && sFast<(long long)lacos_.size()) {
+                    const char* a=res.ptr;
+                    while(a<fim && (*a==' ' || *a=='\t' || *a=='\r' || *a=='\n' || *a=='\v' || *a=='\f')) ++a;
+                    return atender_prompt(uint32_t(sFast),comando,std::string(a,fim),depois);
+                }
+            }
+        }
         const std::string resto=espaco==std::string::npos ? std::string() : linha.substr(espaco+1);
         if(comando=="mtp_lote") return atender_mtp_lote(resto);
         if(comando!="entrar" && comando!="bloco" && comando!="passo" && comando!="fim" &&

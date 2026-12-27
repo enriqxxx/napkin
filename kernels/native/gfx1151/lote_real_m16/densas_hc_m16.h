@@ -22,12 +22,14 @@
 #include "aquecer_codigo.h"
 #include "memoria_m16.h"
 #include "../argmax_chave.h"
+#include "../bitpack_int8_lossless.h"
 #include "../leiaute_densas.h"
 #include "../f3_gdn/gdn_w8a16.h"
 #include "../f3_moe/moe_w4a16_device.h"
 #include "../f3_qsahc/qsahc_device.h"
 #include "../f3_saida/w8a16_device.h"
 #include "../f3_saida/cabeca_w8a16.h"
+#include "../modelos/propriedades_modelo.h"
 
 namespace megakernel::lote_real_m16 {
 
@@ -224,172 +226,29 @@ __global__ void __launch_bounds__(256) hc_combinar_normar_pos_moe_lote_m16(Banco
     codigo.soltar();
 }
 
-/** @llmdoc Grupos por lançamento de densa_w8a16_valu_lote_m16: dois por WGP, os que cabem com até 64 KiB de LDS cada. */
-inline constexpr int GRUPOS_DENSA_LOTE = 40;
-/** @llmdoc Linhas de peso que cada wave de densa_w8a16_valu_lote_m16 soma por rodada. */
-inline constexpr int LINHAS_ONDA_DENSA_LOTE = 2;
+/** @llmdoc Códigos de mapeamento de coluna de saída para projeções densas seletivas do decode M16. */
+inline constexpr uint8_t MAPA_SAIDA_LINEAR = 0u;
+inline constexpr uint8_t MAPA_SAIDA_QSA_INT8_SELETIVO = 1u;
+inline constexpr uint8_t MAPA_SAIDA_QSA_MXFP4_SELETIVO = 2u;
 
 /**
- * Waves por grupo de densa_w8a16_valu_lote_m16.
+ * Resolve a coluna final de escrita de uma projeção densa M16 a partir de `mapa_saida` e `deslocamento_saida`,
+ * abortando a wave (`__builtin_trap`) se um código desconhecido for informado.
  *
- * @param n linhas de saída
- * @return int de 1 a 32: o bastante para uma rodada cobrir as n linhas, ou o máximo de um grupo
+ * @param linha_compacta linha `0..N-1` calculada pelo kernel
+ * @param deslocamento_saida deslocamento aditivo usado em `MAPA_SAIDA_LINEAR` (`0` por padrão)
+ * @param mapa_saida código `MAPA_SAIDA_*` (`0` = linear, `1` = QSA INT8 seletivo, `2` = QSA MXFP4 seletivo)
+ * @return int coluna destino na linha do token em `saida`
  */
-constexpr int ondas_densa_lote(int n) {
-    constexpr int POR_ONDA = GRUPOS_DENSA_LOTE * LINHAS_ONDA_DENSA_LOTE;
-    const int ondas = (n + POR_ONDA - 1) / POR_ONDA;
-    return ondas < 32 ? ondas : 32;
-}
-
-/**
- * Passo D de uma redução conjunta: soma com a lane l ^ D e junta os valores de dois em dois.
- *
- * @tparam D distância entre as lanes somadas (1, 2, 4, 8 ou 16)
- * @tparam N valores ainda vivos em cada lane
- * @param a valores; na saída, a[0 .. ceil(N / 2) - 1]
- * @param lane posição na wave
- * @return void
- * @llmdoc O valor 2i segue nas lanes com o bit D zerado e o 2i + 1 nas outras; sem par, o valor segue em todas. Depois do
- *   passo 16, a lane l tem em a[0] a soma do valor l. Cada soma é a de soma_wave32, v[l] + v[l ^ D], na mesma árvore: os
- *   bits são os mesmos, com 31 somas para 32 valores em vez de 160.
- */
-template <int D, int N>
-__device__ __forceinline__ void reduzir_juntos_wave32(float (&a)[32], int lane) {
-    const bool alto = (lane & D) != 0;
-#pragma unroll
-    for (int i = 0; i < N; i += 2) {
-        const float u = a[i], v = i + 1 < N ? a[i + 1] : a[i];
-        a[i / 2] = (alto ? v : u) + f3_qsahc::trocar_xor<D>(alto ? u : v);
-    }
-    if constexpr (D < 16) reduzir_juntos_wave32<2 * D, (N + 1) / 2>(a, lane);
-}
-
-/**
- * Projeção densa W8A16 VALU com leitura única de peso para 3 ou 4 vagas (M = 12 ou 16 tokens, δ = 0).
- *
- * @tparam V número de vagas do conjunto (3 ou 4; com 1 e 2, densa_w8a16_valu_sem_lds_lote_m16)
- * @tparam K largura da entrada (múltiplo de 2048)
- * @tparam ONDAS_BLK waves por grupo, ondas_densa_lote(N)
- * @param W peso INT8 [N][K]
- * @param escala escala FP32 [N]
- * @param x ativação BF16 [4·V][K]
- * @param N linhas de saída
- * @param saida destino F32 [4·V][N]
- * @return void
- * @llmdoc Grid GRUPOS_DENSA_LOTE × (32·ONDAS_BLK). A ativação entra na LDS em blocos de 2048 colunas; com K = 2048 entra
- *   uma vez só, e as waves percorrem as linhas em rodadas, sem barreira. A wave u, contada primeiro pelos grupos, soma as
- *   linhas 2u e 2u + 1 e salta 2·waves a cada rodada, o que espalha a última rodada pela placa. O peso da fatia seguinte é
- *   pedido antes da soma da atual. O limite aqui é a conta: duas linhas por wave dividem a conversão da ativação, e a
- *   redução conjunta com uma gravação por lane encurta o fim da rodada. A ordem das somas é a de
- *   densa_w8a16_valu_sem_lds_lote_m16 (fatia crescente, j = 0..15 e a árvore de soma_wave32): bits idênticos.
- */
-template <int V, int K, int ONDAS_BLK>
-__global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_lote_m16(const int8_t* __restrict__ W,
-                                                                            const float* __restrict__ escala,
-                                                                            const uint16_t* __restrict__ x,
-                                                                            int N,
-                                                                            float* __restrict__ saida) {
-    constexpr int M = TOKENS_POR_VAGA * V;
-    constexpr int R = LINHAS_ONDA_DENSA_LOTE;
-    constexpr int FATIAS = K / 512;
-    constexpr int FATIAS_BLOCO = 4;
-    constexpr int U4_BLOCO = FATIAS_BLOCO * 64;  // uint4 por token em um bloco da LDS
-    constexpr int THREADS = ONDAS_BLK * 32;
-    constexpr int CARGAS = (M * U4_BLOCO + THREADS - 1) / THREADS;
-    static_assert(V == 3 || V == 4, "1 and 2 slots use densa_w8a16_valu_sem_lds_lote_m16");
-    static_assert(FATIAS % FATIAS_BLOCO == 0, "K must be a multiple of 2048");
-    static_assert(M * R <= 32, "one joint reduction per round");
-
-    __shared__ uint4 x_lds[M * U4_BLOCO];
-    const int tid = int(threadIdx.x);
-    const int lane = tid & 31;
-    const int ondas = int(gridDim.x) * ONDAS_BLK;
-    const int onda = (tid >> 5) * int(gridDim.x) + int(blockIdx.x);
-    const int rodadas = (N + ondas * R - 1) / (ondas * R);
-
-    f3_gdn::v4i32 w_prox[R];
-    const auto pedir_peso = [&](int linha, int fi) {
-#pragma unroll
-        for (int r = 0; r < R; ++r)
-            w_prox[r] = f3_gdn::carregar_peso<true>(
-                reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(min(linha + r, N - 1)) * leiaute_densas::passo_linha_int8(K)) + fi * 32 + lane);
-    };
-    const auto carregar_bloco = [&](int fi) {
-        uint4 lido[CARGAS];
-#pragma unroll
-        for (int c = 0; c < CARGAS; ++c) {
-            const int i = min(tid + c * THREADS, M * U4_BLOCO - 1);
-            lido[c] = reinterpret_cast<const uint4*>(x + size_t(i / U4_BLOCO) * K)[fi * 64 + i % U4_BLOCO];
-        }
-#pragma unroll
-        for (int c = 0; c < CARGAS; ++c) x_lds[min(tid + c * THREADS, M * U4_BLOCO - 1)] = lido[c];
-        __syncthreads();
-    };
-
-    if (onda * R < N) pedir_peso(onda * R, 0);
-    if constexpr (FATIAS == FATIAS_BLOCO) carregar_bloco(0);
-
-#pragma unroll 1
-    for (int rodada = 0; rodada < rodadas; ++rodada) {
-        const int linha0 = (onda + rodada * ondas) * R;
-        const bool ativa = linha0 < N;
-        if constexpr (FATIAS == FATIAS_BLOCO) {
-            if (!ativa) break;
-        }
-        float acc[R][M];
-#pragma unroll
-        for (int r = 0; r < R; ++r)
-#pragma unroll
-            for (int m = 0; m < M; ++m) acc[r][m] = 0.0f;
-
-#pragma unroll 1
-        for (int fi = 0; fi < FATIAS; ++fi) {
-            if constexpr (FATIAS != FATIAS_BLOCO) {
-                if (fi % FATIAS_BLOCO == 0) {
-                    if (rodada + fi > 0) __syncthreads();  // todas as waves terminaram de ler o bloco anterior
-                    carregar_bloco(fi);
-                }
-                if (!ativa) continue;
-            }
-            f3_gdn::v4i32 wv[R];
-#pragma unroll
-            for (int r = 0; r < R; ++r) wv[r] = w_prox[r];
-            const bool vira = fi + 1 == FATIAS;
-            const int linha_prox = vira ? linha0 + ondas * R : linha0;
-            if (linha_prox < N) pedir_peso(linha_prox, vira ? 0 : fi + 1);
-
-            const uint4* x_fatia = x_lds + (fi % FATIAS_BLOCO) * 64 + 2 * lane;
-#pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                float wf[R][8];
-#pragma unroll
-                for (int r = 0; r < R; ++r)
-#pragma unroll
-                    for (int j = 0; j < 8; ++j)
-                        wf[r][j] = float(int32_t(uint32_t(wv[r][2 * p + (j >> 2)]) << (24 - 8 * (j & 3))) >> 24);
-#pragma unroll
-                for (int m = 0; m < M; ++m) {
-                    float xf[8];
-                    f3_qsahc::bf16x8_para_f32(x_fatia[m * U4_BLOCO + p], xf);
-#pragma unroll
-                    for (int r = 0; r < R; ++r)
-#pragma unroll
-                        for (int j = 0; j < 8; ++j) acc[r][m] = __builtin_fmaf(wf[r][j], xf[j], acc[r][m]);
-                    if (m % 4 == 3) __builtin_amdgcn_sched_barrier(0);  // no máximo quatro tokens da LDS em registradores
-                }
-            }
-        }
-        if (!ativa) continue;
-
-        const int r = lane / M, m = lane % M, ln = linha0 + r;
-        const bool grava = r < R && ln < N;
-        const float esc = escala[min(ln, N - 1)];
-        float a[32];
-#pragma unroll
-        for (int i = 0; i < R * M; ++i) a[i] = acc[i / M][i % M];
-        reduzir_juntos_wave32<1, R * M>(a, lane);
-        if (grava) saida[size_t(m) * N + ln] = a[0] * esc;
-    }
+__device__ __forceinline__ int resolver_coluna_saida_densa_m16(int linha_compacta,
+                                                               int deslocamento_saida,
+                                                               uint8_t mapa_saida) {
+    if (mapa_saida == MAPA_SAIDA_LINEAR) return deslocamento_saida + linha_compacta;
+    if (mapa_saida == MAPA_SAIDA_QSA_INT8_SELETIVO)
+        return propriedades_modelo::mapear_linha_qsa_int8_seletivo(linha_compacta);
+    if (mapa_saida == MAPA_SAIDA_QSA_MXFP4_SELETIVO)
+        return propriedades_modelo::mapear_linha_qsa_mxfp4_seletivo(linha_compacta);
+    __builtin_trap();
 }
 
 /**
@@ -403,24 +262,29 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_lote_m16(cons
  * @param escala escala FP32 [N]
  * @param x ativação BF16 [4·V][K]
  * @param N linhas de saída
- * @param saida destino F32 [4·V][N]
+ * @param saida destino F32 [4·V][passo_saida > 0 ? passo_saida : N]
+ * @param passo_saida passo entre linhas de saída em elementos FP32 (0 = usa N)
+ * @param mapa_saida código `MAPA_SAIDA_*` (`MAPA_SAIDA_LINEAR` ou `MAPA_SAIDA_QSA_INT8_SELETIVO`)
  * @return void
  * @llmdoc Elimina 100% da LDS e todas as 2·(K/512) barreiras __syncthreads() por lançamento, antecipando a carga de
- *   pesos fi+1 antes dos FMAs da fatia fi. Mantém exatamente a mesma ordem crescente fi = 0..FATIAS-1, j = 0..15 e
- *   soma_wave32 de densa_w8a16_valu_lote_m16 (100% δ = 0 bit a bit). Com V = 2 (ATIVACAO_ANTES), a escala sai antes do
- *   laço e a ativação da fatia fi é pedida antes do peso fi+1: as cargas voltam em ordem, e esperar a ativação pedida
- *   depois obrigaria a esperar também esse peso.
+ *   pesos fi+1 antes dos FMAs da fatia fi. Mantém a ordem crescente fi = 0..FATIAS-1, j = 0..15 e `soma_wave32`
+ *   (100% δ = 0 bit a bit). A escala sai antes do laço e a ativação da fatia fi é pedida antes do peso fi+1
+ *   (ATIVACAO_ANTES em V = 1..2): no FIFO vmcnt em ordem do RDNA 3.5, pedir a ativação depois obrigaria a esperar
+ *   também o peso fi+1 da DRAM.
  */
 template <int V, int K, int R, int ONDAS_BLK>
-__global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_m16(const int8_t* __restrict__ W,
-                                                                                    const float* __restrict__ escala,
-                                                                                    const uint16_t* __restrict__ x,
-                                                                                    int N,
-                                                                                    float* __restrict__ saida) {
+__global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_m16(
+    const int8_t* __restrict__ W,
+    const float* __restrict__ escala,
+    const uint16_t* __restrict__ x,
+    int N,
+    float* __restrict__ saida,
+    int passo_saida = 0,
+    uint8_t mapa_saida = MAPA_SAIDA_LINEAR) {
     static_assert(K % 512 == 0, "K must be a multiple of 512");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int FATIAS = K / 512;
-    constexpr bool ATIVACAO_ANTES = V == 2;
+    constexpr bool ATIVACAO_ANTES = V <= 2;
 
     const int tid = int(threadIdx.x);
     const int onda = tid >> 5;
@@ -434,21 +298,21 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
 #pragma unroll
         for (int m = 0; m < M; ++m) acc[r][m] = 0.0f;
 
+    const uint4* ptr_x[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+        ptr_x[m] = reinterpret_cast<const uint4*>(x + size_t(m) * K) + 2 * lane;
+
+    float esc_linha[R];
     const f3_gdn::v4i32* ptr_w[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const int ln = min(linha0 + r, N - 1);
         ptr_w[r] = reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K)) + lane;
     }
-    const uint4* ptr_x[M];
-#pragma unroll
-    for (int m = 0; m < M; ++m)
-        ptr_x[m] = reinterpret_cast<const uint4*>(x + size_t(m) * K) + 2 * lane;
-
     f3_gdn::v4i32 w_prox[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r]);
-    float esc_linha[R];
     if constexpr (ATIVACAO_ANTES) {
 #pragma unroll
         for (int r = 0; r < R; ++r) esc_linha[r] = escala[min(linha0 + r, N - 1)];
@@ -500,15 +364,17 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
         }
     }
 
+    const int ld_saida = (passo_saida > 0) ? passo_saida : N;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const int ln = linha0 + r;
         if (ln >= N) continue;
+        const int col_out = resolver_coluna_saida_densa_m16(ln, 0, mapa_saida);
         const float esc = ATIVACAO_ANTES ? esc_linha[r] : escala[ln];
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const float s = f3_qsahc::soma_wave32(acc[r][m]);
-            if (lane == 0) saida[size_t(m) * N + ln] = s * esc;
+            if (lane == 0) saida[size_t(m) * size_t(ld_saida) + size_t(col_out)] = s * esc;
         }
     }
 }
@@ -538,6 +404,18 @@ inline constexpr int LINHAS_GRUPO_HC_BAIXO = 2;
 static_assert(f3_qsahc::LINHAS_HC_BAIXO % LINHAS_GRUPO_HC_BAIXO == 0 && f3_qsahc::LOWRANK % LINHAS_GRUPO_HC_BAIXO == 0,
               "the HC down groups must hold whole rows");
 
+/**
+ * Threads por grupo de trabalho de densa_hc_baixo_valu_lote_m16.
+ *
+ * @tparam V número de vagas do conjunto (1..4)
+ * @return uint32_t threads do bloco (1 onda por linha em V=1 e em V=2 quando HC_BAIXO_V2_UMA_ONDA; V ondas por linha nos demais)
+ */
+template <int V>
+constexpr uint32_t fios_hc_baixo_valu_m16() {
+    constexpr int ONDAS_POR_LINHA = (V == 1 || (V == 2 && propriedades_modelo::HC_BAIXO_V2_UMA_ONDA)) ? 1 : V;
+    return uint32_t(LINHAS_GRUPO_HC_BAIXO * ONDAS_POR_LINHA * 32);
+}
+
 /** @llmdoc Ocupa o lugar de CodigoAquecido nos lançamentos em que aquecer o código não compensa. */
 struct CodigoSemAquecer {
     /** @return void @llmdoc Nada a esperar. */
@@ -545,7 +423,7 @@ struct CodigoSemAquecer {
 };
 
 /**
- * Projeção HC_down + inject (HC_LINHAS_BAIXO × HC_LARGURA) com uma onda por linha e por vaga (δ = 0).
+ * Projeção HC_down + inject (HC_LINHAS_BAIXO × HC_LARGURA) em VALU sem LDS (δ = 0).
  *
  * @tparam V número de vagas do conjunto (1..4)
  * @param W peso INT8 [N][HC_LARGURA], com o passo de leiaute_densas::passo_linha_int8
@@ -555,15 +433,14 @@ struct CodigoSemAquecer {
  * @param saida_f32 logits do inject F32 [4·V][4] (só as linhas depois de HC_POSTO; nulo no misturador final)
  * @param saida_bf16 hc_silu BF16 [4·V][HC_POSTO]
  * @return void
- * @llmdoc Grid (N / LINHAS_GRUPO_HC_BAIXO) × (LINHAS_GRUPO_HC_BAIXO·V·32). V ondas vizinhas leem a mesma linha de peso, e
- *   cada uma acumula os quatro tokens da sua vaga: a conta de V vagas se espalha pela placa em vez de crescer dentro da
- *   onda. Sem LDS nem barreira; o peso da fatia fi+1 é pedido antes dos FMAs da fatia fi. Ordem crescente de fatia e
- *   elemento, seguida da redução de soma_wave32 feita com somar_cruzado_m16: uma só avaliação da sigmoide atende os quatro
- *   tokens. A conta é a mesma para qualquer V. Com V = 1, o próprio código entra na L2 no início (CodigoAquecido); com
- *   mais vagas, a conta domina e aquecer não ajuda.
+ * @llmdoc Grid (N / LINHAS_GRUPO_HC_BAIXO) × fios_hc_baixo_valu_m16<V>(). Em V = 1 (e em V = 2 quando
+ *   HC_BAIXO_V2_UMA_ONDA, Qwen4), uma única onda lê cada linha de peso uma só vez e acumula os 4·V tokens na mesma ordem
+ *   de fatia e elemento (com somar_cruzado_m16<4> fechando os 8 tokens em V = 2); nos demais casos (V > 2, ou V = 2 no
+ *   Qwen3.8-Flash-Next com 128 fios/CTA e 648 ondas na grade), V ondas vizinhas dividem as vagas. Sem LDS nem barreira;
+ *   as ativações da fatia fi são pedidas antes do peso da fatia fi+1 e dos FMAs da fatia fi.
  */
 template <int V>
-__global__ void __launch_bounds__(LINHAS_GRUPO_HC_BAIXO * V * 32) densa_hc_baixo_valu_lote_m16(
+__global__ void __launch_bounds__(fios_hc_baixo_valu_m16<V>()) densa_hc_baixo_valu_lote_m16(
     const int8_t* __restrict__ W,
     const float* __restrict__ escala,
     const uint16_t* __restrict__ x,
@@ -577,6 +454,77 @@ __global__ void __launch_bounds__(LINHAS_GRUPO_HC_BAIXO * V * 32) densa_hc_baixo
     const std::conditional_t<V == 1, CodigoAquecido<1>, CodigoSemAquecer> codigo{};
     const int tid = int(threadIdx.x);
     const int lane = tid & 31;
+
+    if constexpr (V == 2 && propriedades_modelo::HC_BAIXO_V2_UMA_ONDA) {
+        const int ln = int(blockIdx.x) * LINHAS_GRUPO_HC_BAIXO + (tid >> 5);
+        if (ln >= N) return;
+
+        float acc0[M] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc1[M] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const float esc = escala[ln];
+        const uint4* ptr_x0 = reinterpret_cast<const uint4*>(x) + 2 * lane;
+        const uint4* ptr_x1 = reinterpret_cast<const uint4*>(x + size_t(M) * K) + 2 * lane;
+
+        const f3_gdn::v4i32* ptr_w =
+            reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K)) + lane;
+        f3_gdn::v4i32 w_prox = f3_gdn::carregar_peso<true>(ptr_w);
+        __builtin_amdgcn_sched_barrier(0);
+
+#pragma unroll 1
+        for (int fi = 0; fi < FATIAS; ++fi) {
+            uint4 x0_fatia[M][2];
+            uint4 x1_fatia[M][2];
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const uint4* px0 = ptr_x0 + size_t(m) * (K / 8) + fi * 64;
+                x0_fatia[m][0] = px0[0];
+                x0_fatia[m][1] = px0[1];
+                const uint4* px1 = ptr_x1 + size_t(m) * (K / 8) + fi * 64;
+                x1_fatia[m][0] = px1[0];
+                x1_fatia[m][1] = px1[1];
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            const f3_gdn::v4i32 wv = w_prox;
+            if (fi + 1 < FATIAS) w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
+            __builtin_amdgcn_sched_barrier(0);
+            float wf[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                float xf0[16];
+                f3_qsahc::bf16x8_para_f32(x0_fatia[m][0], xf0);
+                f3_qsahc::bf16x8_para_f32(x0_fatia[m][1], xf0 + 8);
+#pragma unroll
+                for (int j = 0; j < 16; ++j) acc0[m] = __builtin_fmaf(wf[j], xf0[j], acc0[m]);
+            }
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                float xf1[16];
+                f3_qsahc::bf16x8_para_f32(x1_fatia[m][0], xf1);
+                f3_qsahc::bf16x8_para_f32(x1_fatia[m][1], xf1 + 8);
+#pragma unroll
+                for (int j = 0; j < 16; ++j) acc1[m] = __builtin_fmaf(wf[j], xf1[j], acc1[m]);
+            }
+        }
+
+        const float s0 = somar_cruzado_m16<2>(somar_cruzado_m16<1>(acc0[0], acc0[1]), somar_cruzado_m16<1>(acc0[2], acc0[3]));
+        const float s1 = somar_cruzado_m16<2>(somar_cruzado_m16<1>(acc1[0], acc1[1]), somar_cruzado_m16<1>(acc1[2], acc1[3]));
+        float s = somar_cruzado_m16<4>(s0, s1);
+        s += f3_qsahc::trocar_xor<8>(s);
+        const float v = (s + f3_qsahc::outra_linha16(s)) * esc;
+        if (lane < 2 * M) {
+            if (ln < f3_qsahc::LOWRANK) {
+                const float u = v * (1.0f / f3_qsahc::HC);
+                saida_bf16[lane * f3_qsahc::LOWRANK + ln] = f3_qsahc::f32_para_bf16(u / (1.0f + expf(-u)));
+            } else {
+                saida_f32[lane * f3_qsahc::HC + (ln - f3_qsahc::LOWRANK)] = v;
+            }
+        }
+        codigo.soltar();
+        return;
+    }
+
     const int onda = int(blockIdx.x) * LINHAS_GRUPO_HC_BAIXO * V + (tid >> 5);
     const int ln = onda / V;
     const int m0 = onda % V * M;
@@ -584,24 +532,34 @@ __global__ void __launch_bounds__(LINHAS_GRUPO_HC_BAIXO * V * 32) densa_hc_baixo
 
     float acc[M] = {0.0f, 0.0f, 0.0f, 0.0f};
     const float esc = escala[ln];
+    const uint4* ptr_x = reinterpret_cast<const uint4*>(x + size_t(m0) * K) + 2 * lane;
+
     const f3_gdn::v4i32* ptr_w =
         reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K)) + lane;
-    const uint4* ptr_x = reinterpret_cast<const uint4*>(x + size_t(m0) * K) + 2 * lane;
     f3_gdn::v4i32 w_prox = f3_gdn::carregar_peso<true>(ptr_w);
+    __builtin_amdgcn_sched_barrier(0);
 
 #pragma unroll 1
     for (int fi = 0; fi < FATIAS; ++fi) {
+        uint4 x_fatia[M][2];
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const uint4* px = ptr_x + size_t(m) * (K / 8) + fi * 64;
+            x_fatia[m][0] = px[0];
+            x_fatia[m][1] = px[1];
+        }
+        __builtin_amdgcn_sched_barrier(0);
         const f3_gdn::v4i32 wv = w_prox;
         if (fi + 1 < FATIAS) w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
+        __builtin_amdgcn_sched_barrier(0);
         float wf[16];
 #pragma unroll
         for (int j = 0; j < 16; ++j) wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            const uint4* px = ptr_x + size_t(m) * (K / 8) + fi * 64;
             float xf[16];
-            f3_qsahc::bf16x8_para_f32(px[0], xf);
-            f3_qsahc::bf16x8_para_f32(px[1], xf + 8);
+            f3_qsahc::bf16x8_para_f32(x_fatia[m][0], xf);
+            f3_qsahc::bf16x8_para_f32(x_fatia[m][1], xf + 8);
 #pragma unroll
             for (int j = 0; j < 16; ++j) acc[m] = __builtin_fmaf(wf[j], xf[j], acc[m]);
         }
@@ -894,8 +852,9 @@ __device__ __forceinline__ const uint32_t* copiar_ativacao_cabeca_lds(const uint
  * Faixa P4 da cabeça lm_head INT8 para as V vagas com leitura única dos pesos: grava os logits F32 completos do sorteio.
  *
  * @tparam V número de vagas do conjunto (1..4)
+ * @tparam BITPACK falso para `global.lm_head.peso` INT8 bruto `[VOCAB][OCULTO]`; verdadeiro para banco `U8_BITPACK_I8` (`global.lm_head.bitpack`)
  * @param x_f16 ativação F16 permutada [4·V][1280] (cabeca_converter_x_f16_lote_m16)
- * @param peso global.lm_head.peso INT8 [248320][2560]
+ * @param peso `global.lm_head.peso` INT8 `[VOCAB][OCULTO]` quando `BITPACK=false`, ou banco `U8_BITPACK_I8` com cabeçalho quando `BITPACK=true`
  * @param escala global.lm_head.escala F32 [248320]
  * @param logits_saida logits F32 [4·V][VOCABULARIO]
  * @return void
@@ -911,7 +870,7 @@ __device__ __forceinline__ const uint32_t* copiar_ativacao_cabeca_lds(const uint
  *   Com V ≤ VAGAS_ATIVACAO_CABECA_LDS, a ativação é lida de uma cópia na LDS
  *   (copiar_ativacao_cabeca_lds).
  */
-template <int V>
+template <int V, bool BITPACK = false>
 __global__ void __launch_bounds__(128) cabeca_faixa_lote_m16(const uint32_t* __restrict__ x_f16,
                                                              const uint8_t* __restrict__ peso,
                                                              const float* __restrict__ escala,
@@ -935,11 +894,28 @@ __global__ void __launch_bounds__(128) cabeca_faixa_lote_m16(const uint32_t* __r
     const uint32_t* x_origem = x_f16;
     if constexpr (V <= VAGAS_ATIVACAO_CABECA_LDS) x_origem = copiar_ativacao_cabeca_lds<V>(x_f16);
 
+    bitpack_int8_lossless::VisaoBitpackInt8 vis_bp{};
+    if constexpr (BITPACK) vis_bp = bitpack_int8_lossless::abrir_visao_bitpack_int8(peso);
+
     uint4 qv[NL];
 #pragma unroll 1
     for (uint32_t u = onda; u < unidades; u += 4u) {
         const uint32_t base = col_ini + 2u * u;
-        f3s::pedir_unidade_int8<K, 2>(peso + uint64_t(base) * K, int(lane), qv);
+        if constexpr (BITPACK) {
+            const uint32_t sb0 = uint32_t((uint64_t(base) * uint64_t(K)) >> 9);
+            bitpack_int8_lossless::PacoteFatia16Bitpack pct[NL];
+#pragma unroll
+            for (int i = 0; i < NL; ++i) {
+                pct[i] = bitpack_int8_lossless::pedir_fatia16_onda_bitpack<false>(
+                    vis_bp, sb0 + uint32_t(i), lane);
+            }
+#pragma unroll
+            for (int i = 0; i < NL; ++i) {
+                qv[i] = __builtin_bit_cast(uint4, bitpack_int8_lossless::desempacotar_fatia16_v4i32_bitpack(pct[i]));
+            }
+        } else {
+            f3s::pedir_unidade_int8<K, 2>(peso + uint64_t(base) * K, int(lane), qv);
+        }
         const uint32_t col = base + r_lane;
         const float esc_col = escala[col];
         uint32_t deslocamento_x = 0u;
@@ -1032,17 +1008,17 @@ __device__ __forceinline__ void corpo_hc_baixo_wmma_s8_m16(const int8_t* __restr
     const int m_linha = min(l16, M - 1);
     const int n0 = int(blockIdx.x) * 16;
     const int n_clamp = min(n0 + l16, N - 1);
-    const int8_t* pl = W + size_t(n_clamp) * leiaute_densas::passo_linha_int8(K) + onda * 64 + 32 * metade;
     const uint16_t* pa = x + size_t(m_linha) * K + onda * 64;
 
-    f3_gdn::v4i32 m0 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 0);
-    f3_gdn::v4i32 m1 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 1);
     f3_gdn::v16i16 a0 = f3_gdn::ler_fragmento(pa + 0);
     f3_gdn::v16i16 a1 = f3_gdn::ler_fragmento(pa + 16);
     f3_gdn::v16i16 a2 = f3_gdn::ler_fragmento(pa + 32);
     f3_gdn::v16i16 a3 = f3_gdn::ler_fragmento(pa + 48);
 
     f3_gdn::v8f32 acc = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
+    const int8_t* pl = W + size_t(n_clamp) * leiaute_densas::passo_linha_int8(K) + onda * 64 + 32 * metade;
+    f3_gdn::v4i32 m0 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 0);
+    f3_gdn::v4i32 m1 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 1);
 #pragma unroll 1
     for (int f = 0; f < NFATIAS; ++f) {
         const f3_gdn::v4i32 c0 = m0;
@@ -1152,13 +1128,13 @@ __device__ __forceinline__ void corpo_hc_cima_wmma_m16(const int8_t* __restrict_
     const int n = ativa ? n0 + l16 : 0;
     const int d = n >> 2;
     const int r = n & 3;
-    const int8_t* pl = W + size_t(n) * leiaute_densas::passo_linha_int8(K) + 32 * metade;
 
     f3_gdn::v4i32 w0[BLOCOS64];
     f3_gdn::v4i32 w1[BLOCOS64];
     float esc = 0.0f;
     float nv[8];
     if (ativa) {
+        const int8_t* pl = W + size_t(n) * leiaute_densas::passo_linha_int8(K) + 32 * metade;
 #pragma unroll
         for (int b = 0; b < BLOCOS64; ++b) {
             const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl + b * 64);
@@ -1246,7 +1222,9 @@ __device__ __forceinline__ void corpo_hc_cima_wmma_m16(const int8_t* __restrict_
  * @param escala escala FP32 [N]
  * @param x ativação BF16 [4·V][K]
  * @param N linhas de saída
- * @param saida destino FP32 [4·V][N]
+ * @param saida destino FP32 [4·V][passo_saida > 0 ? passo_saida : N]
+ * @param passo_saida passo entre linhas de saída em elementos FP32 (0 = usa N)
+ * @param mapa_saida código `MAPA_SAIDA_*` (`MAPA_SAIDA_LINEAR` ou `MAPA_SAIDA_QSA_INT8_SELETIVO`)
  * @return void
  * @llmdoc Grid (ceil(N / (16·ONDAS_BLK·NTIL))) × (32·ONDAS_BLK). Zero LDS e zero barreiras no laço K: lê x direto do
  *   L1/L2 (20–80 KiB) e antecipa pesos e fragmentos A do bloco K64 seguinte antes dos 4 WMMA do atual (δ = 0 contra a
@@ -1257,7 +1235,9 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_wmma_lote_m16(cons
                                                                             const float* __restrict__ escala,
                                                                             const uint16_t* __restrict__ x,
                                                                             int N,
-                                                                            float* __restrict__ saida) {
+                                                                            float* __restrict__ saida,
+                                                                            int passo_saida = 0,
+                                                                            uint8_t mapa_saida = MAPA_SAIDA_LINEAR) {
     static_assert(K % KT == 0 && KT % 64 == 0, "KT must divide K and be a multiple of 64 (cache line)");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int M_PARES = (M + 1) / 2;
@@ -1273,18 +1253,25 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_wmma_lote_m16(cons
     if (n0_base >= N) return;
 
     f3_gdn::v8f32 acc[NTIL];
-    const int8_t* pl[NTIL];
     bool ativa[NTIL];
 #pragma unroll
     for (int t = 0; t < NTIL; ++t) {
         acc[t] = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
         const int n0 = n0_base + t * 16;
         ativa[t] = (n0 < N);
-        // Metade 0 lê bytes [0..31], metade 1 lê [32..63]: 64 B contíguos (1 linha de cache L1/L2) por linha de peso.
-        pl[t] = W + size_t(min(n0 + l16, N - 1)) * leiaute_densas::passo_linha_int8(K) + 32 * metade;
     }
     const uint16_t* pa = x + size_t(m_linha) * K;
+    f3_gdn::v16i16 a0 = f3_gdn::ler_fragmento(pa + 0);
+    f3_gdn::v16i16 a1 = f3_gdn::ler_fragmento(pa + 16);
+    f3_gdn::v16i16 a2 = f3_gdn::ler_fragmento(pa + 32);
+    f3_gdn::v16i16 a3 = f3_gdn::ler_fragmento(pa + 48);
 
+    const int8_t* pl[NTIL];
+#pragma unroll
+    for (int t = 0; t < NTIL; ++t) {
+        const int n0 = n0_base + t * 16;
+        pl[t] = W + size_t(min(n0 + l16, N - 1)) * leiaute_densas::passo_linha_int8(K) + 32 * metade;
+    }
     f3_gdn::v4i32 m0[NTIL], m1[NTIL];
 #pragma unroll
     for (int t = 0; t < NTIL; ++t) {
@@ -1292,10 +1279,6 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_wmma_lote_m16(cons
         m0[t] = f3_gdn::carregar_peso<false>(p64 + 0);
         m1[t] = f3_gdn::carregar_peso<false>(p64 + 1);
     }
-    f3_gdn::v16i16 a0 = f3_gdn::ler_fragmento(pa + 0);
-    f3_gdn::v16i16 a1 = f3_gdn::ler_fragmento(pa + 16);
-    f3_gdn::v16i16 a2 = f3_gdn::ler_fragmento(pa + 32);
-    f3_gdn::v16i16 a3 = f3_gdn::ler_fragmento(pa + 48);
 
 #pragma unroll 1
     for (int g64 = 0; g64 < NBLOCOS64; ++g64) {
@@ -1342,16 +1325,18 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_wmma_lote_m16(cons
         }
     }
 
+    const int ld_saida_w8 = (passo_saida > 0) ? passo_saida : N;
 #pragma unroll
     for (int t = 0; t < NTIL; ++t) {
         if (!ativa[t]) continue;
         const int n = n0_base + t * 16 + l16;
         if (n >= N) continue;
+        const int col_out = resolver_coluna_saida_densa_m16(n, 0, mapa_saida);
         const float e = escala[n];
 #pragma unroll
         for (int i = 0; i < M_PARES; ++i) {
             const int m = 2 * i + metade;
-            if (m < M) saida[size_t(m) * N + n] = acc[t][i] * e;
+            if (m < M) saida[size_t(m) * size_t(ld_saida_w8) + size_t(col_out)] = acc[t][i] * e;
         }
     }
 }
@@ -1513,6 +1498,8 @@ __device__ __forceinline__ f3_gdn::v16i16 e2m1_16_para_bf16(uint32_t w0, uint32_
  * @param W_ab peso INT8 das portas GDN b|a [N_ab][K] (usado apenas quando TEM_CAUDA_AB = true)
  * @param escala_ab escala FP32 das portas GDN b|a [N_ab] (usado apenas quando TEM_CAUDA_AB = true)
  * @param N_ab quantidade de linhas INT8 da cauda b|a (0 quando ausente ou TEM_CAUDA_AB = false)
+ * @param deslocamento_saida deslocamento inicial de coluna em `saida` usado em `MAPA_SAIDA_LINEAR` (ex.: fatia GDN `v|z`)
+ * @param mapa_saida código `MAPA_SAIDA_*` (`MAPA_SAIDA_LINEAR` ou `MAPA_SAIDA_QSA_MXFP4_SELETIVO`)
  * @return void
  * @llmdoc Zero LDS e zero barreiras. Com TEM_CAUDA_AB = true em V ∈ 1..4 funde os CTAs MXFP4 e os 16–24 CTAs INT8 b|a
  *   num único lançamento com 0 B/lane de spill, eliminando 47 lançamentos separados por passo de verify em Flash-Next
@@ -1527,7 +1514,9 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
                                                                             int passo_saida = 0,
                                                                             const int8_t* __restrict__ W_ab = nullptr,
                                                                             const float* __restrict__ escala_ab = nullptr,
-                                                                            int N_ab = 0) {
+                                                                            int N_ab = 0,
+                                                                            int deslocamento_saida = 0,
+                                                                            uint8_t mapa_saida = MAPA_SAIDA_LINEAR) {
     static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "V must be in 1..4");
     static_assert(K % KT == 0 && KT % 64 == 0, "KT must divide K and be a multiple of 64");
     static_assert(!TEM_CAUDA_AB || (K % 512 == 0), "TEM_CAUDA_AB requires K multiple of 512");
@@ -1555,34 +1544,61 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
             float acc_ab[M];
 #pragma unroll
             for (int m = 0; m < M; ++m) acc_ab[m] = 0.0f;
+            const float esc = escala_ab[ln_ab];
             const f3_gdn::v4i32* ptr_w = reinterpret_cast<const f3_gdn::v4i32*>(W_ab + size_t(ln_ab) * leiaute_densas::passo_linha_int8(K)) + lane;
             f3_gdn::v4i32 w_prox = f3_gdn::carregar_peso<true>(ptr_w);
+            __builtin_amdgcn_sched_barrier(0);
 #pragma unroll 1
             for (int fi = 0; fi < FATIAS; ++fi) {
-                const f3_gdn::v4i32 wv = w_prox;
-                if (fi + 1 < FATIAS) w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
-                float wf[16];
-#pragma unroll
-                for (int j = 0; j < 16; ++j)
-                    wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
                 const int desl_x = fi * 64 + 2 * lane;
-#pragma unroll 2
-                for (int m = 0; m < M; ++m) {
-                    const uint4* px = reinterpret_cast<const uint4*>(x + size_t(m) * K) + desl_x;
-                    const uint4 a = px[0];
-                    const uint4 b = px[1];
-                    float xf[16];
-                    f3_qsahc::bf16x8_para_f32(a, xf);
-                    f3_qsahc::bf16x8_para_f32(b, xf + 8);
+                if constexpr (V <= 2) {
+                    uint4 x_ab[M][2];
 #pragma unroll
-                    for (int j = 0; j < 16; ++j) acc_ab[m] = __builtin_fmaf(wf[j], xf[j], acc_ab[m]);
+                    for (int m = 0; m < M; ++m) {
+                        const uint4* px = reinterpret_cast<const uint4*>(x + size_t(m) * K) + desl_x;
+                        x_ab[m][0] = px[0];
+                        x_ab[m][1] = px[1];
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+                    const f3_gdn::v4i32 wv = w_prox;
+                    if (fi + 1 < FATIAS) w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
+                    __builtin_amdgcn_sched_barrier(0);
+                    float wf[16];
+#pragma unroll
+                    for (int j = 0; j < 16; ++j)
+                        wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+#pragma unroll
+                    for (int m = 0; m < M; ++m) {
+                        float xf[16];
+                        f3_qsahc::bf16x8_para_f32(x_ab[m][0], xf);
+                        f3_qsahc::bf16x8_para_f32(x_ab[m][1], xf + 8);
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) acc_ab[m] = __builtin_fmaf(wf[j], xf[j], acc_ab[m]);
+                    }
+                } else {
+                    const f3_gdn::v4i32 wv = w_prox;
+                    if (fi + 1 < FATIAS) w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
+                    float wf[16];
+#pragma unroll
+                    for (int j = 0; j < 16; ++j)
+                        wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+#pragma unroll 2
+                    for (int m = 0; m < M; ++m) {
+                        const uint4* px = reinterpret_cast<const uint4*>(x + size_t(m) * K) + desl_x;
+                        const uint4 a = px[0];
+                        const uint4 b = px[1];
+                        float xf[16];
+                        f3_qsahc::bf16x8_para_f32(a, xf);
+                        f3_qsahc::bf16x8_para_f32(b, xf + 8);
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) acc_ab[m] = __builtin_fmaf(wf[j], xf[j], acc_ab[m]);
+                    }
                 }
             }
-            const float esc = escala_ab[ln_ab];
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const float s = f3_qsahc::soma_wave32(acc_ab[m]);
-                if (lane == 0) saida[size_t(m) * size_t(ld_saida) + size_t(N + ln_ab)] = s * esc;
+                if (lane == 0) saida[size_t(m) * size_t(ld_saida) + size_t(deslocamento_saida + N + ln_ab)] = s * esc;
             }
             return;
         }
@@ -1678,10 +1694,11 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
         if (!ativa[t]) continue;
         const int n = (tile0_base + t) * 16 + l16;
         if (n >= N) continue;
+        const int col_out = resolver_coluna_saida_densa_m16(n, deslocamento_saida, mapa_saida);
 #pragma unroll
         for (int i = 0; i < M_PARES; ++i) {
             const int m = 2 * i + metade;
-            if (m < M) saida[size_t(m) * ld_saida + n] = acc[t][i];
+            if (m < M) saida[size_t(m) * size_t(ld_saida) + size_t(col_out)] = acc[t][i];
         }
     }
 }
@@ -1855,8 +1872,8 @@ __global__ void __launch_bounds__(256) densa_hc_cima_wmma_lote_m16(const int8_t*
                                                                    const float* __restrict__ tap_res_hc = nullptr,
                                                                    uint16_t* __restrict__ tap_dst = nullptr,
                                                                    int tap_m_max = 0) {
-    corpo_hc_cima_wmma_m16<TOKENS_POR_VAGA * V, CAPTURAR_TAP>(W, escala, x, normado, misturado, tap_res_hc, tap_dst,
-                                                              tap_m_max);
+    corpo_hc_cima_wmma_m16<TOKENS_POR_VAGA * V, CAPTURAR_TAP>(
+        W, escala, x, normado, misturado, tap_res_hc, tap_dst, tap_m_max);
 }
 
 /**
@@ -1864,8 +1881,9 @@ __global__ void __launch_bounds__(256) densa_hc_cima_wmma_lote_m16(const int8_t*
  * pesos K64: grava os logits F32 completos do sorteio.
  *
  * @tparam V número de vagas do conjunto (1..4 -> M = 4, 8, 12 ou 16)
+ * @tparam BITPACK falso para `global.lm_head.peso` INT8 bruto `[VOCAB][OCULTO]`; verdadeiro para banco `U8_BITPACK_I8` (`global.lm_head.bitpack`)
  * @param x ativação BF16 direta [4·V][H] (hc_mix final, sem conversão F16 prévia)
- * @param peso global.lm_head.peso INT8 [248320][H]
+ * @param peso `global.lm_head.peso` INT8 `[VOCAB][OCULTO]` quando `BITPACK=false`, ou banco `U8_BITPACK_I8` com cabeçalho quando `BITPACK=true`
  * @param escala global.lm_head.escala FP32 [248320]
  * @param logits_saida logits F32 [4·V][VOCABULARIO]
  * @return void
@@ -1873,7 +1891,7 @@ __global__ void __launch_bounds__(256) densa_hc_cima_wmma_lote_m16(const int8_t*
  *   30–40 barreiras __syncthreads() por CTA lendo x (20–80 KiB) direto do L1/L2, antecipando os pesos do bloco K64
  *   seguinte e mantendo a exata ordem de acumulação sub = 0, 1, 2, 3 (k+0, k+16, k+32, k+48) e a partição K7c (δ = 0).
  */
-template <int V>
+template <int V, bool BITPACK = false>
 __global__ void __launch_bounds__(256) cabeca_faixa_wmma_lote_m16(const uint16_t* __restrict__ x,
                                                                   const uint8_t* __restrict__ peso,
                                                                   const float* __restrict__ escala,
@@ -1907,12 +1925,15 @@ __global__ void __launch_bounds__(256) cabeca_faixa_wmma_lote_m16(const uint16_t
     const uint16_t* pa = x + size_t(m_linha) * K;
 
     const int8_t* W = reinterpret_cast<const int8_t*>(peso);
+    bitpack_int8_lossless::VisaoBitpackInt8 vis_bp{};
+    if constexpr (BITPACK) vis_bp = bitpack_int8_lossless::abrir_visao_bitpack_int8(peso);
 
 #pragma unroll 1
     for (int t_base = tile_ini; t_base < tile_fim; t_base += 8 * TV) {
         const int t0 = t_base + onda * TV;
         f3_gdn::v8f32 acc[TV];
         const int8_t* pl[TV];
+        uint64_t idx32_base[TV];
         bool ativa[TV];
 #pragma unroll
         for (int tv = 0; tv < TV; ++tv) {
@@ -1921,32 +1942,63 @@ __global__ void __launch_bounds__(256) cabeca_faixa_wmma_lote_m16(const uint16_t
             ativa[tv] = (tile < tile_fim);
             const int n_clamp = min(tile * 16 + l16, int(dimensoes_modelo::VOCABULARIO) - 1);
             pl[tv] = W + size_t(n_clamp) * K + 32 * metade;
+            idx32_base[tv] = uint64_t(n_clamp) * uint64_t(K) + uint64_t(32 * metade);
         }
 
         if (ativa[0]) {
             f3_gdn::v4i32 m0[TV], m1[TV];
+            bitpack_int8_lossless::PacoteSubbloco32Bitpack pct_prox[TV];
+            if constexpr (BITPACK) {
 #pragma unroll
-            for (int tv = 0; tv < TV; ++tv) {
-                const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl[tv]);
-                m0[tv] = f3_gdn::carregar_peso<false>(p64 + 0);
-                m1[tv] = f3_gdn::carregar_peso<false>(p64 + 1);
+                for (int tv = 0; tv < TV; ++tv) {
+                    pct_prox[tv] = bitpack_int8_lossless::pedir_subbloco32_linear_bitpack<false>(
+                        vis_bp, idx32_base[tv]);
+                }
+            } else {
+#pragma unroll
+                for (int tv = 0; tv < TV; ++tv) {
+                    const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl[tv]);
+                    m0[tv] = f3_gdn::carregar_peso<false>(p64 + 0);
+                    m1[tv] = f3_gdn::carregar_peso<false>(p64 + 1);
+                }
             }
 
 #pragma unroll 1
             for (int g64 = 0; g64 < NBLOCOS64; ++g64) {
                 f3_gdn::v4i32 c0[TV], c1[TV];
+                if constexpr (BITPACK) {
+                    bitpack_int8_lossless::PacoteSubbloco32Bitpack pct_cur[TV];
 #pragma unroll
-                for (int tv = 0; tv < TV; ++tv) {
-                    c0[tv] = m0[tv];
-                    c1[tv] = m1[tv];
-                }
-                if (g64 + 1 < NBLOCOS64) {
-                    const int kf_prox = (g64 + 1) * 64;
+                    for (int tv = 0; tv < TV; ++tv) pct_cur[tv] = pct_prox[tv];
+                    if (g64 + 1 < NBLOCOS64) {
+                        const int kf_prox = (g64 + 1) * 64;
+#pragma unroll
+                        for (int tv = 0; tv < TV; ++tv) {
+                            pct_prox[tv] = bitpack_int8_lossless::pedir_subbloco32_linear_bitpack<false>(
+                                vis_bp, idx32_base[tv] + uint64_t(kf_prox));
+                        }
+                    }
 #pragma unroll
                     for (int tv = 0; tv < TV; ++tv) {
-                        const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl[tv] + kf_prox);
-                        m0[tv] = f3_gdn::carregar_peso<false>(p64 + 0);
-                        m1[tv] = f3_gdn::carregar_peso<false>(p64 + 1);
+                        bitpack_int8_lossless::i32x4_bitpack u0{}, u1{};
+                        bitpack_int8_lossless::desempacotar_subbloco32_v4i32_bitpack(pct_cur[tv], u0, u1);
+                        c0[tv] = __builtin_bit_cast(f3_gdn::v4i32, u0);
+                        c1[tv] = __builtin_bit_cast(f3_gdn::v4i32, u1);
+                    }
+                } else {
+#pragma unroll
+                    for (int tv = 0; tv < TV; ++tv) {
+                        c0[tv] = m0[tv];
+                        c1[tv] = m1[tv];
+                    }
+                    if (g64 + 1 < NBLOCOS64) {
+                        const int kf_prox = (g64 + 1) * 64;
+#pragma unroll
+                        for (int tv = 0; tv < TV; ++tv) {
+                            const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl[tv] + kf_prox);
+                            m0[tv] = f3_gdn::carregar_peso<false>(p64 + 0);
+                            m1[tv] = f3_gdn::carregar_peso<false>(p64 + 1);
+                        }
                     }
                 }
                 const int kf = g64 * 64;

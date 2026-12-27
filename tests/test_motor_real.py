@@ -768,13 +768,13 @@ class TestesMotorReal(unittest.TestCase):
         @param eventos eventos devolvidos por `generate`.
         @param recusa motivo esperado (`context_exceeded` ou `saida_excedida`).
         @return None
-        @llmdoc Nenhum pedido ao residente, sessão ausente e sem `last_error`. A mensagem começa pelo texto em inglês
-                da recusa, sem o nome da classe Python.
+        @llmdoc Nenhum pedido ao residente, sessão ausente e sem `last_error`. A mensagem começa pelo prefixo que
+                faz o cliente compactar a conversa.
         """
         self.assertEqual([e["type"] for e in eventos], ["error"])
         self.assertIs(eventos[0]["invalid_request"], True)
         self.assertEqual(eventos[0]["refusal"], recusa)
-        self.assertRegex(eventos[0]["message"], r"^(prompt of|max_tokens) \d+ ")
+        self.assertRegex(eventos[0]["message"], r"^prompt is too long: \d+ tokens > \d+ maximum ")
         estado = motor.state()
         self.assertEqual(estado["state"], "idle")
         self.assertIsNone(estado["current_request"])
@@ -950,7 +950,7 @@ class TestesMotorReal(unittest.TestCase):
         eventos = list(motor.generate(pedido(tools=FERRAMENTAS_REAL, max_tokens=20)))
         self.assertEqual(eventos[-1]["reason"], "max_tokens", eventos[-1])
         self.assertEqual(texto_de(eventos), CHAMADA_LER[:20])
-        self.assertEqual(eventos[-1]["tool_diagnostics"], ["call without </tool_call> at the end of generation"])
+        self.assertEqual(eventos[-1]["tool_diagnostics"], ["call cut by the output limit"])
         self.assertFalse(any(e["type"] == "tool_call" for e in eventos))
 
     def test_contar_tokens_com_ferramentas(self):

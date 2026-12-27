@@ -36,12 +36,14 @@
 
 namespace megakernel::lote_real_m16 {
 
-/** Com V vagas, os slots de 9 ou mais tokens vão pelo WMMA; no Qwen4 ficam no VALU, em metades de 8 tokens. */
-template <int V>
-inline constexpr bool MOE_WMMA = V >= 3 && propriedades_modelo::VERIFY_DENSAS_WMMA;
+/** No Qwen4 (OCULTO <= 2048), gate+up e down cabem nos 64 KiB de LDS e saem num lançamento só (moe_fundido_lote_m16);
+ *  no Flash-Next (OCULTO = 2560), x não cabe na LDS e são dois lançamentos. */
+inline constexpr bool MOE_FUNDIDO = dimensoes_modelo::OCULTO <= 2048;
 
-/** No Qwen4, gate+up e down são um lançamento só (moe_fundido_lote_m16); no Flash-Next, x não cabe na LDS e são dois. */
-inline constexpr bool MOE_FUNDIDO = !propriedades_modelo::VERIFY_DENSAS_WMMA;
+/** Com V >= 3 vagas no caminho não fundido (Flash-Next), os slots de 9 ou mais tokens vão pelo WMMA; no Qwen4
+ *  permanecem no kernel fundido `moe_fundido_lote_m16` em metades de 8 tokens. */
+template <int V>
+inline constexpr bool MOE_WMMA = V >= 3 && !MOE_FUNDIDO && propriedades_modelo::VERIFY_DENSAS_WMMA;
 
 /** Passos de um slot no gate+up: cada um são 4 ladrilhos, um por wave do grupo de trabalho. */
 inline constexpr uint32_t PASSOS_MOE_GU = uint32_t(f3moe::Geometria<f3moe::OCULTO, f3moe::INTER, 8>::N_LAD / f3moe::ONDAS);
@@ -421,10 +423,11 @@ __device__ __forceinline__ uint4 moe_carregar_u4_nt(const uint4* p) {
  * @param acc acumuladores FP32 por token (atualizados)
  * @return void
  * @llmdoc Cada acumulador recebe as fatias em ordem crescente, na cadeia de moe_acumular_b128_m16. Cada onda
- *   cuida de uma linha. Com até 320 ondas (257 linhas no Qwen4), o tempo é o das idas à memória em série: até 4 tokens, os
- *   pesos vão todos em voo e a ativação vem em duas metades; acima disso os registradores não comportam a linha, e a fatia
- *   seguinte inteira (peso e ativação) é pedida antes da conta da atual. Com as 513 linhas do Flash-Next, um peso adiantado
- *   por via já enche a memória, e pedir mais só aumenta a fila.
+ *   cuida de uma linha. Com até 320 ondas (257 linhas no Qwen4), o tempo é o das idas à memória em série: os pesos da
+ *   linha inteira vão todos em voo para qualquer NT (4 a 16 tokens); até 4 tokens a ativação vem em duas metades
+ *   desenroladas, e acima disso um registrador deslizante em laço fechado (#pragma unroll 1) consome uma fatia por
+ *   volta mantendo δ = 0 e 0 B/lane de spill. Com as 513 linhas do Flash-Next, um peso adiantado por via já enche a
+ *   memória, e pedir mais só aumenta a fila.
  */
 template <int NT, int FATIAS, int U4_KT>
 __device__ __forceinline__ void moe_pontuar_linha_roteador_m16(const uint4* w, const uint4* const (&x)[NT], float (&acc)[NT]) {
@@ -448,21 +451,32 @@ __device__ __forceinline__ void moe_pontuar_linha_roteador_m16(const uint4* w, c
 #pragma unroll
                 for (int m = 0; m < NT; ++m) moe_acumular_b128_m16(pesos[c0 + j], ativacao[j][m], acc[m]);
         }
+    } else if constexpr (POUCAS_ONDAS) {
+        uint4 pesos[FATIAS];
+#pragma unroll
+        for (int c = 0; c < FATIAS; ++c) pesos[c] = moe_carregar_u4_nt(w + c * U4_KT);
+#pragma unroll 1
+        for (int c = 0; c < FATIAS; ++c) {
+            const uint4 peso = pesos[0];
+#pragma unroll
+            for (int k = 0; k + 1 < FATIAS; ++k) pesos[k] = pesos[k + 1];
+            uint4 ativacao[NT];
+#pragma unroll
+            for (int m = 0; m < NT; ++m) ativacao[m] = x[m][c * U4_KT];
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int m = 0; m < NT; ++m) moe_acumular_b128_m16(peso, ativacao[m], acc[m]);
+        }
     } else {
         uint4 peso_prox = moe_carregar_u4_nt(w);
-        uint4 ativacao_prox[NT] = {};
-#pragma unroll
-        for (int m = 0; POUCAS_ONDAS && m < NT; ++m) ativacao_prox[m] = x[m][0];
 #pragma unroll 1
         for (int c = 0; c < FATIAS; ++c) {
             const uint4 peso = peso_prox;
             uint4 ativacao[NT];
 #pragma unroll
-            for (int m = 0; m < NT; ++m) ativacao[m] = POUCAS_ONDAS ? ativacao_prox[m] : x[m][c * U4_KT];
+            for (int m = 0; m < NT; ++m) ativacao[m] = x[m][c * U4_KT];
             if (c + 1 < FATIAS) {
                 peso_prox = moe_carregar_u4_nt(w + (c + 1) * U4_KT);
-#pragma unroll
-                for (int m = 0; POUCAS_ONDAS && m < NT; ++m) ativacao_prox[m] = x[m][(c + 1) * U4_KT];
             }
 #pragma unroll
             for (int m = 0; m < NT; ++m) moe_acumular_b128_m16(peso, ativacao[m], acc[m]);

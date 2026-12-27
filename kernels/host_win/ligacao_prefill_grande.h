@@ -465,6 +465,23 @@ inline LigacaoPrefillGrande ligar_prefill_grande(const Plano& plano,
     modelo.cabeca = projecao("global.lm_head", dimensoes_modelo::VOCABULARIO, dimensoes_modelo::OCULTO);
     const auto& tabela = indice.exigir("global.qsa.tabela", "entrada", 4, paginas);
     for (const auto& outro : indices) (void)outro.exigir("global.qsa.tabela", "entrada", 4, paginas);
+    const auto projecao_int8_plano = [&](const std::string& base, uint32_t n, uint32_t k) {
+        const auto& bPeso = plano.bancos.at(plano.exigir(base + ".peso"));
+        const auto& bEsc = plano.bancos.at(plano.exigir(base + ".escala"));
+        const uint64_t bytesPesoUteis = prefill_grande::alinhar_bytes(prefill_grande::multiplicar_bytes(n, k));
+        const uint64_t bytesEsc = prefill_grande::alinhar_bytes(uint64_t(n) * 4u);
+        if (bPeso.classe != "peso" || bPeso.dtype != "I8" || bPeso.forma != forma_texto({n, k}) ||
+            bPeso.bytes_uteis != bytesPesoUteis || !bPeso.endereco || bPeso.endereco % 256)
+            throw std::runtime_error("prefill: incompatible INT8 weight bank: " + base + ".peso");
+        if (bEsc.classe != "peso" || bEsc.dtype != "F32_ESCALA" || bEsc.forma != forma_texto({n}) ||
+            bEsc.bytes != bytesEsc || !bEsc.endereco || bEsc.endereco % 256)
+            throw std::runtime_error("prefill: incompatible F32_ESCALA bank: " + base + ".escala");
+        return PesosProjecao{
+            reinterpret_cast<const int8_t*>(bPeso.endereco),
+            reinterpret_cast<const float*>(bEsc.endereco)
+        };
+    };
+    const bool entradasSeletivo = propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && plano.gdn_mxfp4;
     for (uint32_t i = 0; i < dimensoes_modelo::CAMADAS; ++i) {
         const auto pre = prefixo_prefill_grande(i);
         auto& camada = modelo.camadas[i];
@@ -474,29 +491,42 @@ inline LigacaoPrefillGrande ligar_prefill_grande(const Plano& plano,
         const std::string nomeEntrada = pre + (camada.QSA ? ".qsa.entrada" : ".gdn.in_proj");
         const uint32_t nEntrada = camada.QSA ? uint32_t(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA)
                                              : uint32_t(dimensoes_modelo::GDN_LINHAS_ENTRADA);
-        const bool entradaMXFP4 = plano.gdn_mxfp4 && (camada.QSA || i >= 1) &&
-            plano.bancos.at(plano.exigir(banco_do_binding(nomeEntrada + ".peso"))).dtype == "U8_MXFP4_DENSA";
-        camada.entrada = entradaMXFP4
-            ? projecao_mxfp4_prefill_grande(plano, nomeEntrada, nEntrada, dimensoes_modelo::OCULTO)
-            : projecao(nomeEntrada, nEntrada, dimensoes_modelo::OCULTO);
-        if (entradaMXFP4 && !camada.QSA) {
-            const uint32_t nAB = 2u * uint32_t(dimensoes_modelo::GDN_CABECAS_V);
-            const std::string baseAB = pre + ".gdn.in_proj_ab";
-            const auto& bPesoAB = plano.bancos.at(plano.exigir(baseAB + ".peso"));
-            const auto& bEscAB = plano.bancos.at(plano.exigir(baseAB + ".escala"));
-            const uint64_t bytesPesoAB = prefill_grande::alinhar_bytes(
-                prefill_grande::multiplicar_bytes(nAB, dimensoes_modelo::OCULTO));
-            const uint64_t bytesEscAB = prefill_grande::alinhar_bytes(uint64_t(nAB) * 4u);
-            if (bPesoAB.classe != "peso" || bPesoAB.dtype != "I8" ||
-                bPesoAB.forma != forma_texto({nAB, dimensoes_modelo::OCULTO}) ||
-                bPesoAB.bytes_uteis != bytesPesoAB || !bPesoAB.endereco || bPesoAB.endereco % 256)
-                throw std::runtime_error("prefill: incompatible in_proj_ab.peso bank: " + baseAB);
-            if (bEscAB.classe != "peso" || bEscAB.dtype != "F32_ESCALA" ||
-                bEscAB.forma != forma_texto({nAB}) || bEscAB.bytes != bytesEscAB ||
-                !bEscAB.endereco || bEscAB.endereco % 256)
-                throw std::runtime_error("prefill: incompatible in_proj_ab.escala bank: " + baseAB);
-            camada.entrada.pesoAB = reinterpret_cast<const int8_t*>(bPesoAB.endereco);
-            camada.entrada.escalaAB = reinterpret_cast<const float*>(bEscAB.endereco);
+        if (entradasSeletivo) {
+            if (camada.QSA) {
+                camada.entrada = projecao_mxfp4_prefill_grande(
+                    plano, nomeEntrada, uint32_t(propriedades_modelo::QSA_LINHAS_MXFP4_SELETIVO),
+                    dimensoes_modelo::OCULTO);
+                const auto pInt8 = projecao_int8_plano(
+                    pre + ".qsa.entrada_int8", uint32_t(propriedades_modelo::QSA_LINHAS_INT8_SELETIVO),
+                    dimensoes_modelo::OCULTO);
+                camada.entrada.peso = pInt8.peso;
+                camada.entrada.escala = pInt8.escala;
+            } else {
+                camada.entrada = projecao_mxfp4_prefill_grande(
+                    plano, nomeEntrada, uint32_t(propriedades_modelo::GDN_LINHAS_VZ_MXFP4),
+                    dimensoes_modelo::OCULTO);
+                const auto pQK = projecao_int8_plano(
+                    pre + ".gdn.in_proj_qk", uint32_t(propriedades_modelo::GDN_LINHAS_QK_INT8),
+                    dimensoes_modelo::OCULTO);
+                camada.entrada.peso = pQK.peso;
+                camada.entrada.escala = pQK.escala;
+                const uint32_t nAB = 2u * uint32_t(dimensoes_modelo::GDN_CABECAS_V);
+                const auto pAB = projecao_int8_plano(pre + ".gdn.in_proj_ab", nAB, dimensoes_modelo::OCULTO);
+                camada.entrada.pesoAB = pAB.peso;
+                camada.entrada.escalaAB = pAB.escala;
+            }
+        } else {
+            const bool entradaMXFP4 = plano.gdn_mxfp4 && (camada.QSA || i >= 1) &&
+                plano.bancos.at(plano.exigir(banco_do_binding(nomeEntrada + ".peso"))).dtype == "U8_MXFP4_DENSA";
+            camada.entrada = entradaMXFP4
+                ? projecao_mxfp4_prefill_grande(plano, nomeEntrada, nEntrada, dimensoes_modelo::OCULTO)
+                : projecao(nomeEntrada, nEntrada, dimensoes_modelo::OCULTO);
+            if (entradaMXFP4 && !camada.QSA) {
+                const uint32_t nAB = 2u * uint32_t(dimensoes_modelo::GDN_CABECAS_V);
+                const auto pAB = projecao_int8_plano(pre + ".gdn.in_proj_ab", nAB, dimensoes_modelo::OCULTO);
+                camada.entrada.pesoAB = pAB.peso;
+                camada.entrada.escalaAB = pAB.escala;
+            }
         }
         const std::string nomeSaida = pre + (camada.QSA ? ".qsa.o_proj" : ".gdn.out_proj");
         const uint32_t kSaida = camada.QSA ? uint32_t(dimensoes_modelo::ATENCAO_DIM)

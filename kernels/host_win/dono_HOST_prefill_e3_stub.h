@@ -86,6 +86,45 @@ public:
         (void)camada; (void)dados; (void)fluxo; (void)aposSubmissao;
         throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU");
     }
+    /** @return bool sempre falso sem XRT @llmdoc Sem `shared_expert` na NPU fora do Windows. */
+    bool usa_shared_NPU() const noexcept override { return false; }
+    /** @return bool sempre falso sem XRT @llmdoc Sem MoE roteado na NPU fora do Windows. */
+    bool usa_moe_roteado_NPU() const noexcept override { return false; }
+    /** @param subblocosCheios subblocos @return std::pair<uint32_t, uint32_t> `{0, 512}` @llmdoc Sem MoE NPU sem XRT. */
+    std::pair<uint32_t, uint32_t> plano_lotes_moe_roteado(uint32_t subblocosCheios) const noexcept override {
+        (void)subblocosCheios;
+        return {0u, 512u};
+    }
+    /** @throws std::logic_error sempre @llmdoc Fail-loud sem XRT. */
+    void enfileirar_preparo_shared_M2048(uint32_t camada, uint32_t k, uint32_t subblocosShared, uint32_t mReal,
+        const uint16_t* entradaMoE, hipStream_t fluxo) override {
+        (void)camada; (void)k; (void)subblocosShared; (void)mReal; (void)entradaMoE; (void)fluxo;
+        throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU");
+    }
+    /** @throws std::logic_error sempre @llmdoc Fail-loud sem XRT. */
+    void enfileirar_preparo_moe_camada(uint32_t camada, uint32_t subblocosCheios,
+        const moe_grande::AreasVRAMMoENPU& areas, const uint16_t* entradaMoE,
+        const moe_grande::Agrupamento& agrup, hipStream_t fluxo) override {
+        (void)camada; (void)subblocosCheios; (void)areas; (void)entradaMoE; (void)agrup; (void)fluxo;
+        throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU");
+    }
+    /** @throws std::logic_error sempre @llmdoc Fail-loud sem XRT. */
+    void enfileirar_ponte_swiglu_moe_camada(uint32_t camada, uint32_t* erroMoE, hipStream_t fluxo,
+                                            uint8_t mascaraAlvo = 3u) override {
+        (void)camada; (void)erroMoE; (void)fluxo; (void)mascaraAlvo;
+        throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU");
+    }
+    /** @throws std::logic_error sempre @llmdoc Fail-loud sem XRT. */
+    void enfileirar_acumulo_moe_camada(uint32_t camada, uint32_t tokensTotal, uint32_t tokensSharedNPU,
+        const moe_grande::AreasVRAMMoENPU& areas, const float* compartilhado, const uint32_t* aLinhas,
+        float* acumulador, uint32_t passoAcumulador, uint32_t* erroMoE, hipStream_t fluxo,
+        bool reducaoJaDrenada = false) override {
+        (void)camada; (void)tokensTotal; (void)tokensSharedNPU; (void)areas; (void)compartilhado; (void)aLinhas;
+        (void)acumulador; (void)passoAcumulador; (void)erroMoE; (void)fluxo; (void)reducaoJaDrenada;
+        throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU");
+    }
+    /** @llmdoc No-op sem XRT. */
+    void abortar_shared_em_erro() noexcept override {}
 };
 
 /** Stub do dono HOST NPU E3 (sempre ocioso em compilações sem XRT). */

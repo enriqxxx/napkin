@@ -900,6 +900,9 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
     from .server.motor.protocolo_lote import ROTA_LOTE_GPU
     from .server.motor.real import conferir_perfis_vagas
 
+    if os.name == "nt" and not usar_npu and (molde.get("lote") or {}).get("lote_rota") == "NPU_entrada":
+        raise SystemExit(f"{molde['modelo']}: GPU-only prefill (usar_npu=False) is forbidden on Windows; NPU is mandatory")
+
     suportados = kv_caches_suportados(molde)
     if kv_cache not in ("bf16", "fp8"):
         raise ValueError(f"kv_cache must be 'bf16' or 'fp8', got {kv_cache!r}")

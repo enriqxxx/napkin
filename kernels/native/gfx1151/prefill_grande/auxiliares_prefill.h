@@ -471,6 +471,13 @@ constexpr int ONDAS_SIMD_COMBINACAO_FUNDIDA = 16;
  */
 constexpr uint32_t CTAS_COMBINACAO_FUNDIDA = 20;
 
+/** @llmdoc Parcela opcional em BF16 `[M, HIDDEN]` produzida pelo pipeline MoE da NPU XDNA 2 (residente no MALL de `32 MiB`)
+ *  para soma direta dentro de `combinar_residuo_adiado_normar_HC`, eliminando o RMW de `acumulador` nas camadas `1..39`. */
+struct ParcelaMoENPUCombinacao {
+    const uint16_t* y_bf16 = nullptr;
+    const uint32_t* contadores_gpu = nullptr;
+};
+
 /**
  * Resíduo da atenção adiado + acumulador MoE + combinação HC + norma HC seguinte de um token, num kernel só.
  * @param p x (resíduo antes da atenção, regravado no lugar), y_bloco (saída F32 da atenção), inject (logits da
@@ -481,6 +488,7 @@ constexpr uint32_t CTAS_COMBINACAO_FUNDIDA = 20;
  * @param tokens linhas a tratar, a partir da primeira de cada banco
  * @param contadores contadores split-K do HC baixo do misturador seguinte, zerados pelo bloco 0
  * @param quantidadeContadores quantos contadores zerar
+ * @param moeNPU parcela BF16 opcional calculada na NPU XDNA 2 (`nullptr` quando tudo rodou na GPU)
  * @return void
  * @throws Não lança no device; o HOST confere forma e disjunção antes do lançamento.
  * @llmdoc Grade de até CTAS_COMBINACAO_FUNDIDA CTAs de 256 threads; a CTA c trata as linhas c, c + grade, c + 2·grade. A thread t trata as
@@ -498,7 +506,8 @@ static __global__ void __launch_bounds__(THREADS_COMBINACAO_FUNDIDA)
 __attribute__((amdgpu_waves_per_eu(ONDAS_SIMD_COMBINACAO_FUNDIDA, ONDAS_SIMD_COMBINACAO_FUNDIDA)))
 combinar_residuo_adiado_normar_HC(
     const f3_qsahc::ParamHCNorma p, const float* __restrict__ fatoresAtencao, const float* __restrict__ parcelas,
-    const uint32_t* erro, uint32_t tokens, uint32_t* contadores, uint32_t quantidadeContadores) {
+    const uint32_t* erro, uint32_t tokens, uint32_t* contadores, uint32_t quantidadeContadores,
+    ParcelaMoENPUCombinacao moeNPU) {
     using f3_qsahc::HIDDEN;
     using f3_qsahc::HC;
     constexpr int POR = HIDDEN / int(THREADS_COMBINACAO_FUNDIDA);
@@ -534,12 +543,18 @@ combinar_residuo_adiado_normar_HC(
             }
         }
         __builtin_amdgcn_sched_barrier(0);
+        const bool ler_gpu = !moeNPU.contadores_gpu ||
+            (moeNPU.contadores_gpu[size_t(m) * moe_grande::BLOCOS_ACUMULADOR] != 0u);
         float soma[HC];
 #pragma unroll
         for (int r = 0; r < HC; ++r) soma[r] = 0.0f;
 #pragma unroll
         for (int e = 0; e < POR; ++e) {
-            const float y_e = parcelas[size_t(m) * moe_grande::PASSO_ACUMULADOR + t + 256 * e];
+            const size_t col = size_t(t + 256 * e);
+            float y_e = ler_gpu ? parcelas[size_t(m) * moe_grande::PASSO_ACUMULADOR + col] : 0.0f;
+            if (moeNPU.y_bf16) {
+                y_e += __uint_as_float(uint32_t(moeNPU.y_bf16[size_t(m) * HIDDEN + col]) << 16);
+            }
 #pragma unroll
             for (int r = 0; r < HC; ++r) {
                 const size_t base = (size_t(m) * HC + r) * HIDDEN;
@@ -593,7 +608,8 @@ combinar_residuo_adiado_normar_HC(
  */
 inline void enfileirar_combinacao_residuo_adiado_normar_HC(const f3_qsahc::ParamHCNorma& parametros,
     const float* fatoresAtencao, uint32_t tokens, const CapacidadesHC& capacidades, const float* parcelas,
-    const uint32_t* erro, uint32_t* contadoresHCBaixo, uint32_t quantidadeContadores, hipStream_t stream) {
+    const uint32_t* erro, uint32_t* contadoresHCBaixo, uint32_t quantidadeContadores, hipStream_t stream,
+    ParcelaMoENPUCombinacao moeNPU = {}) {
     conferir_quantidade_prefill(tokens);
     const uint64_t residuo = multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 4);
     const uint64_t injecao = multiplicar_bytes(tokens, dimensoes_modelo::HC_RAMOS * 4);
@@ -604,17 +620,28 @@ inline void enfileirar_combinacao_residuo_adiado_normar_HC(const f3_qsahc::Param
         capacidades.injecao < injecao || capacidades.norma < dimensoes_modelo::HC_LARGURA * 4 ||
         capacidades.normado < multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2))
         throw std::runtime_error("deferred prefill combination: short HC buffers");
-    const IntervaloFusaoHC intervalos[] = {
+    const uint64_t bytesParcelasConferidas = moeNPU.y_bf16
+        ? multiplicar_bytes(tokens, uint64_t(moe_grande::PASSO_ACUMULADOR) * sizeof(float))
+        : multiplicar_bytes(multiplicar_bytes(tokens, moe_grande::PARCELAS), uint64_t(moe_grande::OCULTO) * 4);
+    IntervaloFusaoHC intervalos[11] = {
         {parametros.x, residuo}, {parametros.y_bloco, multiplicar_bytes(tokens, dimensoes_modelo::OCULTO * 4)},
         {fatoresAtencao, injecao}, {parametros.inject, injecao},
         {parametros.w_norma, dimensoes_modelo::HC_LARGURA * 4},
-        {parcelas, multiplicar_bytes(multiplicar_bytes(tokens, moe_grande::PARCELAS), uint64_t(moe_grande::OCULTO) * 4)},
+        {parcelas, bytesParcelasConferidas},
         {erro, sizeof(uint32_t)}, {parametros.normado, multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2)},
         {contadoresHCBaixo, uint64_t(quantidadeContadores) * sizeof(uint32_t)}};
-    exigir_intervalos_disjuntos(intervalos, std::size(intervalos), "deferred prefill combination");
+    size_t numIntervalos = 9u;
+    if (moeNPU.y_bf16) {
+        intervalos[numIntervalos++] = {moeNPU.y_bf16, multiplicar_bytes(tokens, uint64_t(dimensoes_modelo::OCULTO) * 2)};
+    }
+    if (moeNPU.contadores_gpu) {
+        intervalos[numIntervalos++] = {
+            moeNPU.contadores_gpu, multiplicar_bytes(tokens, uint64_t(moe_grande::BLOCOS_ACUMULADOR) * 4)};
+    }
+    exigir_intervalos_disjuntos(intervalos, numIntervalos, "deferred prefill combination");
     hipLaunchKernelGGL(combinar_residuo_adiado_normar_HC, dim3(std::min(tokens, CTAS_COMBINACAO_FUNDIDA)),
                        dim3(THREADS_COMBINACAO_FUNDIDA), 0, stream, parametros, fatoresAtencao, parcelas, erro, tokens,
-                       contadoresHCBaixo, quantidadeContadores);
+                       contadoresHCBaixo, quantidadeContadores, moeNPU);
     const hipError_t erroHIP = hipGetLastError();
     if (erroHIP != hipSuccess)
         throw std::runtime_error(std::string("deferred prefill combination: ") + hipGetErrorString(erroHIP));

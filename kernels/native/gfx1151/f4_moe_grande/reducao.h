@@ -161,18 +161,17 @@ struct ControleAcumulador {
 };
 
 /**
- * Monta o controle do acumulador a partir da CSR pronta.
- * @param a CSR; deslocamentos[ESPECIALISTAS] vale 11*M (prefixar_grupos_preparar_faixas confere)
+ * Monta o controle do acumulador a partir da quantidade de tokens do bloco.
+ * @param tokens quantidade de tokens do bloco (`e.tokens`)
  * @param s área de parcelas
  * @return ponteiros do acumulador, dos contadores e do bilhete
  * @throws Não lança; exige CSR válida (latch de erro desligado).
- * @llmdoc M vem da CSR porque calcular_reducao não recebe a Entrada; é o mesmo e.tokens que a porta usou para
- *   zerar o controle (prefixar_grupos_preparar_faixas liga o latch se forem diferentes, e aí nenhum dos dois kernels roda).
- *   O acumulador é s.acumulador, que o lançador aponta para as parcelas
- *   ou para a saída F32; contadores e bilhete continuam nas parcelas, no mesmo deslocamento.
+ * @llmdoc `tokens` vem como escalar uniforme (SGPR) do lançamento de `calcular_reducao` (independente de
+ *   `a.deslocamentos[ESPECIALISTAS]`, que pode ser menor que `11*M` quando `inicio_compartilhado_gpu > 0` omite o
+ *   `shared_expert` na GPU). O acumulador é `s.acumulador`, que o lançador aponta para as parcelas ou para a saída F32;
+ *   contadores e bilhete continuam nas parcelas, no mesmo deslocamento.
  */
-__device__ __forceinline__ ControleAcumulador obter_controle_acumulador(const Agrupamento& a, const Saidas& s) {
-    const uint32_t tokens = a.deslocamentos[ESPECIALISTAS] / PARCELAS;
+__device__ __forceinline__ ControleAcumulador obter_controle_acumulador(uint32_t tokens, const Saidas& s) {
     uint32_t* const contadores = reinterpret_cast<uint32_t*>(s.parcelas + deslocamento_contadores_acumulador(tokens));
     return {s.acumulador, s.acumulador == s.parcelas ? PASSO_ACUMULADOR : OCULTO, contadores, contadores + size_t(tokens) * BLOCOS_ACUMULADOR};
 }
@@ -380,7 +379,7 @@ __device__ __forceinline__ float produto_parcela(float coeficiente, float valor)
  * @param antecipar pedido antecipado do item seguinte
  */
 template <typename Antecipar>
-__device__ __forceinline__ void reducao_pequena(Agrupamento a, Bancos b, Saidas s, FaixaEspecialista f,
+__device__ __forceinline__ void reducao_pequena(Agrupamento a, Bancos b, Saidas s, uint32_t tokens, FaixaEspecialista f,
     uint32_t bloco_linhas, uint4* memoria, uint4* tabela_linhas, Antecipar antecipar) {
     using namespace f3moe;
     using GeometriaReducao = Geometria<INTERMEDIARIO, OCULTO, 4>;
@@ -434,7 +433,7 @@ __device__ __forceinline__ void reducao_pequena(Agrupamento a, Bancos b, Saidas 
             }
         }
     }
-    const ControleAcumulador controle = obter_controle_acumulador(a, s);
+    const ControleAcumulador controle = obter_controle_acumulador(tokens, s);
     antecipar();
     const VezAcumulador vez = esperar_vez_acumulador(a, controle, f, bloco_linhas, tabela_linhas,
         thread);
@@ -772,7 +771,7 @@ __device__ __forceinline__ void superetapa_reducao_larga(const uint16_t* interme
  * @param antecipar pedido antecipado do item seguinte
  */
 template <uint32_t LADRILHOS, typename Antecipar>
-__device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s, FaixaEspecialista f,
+__device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s, uint32_t tokens, FaixaEspecialista f,
     uint32_t bloco_linhas, uint4* memoria, uint4* tabela_linhas, Antecipar antecipar) {
     using namespace f3moe;
     static_assert(LADRILHOS >= 1 && LADRILHOS <= 4, "wide range has one to four tiles");
@@ -878,7 +877,7 @@ __device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s,
             acumulados[j][c] = produto_parcela(coef, acumulados[j][c]);
         }
     }
-    const ControleAcumulador controle = obter_controle_acumulador(a, s);
+    const ControleAcumulador controle = obter_controle_acumulador(tokens, s);
     antecipar();
     const VezAcumulador vez = esperar_vez_acumulador(a, controle, f, bloco_linhas, tabela_linhas,
         thread_epilogo);
@@ -917,14 +916,14 @@ __device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s,
  *   4 ladrilhos: o último ramo é exatamente o caso de quatro.
  */
 template <typename Antecipar>
-__device__ __forceinline__ void executar_item_reducao(Agrupamento a, Bancos b, Saidas s, FaixaEspecialista f,
+__device__ __forceinline__ void executar_item_reducao(Agrupamento a, Bancos b, Saidas s, uint32_t tokens, FaixaEspecialista f,
     uint32_t bloco, uint4* memoria, uint4* tabela_linhas, Antecipar antecipar) {
     const uint32_t ladrilhos = (f.quantidade+15)/16;
-    if(f.pequeno) reducao_pequena(a,b,s,f,bloco,memoria,tabela_linhas,antecipar);
-    else if(ladrilhos == 1) reducao_larga<1>(a,b,s,f,bloco,memoria,tabela_linhas,antecipar);
-    else if(ladrilhos == 2) reducao_larga<2>(a,b,s,f,bloco,memoria,tabela_linhas,antecipar);
-    else if(ladrilhos == 3) reducao_larga<3>(a,b,s,f,bloco,memoria,tabela_linhas,antecipar);
-    else reducao_larga<4>(a,b,s,f,bloco,memoria,tabela_linhas,antecipar);
+    if(f.pequeno) reducao_pequena(a,b,s,tokens,f,bloco,memoria,tabela_linhas,antecipar);
+    else if(ladrilhos == 1) reducao_larga<1>(a,b,s,tokens,f,bloco,memoria,tabela_linhas,antecipar);
+    else if(ladrilhos == 2) reducao_larga<2>(a,b,s,tokens,f,bloco,memoria,tabela_linhas,antecipar);
+    else if(ladrilhos == 3) reducao_larga<3>(a,b,s,tokens,f,bloco,memoria,tabela_linhas,antecipar);
+    else reducao_larga<4>(a,b,s,tokens,f,bloco,memoria,tabela_linhas,antecipar);
 }
 
 /**
@@ -932,6 +931,7 @@ __device__ __forceinline__ void executar_item_reducao(Agrupamento a, Bancos b, S
  * @param a CSR pronta
  * @param b bancos
  * @param s intermediário e acumulador
+ * @param tokens quantidade de tokens do bloco (`e.tokens`)
  * @return void
  * @throws Não lança; exige descritores e memória admitidos pelo chamador.
  * @llmdoc LDS de UINT4_LDS_REDUCAO uint4 para o intermediário mais tabela_linhas dedicada;
@@ -947,14 +947,14 @@ __device__ __forceinline__ void executar_item_reducao(Agrupamento a, Bancos b, S
  *   1536 VGPR com grânulo de 24): com blocos de TAMANHO_BLOCO_REDUCAO threads, cabem 6 CTAs por WGP, o mesmo limite da LDS.
  */
 static __global__ __launch_bounds__(TAMANHO_BLOCO_REDUCAO) __attribute__((amdgpu_waves_per_eu(12)))
-void calcular_reducao(Agrupamento a, Bancos b, Saidas s) {
+void calcular_reducao(Agrupamento a, Bancos b, Saidas s, uint32_t tokens) {
     if(*a.erro) return;
     __shared__ uint4 memoria[UINT4_LDS_REDUCAO];
     __shared__ uint4 tabela_linhas[TOKENS_POR_FAIXA / 4];
     const uint32_t itens = *a.numero_faixas * ITENS_POR_FAIXA_REDUCAO;
     __shared__ uint32_t bilhete_lido;
     __shared__ FaixaEspecialista faixa_lida;
-    uint32_t* const bilhete = obter_controle_acumulador(a, s).bilhete;
+    uint32_t* const bilhete = obter_controle_acumulador(tokens, s).bilhete;
     if(threadIdx.x == 0) {
         const uint32_t primeiro = __hip_atomic_fetch_add(bilhete, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         bilhete_lido = primeiro;
@@ -974,7 +974,7 @@ void calcular_reducao(Agrupamento a, Bancos b, Saidas s) {
                 if(seguinte < itens) faixa_lida = a.faixas[seguinte / ITENS_POR_FAIXA_REDUCAO];
             }
         };
-        executar_item_reducao(a, b, s, f, item % ITENS_POR_FAIXA_REDUCAO, memoria, tabela_linhas,
+        executar_item_reducao(a, b, s, tokens, f, item % ITENS_POR_FAIXA_REDUCAO, memoria, tabela_linhas,
             antecipar_faixa);
     }
 }

@@ -10,12 +10,12 @@
  *   que não é a dona chama a NPU.
  *
  * @package megakernel.host_win
- * @llmdoc Os dois tipos são modelos sobre o coordenador para a prova de CPU (prova_prefixo_lote_cpu.cpp) exercitar o
- *   mesmo código da DLL com um coordenador de brinquedo: a DLL os instancia com prefill_grande::npu::CoordenadorPrefillE3
- *   (servir_lote_justaposto.h), e o coordenador precisa dos métodos públicos que ele tem (requisicao_atual,
- *   abrir_requisicao_sessao, cancelar_requisicao_sessao, concluir_requisicao_sessao e os do PlugPrefillE3). A interface
- *   PlugPrefillE3 (plug_prefill_e3.h) só traz hipStream_t do HIP, então este cabeçalho compila na CPU com os cabeçalhos
- *   do ROCm e -D__HIP_PLATFORM_AMD__, sem XRT nem dispositivo.
+ * @llmdoc Os dois tipos são parametrizados sobre `Coordenador` para desacoplar o protocolo por vaga da dependência
+ *   direta de XRT: a DLL os instancia com `prefill_grande::npu::CoordenadorPrefillE3` (`servir_lote_justaposto.h`),
+ *   exigindo os métodos públicos de ciclo de requisição (`requisicao_atual`, `abrir_requisicao_sessao`,
+ *   `cancelar_requisicao_sessao`, `concluir_requisicao_sessao`) e os de `PlugPrefillE3` (`plug_prefill_e3.h`). Como
+ *   `PlugPrefillE3` só referencia `hipStream_t`, este cabeçalho compila apenas com os cabeçalhos do ROCm e
+ *   `-D__HIP_PLATFORM_AMD__`, sem XRT nem dispositivo.
  */
 #pragma once
 #include <cstdint>
@@ -30,7 +30,7 @@ namespace megakernel::host_win {
 
 /**
  * Sessão E3 única do lote com a NPU: o coordenador compartilhado pelas vagas e a vaga dona da requisição NPU aberta.
- * @tparam Coordenador CoordenadorPrefillE3 na DLL; um coordenador de brinquedo com os mesmos métodos na prova de CPU
+ * @tparam Coordenador `CoordenadorPrefillE3` na DLL (ou substituto compatível com os mesmos métodos públicos)
  * @llmdoc O CoordenadorPrefillE3 em sessão aberta tem uma requisição aberta por vez; o ordinal que ele exige é o global
  *   (requisicao_atual), não o contador de requisições do laço de cada vaga. Os métodos são chamados pelos ganchos do
  *   plano textual (fio do protocolo) e pelas fachadas das vagas (fio da tarefa da vaga), nunca ao mesmo tempo: o
@@ -223,6 +223,130 @@ public:
                         std::function<void()>* aposSubmissao) override {
         sessao_.exigir_dono(vaga_,"executar_densa");
         sessao_.coordenador().executar_densa(camada,dados,fluxo,aposSubmissao);
+    }
+
+    /** @copydoc PlugPrefillE3::usa_shared_NPU */
+    bool usa_shared_NPU() const noexcept override {
+        return sessao_.dono() == std::optional<uint32_t>(vaga_) && sessao_.coordenador().usa_shared_NPU();
+    }
+
+    /** @copydoc PlugPrefillE3::usa_moe_roteado_NPU */
+    bool usa_moe_roteado_NPU() const noexcept override {
+        return sessao_.dono() == std::optional<uint32_t>(vaga_) && sessao_.coordenador().usa_moe_roteado_NPU();
+    }
+
+    /** @copydoc PlugPrefillE3::plano_lotes_moe_roteado */
+    std::pair<uint32_t,uint32_t> plano_lotes_moe_roteado(uint32_t subblocosCheios) const noexcept override {
+        return sessao_.coordenador().plano_lotes_moe_roteado(subblocosCheios);
+    }
+
+    /** @copydoc PlugPrefillE3::mascara_cache_moe_roteado */
+    std::array<uint32_t,moe_grande::PALAVRAS_MASCARA_MOE_NPU> mascara_cache_moe_roteado(uint32_t camada) const noexcept override {
+        return sessao_.coordenador().mascara_cache_moe_roteado(camada);
+    }
+
+    /** @copydoc PlugPrefillE3::enfileirar_preparo_shared_M2048 */
+    void enfileirar_preparo_shared_M2048(uint32_t camada,uint32_t k,uint32_t subblocosShared,uint32_t mReal,
+        const uint16_t* entradaMoE,hipStream_t fluxo) override {
+        sessao_.exigir_dono(vaga_,"enfileirar_preparo_shared_M2048");
+        sessao_.coordenador().enfileirar_preparo_shared_M2048(camada,k,subblocosShared,mReal,entradaMoE,fluxo);
+    }
+
+    /** @copydoc PlugPrefillE3::enfileirar_preparo_moe_camada */
+    void enfileirar_preparo_moe_camada(uint32_t camada,uint32_t subblocosCheios,
+        const moe_grande::AreasVRAMMoENPU& areas,const uint16_t* entradaMoE,
+        const moe_grande::Agrupamento& agrup,hipStream_t fluxo) override {
+        sessao_.exigir_dono(vaga_,"enfileirar_preparo_moe_camada");
+        sessao_.coordenador().enfileirar_preparo_moe_camada(camada,subblocosCheios,areas,entradaMoE,agrup,fluxo);
+    }
+
+    /** @copydoc PlugPrefillE3::enfileirar_ponte_swiglu_moe_camada */
+    void enfileirar_ponte_swiglu_moe_camada(uint32_t camada,uint32_t* erroMoE,hipStream_t fluxo,
+                                            uint8_t mascaraAlvo = 3u) override {
+        sessao_.exigir_dono(vaga_,"enfileirar_ponte_swiglu_moe_camada");
+        sessao_.coordenador().enfileirar_ponte_swiglu_moe_camada(camada,erroMoE,fluxo,mascaraAlvo);
+    }
+
+    /** @copydoc PlugPrefillE3::enfileirar_acumulo_moe_camada */
+    void enfileirar_acumulo_moe_camada(uint32_t camada,uint32_t tokensTotal,uint32_t tokensSharedNPU,
+        const moe_grande::AreasVRAMMoENPU& areas,const float* compartilhado,const uint32_t* aLinhas,
+        float* acumulador,uint32_t passoAcumulador,uint32_t* erroMoE,hipStream_t fluxo,
+        bool reducaoJaDrenada = false) override {
+        sessao_.exigir_dono(vaga_,"enfileirar_acumulo_moe_camada");
+        sessao_.coordenador().enfileirar_acumulo_moe_camada(
+            camada,tokensTotal,tokensSharedNPU,areas,compartilhado,aLinhas,
+            acumulador,passoAcumulador,erroMoE,fluxo,reducaoJaDrenada);
+    }
+
+    /** @copydoc PlugPrefillE3::abortar_shared_em_erro */
+    void abortar_shared_em_erro() noexcept override {
+        if(sessao_.dono()==std::optional<uint32_t>(vaga_))
+            sessao_.coordenador().abortar_shared_em_erro();
+    }
+
+    /** @copydoc PlugPrefillE3::usa_lookahead_denso_NPU */
+    bool usa_lookahead_denso_NPU() const noexcept override {
+        return sessao_.dono() == std::optional<uint32_t>(vaga_) && sessao_.coordenador().usa_lookahead_denso_NPU();
+    }
+
+    /** @copydoc PlugPrefillE3::fatias_lookahead_denso_M2048 */
+    uint32_t fatias_lookahead_denso_M2048(bool ehQSA,uint32_t k,uint32_t subblocosCheios) const noexcept override {
+        return sessao_.coordenador().fatias_lookahead_denso_M2048(ehQSA,k,subblocosCheios);
+    }
+
+    /** @copydoc PlugPrefillE3::enfileirar_preparo_lookahead_denso_M2048 */
+    void enfileirar_preparo_lookahead_denso_M2048(uint32_t camada,bool ehQSA,uint32_t k,uint32_t subblocosElegiveis,
+        uint32_t mReal,const uint16_t* entradaX,uint32_t passoX,hipStream_t fluxo) override {
+        sessao_.exigir_dono(vaga_,"enfileirar_preparo_lookahead_denso_M2048");
+        sessao_.coordenador().enfileirar_preparo_lookahead_denso_M2048(
+            camada,ehQSA,k,subblocosElegiveis,mReal,entradaX,passoX,fluxo);
+    }
+
+    /** @copydoc PlugPrefillE3::enfileirar_consumo_lookahead_denso_M2048 */
+    void enfileirar_consumo_lookahead_denso_M2048(uint32_t camada,bool ehQSA,uint32_t k,uint32_t subblocosElegiveis,
+        uint32_t mReal,const float* escalaInt8,float* saidaProjecao,uint32_t* erroMoE,hipStream_t fluxo) override {
+        sessao_.exigir_dono(vaga_,"enfileirar_consumo_lookahead_denso_M2048");
+        sessao_.coordenador().enfileirar_consumo_lookahead_denso_M2048(
+            camada,ehQSA,k,subblocosElegiveis,mReal,escalaInt8,saidaProjecao,erroMoE,fluxo);
+    }
+
+    /** @copydoc PlugPrefillE3::concluir_lote_lookahead_denso_M2048 */
+    void concluir_lote_lookahead_denso_M2048(uint32_t subblocosCheios) override {
+        sessao_.exigir_dono(vaga_,"concluir_lote_lookahead_denso_M2048");
+        sessao_.coordenador().concluir_lote_lookahead_denso_M2048(subblocosCheios);
+    }
+
+    /** @copydoc PlugPrefillE3::usa_saida_densa_NPU */
+    bool usa_saida_densa_NPU() const noexcept override {
+        return sessao_.dono() == std::optional<uint32_t>(vaga_) && sessao_.coordenador().usa_saida_densa_NPU();
+    }
+
+    /** @copydoc PlugPrefillE3::ondas_maximas_cruzamento_M8B */
+    uint32_t ondas_maximas_cruzamento_M8B(uint32_t subblocos) const noexcept override {
+        return sessao_.coordenador().ondas_maximas_cruzamento_M8B(subblocos);
+    }
+
+    /** @copydoc PlugPrefillE3::canais_saida_densa_M2048 */
+    uint32_t canais_saida_densa_M2048(bool ehQSA,uint32_t k,uint32_t subblocosElegiveis) const noexcept override {
+        return sessao_.coordenador().canais_saida_densa_M2048(ehQSA,k,subblocosElegiveis);
+    }
+
+    /** @copydoc PlugPrefillE3::enfileirar_preparo_saida_densa_M2048 */
+    void enfileirar_preparo_saida_densa_M2048(uint32_t camada,bool ehQSA,uint32_t k,uint32_t subblocosElegiveis,
+        uint32_t mReal,const uint16_t* atencaoX,uint32_t passoX,hipStream_t fluxo,
+        uint32_t metadeLinhas = 0u,uint8_t etapaMetade = 0u,bool semBarreira = false) override {
+        sessao_.exigir_dono(vaga_,"enfileirar_preparo_saida_densa_M2048");
+        sessao_.coordenador().enfileirar_preparo_saida_densa_M2048(
+            camada,ehQSA,k,subblocosElegiveis,mReal,atencaoX,passoX,fluxo,
+            metadeLinhas,etapaMetade,semBarreira);
+    }
+
+    /** @copydoc PlugPrefillE3::enfileirar_consumo_saida_densa_M2048 */
+    void enfileirar_consumo_saida_densa_M2048(uint32_t camada,bool ehQSA,uint32_t k,uint32_t subblocosElegiveis,
+        uint32_t mReal,const float* escalaInt8,float* saidaF32,uint32_t* erroMoE,hipStream_t fluxo) override {
+        sessao_.exigir_dono(vaga_,"enfileirar_consumo_saida_densa_M2048");
+        sessao_.coordenador().enfileirar_consumo_saida_densa_M2048(
+            camada,ehQSA,k,subblocosElegiveis,mReal,escalaInt8,saidaF32,erroMoE,fluxo);
     }
 
 private:

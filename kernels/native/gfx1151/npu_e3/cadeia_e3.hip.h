@@ -73,52 +73,14 @@ __host__ __device__ inline size_t indice_A(int linha, int grupo_K, const Forma &
   return indice * 8 + dentro_A % 8;
 }
 
-/** Arredonda BF16 para a mantissa inteira do expoente compartilhado.
- * @param bits BF16 finito
- * @param expoente expoente compartilhado >= expoente da entrada
- * @return mantissa conv_even
- * @llmdoc Inteiros evitam FTZ: normal (128+f)/2^(E-e+1), subnormal f/2^E. */
-__device__ inline int mantissa_BF16(uint16_t bits, unsigned expoente) {
-  const unsigned origem = (bits >> 7) & 255u;
-  const unsigned magnitude = origem ? 128u + (bits & 127u) : bits & 127u;
-  const unsigned deslocamento = origem ? expoente - origem + 1 : expoente;
-  unsigned inteira = 0;
-  if (!deslocamento) {
-    inteira = magnitude;
-  } else if (deslocamento <= 8) {
-    inteira = magnitude >> deslocamento;
-    const unsigned resto = magnitude & ((1u << deslocamento) - 1u);
-    const unsigned metade = 1u << (deslocamento - 1u);
-    if (resto > metade || (resto == metade && (inteira & 1u))) ++inteira;
-  }
-  return bits & 0x8000u ? -static_cast<int>(inteira) : static_cast<int>(inteira);
-}
-
-/** Índice de um bloco B na ordem de consumo E3.
- * @param coluna coluna de saída física
- * @param grupo_K grupo de oito pesos
- * @param K largura física
- * @param n colunas por unidade NPU
- * @return índice em blocos de nove bytes
- * @llmdoc Eixos: faixaN,passoK128,faixa16,p8,meia,coluna8. */
-__device__ inline size_t indice_B(int coluna, int grupo_K, int K, int n) {
-  const int dentro = coluna % n;
-  size_t indice = coluna / n;
-  indice = indice * (K / 128) + grupo_K / 16;
-  indice = indice * (n / 16) + dentro / 16;
-  indice = indice * 16 + grupo_K % 16;
-  indice = indice * 2 + (dentro % 16) / 8;
-  return indice * 8 + dentro % 8;
-}
-
 /** Prepara pesos INT8 reais de uma faixa de canais em B do E3.
- * @param pesos bancoINT8[Ntotal,K] em ordem natural, uma linha a cada passo_linha_int8(K) bytes
+ * @param pesos bancoINT8 da camada em ordem natural, uma linha a cada passo_linha_int8(K) bytes
  * @param B BO B do programa E3
  * @param forma forma física previamente validada
  * @return void
  * @llmdoc Cada grupo usa o expoente compartilhado da codificação host
  *   existente; INT8 estende exatamente a BF16. EscalasF32 por canal ficam no
- *   epílogo, não em B. A faixa NPU começa em N_FAIXA_GPU_E3 e enche as colunas físicas. */
+ *   epílogo, não em B. A faixa NPU começa em DESL_CANAL_NPU_E3 e enche as colunas físicas. */
 __global__ void preparar_B_W8_E3(const int8_t *pesos, uint8_t *B, Forma forma) {
   const size_t total = static_cast<size_t>(forma.colunas) * (forma.reducao / 8);
   const size_t passo_peso = leiaute_densas::passo_linha_int8(static_cast<uint64_t>(forma.reducao));
@@ -129,7 +91,7 @@ __global__ void preparar_B_W8_E3(const int8_t *pesos, uint8_t *B, Forma forma) {
     uint16_t valores[8];
     unsigned expoente = 0;
     for (int elemento = 0; elemento < 8; ++elemento) {
-      const float valor = pesos[static_cast<size_t>(N_FAIXA_GPU_E3 + coluna) * passo_peso + grupo_K * 8 + elemento];
+      const float valor = pesos[static_cast<size_t>(DESL_CANAL_NPU_E3 + coluna) * passo_peso + grupo_K * 8 + elemento];
       valores[elemento] = static_cast<uint16_t>(__float_as_uint(valor) >> 16);
       const unsigned atual = (valores[elemento] >> 7) & 255u;
       expoente = expoente > atual ? expoente : atual;
@@ -149,45 +111,63 @@ __global__ void preparar_B_W8_E3(const int8_t *pesos, uint8_t *B, Forma forma) {
  * @return void
  * @llmdoc Um item codifica oito valores. Erros: bit0 NaN/Inf, bit1 expoente255.
  *   Esperar, verificar erros e estabelecer visibilidade antes do DMA. */
-__global__ void preparar_X_x1BF16_E3(const uint16_t *X, uint8_t *A, unsigned *erros, Forma forma) {
-  const size_t total = static_cast<size_t>(forma.linhas) * (forma.reducao / 8);
+__global__ __launch_bounds__(256) void preparar_X_x1BF16_E3(const uint16_t *X, uint8_t *A, unsigned *erros, Forma forma) {
+  const size_t grupos_k = static_cast<size_t>(forma.reducao / 8);
+  const size_t total = static_cast<size_t>(forma.linhas) * grupos_k;
+  const bool alinhado16 = (reinterpret_cast<uintptr_t>(X) & 15u) == 0u;
+  uint32_t erro_local = 0u;
   for (size_t grupo = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
        grupo < total; grupo += static_cast<size_t>(gridDim.x) * blockDim.x) {
-    const int linha = static_cast<int>(grupo / (forma.reducao / 8));
-    const int grupo_K = static_cast<int>(grupo % (forma.reducao / 8));
+    const int linha = static_cast<int>(grupo / grupos_k);
+    const int grupo_K = static_cast<int>(grupo % grupos_k);
+    const uint16_t *ptr_x = X + static_cast<size_t>(linha) * forma.reducao + static_cast<size_t>(grupo_K) * 8u;
     uint16_t valores[8];
+    if (alinhado16) {
+      const uint4 p = *reinterpret_cast<const uint4 *>(ptr_x);
+      valores[0] = static_cast<uint16_t>(p.x);
+      valores[1] = static_cast<uint16_t>(p.x >> 16);
+      valores[2] = static_cast<uint16_t>(p.y);
+      valores[3] = static_cast<uint16_t>(p.y >> 16);
+      valores[4] = static_cast<uint16_t>(p.z);
+      valores[5] = static_cast<uint16_t>(p.z >> 16);
+      valores[6] = static_cast<uint16_t>(p.w);
+      valores[7] = static_cast<uint16_t>(p.w >> 16);
+    } else {
+      #pragma unroll
+      for (int elemento = 0; elemento < 8; ++elemento) valores[elemento] = ptr_x[elemento];
+    }
     unsigned expoente = 0;
     bool invalido = false;
+    #pragma unroll
     for (int elemento = 0; elemento < 8; ++elemento) {
-      const uint16_t bits = X[static_cast<size_t>(linha) * forma.reducao + grupo_K * 8 + elemento];
-      valores[elemento] = bits;
-      const unsigned atual = (bits >> 7) & 255u;
+      const unsigned atual = (valores[elemento] >> 7) & 255u;
       invalido = invalido || atual == 255u;
       expoente = expoente > atual ? expoente : atual;
     }
-    if (invalido) { atomicOr(erros, 1u); continue; }
+    if (invalido) { erro_local |= 1u; continue; }
     bool transporte = false;
+    #pragma unroll
     for (int elemento = 0; elemento < 8; ++elemento)
       transporte = transporte || mantissa_BF16(valores[elemento], expoente) > 127;
-    if (transporte && ++expoente == 255u) { atomicOr(erros, 2u); continue; }
+    if (transporte && ++expoente == 255u) { erro_local |= 2u; continue; }
     uint8_t *destino = A + indice_A(linha, grupo_K, forma) * 9;
     destino[0] = static_cast<uint8_t>(expoente);
+    #pragma unroll
     for (int elemento = 0; elemento < 8; ++elemento) {
       const int mantissa = mantissa_BF16(valores[elemento], expoente);
       const int limitada = mantissa < -128 ? -128 : (mantissa > 127 ? 127 : mantissa);
       destino[elemento + 1] = static_cast<uint8_t>(static_cast<int8_t>(limitada));
     }
   }
+  if (erro_local) atomicOr(erros, erro_local);
 }
 
-/** Consome C bruto 8x8 do BO e escreve a faixa NPU de Y em FP32.
+/** Consome C bruto 8x8 do BO e escreve a faixa NPU de Y em FP32 linear (linha maior).
  * @param C BO após o protocolo de visibilidade (registro fino hipHostRegisterMapped), alinhado a 16 bytes
  * @param escalas escala INT8 por coluna NPU, alinhada a 16 bytes
  * @param Y destino FP32 [M][N_TOTAL_ENTRADA_E3], alinhado a 16 bytes
  * @return void
- * @llmdoc Cada elemento recebe C*escala exatamente em FP32, sem cópia de C ou soma atômica. Em BO host_only com
- *   registro fino a PTE já força coerência de sistema; a carga de 16 B lê uma linha de bloco 8x8 de uma vez
- *   (218-227 GB/s medidos, contra 139-156 GB/s em cargas de 4 B). */
+ * @llmdoc Cada elemento recebe C*escala exatamente em FP32, sem cópia de C ou soma atômica. */
 __global__ void consumir_Y_escalado_E3(const uint16_t *C, const float *escalas, float *Y) {
   constexpr int GRUPOS = N_FAIXA_NPU_E3 / 8;
   constexpr size_t TOTAL = static_cast<size_t>(LINHAS_BLOCO_E3) * GRUPOS;
@@ -200,10 +180,71 @@ __global__ void consumir_Y_escalado_E3(const uint16_t *C, const float *escalas, 
     desempacotar_C_u4_em_f32(*reinterpret_cast<const uint4 *>(C + bloco * 64 + (linha % 8) * 8), valores);
     const auto *e = reinterpret_cast<const float4 *>(escalas + grupo * 8);
     auto *destino = reinterpret_cast<float4 *>(
-        Y + static_cast<size_t>(linha) * N_TOTAL_ENTRADA_E3 + N_FAIXA_GPU_E3 + grupo * 8);
+        Y + static_cast<size_t>(linha) * N_TOTAL_ENTRADA_E3 + DESL_CANAL_NPU_E3 + grupo * 8);
     const float4 e0 = e[0], e1 = e[1];
     destino[0] = make_float4(valores[0] * e0.x, valores[1] * e0.y, valores[2] * e0.z, valores[3] * e0.w);
     destino[1] = make_float4(valores[4] * e1.x, valores[5] * e1.y, valores[6] * e1.z, valores[7] * e1.w);
+  }
+}
+
+/**
+ * Consome C bruto 8x8 do BO XRT e publica a faixa NPU de Y diretamente no leiaute `F32_GDN_BLOCADA`
+ * (`[token/16][canal][token%2][(token%16)/2]`), preservando `recorrer_gdn_bloco_blocado` e a saída sobreposta.
+ *
+ * @param C BO após `FROM_DEVICE`, alinhado a 16 bytes
+ * @param escalas escala F32 por canal da faixa NPU (`DESL_CANAL_NPU_E3`), alinhada a 16 bytes
+ * @param Y destino FP32 blocado (`LINHAS_BLOCO_E3 * N_TOTAL_ENTRADA_E3`), alinhado a 16 bytes
+ * @return void
+ * @llmdoc Cada grupo de 16 lanes (meia wave32) lê dois blocos 8x8 verticais de C (`16 tokens × 8 canais`) via cargas
+ *   coalescidas de 16 B (`uint4`), aplica a escala F32 exata, transpõe em `8,5 KiB` de LDS sem conflito de bancos
+ *   (`lds[16][8][17]`) e grava 128 floats contíguos (`2 × 256 B` em `float4` coalescidos) em `Y`.
+ */
+__global__ __launch_bounds__(256) void consumir_Y_escalado_blocado_E3(const uint16_t *C, const float *escalas, float *Y) {
+  constexpr int GRUPOS_CANAIS = N_FAIXA_NPU_E3 / 8;
+  constexpr int BLOCOS_M16 = LINHAS_BLOCO_E3 / 16;
+  constexpr size_t TOTAL_TILES = static_cast<size_t>(BLOCOS_M16) * GRUPOS_CANAIS;
+  constexpr size_t TILES_POR_CTA = 256 / 16;
+  __shared__ float lds[TILES_POR_CTA][8][17];
+
+  const uint32_t grupo_cta = threadIdx.x >> 4;
+  const uint32_t tid_local = threadIdx.x & 15u;
+  const uint32_t j_out = tid_local >> 2;
+  const uint32_t off_out = (tid_local & 3u) << 2;
+
+  for (size_t base_tile = static_cast<size_t>(blockIdx.x) * TILES_POR_CTA;
+       base_tile < TOTAL_TILES;
+       base_tile += static_cast<size_t>(gridDim.x) * TILES_POR_CTA) {
+    const size_t tile = base_tile + grupo_cta;
+    if (tile < TOTAL_TILES) {
+      const int b = static_cast<int>(tile / GRUPOS_CANAIS);
+      const int grupo = static_cast<int>(tile % GRUPOS_CANAIS);
+      const size_t bloco_c = static_cast<size_t>(2 * b + static_cast<int>(tid_local >> 3)) * GRUPOS_CANAIS + grupo;
+      float valores[8];
+      desempacotar_C_u4_em_f32(*reinterpret_cast<const uint4 *>(C + bloco_c * 64 + (tid_local & 7u) * 8u), valores);
+      const auto *e = reinterpret_cast<const float4 *>(escalas + grupo * 8);
+      const float4 e0 = e[0], e1 = e[1];
+      const uint32_t pos_t16 = ((tid_local & 1u) << 3) | (tid_local >> 1);
+      lds[grupo_cta][0][pos_t16] = valores[0] * e0.x;
+      lds[grupo_cta][1][pos_t16] = valores[1] * e0.y;
+      lds[grupo_cta][2][pos_t16] = valores[2] * e0.z;
+      lds[grupo_cta][3][pos_t16] = valores[3] * e0.w;
+      lds[grupo_cta][4][pos_t16] = valores[4] * e1.x;
+      lds[grupo_cta][5][pos_t16] = valores[5] * e1.y;
+      lds[grupo_cta][6][pos_t16] = valores[6] * e1.z;
+      lds[grupo_cta][7][pos_t16] = valores[7] * e1.w;
+    }
+    __syncthreads();
+    if (tile < TOTAL_TILES) {
+      const int b = static_cast<int>(tile / GRUPOS_CANAIS);
+      const int grupo = static_cast<int>(tile % GRUPOS_CANAIS);
+      auto *destino = reinterpret_cast<float4 *>(
+          Y + (static_cast<size_t>(b) * N_TOTAL_ENTRADA_E3 + DESL_CANAL_NPU_E3 + grupo * 8) * 16);
+      const float *p0 = &lds[grupo_cta][j_out][off_out];
+      const float *p1 = &lds[grupo_cta][4u + j_out][off_out];
+      destino[tid_local] = make_float4(p0[0], p0[1], p0[2], p0[3]);
+      destino[16u + tid_local] = make_float4(p1[0], p1[1], p1[2], p1[3]);
+    }
+    __syncthreads();
   }
 }
 } // namespace cadeia_NPU_E3

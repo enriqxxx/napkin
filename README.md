@@ -104,7 +104,7 @@ installation, see [Updating](#updating).
 | **Longest context, four slots**, default KV cache | 65,536 each | 262,144 each | 262,144 each |
 | **Images and scanned PDF files** | yes | yes | yes |
 | **Thinking levels** | low, medium, xhigh | low, high, xhigh | low, high, max |
-| **NPU in the prefill** (Windows) | optional | optional | no |
+| **NPU in the prefill** (Windows) | required | required | no |
 
 - **Normal** keeps the dense layers in INT8. **`--fast`** moves part of them to a 4-bit format and is quicker. The experts, which
   are most of the model, are the same in both.
@@ -176,7 +176,7 @@ On Linux, use `./napkin.sh` and `./installer/install.sh`. The [changelog](CHANGE
 | **Speculative decoding** | Prompt lookup, the model's own MTP layers and, on Qwen3.8-Flash-Next with one slot, a separate drafter propose tokens. The model checks them in one pass. |
 | **Prefix cache** | The state of earlier prompts stays in memory, and slots share it. A new turn, or a second request with the same start, continues from there. |
 | **Memory** | The scales of the MoE experts are compressed without loss, which frees 2.9 GiB on Qwen3.8-Flash-Next. |
-| **NPU** | On Windows, the XDNA 2 NPU computes part of the first layer while the GPU reads long prompts. It is optional. |
+| **NPU** | On Windows, the XDNA 2 NPU computes GDN input projections alongside the GPU on long prompts (required for Qwen models on Windows; Linux runs GPU-only). |
 
 [ARCHITECTURE.md](ARCHITECTURE.md) has the full description.
 

@@ -15,7 +15,16 @@
 #include "../dimensoes_modelo.h"
 
 namespace moe_grande {
-enum Erro : uint32_t { ID_INVALIDO = 1, ID_REPETIDO = 2, PESO_INVALIDO = 4, CAPACIDADE_INVALIDA = 8 };
+enum Erro : uint32_t {
+    ID_INVALIDO = 1,
+    ID_REPETIDO = 2,
+    PESO_INVALIDO = 4,
+    CAPACIDADE_INVALIDA = 8,
+    SHARED_NPU_FALHOU = 16,
+    LOOKAHEAD_DENSO_NPU_FALHOU = 32,
+    SAIDA_DENSA_NPU_FALHOU = 64,
+    MOE_ROTEADO_NPU_FALHOU = 128
+};
 
 /**
  * Conta as rotas de 128 tokens, incluindo o compartilhado.
@@ -47,7 +56,8 @@ static __global__ __launch_bounds__(TAMANHO_BLOCO) void contar_rotas(Entrada e, 
         else {
             for(uint32_t k = 0; k < ESCOLHAS; ++k)
                 atomicAdd(&contagens[e.indices[size_t(token) * ESCOLHAS + k]], 1u);
-            atomicAdd(&contagens[ROTEADOS], 1u);
+            if(token >= e.inicio_compartilhado_gpu)
+                atomicAdd(&contagens[ROTEADOS], 1u);
         }
     }
     __syncthreads();
@@ -202,6 +212,138 @@ __device__ __forceinline__ uint32_t posicao_porta(uint32_t especialista, uint32_
     return p.faixas_compartilhado + p.numero - (p.curtos_antes > primeira ? p.curtos_antes - primeira : 0u);
 }
 
+/** Estado LDS temporário da seleção gulosa de especialistas roteados quentes para a NPU XDNA 2. */
+struct SelecaoMoENPULDS {
+    uint32_t qtd_ou_base[ROTEADOS];
+    uint32_t masc_npu[PALAVRAS_MASCARA_MOE_NPU];
+    uint32_t slot_base[ROTEADOS];
+    SlotMoENPU slots[MAX_SLOTS_MOE_NPU];
+    uint32_t num_lotes_ativos;
+    uint32_t num_slots_ativos;
+    uint32_t pares_cedidos;
+};
+
+/**
+ * Seleciona na onda 0 os especialistas roteados de maior densidade `q / ceil(q / m_tile)` que cabem em
+ * `lotes_max_moe_npu * 8` slots da NPU XDNA 2.
+ * @param a agrupamento contendo `plano_moe_npu`, `lotes_max_moe_npu` e `m_tile_moe_npu`
+ * @param especialista índice da thread (`0 .. TAMANHO_BLOCO_FAIXAS - 1`)
+ * @param quantidade tokens roteados ao especialista desta thread
+ * @param sel área LDS compartilhada pela CTA
+ * @return bool verdadeiro se `especialista < ROTEADOS` foi cedido integralmente à NPU
+ * @llmdoc Especialista cedido mantém `quantidade` intacta para `a.deslocamentos`, mas emite `0` faixas na GPU.
+ */
+__device__ __forceinline__ bool selecionar_especialistas_moe_npu_cta(
+    const Agrupamento& a, uint32_t especialista, uint32_t quantidade, SelecaoMoENPULDS& sel) {
+    if (!a.plano_moe_npu || a.lotes_max_moe_npu == 0u) return false;
+    static_assert(ROTEADOS <= 1024u && (ROTEADOS % 32u) == 0u, "ROTEADOS must be a multiple of 32 <= 1024");
+    const uint32_t m_tile = (a.m_tile_moe_npu == 256u) ? 256u : 512u;
+    const uint32_t cap_lotes = a.lotes_max_moe_npu < MAX_LOTES_MOE_NPU ? a.lotes_max_moe_npu : MAX_LOTES_MOE_NPU;
+    const uint32_t cap_slots = cap_lotes * SLOTS_POR_LOTE_MOE_NPU;
+    const uint32_t piso_tps = (m_tile == 256u) ? 32u : 64u;
+
+    if (especialista < ROTEADOS) {
+        const bool em_cache =
+            ((a.mascara_cache_moe_npu[especialista >> 5] >> (especialista & 31u)) & 1u) != 0u;
+        sel.qtd_ou_base[especialista] = em_cache ? quantidade : 0u;
+        sel.slot_base[especialista] = 0u;
+    }
+    if (threadIdx.x < PALAVRAS_MASCARA_MOE_NPU) sel.masc_npu[threadIdx.x] = 0u;
+    __syncthreads();
+
+    if (threadIdx.x < 32u) {
+        const uint32_t lane = threadIdx.x;
+        uint32_t slots_usados = 0u;
+        uint32_t pares_tot = 0u;
+        while (slots_usados < cap_slots) {
+            uint32_t melhor = 0u;
+            #pragma unroll
+            for (uint32_t g = 0u; g < PALAVRAS_MASCARA_MOE_NPU; ++g) {
+                const uint32_t e_id = lane + g * 32u;
+                const uint32_t q = sel.qtd_ou_base[e_id];
+                if (q > 0u) {
+                    const uint32_t ns = (q + m_tile - 1u) / m_tile;
+                    const uint32_t tps = q / ns;
+                    if (slots_usados + ns <= cap_slots && tps >= piso_tps) {
+                        const uint32_t prio_ns = 15u - (ns < 15u ? ns : 15u);
+                        const uint32_t chave = (tps << 14) | (prio_ns << 10) | ((uint32_t(ROTEADOS) - 1u) - e_id);
+                        if (chave > melhor) melhor = chave;
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint32_t d = 16u; d >= 1u; d >>= 1) {
+                const uint32_t outro = __shfl_xor(melhor, int(d), 32);
+                if (outro > melhor) melhor = outro;
+            }
+            if (melhor == 0u) break;
+            const uint32_t win_e = (uint32_t(ROTEADOS) - 1u) - (melhor & 0x3FFu);
+            const uint32_t q_win = sel.qtd_ou_base[win_e];
+            const uint32_t ns_win = (q_win + m_tile - 1u) / m_tile;
+            if (lane == 0u) {
+                uint32_t idx_pool = 0u;
+                const uint32_t w_win = win_e >> 5;
+                #pragma unroll
+                for (uint32_t w = 0u; w < PALAVRAS_MASCARA_MOE_NPU; ++w) {
+                    if (w < w_win) {
+                        idx_pool += __popc(a.mascara_cache_moe_npu[w]);
+                    } else if (w == w_win) {
+                        idx_pool += __popc(a.mascara_cache_moe_npu[w] & ((1u << (win_e & 31u)) - 1u));
+                    }
+                }
+                sel.qtd_ou_base[win_e] = 0u;
+                sel.masc_npu[win_e >> 5] |= (1u << (win_e & 31u));
+                sel.slot_base[win_e] = slots_usados;
+                for (uint32_t u = 0u; u < ns_win; ++u) {
+                    const uint32_t off_rel = u * m_tile;
+                    const uint32_t q_sub = (q_win - off_rel < m_tile) ? (q_win - off_rel) : m_tile;
+                    sel.slots[slots_usados + u] = {win_e, off_rel, q_sub, idx_pool};
+                }
+            }
+            slots_usados += ns_win;
+            pares_tot += q_win;
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+        }
+        if (lane == 0u) {
+            const uint32_t lotes_ativos = (slots_usados + SLOTS_POR_LOTE_MOE_NPU - 1u) / SLOTS_POR_LOTE_MOE_NPU;
+            const uint32_t slots_finais = lotes_ativos * SLOTS_POR_LOTE_MOE_NPU;
+            for (uint32_t s = slots_usados; s < slots_finais; ++s) {
+                sel.slots[s] = {0u, 0u, 0u, 0u};
+            }
+            sel.num_lotes_ativos = lotes_ativos;
+            sel.num_slots_ativos = slots_usados;
+            sel.pares_cedidos = pares_tot;
+        }
+    }
+    __syncthreads();
+    return (especialista < ROTEADOS) && (((sel.masc_npu[especialista >> 5] >> (especialista & 31u)) & 1u) != 0u);
+}
+
+/**
+ * Publica `PlanoMoENPU` em VRAM somando `p.base` (`a.deslocamentos[e]`) ao deslocamento relativo de cada slot.
+ */
+__device__ __forceinline__ void publicar_plano_moe_npu_cta(
+    const Agrupamento& a, uint32_t especialista, uint32_t base_csr, SelecaoMoENPULDS& sel) {
+    if (!a.plano_moe_npu || a.lotes_max_moe_npu == 0u) return;
+    if (especialista < ROTEADOS) sel.qtd_ou_base[especialista] = base_csr;
+    __syncthreads();
+    const uint32_t m_tile = (a.m_tile_moe_npu == 256u) ? 256u : 512u;
+    if (threadIdx.x < PALAVRAS_MASCARA_MOE_NPU) a.plano_moe_npu->mascara_roti[threadIdx.x] = sel.masc_npu[threadIdx.x];
+    if (threadIdx.x < uint32_t(ROTEADOS)) a.plano_moe_npu->slot_base_exp[threadIdx.x] = sel.slot_base[threadIdx.x];
+    const uint32_t slots_finais = sel.num_lotes_ativos * SLOTS_POR_LOTE_MOE_NPU;
+    for (uint32_t s = threadIdx.x; s < MAX_SLOTS_MOE_NPU; s += TAMANHO_BLOCO_FAIXAS) {
+        SlotMoENPU sl = (s < slots_finais) ? sel.slots[s] : SlotMoENPU{0u, 0u, 0u, 0u};
+        if (sl.quantidade > 0u) sl.csr_inicio += sel.qtd_ou_base[sl.especialista];
+        a.plano_moe_npu->slots[s] = sl;
+    }
+    if (threadIdx.x == 0u) {
+        a.plano_moe_npu->num_lotes_ativos = sel.num_lotes_ativos;
+        a.plano_moe_npu->num_slots_ativos = sel.num_slots_ativos;
+        a.plano_moe_npu->m_tile = m_tile;
+        a.plano_moe_npu->pares_cedidos = sel.pares_cedidos;
+    }
+}
+
 /**
  * Prefixa ladrilhos e especialistas e emite as faixas num único lançamento.
  * @param e quantidade de tokens
@@ -228,14 +370,16 @@ static __global__ __launch_bounds__(TAMANHO_BLOCO_FAIXAS) void prefixar_grupos_p
     if(*a.erro) return;
     __shared__ uint32_t somas_ondas[VALORES_VARREDURA][ONDAS_BLOCO_FAIXAS];
     __shared__ uint32_t faixas_compartilhado;
+    __shared__ SelecaoMoENPULDS sel_npu;
     const uint32_t especialista = threadIdx.x;
     uint32_t quantidade = 0;
     if(especialista < ESPECIALISTAS) {
         const uint32_t grupos = (e.tokens + TOKENS_POR_GRUPO - 1) / TOKENS_POR_GRUPO;
         quantidade = prefixar_contagens(a, especialista, grupos, [](uint32_t, uint32_t) {});
     }
-    const uint32_t faixas = quantidade / TOKENS_POR_FAIXA + (quantidade % TOKENS_POR_FAIXA != 0u);
-    const uint32_t curto = faixa_curta(especialista, quantidade, faixas);
+    const bool cedido_npu = selecionar_especialistas_moe_npu_cta(a, especialista, quantidade, sel_npu);
+    const uint32_t faixas = cedido_npu ? 0u : (quantidade / TOKENS_POR_FAIXA + (quantidade % TOKENS_POR_FAIXA != 0u));
+    const uint32_t curto = cedido_npu ? 0u : faixa_curta(especialista, quantidade, faixas);
     const PrefixosFaixas p = prefixar_faixas(somas_ondas, faixas_compartilhado, quantidade, faixas, curto);
     const uint32_t base_total = p.base_total, faixas_total = p.faixas_total;
     if(especialista < ESPECIALISTAS) {
@@ -249,13 +393,15 @@ static __global__ __launch_bounds__(TAMANHO_BLOCO_FAIXAS) void prefixar_grupos_p
             if(a.faixas_porta && porta + j < a.capacidade_faixas) a.faixas_porta[porta + j] = f;
         }
     }
+    publicar_plano_moe_npu_cta(a, especialista, p.base, sel_npu);
     if(threadIdx.x) return;
     if(faixas_total > a.capacidade_faixas) {
         atomicOr(a.erro, uint32_t(CAPACIDADE_INVALIDA));
         return;
     }
     a.deslocamentos[ESPECIALISTAS] = base_total;
-    if(base_total != e.tokens * PARCELAS) {
+    const uint32_t esperado = e.tokens * PARCELAS - min(e.inicio_compartilhado_gpu, e.tokens);
+    if(base_total != esperado) {
         atomicOr(a.erro, uint32_t(CAPACIDADE_INVALIDA));
         return;
     }
@@ -356,6 +502,7 @@ static __global__ __launch_bounds__(TAMANHO_BLOCO_FAIXAS) void prefixar_grupos_p
     __shared__ uint32_t somas_ondas[VALORES_VARREDURA][ONDAS_BLOCO_FAIXAS];
     __shared__ uint32_t faixas_compartilhado;
     __shared__ FronteirasSegmentos fronteiras;
+    __shared__ SelecaoMoENPULDS sel_npu;
     const uint32_t especialista = threadIdx.x;
     uint32_t quantidade = 0, faixas = 0;
     if(especialista < ESPECIALISTAS) {
@@ -365,23 +512,29 @@ static __global__ __launch_bounds__(TAMANHO_BLOCO_FAIXAS) void prefixar_grupos_p
         fronteiras[segmentos][especialista] = quantidade;
         faixas = percorrer_faixas_segmentos<false>(a, nullptr, especialista, fronteiras, segmentos, 0u, 0u);
     }
-    const uint32_t curto = faixa_curta(especialista, quantidade, faixas);
+    const bool cedido_npu = selecionar_especialistas_moe_npu_cta(a, especialista, quantidade, sel_npu);
+    if (cedido_npu) faixas = 0u;
+    const uint32_t curto = cedido_npu ? 0u : faixa_curta(especialista, quantidade, faixas);
     const PrefixosFaixas p = prefixar_faixas(somas_ondas, faixas_compartilhado, quantidade, faixas, curto);
     const uint32_t base_total = p.base_total, faixas_total = p.faixas_total;
     if(especialista < ESPECIALISTAS) {
         if(p.numero <= a.capacidade_faixas) a.deslocamentos[especialista] = p.base;
-        (void)percorrer_faixas_segmentos<true>(a, a.faixas, especialista, fronteiras, segmentos, p.base, p.numero);
-        if(a.faixas_porta)
-            (void)percorrer_faixas_segmentos<true>(a, a.faixas_porta, especialista, fronteiras, segmentos, p.base,
-                posicao_porta(especialista, curto, p));
+        if (!cedido_npu) {
+            (void)percorrer_faixas_segmentos<true>(a, a.faixas, especialista, fronteiras, segmentos, p.base, p.numero);
+            if(a.faixas_porta)
+                (void)percorrer_faixas_segmentos<true>(a, a.faixas_porta, especialista, fronteiras, segmentos, p.base,
+                    posicao_porta(especialista, curto, p));
+        }
     }
+    publicar_plano_moe_npu_cta(a, especialista, p.base, sel_npu);
     if(threadIdx.x) return;
     if(faixas_total > a.capacidade_faixas) {
         atomicOr(a.erro, uint32_t(CAPACIDADE_INVALIDA));
         return;
     }
     a.deslocamentos[ESPECIALISTAS] = base_total;
-    if(base_total != e.tokens * PARCELAS) {
+    const uint32_t esperado = e.tokens * PARCELAS - min(e.inicio_compartilhado_gpu, e.tokens);
+    if(base_total != esperado) {
         atomicOr(a.erro, uint32_t(CAPACIDADE_INVALIDA));
         return;
     }
@@ -403,33 +556,72 @@ static __global__ __launch_bounds__(TAMANHO_BLOCO) void dispersar_rotas(Entrada 
         __hip_atomic_store(a.bilhete_porta, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     if(*a.erro) return;
     __shared__ uint32_t mascaras[ESPECIALISTAS][4];
+    __shared__ uint32_t lds_masc_npu[PALAVRAS_MASCARA_MOE_NPU];
+    __shared__ uint32_t lds_m_tile_npu;
     for(uint32_t i = threadIdx.x; i < ESPECIALISTAS * 4; i += TAMANHO_BLOCO)
         reinterpret_cast<uint32_t*>(mascaras)[i] = 0;
+    if(threadIdx.x < PALAVRAS_MASCARA_MOE_NPU)
+        lds_masc_npu[threadIdx.x] = (a.plano_moe_npu && a.lotes_max_moe_npu > 0u)
+            ? a.plano_moe_npu->mascara_roti[threadIdx.x] : 0u;
+    if(threadIdx.x == 0u)
+        lds_m_tile_npu = (a.plano_moe_npu && a.lotes_max_moe_npu > 0u) ? a.plano_moe_npu->m_tile : 512u;
     __syncthreads();
     const uint32_t token = blockIdx.x * TOKENS_POR_GRUPO + threadIdx.x;
     const uint32_t onda = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const bool tem_compartilhado = token >= e.inicio_compartilhado_gpu;
+    uint32_t ids_tok[ESCOLHAS];
+    uint32_t k_roti_gpu = 0u;
     if(token < e.tokens) {
-        for(uint32_t k = 0; k < ESCOLHAS; ++k)
-            atomicOr(&mascaras[e.indices[size_t(token) * ESCOLHAS + k]][onda], 1u << lane);
-        atomicOr(&mascaras[ROTEADOS][onda], 1u << lane);
+        #pragma unroll
+        for(uint32_t k = 0; k < ESCOLHAS; ++k) {
+            const uint32_t id_k = uint32_t(e.indices[size_t(token) * ESCOLHAS + k]);
+            ids_tok[k] = id_k;
+            atomicOr(&mascaras[id_k][onda], 1u << lane);
+            const bool k_npu = ((lds_masc_npu[id_k >> 5] >> (id_k & 31u)) & 1u) != 0u;
+            k_roti_gpu += !k_npu;
+        }
+        if(tem_compartilhado)
+            atomicOr(&mascaras[ROTEADOS][onda], 1u << lane);
     }
     __syncthreads();
     if(token < e.tokens) {
-        for(uint32_t k = 0; k < PARCELAS; ++k) {
-            const uint32_t especialista = k == ESCOLHAS ? ROTEADOS : uint32_t(e.indices[size_t(token) * ESCOLHAS + k]);
+        const uint32_t parcelas_tok = tem_compartilhado ? PARCELAS : ESCOLHAS;
+        for(uint32_t k = 0; k < parcelas_tok; ++k) {
+            const uint32_t especialista = k == ESCOLHAS ? ROTEADOS : ids_tok[k];
             uint32_t posicao = __popc(mascaras[especialista][onda] & ((1u << lane) - 1u));
             for(uint32_t anterior = 0; anterior < onda; ++anterior) posicao += __popc(mascaras[especialista][anterior]);
-            const uint32_t linha = a.deslocamentos[especialista] +
+            const uint32_t base_exp = a.deslocamentos[especialista];
+            const uint32_t linha = base_exp +
                 a.prefixos[size_t(blockIdx.x) * ESPECIALISTAS + especialista] + posicao;
-            uint32_t ordem = ESCOLHAS;
-            if(k < ESCOLHAS) {
-                ordem = 0;
-                for(uint32_t j = 0; j < ESCOLHAS; ++j)
-                    ordem += e.indices[size_t(token) * ESCOLHAS + j] < int32_t(especialista);
+            const bool eh_npu = (k < ESCOLHAS) && (((lds_masc_npu[especialista >> 5] >> (especialista & 31u)) & 1u) != 0u);
+            if (!eh_npu) {
+                uint32_t ordem = k_roti_gpu;
+                if(k < ESCOLHAS) {
+                    ordem = 0u;
+                    #pragma unroll
+                    for(uint32_t j = 0; j < ESCOLHAS; ++j) {
+                        const uint32_t ej = ids_tok[j];
+                        const bool ej_npu = ((lds_masc_npu[ej >> 5] >> (ej & 31u)) & 1u) != 0u;
+                        ordem += (!ej_npu && ej < especialista);
+                    }
+                }
+                a.tokens[linha] = empacotar_entrada_csr(token, ordem);
+                a.coeficientes[linha] = k == ESCOLHAS ? e.compartilhado[token] : e.pesos[size_t(token) * ESCOLHAS + k];
+                a.linhas[size_t(token) * PARCELAS + (k == ESCOLHAS ? ESCOLHAS : ordem)] = linha;
+            } else {
+                uint32_t idx_npu = 0u;
+                #pragma unroll
+                for(uint32_t j = 0; j < ESCOLHAS; ++j) {
+                    const uint32_t ej = ids_tok[j];
+                    const bool ej_npu = ((lds_masc_npu[ej >> 5] >> (ej & 31u)) & 1u) != 0u;
+                    idx_npu += (ej_npu && ej < especialista);
+                }
+                const uint32_t rel = linha - base_exp;
+                const uint32_t flat_npu_row = a.plano_moe_npu->slot_base_exp[especialista] * lds_m_tile_npu + rel;
+                a.tokens[linha] = empacotar_entrada_csr(token, 0u);
+                a.coeficientes[linha] = e.pesos[size_t(token) * ESCOLHAS + k];
+                a.linhas[size_t(token) * PARCELAS + k_roti_gpu + idx_npu] = flat_npu_row;
             }
-            a.tokens[linha] = empacotar_entrada_csr(token, ordem);
-            a.coeficientes[linha] = k == ESCOLHAS ? e.compartilhado[token] : e.pesos[size_t(token) * ESCOLHAS + k];
-            a.linhas[size_t(token) * PARCELAS + ordem] = linha;
         }
     }
 }

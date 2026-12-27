@@ -108,8 +108,16 @@ de entrada da GDN da camada 0 na NPU; as opções da rota NPU ficam no argv e s�
 ROTAS_LOTE = (ROTA_LOTE_GPU, ROTA_LOTE_NPU)
 """Rotas aceitas na configuração do lote (`lote_rota`)."""
 OPCOES_ROTA_NPU = ("prefill_NPU", "prefill_NPU_camadas", "prefill_NPU_diretorio")
-"""Opções da rota NPU do prefill: a rota GPU declarada as retira do argv, e a rota NPU_entrada exige as três. Os valores
-são conferidos pelo HOST (só `prefill_NPU=entrada` com `prefill_NPU_camadas=0`)."""
+"""Opções obrigatórias da rota NPU do prefill: a rota GPU declarada (apenas POSIX) as retira do argv, e a rota
+NPU_entrada exige as três. Os valores são conferidos pelo HOST (`prefill_NPU=entrada` e lista CSV de camadas GDN em
+`prefill_NPU_camadas`)."""
+OPCOES_ROTA_NPU_OPCIONAIS = ("prefill_NPU_shared", "prefill_NPU_moe_lotes", "prefill_NPU_lookahead", "prefill_NPU_saida")
+"""Opções opt-in/auto da rota NPU do prefill (`prefill_NPU_shared=auto|sim|nao`,
+`prefill_NPU_moe_lotes=auto|0..16[x256|x512]`,
+`prefill_NPU_lookahead=auto|nao|sim|conservador|agressivo|equilibrado|maximo|cruzado|total`,
+`prefill_NPU_saida=auto|nao|parcial|hibrido|misto|antecipado|total|adaptativo`), removidas na rota GPU declarada."""
+MAX_LOTES_MOE_NPU_HOST = 16
+"""Teto `MAX_LOTES_MOE_NPU` de lotes agrupados `moe_G8_*` aceito pelo HOST (`f4_moe_grande/interface.h`)."""
 PEDACO_M8B_MINIMO = 4096
 """Menor `prefill_pedaco_M8B` que o HOST aceita (`mk395_host.cpp`, leitura da opção: múltiplo de 2048 de 4096 a 32768)."""
 PEDACO_M8B_MAXIMO = 32768
@@ -213,7 +221,7 @@ def argv_troca_lote(argv: list[str], capacidade: int, rota: str, pedaco: int | N
         if chave in (OPCAO_LOTE, OPCAO_PREFIXO_LOTE, "lote_kv_paginas", "kv_cache", "yarn_fator"):
             raise ValueError("base argv already has %s; the option comes from the batch configuration" % chave)
         if chave.startswith("prefill_NPU"):
-            if chave not in OPCOES_ROTA_NPU:
+            if chave not in OPCOES_ROTA_NPU and chave not in OPCOES_ROTA_NPU_OPCIONAIS:
                 raise ValueError("NPU route option outside the known list: %s" % chave)
             if rota == ROTA_LOTE_GPU:
                 continue
@@ -223,6 +231,7 @@ def argv_troca_lote(argv: list[str], capacidade: int, rota: str, pedaco: int | N
         faltantes = [chave for chave in OPCOES_ROTA_NPU if chave not in opcoes]
         if faltantes:
             raise ValueError("route %s requires %s in the base argv" % (ROTA_LOTE_NPU, ", ".join(faltantes)))
+        _validar_opcoes_opcionais_npu(opcoes)
     extras = []
     if pedaco is not None:
         if "prefill_pedaco_M8B" in opcoes:
@@ -255,9 +264,51 @@ def argv_troca_lote(argv: list[str], capacidade: int, rota: str, pedaco: int | N
     if yarn_fator is not None:
         if isinstance(yarn_fator, bool) or not isinstance(yarn_fator, (int, float)) or not (1.0 <= float(yarn_fator) <= 16.0):
             raise ValueError("yarn_fator must be between 1.0 and 16.0: %r" % (yarn_fator,))
-        if float(yarn_fator) > 1.0:
-            extras.append("yarn_fator=%.4f" % float(yarn_fator))
+        fator_f = float(yarn_fator)
+        if fator_f > 1.0:
+            extras.append("yarn_fator=%s" % repr(fator_f))
     return list(argv[:1]) + mantidas + extras
+
+
+def _validar_opcoes_opcionais_npu(opcoes: dict[str, str]) -> None:
+    """Confere no construtor do lote os valores de `OPCOES_ROTA_NPU_OPCIONAIS` contra o contrato do HOST.
+
+    @param opcoes mapa `chave -> valor` extraído do `argv` na rota `ROTA_LOTE_NPU`
+    @return None
+    @throws ValueError valor fora do conjunto ou da faixa `0..16[x256|x512]` aceita por `mk395_host.cpp`
+    """
+    v_sh = opcoes.get("prefill_NPU_shared")
+    if v_sh is not None and v_sh not in ("auto", "sim", "nao"):
+        raise ValueError("prefill_NPU_shared accepts only auto, sim or nao: %r" % (v_sh,))
+    v_lk = opcoes.get("prefill_NPU_lookahead")
+    if v_lk is not None and v_lk not in (
+        "auto", "nao", "sim", "conservador", "agressivo", "equilibrado", "maximo", "cruzado", "total"
+    ):
+        raise ValueError(
+            "prefill_NPU_lookahead accepts only auto, nao, sim, conservador, agressivo, equilibrado, maximo, cruzado or total: %r"
+            % (v_lk,)
+        )
+    v_sa = opcoes.get("prefill_NPU_saida")
+    if v_sa is not None and v_sa not in (
+        "auto", "nao", "parcial", "hibrido", "misto", "antecipado", "total", "adaptativo"
+    ):
+        raise ValueError(
+            "prefill_NPU_saida accepts only auto, nao, parcial, hibrido, misto, antecipado, total or adaptativo: %r"
+            % (v_sa,)
+        )
+    v_ml = opcoes.get("prefill_NPU_moe_lotes")
+    if v_ml is not None and v_ml != "auto":
+        if "x" in v_ml:
+            s_l, _, s_m = v_ml.partition("x")
+            if s_m not in ("256", "512"):
+                raise ValueError("prefill_NPU_moe_lotes M_tile suffix accepts only x256 or x512: %r" % (v_ml,))
+        else:
+            s_l = v_ml
+        if not s_l.isdecimal() or len(s_l) > 9 or not (0 <= int(s_l) <= MAX_LOTES_MOE_NPU_HOST):
+            raise ValueError(
+                "prefill_NPU_moe_lotes requires an integer from 0 to %d (optionally with x256 or x512) or auto: %r"
+                % (MAX_LOTES_MOE_NPU_HOST, v_ml)
+            )
 
 
 def pedaco_M8B(opcoes: dict) -> int:
@@ -521,7 +572,7 @@ def linha_bloco(vaga: int, posicao: int, tokens: Iterable[int]) -> str:
     @return str linha sem a quebra.
     @llmdoc Mesmo bloco do lote 1, com a vaga à frente.
     """
-    return "bloco %d %d %s" % (vaga, posicao, " ".join("%d" % t for t in tokens))
+    return f"bloco {vaga:d} {posicao:d} {' '.join(map(str, tokens))}"
 
 
 def linha_passo(vaga: int, token: int, posicao: int) -> str:

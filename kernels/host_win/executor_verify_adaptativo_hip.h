@@ -163,7 +163,7 @@ public:
 
             triagem_d_.alocar(1);
             banco_d_base_.partes_comuns = lote_real_m16::DRAFT_REFINO_GRUPOS;
-            banco_d_base_.partes_podadas = banco_d_base_.partes_comuns + lote_real_m16::DRAFT_CAUDA_PARTES;
+            banco_d_base_.partes_podadas = banco_d_base_.partes_comuns + lote_real_m16::DRAFT_CAUDA_PARTES_VALU;
         } catch (...) {
             liberar_recursos_();
             throw;
@@ -516,7 +516,7 @@ private:
     }
 
     /**
-     * Captura sob demanda o hipGraphExec_t estocástico do verify T = 8 (`cabeca_faixa_wmma_lote_m16<2>` +
+     * Captura sob demanda o hipGraphExec_t estocástico do verify T = 8 (`cabeca_faixa_lote_m16<2>` +
      * `lancar_sorteio` + `consolidar_verificar_estocastico_adaptativo_b1` + publicação PLE/GDN),
      * reutilizando o rabo da `ArenaM8B` quando cabe ou alocando `logits_stoch_own_dev_`.
      *
@@ -615,6 +615,23 @@ private:
             return uint32_t((N + por_bloco - 1) / por_bloco);
         };
         auto checar = [](const char* etapa) { exigir_hip_verify_m16(hipGetLastError(), etapa); };
+        auto lancar_hc_baixo_t8 = [&](const PesosHCVerifyM16& hc, int n_lin, float* dst_inj, const char* tag) {
+            hipLaunchKernelGGL((densa_hc_baixo_valu_lote_m16<V_EQ>),
+                               dim3(uint32_t(n_lin / LINHAS_GRUPO_HC_BAIXO)),
+                               dim3(fios_hc_baixo_valu_m16<V_EQ>()), 0, fluxo,
+                               hc.down_peso, hc.down_escala, arena_v_.hc_norm, n_lin, dst_inj, arena_v_.hc_silu);
+            checar(tag);
+        };
+        auto lancar_hc_cima_t8 = [&](const PesosHCVerifyM16& hc, bool com_tap, const float* tap_res,
+                                     uint16_t* tap_dst, const char* tag) {
+            const dim3 gr(blocos_hc_cima_valu_m16<V_EQ>());
+            if (com_tap) {
+                hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ, true>), gr, dim3(256), 0, fluxo, hc.up_peso, hc.up_escala, arena_v_.hc_silu, arena_v_.hc_norm, arena_v_.hc_mix, tap_res, tap_dst, M);
+            } else {
+                hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ, false>), gr, dim3(256), 0, fluxo, hc.up_peso, hc.up_escala, arena_v_.hc_silu, arena_v_.hc_norm, arena_v_.hc_mix);
+            }
+            checar(tag);
+        };
 
         float* res_atual = arena_v_.residuo_a;
         float* res_prox = arena_v_.residuo_b;
@@ -657,7 +674,7 @@ private:
                                       densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>,
                                       dim3(blocos_densa(int(dimensoes_modelo::OCULTO))), dim3(256), fluxo,
                                       pesos_v_.ple.value_peso, pesos_v_.ple.value_escala, arena_v_.ple_emb,
-                                      int(dimensoes_modelo::OCULTO), arena_v_.ple_val),
+                                      int(dimensoes_modelo::OCULTO), arena_v_.ple_val, 0, MAPA_SAIDA_LINEAR),
                     "adapt_ple_val");
 
                 hipLaunchKernelGGL(ple_normar_lote_m16, dim3(uint32_t(4 * M)), dim3(128), 0, fluxo,
@@ -691,11 +708,7 @@ private:
             }
 
             // HC Atenção: down em VALU sem LDS, uma onda por linha e por grupo de quatro tokens (δ = 0 contra verify-m4), e up em VALU sem LDS
-            hipLaunchKernelGGL((densa_hc_baixo_valu_lote_m16<V_EQ>), dim3(uint32_t(f3_qsahc::LINHAS_HC_BAIXO / LINHAS_GRUPO_HC_BAIXO)),
-                               dim3(LINHAS_GRUPO_HC_BAIXO * V_EQ * 32), 0, fluxo,
-                               cam.hc_attn.down_peso, cam.hc_attn.down_escala, arena_v_.hc_norm,
-                               f3_qsahc::LINHAS_HC_BAIXO, arena_v_.hc_inject, arena_v_.hc_silu);
-            checar("adapt_hc_attn_down");
+            lancar_hc_baixo_t8(cam.hc_attn, f3_qsahc::LINHAS_HC_BAIXO, arena_v_.hc_inject, "adapt_hc_attn_down");
 
             const int tap_idx_hc = dflash2::TAP_MODO_HC_MEAN_DF2
                 ? ((c > 0) ? dflash2::indice_tap_camada(c - 1) : -1)
@@ -703,20 +716,36 @@ private:
             if (taps_dflash2_dev_ && tap_idx_hc >= 0) {
                 const float* tap_res = dflash2::TAP_MODO_HC_MEAN_DF2 ? res_atual : nullptr;
                 uint16_t* tap_dst = taps_dflash2_dev_ + size_t(tap_idx_hc) * size_t(dflash2::OCULTO_DF2);
-                hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ, true>), dim3(blocos_hc_cima_valu_m16<V_EQ>()),
-                                   dim3(256), 0, fluxo, cam.hc_attn.up_peso, cam.hc_attn.up_escala, arena_v_.hc_silu,
-                                   arena_v_.hc_norm, arena_v_.hc_mix, tap_res, tap_dst, M);
-                checar("adapt_hc_attn_up_tap");
+                lancar_hc_cima_t8(cam.hc_attn, true, tap_res, tap_dst, "adapt_hc_attn_up_tap");
             } else {
-                hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ>), dim3(blocos_hc_cima_valu_m16<V_EQ>()),
-                                   dim3(256), 0, fluxo, cam.hc_attn.up_peso, cam.hc_attn.up_escala, arena_v_.hc_silu,
-                                   arena_v_.hc_norm, arena_v_.hc_mix);
-                checar("adapt_hc_attn_up");
+                lancar_hc_cima_t8(cam.hc_attn, false, nullptr, nullptr, "adapt_hc_attn_up");
             }
 
             if (!cam.qsa) {
                 const int ig = indice_GDN_camada(c);
-                if (cam.ent_mxfp4) {
+                if (cam.ent_mxfp4_seletivo) {
+                    if constexpr (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO) {
+                        constexpr int n_qk = propriedades_modelo::GDN_LINHAS_QK_INT8;
+                        constexpr int n_vz = propriedades_modelo::GDN_LINHAS_VZ_MXFP4;
+                        constexpr int n_ab = 2 * int(dimensoes_modelo::GDN_CABECAS_V);
+                        hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>),
+                                           dim3(blocos_densa(n_qk)), dim3(256), 0, fluxo,
+                                           cam.ent_int8_peso, cam.ent_int8_escala, arena_v_.hc_mix, n_qk,
+                                           arena_v_.gdn_qkvzba, GDN_LINHAS_ENTRADA, uint8_t(0));
+                        checar("adapt_gdn_in_qk");
+                        const uint32_t grid_mxfp4 = blocos_wmma(n_vz, 4, 2);
+                        const uint32_t grid_ab = uint32_t((n_ab + 3) / 4);
+                        exigir_hip_verify_m16(
+                            lancar_kernel_m16(
+                                OrdemM16::JUNTO,
+                                densa_w4a16_wmma_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 256, 4, 2, true>,
+                                dim3(grid_mxfp4 + grid_ab), dim3(128), fluxo,
+                                reinterpret_cast<const uint8_t*>(cam.ent_peso), cam.ent_escala_e8m0,
+                                arena_v_.hc_mix, n_vz, arena_v_.gdn_qkvzba, int(GDN_LINHAS_ENTRADA),
+                                cam.ent_ab_peso, cam.ent_ab_escala, n_ab, n_qk, uint8_t(0)),
+                            "adapt_gdn_in_vz_w4a16_ab_fundida");
+                    }
+                } else if (cam.ent_mxfp4) {
                     static_assert((GDN_LINHAS_ENTRADA % 16) == 0, "GDN_LINHAS_ENTRADA must be a multiple of 16 for W4A16");
                     static_assert((dimensoes_modelo::GDN_LINHA_PORTAS % 16) == 0,
                                   "GDN_LINHA_PORTAS must be a multiple of 16 for W4A16");
@@ -766,7 +795,28 @@ private:
                 }
             } else {
                 const int iq = indice_QSA_camada(c);
-                if (cam.ent_mxfp4) {
+                if (cam.ent_mxfp4_seletivo) {
+                    if constexpr (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO) {
+                        constexpr int n_i8 = propriedades_modelo::QSA_LINHAS_INT8_SELETIVO;
+                        constexpr int n_mx = propriedades_modelo::QSA_LINHAS_MXFP4_SELETIVO;
+                        hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>),
+                                           dim3(blocos_densa(n_i8)), dim3(256), 0, fluxo,
+                                           cam.ent_int8_peso, cam.ent_int8_escala, arena_v_.hc_mix, n_i8,
+                                           arena_v_.qsa_entrada, int(f3_qsahc::LINHAS_ENTRADA),
+                                           MAPA_SAIDA_QSA_INT8_SELETIVO);
+                        checar("adapt_qsa_in_int8");
+                        exigir_hip_verify_m16(
+                            lancar_kernel_m16(
+                                OrdemM16::JUNTO,
+                                densa_w4a16_wmma_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 256, 8, 1, false>,
+                                dim3(blocos_wmma(n_mx, 8, 1)), dim3(256), fluxo,
+                                reinterpret_cast<const uint8_t*>(cam.ent_peso), cam.ent_escala_e8m0,
+                                arena_v_.hc_mix, n_mx, arena_v_.qsa_entrada, int(f3_qsahc::LINHAS_ENTRADA),
+                                static_cast<const int8_t*>(nullptr), static_cast<const float*>(nullptr),
+                                0, 0, MAPA_SAIDA_QSA_MXFP4_SELETIVO),
+                            "adapt_qsa_in_mxfp4_wmma");
+                    }
+                } else if (cam.ent_mxfp4) {
                     static_assert((f3_qsahc::LINHAS_ENTRADA % 16) == 0, "QSA LINHAS_ENTRADA must be a multiple of 16 for W4A16");
                     hipLaunchKernelGGL((densa_w4a16_wmma_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 256, 8, 1>),
                                        dim3(blocos_wmma(f3_qsahc::LINHAS_ENTRADA, 8, 1)), dim3(256), 0, fluxo,
@@ -843,16 +893,8 @@ private:
             }
 
             // HC MoE: down em VALU sem LDS, uma onda por linha e por grupo de quatro tokens (δ = 0 contra verify-m4), e up em VALU sem LDS
-            hipLaunchKernelGGL((densa_hc_baixo_valu_lote_m16<V_EQ>), dim3(uint32_t(f3_qsahc::LINHAS_HC_BAIXO / LINHAS_GRUPO_HC_BAIXO)),
-                               dim3(LINHAS_GRUPO_HC_BAIXO * V_EQ * 32), 0, fluxo,
-                               cam.hc_mlp.down_peso, cam.hc_mlp.down_escala, arena_v_.hc_norm,
-                               f3_qsahc::LINHAS_HC_BAIXO, arena_v_.hc_inject, arena_v_.hc_silu);
-            checar("adapt_hc_mlp_down");
-
-            hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ>), dim3(blocos_hc_cima_valu_m16<V_EQ>()),
-                               dim3(256), 0, fluxo, cam.hc_mlp.up_peso, cam.hc_mlp.up_escala, arena_v_.hc_silu,
-                               arena_v_.hc_norm, arena_v_.hc_mix);
-            checar("adapt_hc_mlp_up");
+            lancar_hc_baixo_t8(cam.hc_mlp, f3_qsahc::LINHAS_HC_BAIXO, arena_v_.hc_inject, "adapt_hc_mlp_down");
+            lancar_hc_cima_t8(cam.hc_mlp, false, nullptr, nullptr, "adapt_hc_mlp_up");
 
             // MoE W4A16 (roteador+topk fundido via ticket, VALU δ = 0 puro contra verify-m4)
             hipLaunchKernelGGL((moe_roteador_topk_fundido_lote_m16<V_EQ>),
@@ -891,18 +933,12 @@ private:
         if (parte == ParteVerifyT8::ABERTURA) return;
 
         // 4) Mixer HC final: down em VALU sem LDS, uma onda por linha e por grupo de quatro tokens (δ = 0 contra verify-m4), e up em VALU sem LDS
-        hipLaunchKernelGGL((densa_hc_baixo_valu_lote_m16<V_EQ>), dim3(uint32_t(f3_qsahc::LOWRANK / LINHAS_GRUPO_HC_BAIXO)),
-                           dim3(LINHAS_GRUPO_HC_BAIXO * V_EQ * 32), 0, fluxo,
-                           pesos_v_.hc_final.down_peso, pesos_v_.hc_final.down_escala, arena_v_.hc_norm,
-                           f3_qsahc::LOWRANK, nullptr, arena_v_.hc_silu);
-        checar("adapt_hc_final_down");
-
-        hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ>), dim3(blocos_hc_cima_valu_m16<V_EQ>()),
-                           dim3(256), 0, fluxo, pesos_v_.hc_final.up_peso, pesos_v_.hc_final.up_escala,
-                           arena_v_.hc_silu, arena_v_.hc_norm, arena_v_.hc_mix);
-        checar("adapt_hc_final_up");
+        lancar_hc_baixo_t8(pesos_v_.hc_final, f3_qsahc::LOWRANK, nullptr, "adapt_hc_final_down");
+        lancar_hc_cima_t8(pesos_v_.hc_final, false, nullptr, nullptr, "adapt_hc_final_up");
 
         // 5) Cabeça lm_head + argmax/amostragem + verificação MTP T = 8
+        const bool bp_lm_t8 = (pesos_v_.lm_head_bitpack != nullptr);
+        const uint8_t* w_lm_t8 = bp_lm_t8 ? pesos_v_.lm_head_bitpack : pesos_v_.lm_head_peso;
         if (estocastico) {
             const uint64_t off = (arena_v_.bytes_usados + 255u) & ~uint64_t(255u);
             const uint64_t n_logits = uint64_t(ADAPT_T8) * uint64_t(dimensoes_modelo::VOCABULARIO);
@@ -910,10 +946,17 @@ private:
             float* logits_dev = (off + need <= arena_bytes_)
                 ? reinterpret_cast<float*>(arena_base_ + off)
                 : logits_stoch_own_dev_;
-            hipLaunchKernelGGL((cabeca_faixa_wmma_lote_m16<V_EQ>), dim3(uint32_t(CABECA_FAIXAS_P4)), dim3(256),
-                               0, fluxo, arena_v_.hc_mix, pesos_v_.lm_head_peso, pesos_v_.lm_head_escala,
-                               logits_dev);
-            checar("adapt_cabeca_faixa_wmma_stoch");
+            hipLaunchKernelGGL((cabeca_converter_x_f16_lote_m16<V_EQ>), dim3(uint32_t(M)), dim3(256), 0, fluxo,
+                               arena_v_.hc_mix, arena_v_.cabeca_x_f16);
+            checar("adapt_cabeca_converter_x_f16_stoch");
+            if (bp_lm_t8) {
+                hipLaunchKernelGGL((cabeca_faixa_lote_m16<V_EQ, true>), dim3(uint32_t(CABECA_FAIXAS_P4)), dim3(128),
+                                   0, fluxo, arena_v_.cabeca_x_f16, w_lm_t8, pesos_v_.lm_head_escala, logits_dev);
+            } else {
+                hipLaunchKernelGGL((cabeca_faixa_lote_m16<V_EQ, false>), dim3(uint32_t(CABECA_FAIXAS_P4)), dim3(128),
+                                   0, fluxo, arena_v_.cabeca_x_f16, w_lm_t8, pesos_v_.lm_head_escala, logits_dev);
+            }
+            checar("adapt_cabeca_faixa_lote_stoch");
 
             megakernel::amostragem::lancar_sorteio<uint32_t(dimensoes_modelo::VOCABULARIO)>(
                 logits_dev, linhas_sorteio_(), estado_sorteio_dev_, reinterpret_cast<uint32_t*>(logits_dev + n_logits), stoch_tokens_dev_,
@@ -929,9 +972,15 @@ private:
                                arena_v_.cabeca_x_f16);
             checar("adapt_cabeca_triagem_wmma");
 
-            hipLaunchKernelGGL((cabeca_refino_valu_lote_m16<V_EQ>), dim3(CABECA_GRUPOS), dim3(256), 0, fluxo,
-                               pesos_v_.lm_head_peso, pesos_v_.lm_head_escala, arena_v_.cabeca_x_f16, linhas_sorteio_(),
-                               tri_cotas_dev_, tri_melhor_dev_, tri_parcial_dev_, tri_ticket_dev_, tri_saida_dev_);
+            if (bp_lm_t8) {
+                hipLaunchKernelGGL((cabeca_refino_valu_lote_m16<V_EQ, true>), dim3(CABECA_GRUPOS), dim3(256), 0, fluxo,
+                                   w_lm_t8, pesos_v_.lm_head_escala, arena_v_.cabeca_x_f16, linhas_sorteio_(),
+                                   tri_cotas_dev_, tri_melhor_dev_, tri_parcial_dev_, tri_ticket_dev_, tri_saida_dev_);
+            } else {
+                hipLaunchKernelGGL((cabeca_refino_valu_lote_m16<V_EQ, false>), dim3(CABECA_GRUPOS), dim3(256), 0, fluxo,
+                                   w_lm_t8, pesos_v_.lm_head_escala, arena_v_.cabeca_x_f16, linhas_sorteio_(),
+                                   tri_cotas_dev_, tri_melhor_dev_, tri_parcial_dev_, tri_ticket_dev_, tri_saida_dev_);
+            }
             checar("adapt_cabeca_refino_valu");
 
             hipLaunchKernelGGL(argmax_verificar_mtp_triagem_adaptativo_b1, dim3(1u), dim3(32), 0, fluxo,
@@ -990,19 +1039,35 @@ private:
                            arena_d_.hc_norm);
         checar("adapt_rd_somar_norm");
 
-        hipLaunchKernelGGL((draft_hc_baixo_wmma_s8_m16<MR>),
-                           dim3(uint32_t((dimensoes_modelo::HC_LINHAS_BAIXO + 15) / 16)), dim3(256), 0, fluxo,
-                           pesos_d_.hc_attn.down_peso, pesos_d_.hc_attn.down_escala, arena_d_.hc_norm,
-                           dimensoes_modelo::HC_LINHAS_BAIXO, arena_d_.hc_inject, arena_d_.hc_silu);
-        checar("adapt_rd_hc_down");
+        if constexpr (MR == 1) {
+            hipLaunchKernelGGL(
+                (draft_densa_w8a16_valu_sem_lds_m16<1, dimensoes_modelo::HC_LARGURA, f3_qsahc::GEMV_HC_BAIXO, 1, 2>),
+                dim3(uint32_t((dimensoes_modelo::HC_LINHAS_BAIXO + 1) / 2)), dim3(64), 0, fluxo,
+                pesos_d_.hc_attn.down_peso, pesos_d_.hc_attn.down_escala, arena_d_.hc_norm,
+                dimensoes_modelo::HC_LINHAS_BAIXO, arena_d_.hc_inject, arena_d_.hc_silu);
+            checar("adapt_rd_hc_down_sem_lds");
+        } else {
+            hipLaunchKernelGGL((draft_hc_baixo_wmma_s8_m16<MR>),
+                               dim3(uint32_t((dimensoes_modelo::HC_LINHAS_BAIXO + 15) / 16)), dim3(256), 0, fluxo,
+                               pesos_d_.hc_attn.down_peso, pesos_d_.hc_attn.down_escala, arena_d_.hc_norm,
+                               dimensoes_modelo::HC_LINHAS_BAIXO, arena_d_.hc_inject, arena_d_.hc_silu);
+            checar("adapt_rd_hc_down");
+        }
 
-        hipLaunchKernelGGL((draft_hc_cima_wmma_m16<MR>), dim3(uint32_t(f3_qsahc::LINHAS_HC_CIMA / 128)), dim3(256), 0, fluxo,
-                           pesos_d_.hc_attn.up_peso, pesos_d_.hc_attn.up_escala, arena_d_.hc_silu, arena_d_.hc_norm,
-                           arena_d_.hc_mix);
-        checar("adapt_rd_hc_up");
+        if constexpr (MR <= 4 && f3_qsahc::LOWRANK / 16 != 16) {
+            hipLaunchKernelGGL((draft_hc_cima_valu_sem_lds_m16<MR>), dim3(uint32_t(dimensoes_modelo::OCULTO / 8)),
+                               dim3(256), 0, fluxo, pesos_d_.hc_attn.up_peso, pesos_d_.hc_attn.up_escala,
+                               arena_d_.hc_silu, arena_d_.hc_norm, arena_d_.hc_mix);
+            checar("adapt_rd_hc_up_sem_lds");
+        } else {
+            hipLaunchKernelGGL((draft_hc_cima_wmma_m16<MR>), dim3(uint32_t(f3_qsahc::LINHAS_HC_CIMA / 128)), dim3(256), 0, fluxo,
+                               pesos_d_.hc_attn.up_peso, pesos_d_.hc_attn.up_escala, arena_d_.hc_silu, arena_d_.hc_norm,
+                               arena_d_.hc_mix);
+            checar("adapt_rd_hc_up");
+        }
 
         if (pesos_d_.mxfp4_densas) {
-            if constexpr (propriedades_modelo::ENTRADAS_MXFP4) {
+            if constexpr (propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4) {
                 hipLaunchKernelGGL((draft_densa_w4a16_wmma_m16<MR, dimensoes_modelo::OCULTO, 8>),
                                    dim3(uint32_t((dimensoes_modelo::ATENCAO_LINHAS_ENTRADA + 127) / 128)), dim3(256), 0,
                                    fluxo, reinterpret_cast<const uint8_t*>(pesos_d_.qsa_ent_peso),
@@ -1026,15 +1091,27 @@ private:
         checar("adapt_rd_qsa_prep");
     }
 
-    /** Enfileira 1 passo especulativo do draft (M = 1) usando BancoVagasDraftM16<1> local (PASSO_LOCAL = 0). */
-    template <bool GRAVAR_RES>
+    /**
+     * Enfileira 1 passo especulativo do draft (M = 1) usando BancoVagasDraftM16<1> local (PASSO_LOCAL = 0), com
+     * sobreposição da norma e do `fc_hidden` do passo seguinte sobre o `HC_final` e a cabeça podada deste passo.
+     *
+     * @tparam PRIMEIRO_PASSO true apenas em `p == 0` (nos passos `p > 0`, `norm_hid` e `fc_hid` já rodaram no passo `p - 1`)
+     * @tparam GRAVAR_RES true quando há passo seguinte `p + 1 < k`
+     * @param fluxo stream HIP
+     * @param b banco de ponteiros deste passo
+     * @param res_prox_out destino do resíduo pós-MoE para o passo seguinte (`arena_d_.fc_hid` quando `GRAVAR_RES`)
+     * @param b_seguinte banco de ponteiros do passo `p + 1` (não nulo quando `GRAVAR_RES`)
+     * @return void
+     */
+    template <bool PRIMEIRO_PASSO, bool GRAVAR_RES>
     void enfileirar_um_passo_draft(hipStream_t fluxo, const lote_real_m16::BancoVagasDraftM16<1>& b,
-                                   float* res_prox_out) {
+                                   float* res_prox_out,
+                                   const lote_real_m16::BancoVagasDraftM16<1>* b_seguinte = nullptr) {
         using namespace megakernel::lote_real_m16;
         constexpr int M = 1;
-        constexpr int R_DENSA = 2;
-        auto blocos_densa = [](int N) -> uint32_t {
-            constexpr int POR_BLOCO = 4 * R_DENSA;
+        constexpr int R_SEMLDS = 2;
+        auto blocos_densa_sem_lds = [](int N) -> uint32_t {
+            constexpr int POR_BLOCO = 4 * R_SEMLDS;
             return uint32_t((N + POR_BLOCO - 1) / POR_BLOCO);
         };
         auto checar = [](const char* etapa) { exigir_hip_draft_m16(hipGetLastError(), etapa); };
@@ -1044,36 +1121,50 @@ private:
                            pesos_d_.pre_fc_norm_emb_f32, arena_d_.norm_emb);
         checar("adapt_d_emb_norm");
 
-        // hyper_ent é arena_d_.fc_hid a partir do segundo passo: a norma o lê antes de a projeção gravar nele.
-        exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_normar_hid_lote_m16<1, 0, 0>, dim3(1u), dim3(128),
-                                               fluxo, b, pesos_d_.pre_fc_norm_hid,
-                                               pesos_d_.pre_fc_norm_hid_f32, arena_d_.norm_hid),
-                             "adapt_d_norm_hid");
+        if constexpr (PRIMEIRO_PASSO) {
+            exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_normar_hid_lote_m16<1, 0, 0>, dim3(1u),
+                                                   dim3(128), fluxo, b, pesos_d_.pre_fc_norm_hid,
+                                                   pesos_d_.pre_fc_norm_hid_f32, arena_d_.norm_hid),
+                                 "adapt_d_norm_hid");
+        }
 
         enfileirar_fc_draft_m16<1>(OrdemM16::DEPOIS, fluxo, arena_d_.norm_emb, pesos_d_.fc_emb_peso,
                                    pesos_d_.fc_emb_escala, pesos_d_.fc_emb_escala_e8m0, arena_d_.fc_emb);
 
-        enfileirar_fc_draft_m16<4>(OrdemM16::JUNTO, fluxo, arena_d_.norm_hid, pesos_d_.fc_hid_peso,
-                                   pesos_d_.fc_hid_escala, pesos_d_.fc_hid_escala_e8m0, arena_d_.fc_hid);
+        if constexpr (PRIMEIRO_PASSO) {
+            enfileirar_fc_draft_m16<4>(OrdemM16::JUNTO, fluxo, arena_d_.norm_hid, pesos_d_.fc_hid_peso,
+                                       pesos_d_.fc_hid_escala, pesos_d_.fc_hid_escala_e8m0, arena_d_.fc_hid);
+        }
 
         hipLaunchKernelGGL(draft_somar_prologo_normar_hc_lote_m16, dim3(4u, 1u), dim3(256), 0, fluxo,
                            arena_d_.fc_hid, arena_d_.fc_emb, arena_d_.residuo_a, pesos_d_.hc_attn.norma,
                            arena_d_.hc_norm);
         checar("adapt_d_somar_norm");
 
-        hipLaunchKernelGGL((draft_hc_baixo_wmma_s8_m16<M>),
-                           dim3(uint32_t((dimensoes_modelo::HC_LINHAS_BAIXO + 15) / 16)), dim3(256), 0, fluxo,
-                           pesos_d_.hc_attn.down_peso, pesos_d_.hc_attn.down_escala, arena_d_.hc_norm,
-                           dimensoes_modelo::HC_LINHAS_BAIXO, arena_d_.hc_inject, arena_d_.hc_silu);
-        checar("adapt_d_hc_down");
+        auto lancar_hc_draft_m1 = [&](const PesosHCVerifyM16& hc, int n_lin, float* dst_inj, const char* tag_d, const char* tag_u) {
+            (void)tag_u;
+            hipLaunchKernelGGL(
+                (draft_densa_w8a16_valu_sem_lds_m16<M, dimensoes_modelo::HC_LARGURA, f3_qsahc::GEMV_HC_BAIXO, 1, 2>),
+                dim3(uint32_t((n_lin + 1) / 2)), dim3(64), 0, fluxo,
+                hc.down_peso, hc.down_escala, arena_d_.hc_norm, n_lin, dst_inj, arena_d_.hc_silu);
+            checar(tag_d);
+        };
+        auto lancar_hc_cima_draft_m1 = [&](const PesosHCVerifyM16& hc, const char* tag_u) {
+            if constexpr (f3_qsahc::LOWRANK / 16 != 16) {
+                hipLaunchKernelGGL((draft_hc_cima_valu_sem_lds_m16<M>), dim3(uint32_t(dimensoes_modelo::OCULTO / 8)),
+                                   dim3(256), 0, fluxo, hc.up_peso, hc.up_escala, arena_d_.hc_silu, arena_d_.hc_norm, arena_d_.hc_mix);
+            } else {
+                hipLaunchKernelGGL((draft_hc_cima_wmma_m16<M>), dim3(uint32_t(f3_qsahc::LINHAS_HC_CIMA / 128)), dim3(256), 0, fluxo,
+                                   hc.up_peso, hc.up_escala, arena_d_.hc_silu, arena_d_.hc_norm, arena_d_.hc_mix);
+            }
+            checar(tag_u);
+        };
 
-        hipLaunchKernelGGL((draft_hc_cima_wmma_m16<M>), dim3(uint32_t(f3_qsahc::LINHAS_HC_CIMA / 128)), dim3(256), 0, fluxo,
-                           pesos_d_.hc_attn.up_peso, pesos_d_.hc_attn.up_escala, arena_d_.hc_silu, arena_d_.hc_norm,
-                           arena_d_.hc_mix);
-        checar("adapt_d_hc_up");
+        lancar_hc_draft_m1(pesos_d_.hc_attn, dimensoes_modelo::HC_LINHAS_BAIXO, arena_d_.hc_inject, "adapt_d_hc_down_sem_lds", "adapt_d_hc_up");
+        lancar_hc_cima_draft_m1(pesos_d_.hc_attn, "adapt_d_hc_up");
 
         if (pesos_d_.mxfp4_densas) {
-            if constexpr (propriedades_modelo::ENTRADAS_MXFP4) {
+            if constexpr (propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4) {
                 hipLaunchKernelGGL((draft_densa_w4a16_wmma_m16<M, dimensoes_modelo::OCULTO, 8>),
                                    dim3(uint32_t((dimensoes_modelo::ATENCAO_LINHAS_ENTRADA + 127) / 128)), dim3(256), 0,
                                    fluxo, reinterpret_cast<const uint8_t*>(pesos_d_.qsa_ent_peso),
@@ -1082,11 +1173,11 @@ private:
                 checar("adapt_d_qsa_ent_w4a16");
             }
         } else {
-            hipLaunchKernelGGL((draft_densa_w8a16_valu_m16<M, dimensoes_modelo::OCULTO, f3_qsahc::GEMV_F32>),
-                               dim3(blocos_densa(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA)), dim3(128), 0, fluxo,
-                               pesos_d_.qsa_ent_peso, pesos_d_.qsa_ent_escala, arena_d_.hc_mix,
-                               dimensoes_modelo::ATENCAO_LINHAS_ENTRADA, arena_d_.qsa_entrada,
-                               static_cast<uint16_t*>(nullptr));
+            hipLaunchKernelGGL(
+                (draft_densa_w8a16_valu_sem_lds_m16<M, dimensoes_modelo::OCULTO, f3_qsahc::GEMV_F32, R_SEMLDS>),
+                dim3(blocos_densa_sem_lds(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA)), dim3(128), 0, fluxo,
+                pesos_d_.qsa_ent_peso, pesos_d_.qsa_ent_escala, arena_d_.hc_mix,
+                dimensoes_modelo::ATENCAO_LINHAS_ENTRADA, arena_d_.qsa_entrada, static_cast<uint16_t*>(nullptr));
             checar("adapt_d_qsa_ent");
         }
 
@@ -1122,7 +1213,7 @@ private:
         checar("adapt_d_qsa_comb");
 
         if (pesos_d_.mxfp4_densas) {
-            if constexpr (propriedades_modelo::ENTRADAS_MXFP4) {
+            if constexpr (propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4) {
                 hipLaunchKernelGGL((draft_densa_w4a16_wmma_splitk4_m16<M, dimensoes_modelo::ATENCAO_DIM>),
                                    dim3(uint32_t((dimensoes_modelo::OCULTO + 15) / 16)), dim3(128), 0, fluxo,
                                    reinterpret_cast<const uint8_t*>(pesos_d_.qsa_sai_peso), pesos_d_.qsa_sai_escala_e8m0,
@@ -1130,10 +1221,11 @@ private:
                 checar("adapt_d_qsa_out_w4a16");
             }
         } else {
-            hipLaunchKernelGGL((draft_densa_w8a16_valu_m16<M, dimensoes_modelo::ATENCAO_DIM, f3_qsahc::GEMV_F32>),
-                               dim3(blocos_densa(dimensoes_modelo::OCULTO)), dim3(128), 0, fluxo,
-                               pesos_d_.qsa_sai_peso, pesos_d_.qsa_sai_escala, arena_d_.qsa_y, dimensoes_modelo::OCULTO,
-                               arena_d_.qsa_o, static_cast<uint16_t*>(nullptr));
+            hipLaunchKernelGGL(
+                (draft_densa_w8a16_valu_sem_lds_m16<M, dimensoes_modelo::ATENCAO_DIM, f3_qsahc::GEMV_F32, R_SEMLDS>),
+                dim3(blocos_densa_sem_lds(dimensoes_modelo::OCULTO)), dim3(128), 0, fluxo,
+                pesos_d_.qsa_sai_peso, pesos_d_.qsa_sai_escala, arena_d_.qsa_y, dimensoes_modelo::OCULTO,
+                arena_d_.qsa_o, static_cast<uint16_t*>(nullptr));
             checar("adapt_d_qsa_out");
         }
 
@@ -1147,16 +1239,8 @@ private:
         hipLaunchKernelGGL((hc_normar_lote_m16<true>), dim3(4u, 1u), dim3(256), 0, fluxo, p_comb);
         checar("adapt_d_hc_mlp_comb");
 
-        hipLaunchKernelGGL((draft_hc_baixo_wmma_s8_m16<M>),
-                           dim3(uint32_t((dimensoes_modelo::HC_LINHAS_BAIXO + 15) / 16)), dim3(256), 0, fluxo,
-                           pesos_d_.hc_mlp.down_peso, pesos_d_.hc_mlp.down_escala, arena_d_.hc_norm,
-                           dimensoes_modelo::HC_LINHAS_BAIXO, arena_d_.hc_inject, arena_d_.hc_silu);
-        checar("adapt_d_hc_mlp_down");
-
-        hipLaunchKernelGGL((draft_hc_cima_wmma_m16<M>), dim3(uint32_t(f3_qsahc::LINHAS_HC_CIMA / 128)), dim3(256), 0, fluxo,
-                           pesos_d_.hc_mlp.up_peso, pesos_d_.hc_mlp.up_escala, arena_d_.hc_silu, arena_d_.hc_norm,
-                           arena_d_.hc_mix);
-        checar("adapt_d_hc_mlp_up");
+        lancar_hc_draft_m1(pesos_d_.hc_mlp, dimensoes_modelo::HC_LINHAS_BAIXO, arena_d_.hc_inject, "adapt_d_hc_mlp_down_sem_lds", "adapt_d_hc_mlp_up");
+        lancar_hc_cima_draft_m1(pesos_d_.hc_mlp, "adapt_d_hc_mlp_up");
 
         hipLaunchKernelGGL((draft_moe_rotear_topk_fundido_lote_m16<1>),
                            dim3(uint32_t(f3moe::N_EXPERTS / 8 + 1)), dim3(256), 0, fluxo,
@@ -1179,27 +1263,30 @@ private:
                            arena_d_.hc_inject, res_prox_out, pesos_d_.hc_final.norma, arena_d_.hc_norm);
         checar("adapt_d_pos_moe");
 
-        hipLaunchKernelGGL((draft_hc_baixo_wmma_s8_m16<M>),
-                           dim3(uint32_t((f3_qsahc::LOWRANK + 15) / 16)), dim3(256), 0, fluxo,
-                           pesos_d_.hc_final.down_peso, pesos_d_.hc_final.down_escala, arena_d_.hc_norm,
-                           f3_qsahc::LOWRANK, nullptr, arena_d_.hc_silu);
-        checar("adapt_d_hc_fin_down");
+        lancar_hc_draft_m1(pesos_d_.hc_final, f3_qsahc::LOWRANK, static_cast<float*>(nullptr), "adapt_d_hc_fin_down_sem_lds", "adapt_d_hc_fin_up");
 
-        hipLaunchKernelGGL((draft_hc_cima_wmma_m16<M>), dim3(uint32_t(f3_qsahc::LINHAS_HC_CIMA / 128)), dim3(256), 0, fluxo,
-                           pesos_d_.hc_final.up_peso, pesos_d_.hc_final.up_escala, arena_d_.hc_silu,
-                           arena_d_.hc_norm, arena_d_.hc_mix);
-        checar("adapt_d_hc_fin_up");
+        if constexpr (GRAVAR_RES) {
+            exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_normar_hid_lote_m16<1, 0, 0>, dim3(1u),
+                                                   dim3(128), fluxo, *b_seguinte, pesos_d_.pre_fc_norm_hid,
+                                                   pesos_d_.pre_fc_norm_hid_f32, arena_d_.norm_hid),
+                                 "adapt_d_norm_hid_next");
+        }
+
+        lancar_hc_cima_draft_m1(pesos_d_.hc_final, "adapt_d_hc_fin_up");
+
+        if constexpr (GRAVAR_RES) {
+            enfileirar_fc_draft_m16<4>(OrdemM16::DEPOIS, fluxo, arena_d_.norm_hid, pesos_d_.fc_hid_peso,
+                                       pesos_d_.fc_hid_escala, pesos_d_.fc_hid_escala_e8m0, arena_d_.fc_hid);
+        }
 
         enfileirar_base_cabeca_draft_m16<1>(
-            OrdemM16::DEPOIS, fluxo, *pesos_d_.cabeca_base_mxfp4, triagem_d_, arena_d_.hc_mix, b.partes_podadas, arena_d_.argmax_val,
-            arena_d_.argmax_idx, [&] {
-                hipLaunchKernelGGL(draft_cabeca_converter_x_f16, dim3(1u), dim3(256), 0, fluxo,
-                                   arena_d_.hc_mix, arena_d_.cabeca_x_f16);
-                checar("adapt_d_cab_f16_cauda");
-                hipLaunchKernelGGL((draft_cabeca_cauda_privada_lote_m16<1>), dim3(uint32_t(DRAFT_CAUDA_PARTES), 1u),
-                                   dim3(128), 0, fluxo, b, arena_d_.cabeca_x_f16, arena_d_.argmax_val,
-                                   arena_d_.argmax_idx);
-                checar("adapt_d_cab_cauda");
+            GRAVAR_RES ? OrdemM16::JUNTO : OrdemM16::DEPOIS, fluxo, *pesos_d_.cabeca_base_mxfp4, triagem_d_,
+            arena_d_.hc_mix, b.partes_podadas, arena_d_.argmax_val, arena_d_.argmax_idx, [&] {
+                exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_cabeca_cauda_valu_sem_lds_lote_m16<1>,
+                                                       dim3(uint32_t(DRAFT_CAUDA_PARTES_VALU), 1u), dim3(128), fluxo, b,
+                                                       arena_d_.hc_mix, DRAFT_PODADA_CAUDA, arena_d_.argmax_val,
+                                                       arena_d_.argmax_idx),
+                                     "adapt_d_cab_cauda_valu_sem_lds");
             });
 
         hipLaunchKernelGGL((draft_argmax_final_lote_m16<1, 0>), dim3(1u), dim3(128), 0, fluxo,
@@ -1224,16 +1311,23 @@ private:
         try {
             exigir_hip_draft_m16(hipStreamBeginCapture(cap, hipStreamCaptureModeThreadLocal), "adapt begin cap dk");
             em_captura = true;
-            for (int p = 0; p < k; ++p) {
+            auto montar_banco_passo = [&](int p) {
                 auto b = banco_d_base_;
                 b.vagas[0].argmax_ent = (p == 0) ? &ent_d_dev_->ancora : &ent_d_dev_->saidas_draft[p - 1];
                 b.vagas[0].hyper_ent = (p == 0) ? hyper_ancora_d_dev_ : arena_d_.fc_hid;
                 b.vagas[0].qsa_comp[0] = &ent_d_dev_->comp_draft[p];
                 b.vagas[0].draft_saida[0] = &ent_d_dev_->saidas_draft[p];
+                return b;
+            };
+            for (int p = 0; p < k; ++p) {
+                const auto b = montar_banco_passo(p);
                 if (p + 1 < k) {
-                    enfileirar_um_passo_draft<true>(cap, b, arena_d_.fc_hid);
+                    const auto b_prox = montar_banco_passo(p + 1);
+                    if (p == 0) enfileirar_um_passo_draft<true, true>(cap, b, arena_d_.fc_hid, &b_prox);
+                    else enfileirar_um_passo_draft<false, true>(cap, b, arena_d_.fc_hid, &b_prox);
                 } else {
-                    enfileirar_um_passo_draft<false>(cap, b, nullptr);
+                    if (p == 0) enfileirar_um_passo_draft<true, false>(cap, b, nullptr, nullptr);
+                    else enfileirar_um_passo_draft<false, false>(cap, b, nullptr, nullptr);
                 }
             }
             em_captura = false;

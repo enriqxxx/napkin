@@ -226,6 +226,8 @@ struct ParamPreparar {
     /// `cos`/`sin` das dimensões rotacionadas `[0, ROTARY)` em Q/K/IQ/IK (padrão Qwen/HF com partial_rotary_factor);
     /// `1.0f` mantém o caminho nativo bit a bit (`δ = 0`).
     float mscale_yarn = 1.0f;
+    /// Verdadeiro quando `v_proj` (`DESL_V`) em `entrada` foi gravado diretamente em `BF16` compacto (`δ = 0`).
+    bool v_bf16 = false;
 };
 
 /**
@@ -416,10 +418,18 @@ __device__ __forceinline__ void preparar_item_QSA_representacao(const ParamPrepa
                 for (int e = 0; e < 8; ++e)
                     v[e] = p.entrada[prefill_denso::posicao_projecao_QSA_blocada(
                         uint32_t(m), canal + uint32_t(lane * 8 + e))];
+            } else if (p.v_bf16) {
+                const int cab_v = item - CAB_Q - CAB_KV;
+                bf16x8_para_f32(*reinterpret_cast<const uint4*>(
+                    reinterpret_cast<const uint16_t*>(ent + DESL_V) + cab_v * DIM + lane * 8), v);
             } else {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) v[e] = origem[lane * 8 + e];
             }
+        } else if (item >= CAB_Q + CAB_KV && p.v_bf16) {
+            const int cab_v = item - CAB_Q - CAB_KV;
+            bf16x8_para_f32(*reinterpret_cast<const uint4*>(
+                reinterpret_cast<const uint16_t*>(ent + DESL_V) + cab_v * DIM + lane * 8), v);
         } else {
 #pragma unroll
             for (int e = 0; e < 8; ++e) v[e] = origem[lane * 8 + e];
@@ -741,7 +751,18 @@ struct ParamAtencao {
     /// nulos no modo padrão BF16 (δ = 0).
     const float* escala_k = nullptr;
     const float* escala_v = nullptr;
+    /// Verdadeiro quando `gate_0..CAB_Q-1` em `entrada` foi gravado diretamente em `BF16` compacto (`δ = 0`).
+    bool porta_bf16 = false;
 };
+
+/** Lê sem perda (`δ = 0`) um elemento `gate` da cabeça `h`, dimensão `d`, linha `linha` em `ParamAtencao::entrada`. */
+__device__ __forceinline__ float ler_porta_atencao_QSA(const ParamAtencao& p, size_t linha, int h, int d) {
+    const float* base = p.entrada + linha * LINHAS_ENTRADA + size_t(h * 2 * DIM + DIM);
+    if (p.porta_bf16) {
+        return __uint_as_float(uint32_t(reinterpret_cast<const uint16_t*>(base)[d]) << 16);
+    }
+    return base[d];
+}
 
 /**
  * Combinação das parciais da atenção e sigmoid do gate de uma cabeça: y[m][h·256+d] em BF16, entrada do o_proj.
@@ -806,7 +827,7 @@ __device__ __forceinline__ void qsa_combinar_cabeca(const ParamAtencao& p, float
         const float* po = p.parc_o + (base * Q_POR_KV + hl) * DIM + d;
 #pragma unroll 8
         for (int q = 0; q < ativas; ++q) num = fmaf(peso_s[q], po[size_t(q) * Q_POR_KV * DIM], num);
-        const float gate = p.entrada[size_t(m) * LINHAS_ENTRADA + h * 2 * DIM + DIM + d];
+        const float gate = ler_porta_atencao_QSA(p, size_t(m), h, d);
         p.y[size_t(m) * DIM_ATENCAO + h * DIM + d] = f32_para_bf16((num / den) * (1.0f / (1.0f + expf(-gate))));
     }
 }

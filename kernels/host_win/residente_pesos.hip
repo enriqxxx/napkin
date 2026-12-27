@@ -21,9 +21,8 @@
  * @package megakernel.host_win
  * @llmdoc Compilado por `napkin build`, do mesmo commit e com o mesmo SDK da DLL do motor. O residente prende a DLL obrigatória de
  *   DLL_PRESAS (o hiprtc do SDK da compilação, NOME_DLL_HIPRTC; LoadLibrary sem FreeLibrary) para não ser descarregada
- *   e recarregada a cada troca, e tenta prender opcionalmente `xrt_coreutil.dll` (quando presente no sistema): se
- *   `xrt_coreutil.dll` estiver ausente, registra aviso e expõe `npu_xrt_disponivel=false` no `estado`, permitindo que
- *   o servidor opere sem NPU na rota `GPU_declarada` (`--no-npu`); o amdhip64 já é importado pelo próprio residente.
+ *   e recarregada a cada troca, e no Windows exige e prende obrigatoriamente `xrt_coreutil.dll` (NPU obrigatória no
+ *   Windows, sem fallback para GPU pura); o amdhip64 já é importado pelo próprio residente.
  *   O contexto e os BOs da NPU são do motor e morrem com ele.
  *   Pesos: só os bancos de classe peso (o serve não aloca outros). Estado, KV, nível quente do Engram, arenas,
  *   streams, eventos, grafos e módulos são do motor e nascem e morrem em cada troca. O residente nunca escreve nem lê
@@ -57,6 +56,10 @@
 #include "../native/gfx1151/mxfp4_delta_e8m0.h"
 #if defined(MK395_MODELO_MISTRAL5_NANO)
 #include "interface_mistral5_abi.h"
+#else
+#define MK395_INCLUIR_COMPRESSOR_BITPACK_INT8 1
+#include "../native/gfx1151/bitpack_int8_lossless.h"
+#include "../native/gfx1151/npu_e3/controle_f4_e3.h"
 #endif
 
 using namespace megakernel::host_win;
@@ -84,9 +87,9 @@ constexpr wchar_t NOME_DLL_HIPRTC[]={L'h',L'i',L'p',L'r',L't',L'c',
  *  se um hiprtc de outra versão estiver acessível, ele carrega ao lado do preso. A garantia de que os dois batem vem
  *  de compilar residente e motor pela receita com o mesmo SDK. */
 constexpr const wchar_t* DLL_PRESAS[]={NOME_DLL_HIPRTC};
-/** DLL opcional do runtime XRT da NPU: presa no processo quando instalada para evitar recarga a cada troca; sua
- *  ausência não impede o residente de subir (a DLL do motor usa `/DELAYLOAD:xrt_coreutil.dll` e opera na rota
- *  `GPU_declarada` sem tocar no XRT). */
+/** DLL do runtime XRT da NPU no Windows: obrigatória e presa no processo nos modelos Qwen (a subida falha alto com
+ *  `falha_win32` se `xrt_coreutil.dll` não carregar); opcional apenas no `mistral-5-nano`, que opera exclusivamente na
+ *  rota `GPU_declarada` com `/DELAYLOAD:xrt_coreutil.dll`. */
 constexpr wchar_t NOME_DLL_XRT[]=L"xrt_coreutil.dll";
 #endif
 
@@ -326,9 +329,13 @@ void carregar(Residente& r) {
         return r.o.mxfp4_delta_e8m0 && b.classe=="peso" && b.dtype=="E8M0" &&
                b.camada>=0 && b.camada<int(dimensoes_modelo::CAMADAS);
     };
+    auto eh_bitpack_int8=[](const Banco& b) -> bool {
+        return b.classe=="peso" && b.dtype=="U8_BITPACK_I8";
+    };
     uint64_t total_perm=0,total_moe_bruto=0,bytes=0;
     for(const uint32_t i:indices) {
         const auto& b=r.plano.bancos[i];
+        if(eh_bitpack_int8(b)) continue;
         if(eh_moe_delta(b)) total_moe_bruto+=alinhar256(b.bytes);
         else total_perm+=alinhar256(b.bytes);
         bytes+=b.bytes;
@@ -351,6 +358,11 @@ void carregar(Residente& r) {
     for(const uint32_t i:indices) {
         auto& b=r.plano.bancos[i];
         uint64_t end=0;
+        if(eh_bitpack_int8(b)) {
+            r.bancos.push_back({0ull,0ull});
+            b.endereco=0;
+            continue;
+        }
         if(eh_moe_delta(b)) {
             end=reinterpret_cast<uint64_t>(arena_moe)+off_moe;
             off_moe+=alinhar256(b.bytes);
@@ -383,6 +395,97 @@ void carregar(Residente& r) {
                 c.bytes_gpu/1e9,c.segundos,c.segundos>0 ? c.bytes_lidos/1e9/c.segundos : 0.0);
     if(c.tensores_ausentes) throw std::runtime_error("load: "+std::to_string(c.tensores_ausentes)+
                                                      " tensors in missing or truncated shards in "+r.o.pesos);
+    {
+        size_t qtd_npu_b=0u;
+        uint64_t bytes_npu_b_total=0u;
+        const bool seletivo_mx=propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && r.plano.gdn_mxfp4;
+        for(const uint32_t idx_b:indices) {
+            const auto& bk=r.plano.bancos[idx_b];
+            if(bk.classe!="peso" || bk.dtype!="U8_E3_B" || bk.camada<0) continue;
+            if(bk.bytes!=cadeia_NPU_E3::BYTES_B_NPU_E3 || !bk.endereco)
+                throw std::runtime_error("npu_e3_b_residente: invalid U8_E3_B bank "+bk.nome);
+            char pre[8];
+            std::snprintf(pre,sizeof pre,"L%02d",bk.camada);
+            const std::string nome_orig=std::string(pre)+(seletivo_mx ? ".gdn.in_proj_qk.peso" : ".gdn.in_proj.peso");
+            const auto& b_orig=r.plano.bancos.at(r.plano.exigir(nome_orig));
+            if(b_orig.dtype!="I8" || !b_orig.endereco)
+                throw std::runtime_error("npu_e3_b_residente: missing INT8 source bank "+nome_orig);
+            hipLaunchKernelGGL(cadeia_NPU_E3::preparar_B_W8_E3_preformatado,dim3(256),dim3(256),0,nullptr,
+                               reinterpret_cast<const int8_t*>(b_orig.endereco),
+                               reinterpret_cast<uint8_t*>(bk.endereco),
+                               cadeia_NPU_E3::DESL_CANAL_NPU_E3,
+                               cadeia_NPU_E3::N_FAIXA_NPU_E3,
+                               cadeia_NPU_E3::K_ENTRADA_E3,
+                               cadeia_NPU_E3::COLUNAS_UNIDADE_PADRAO_E3);
+            HIPR(hipGetLastError());
+            ++qtd_npu_b;
+            bytes_npu_b_total+=bk.bytes;
+        }
+        if(qtd_npu_b) {
+            HIPR(hipDeviceSynchronize());
+            std::printf("RESULTADO npu_e3_b_residente bancos=%zu bytes_por_banco=%zu bytes_total=%llu colunas_unidade=%d\n",
+                        qtd_npu_b,size_t(cadeia_NPU_E3::BYTES_B_NPU_E3),(unsigned long long)bytes_npu_b_total,
+                        int(cadeia_NPU_E3::COLUNAS_UNIDADE_PADRAO_E3));
+        }
+    }
+    {
+        struct ItemBitpack {
+            size_t pos=0;
+            uint32_t bytes_comp=0;
+            uint64_t bytes_alinhados256=0;
+            void* tmp_dev=nullptr;
+        };
+        std::vector<ItemBitpack> itens_bp;
+        size_t qtd_bp=0u;
+        uint64_t logico_bp=0u,comp_bp=0u,aloc_bp=0u;
+        try {
+            for(size_t pos=0;pos<indices.size();++pos) {
+                auto& b=r.plano.bancos[indices[pos]];
+                if(!eh_bitpack_int8(b)) continue;
+                if(b.nome.size()<=8 || b.nome.compare(b.nome.size()-8,8,".bitpack")!=0)
+                    throw std::runtime_error("bitpack_int8_residente: unexpected bank name "+b.nome);
+                const std::string nome_orig=b.nome.substr(0,b.nome.size()-8)+".peso";
+                const auto& b_orig=r.plano.bancos.at(r.plano.exigir(nome_orig));
+                uint32_t lin_bp=0u,col_bp=0u,passo_bp=0u,cls_bp=0u;
+                if(!descrever_banco_bitpack_int8(b_orig,lin_bp,col_bp,passo_bp,cls_bp) || !b_orig.endereco)
+                    throw std::runtime_error("bitpack_int8_residente: invalid INT8 source bank "+nome_orig);
+                auto comp=bitpack_int8_lossless::comprimir_um_banco_bitpack_int8_hip(
+                    reinterpret_cast<const int8_t*>(b_orig.endereco),lin_bp,col_bp,passo_bp,b.nome);
+                itens_bp.push_back({pos,comp.bytes_comp,uint64_t(comp.bytes_alinhados256),comp.ptr_dev});
+                logico_bp+=uint64_t(lin_bp)*uint64_t(col_bp);
+                comp_bp+=comp.bytes_comp;
+                aloc_bp+=uint64_t(comp.bytes_alinhados256);
+                ++qtd_bp;
+            }
+            if(aloc_bp) {
+                const uint64_t total_bp_aloc=alinhar4k(aloc_bp);
+                void* arena_bp=nullptr;
+                HIPR(hipMalloc(&arena_bp,size_t(total_bp_aloc)));
+                r.arenas.push_back(arena_bp);
+                uint64_t off_bp=0u;
+                for(auto& it:itens_bp) {
+                    auto& b=r.plano.bancos[indices[it.pos]];
+                    const uint64_t novo_end=reinterpret_cast<uint64_t>(arena_bp)+off_bp;
+                    HIPR(hipMemcpy(reinterpret_cast<void*>(novo_end),it.tmp_dev,size_t(it.bytes_alinhados256),hipMemcpyDeviceToDevice));
+                    HIPR(hipFree(it.tmp_dev));
+                    it.tmp_dev=nullptr;
+                    r.bancos[it.pos]={novo_end,it.bytes_alinhados256};
+                    b.endereco=novo_end;
+                    b.bytes_bitpack_int8=it.bytes_comp;
+                    bytes+=it.bytes_alinhados256;
+                    off_bp+=it.bytes_alinhados256;
+                }
+                HIPR(hipDeviceSynchronize());
+                std::printf("RESULTADO bitpack_int8_residente bancos=%zu logico_bytes=%llu comp_bytes=%llu "
+                            "alocado_bytes=%llu bpw=%.3f erros_roundtrip=0\n",
+                            qtd_bp,(unsigned long long)logico_bp,(unsigned long long)comp_bp,(unsigned long long)aloc_bp,
+                            logico_bp ? (8.0*double(comp_bp)/double(logico_bp)) : 0.0);
+            }
+        } catch(...) {
+            for(auto& it:itens_bp) if(it.tmp_dev) (void)hipFree(it.tmp_dev);
+            throw;
+        }
+    }
     if(r.o.mxfp4_delta_e8m0) {
         constexpr uint64_t BYTES_BRUTOS_MOE =
             uint64_t(dimensoes_modelo::MOE_LINHAS_ROTEADOR) *
@@ -496,7 +599,7 @@ bool atender_motor(Residente& r,const json::Valor& pedido,CanalControle& canal) 
         for(size_t i=1;i<argumentos.size();++i) {
             const auto& ag=argumentos[i];
             if(ag.rfind("prefill_NPU=",0)==0 && ag.size()>12) {
-                recusar("xrt_coreutil.dll missing in the resident (npu_xrt=0): prefill_NPU route refused before loading the DLL; use GPU_declarada (--no-npu)","");
+                recusar("xrt_coreutil.dll unavailable in the resident (npu_xrt=0): prefill_NPU route refused before loading the DLL (on POSIX, use GPU_declarada / --no-npu; on Windows, install the AMD XRT NPU driver)","");
                 return true;
             }
         }
@@ -638,14 +741,13 @@ int main(int argc,char** argv) {
 #if defined(_WIN32)
         for(const wchar_t* presa:DLL_PRESAS)
             if(!LoadLibraryW(presa)) falha_win32("LoadLibraryW("+estreito(presa)+") to pin the DLL between exchanges");
-        if(LoadLibraryW(NOME_DLL_XRT)) {
-            r.npu_xrt_disponivel=true;
-        } else {
-            const DWORD err=GetLastError();
-            std::printf("resident warning: %s missing (win32=%lu) — NPU unavailable; use the GPU_declarada route (--no-npu)\n",
-                        estreito(NOME_DLL_XRT).c_str(),static_cast<unsigned long>(err));
-            std::fflush(stdout);
-        }
+#if defined(MK395_MODELO_MISTRAL5_NANO)
+        r.npu_xrt_disponivel=(LoadLibraryW(NOME_DLL_XRT)!=nullptr);
+#else
+        if(!LoadLibraryW(NOME_DLL_XRT))
+            falha_win32("LoadLibraryW("+estreito(NOME_DLL_XRT)+"): NPU XRT runtime is mandatory on Windows");
+        r.npu_xrt_disponivel=true;
+#endif
 #else
         {
             const std::string soname_hip="libhiprtc.so."+std::to_string(HIP_VERSION_MAJOR);

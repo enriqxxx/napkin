@@ -72,8 +72,13 @@
   },
   "visao": "vision\\torre_visao.safetensors",
   "npu_e3": [
-    "npu\\densa_M256_K2560_N6144.e3",
-    "npu\\densa_M2048_K2560_N6144.e3"
+    "npu\\densa_M2048_K2048_N1024_lr_urtp.e3",
+    "npu\\densa_M2048_K2048_N2048_lr_urtp.e3",
+    "npu\\densa_M2048_K2560_N1024_lr_urtp.e3",
+    "npu\\densa_M2048_K2560_N4096_lr_urtp.e3",
+    "npu\\densa_M2048_K2560_N6144.e3",
+    "npu\\densa_M2048_K2560_N6144_lr_urtp.e3",
+    "npu\\densa_M256_K2560_N6144.e3"
   ],
   "artefatos": [
     {
@@ -97,9 +102,89 @@
       "sha256": "21b0404bca62584c06b35b482282f460681f6122f3f4afa2d6c5baddb4f17519"
     },
     {
+      "caminho": "npu/densa_M2048_K2048_N1024_lr_urtp.e3",
+      "bytes": 984,
+      "sha256": "74737b99a6fa1f12c17188bc453f34a4aff5c74a32ad93b9adf958315e054cb3"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N1024_lr_urtp/e3_x1bf16_M2048_K2048_N1024_c64a16k128n128_lr_urtp.bin",
+      "bytes": 22928,
+      "sha256": "ec6630042b83a880561538ae96578bf2c900749d040009bbd591c9c4d1af6e65"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N1024_lr_urtp/e3_x1bf16_M2048_K2048_N1024_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
+      "bytes": 579224,
+      "sha256": "0a3304a7d98d2b94a40d5f75993c6b2e7d61ce083ba5f59b2c11c70ded44f3f7"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N1024_lr_urtp/e3_x1bf16_M2048_K2048_N1024_c64a16k128n128_lr_urtp.xclbin",
+      "bytes": 122398,
+      "sha256": "44ae4828cf2c284cb0ac477234d9ba689375de730bba1aeeb57aba6d09ccc5ea"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N2048_lr_urtp.e3",
+      "bytes": 984,
+      "sha256": "b7771f84acf12f2b621254a4d34af279728a39241e07242c987df0865377016a"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N2048_lr_urtp/e3_x1bf16_M2048_K2048_N2048_c64a16k128n128_lr_urtp.bin",
+      "bytes": 39120,
+      "sha256": "fdfcb3cc235ecabacd784444403ae2f38238b9d9cffd36062cbc282350742800"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N2048_lr_urtp/e3_x1bf16_M2048_K2048_N2048_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
+      "bytes": 637216,
+      "sha256": "479a0d41071cff292c65e6fd60ac1a1dba05d076f6977eba2682864f68e14663"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N2048_lr_urtp/e3_x1bf16_M2048_K2048_N2048_c64a16k128n128_lr_urtp.xclbin",
+      "bytes": 122398,
+      "sha256": "44ae4828cf2c284cb0ac477234d9ba689375de730bba1aeeb57aba6d09ccc5ea"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2560_N1024_lr_urtp.e3",
+      "bytes": 984,
+      "sha256": "7323238a16e421fc1e7431d5c78662868d39d69dae7ff709205a9ebbe429a3d3"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2560_N1024_lr_urtp/e3_x1bf16_M2048_K2560_N1024_c64a16k128n128_lr_urtp.bin",
+      "bytes": 18064,
+      "sha256": "9037371272a530880e4b6592754dc50f9236e074938c30cdc6879420997ac8a2"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2560_N1024_lr_urtp/e3_x1bf16_M2048_K2560_N1024_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
+      "bytes": 573041,
+      "sha256": "e0013d7cd3bb0ff70102983d191dc71ddeb3c5c7230bac2ca818b8c93b5d2850"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2560_N1024_lr_urtp/e3_x1bf16_M2048_K2560_N1024_c64a16k128n128_lr_urtp.xclbin",
+      "bytes": 122398,
+      "sha256": "44ae4828cf2c284cb0ac477234d9ba689375de730bba1aeeb57aba6d09ccc5ea"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2560_N4096_lr_urtp.e3",
+      "bytes": 984,
+      "sha256": "60d345bb744c66041c5f1ff4eb7438c92fb08510872b7332b2a6ace9d39e20d9"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2560_N4096_lr_urtp/e3_x1bf16_M2048_K2560_N4096_c64a16k128n128_lr_urtp.bin",
+      "bytes": 66640,
+      "sha256": "82c5d0420d882853b08607bdc4d2b6fa48bc6c5b35e8a3350a850aac9b8f9018"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2560_N4096_lr_urtp/e3_x1bf16_M2048_K2560_N4096_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
+      "bytes": 774840,
+      "sha256": "8f95310e1992d9fab10003d83c6d205699853b9ba6468ab37aa0404ce8238cbf"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2560_N4096_lr_urtp/e3_x1bf16_M2048_K2560_N4096_c64a16k128n128_lr_urtp.xclbin",
+      "bytes": 122398,
+      "sha256": "44ae4828cf2c284cb0ac477234d9ba689375de730bba1aeeb57aba6d09ccc5ea"
+    },
+    {
       "caminho": "npu/densa_M2048_K2560_N6144.e3",
-      "bytes": 853,
-      "sha256": "504a14db0cc770f85143e468d785f2994b57ab32e9e7e079dd9daff84a346f44"
+      "bytes": 922,
+      "sha256": "788da559ec3afe9699dda6f4e179d6fdf17e9bbe9c401d768a6fde97ca20ef29"
     },
     {
       "caminho": "npu/densa_M2048_K2560_N6144/e3_x1bf16_M2048_K2560_N6144_c64a16k128n128_lr.bin",
@@ -112,9 +197,29 @@
       "sha256": "815aa77a2902d828778578665c5aed67ea5648c2d3c4659bf210553b4807928f"
     },
     {
+      "caminho": "npu/densa_M2048_K2560_N6144_lr_urtp.e3",
+      "bytes": 984,
+      "sha256": "e2675d615f43cb21a61c8b3d6dd9bd9318f5a240e4b01687174936d0bdd31b9c"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2560_N6144_lr_urtp/e3_x1bf16_M2048_K2560_N6144_c64a16k128n128_lr_urtp.bin",
+      "bytes": 99472,
+      "sha256": "55a7c9bf6605bde66fa3fd6eac9e7f4f8ee173311fc30767467a1e8bb1b63b5b"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2560_N6144_lr_urtp/e3_x1bf16_M2048_K2560_N6144_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
+      "bytes": 912093,
+      "sha256": "033f7de6e729ceeedf02cb77a133ba6d645b21e440e70cb6dff9a5a7713eab09"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2560_N6144_lr_urtp/e3_x1bf16_M2048_K2560_N6144_c64a16k128n128_lr_urtp.xclbin",
+      "bytes": 122398,
+      "sha256": "44ae4828cf2c284cb0ac477234d9ba689375de730bba1aeeb57aba6d09ccc5ea"
+    },
+    {
       "caminho": "npu/densa_M256_K2560_N6144.e3",
-      "bytes": 846,
-      "sha256": "680d7247bae830b41a14d78e0eb3925daa8000e41e62ef5adaf2d87054cbf1b5"
+      "bytes": 915,
+      "sha256": "dde8d69b46cda264ccc2e61c709a2dec64bb5610b9febcaeaa0d5a412e3c8ace"
     },
     {
       "caminho": "npu/densa_M256_K2560_N6144/e3_x1bf16_M256_K2560_N6144_c64a16k128n128_lr.bin",
@@ -130,6 +235,21 @@
       "caminho": "npu/plano_densas.json",
       "bytes": 1236,
       "sha256": "9660bd2142610a76f55ec1a6c503d47abda3e98ec824b8305162bac293315ddf"
+    },
+    {
+      "caminho": "npu/plano_densas_lr_urtp.json",
+      "bytes": 3553,
+      "sha256": "569692ef67aa07813b17e1e5d9a3be2777f1f653ee52af8ccda25933ec5cbcb3"
+    },
+    {
+      "caminho": "vision/torre_visao.json",
+      "bytes": 56214,
+      "sha256": "30f70c6fb606d4db03ca552d5e5b40aa18dbb06dc0e5b0cb944fca5e1fe704f0"
+    },
+    {
+      "caminho": "vision/torre_visao.safetensors",
+      "bytes": 897899192,
+      "sha256": "9bc7fc6869fce047626716bb9640eab81916715558afcb83f156cff733710ff2"
     }
   ],
   "kv_modelo": {

@@ -458,7 +458,8 @@ __global__ void __launch_bounds__(256) cabeca_refino_wmma_lote_m16(const uint8_t
  * Refino INT8 exato em VALU (dot2 F16->FP32) das unidades vivas da triagem, sem LDS de ativação.
  *
  * @tparam V número de vagas do conjunto (1 ou 2 -> M = 4 ou 8)
- * @param peso_int8 global.lm_head.peso INT8 [VOCAB][OCULTO]
+ * @tparam BITPACK falso para `global.lm_head.peso` INT8 bruto `[VOCAB][OCULTO]`; verdadeiro para banco `U8_BITPACK_I8` (`global.lm_head.bitpack`)
+ * @param peso_int8 `global.lm_head.peso` INT8 `[VOCAB][OCULTO]` quando `BITPACK=false`, ou banco `U8_BITPACK_I8` com cabeçalho quando `BITPACK=true`
  * @param escala global.lm_head.escala FP32 [VOCAB]
  * @param x_f16 ativação F16 permutada SUB = 32 [4·V][OCULTO/2] gravada pela triagem
  * @param linhas donos das linhas, os mesmos da triagem
@@ -471,7 +472,7 @@ __global__ void __launch_bounds__(256) cabeca_refino_wmma_lote_m16(const uint8_t
  * @llmdoc Grid (CABECA_GRUPOS) × 256. Cada via soma fatias de 32 colunas em ordem crescente, e a borboleta junta as fatias. A primeira volta do
  *   laço dá o corte, e a unidade de cada volta vai para a L2 de uma vez, antes da conta, que a lê em série.
  */
-template <int V>
+template <int V, bool BITPACK = false>
 __global__ void __launch_bounds__(256) cabeca_refino_valu_lote_m16(const uint8_t* __restrict__ peso_int8,
                                                                    const float* __restrict__ escala,
                                                                    const uint32_t* __restrict__ x_f16,
@@ -502,6 +503,12 @@ __global__ void __launch_bounds__(256) cabeca_refino_valu_lote_m16(const uint8_t
     const int m = idx - r * M;
     const megakernel::amostragem::SorteioDaLinha sorteio = linhas.sorteio(uint32_t(m));
     const CodigoAquecido<3> codigo;
+    bitpack_int8_lossless::VisaoBitpackInt8 vis_bp{};
+    uint32_t pal_max_bp = 0u;
+    if constexpr (BITPACK) {
+        vis_bp = bitpack_int8_lossless::abrir_visao_bitpack_int8(peso_int8);
+        pal_max_bp = bitpack_int8_lossless::palavras_dados_bitpack_int8(peso_int8) - 1u;
+    }
 
     int32_t chv[1] = {INT32_MIN};
     uint32_t ids[1] = {0xFFFFFFFFu};
@@ -509,48 +516,96 @@ __global__ void __launch_bounds__(256) cabeca_refino_valu_lote_m16(const uint8_t
     // Pontuação exata da linha `r` da unidade com o token `m` desta via; guarda a melhor.
     auto refinar = [&](int unidade) {
         const int base = unidade * f3s::CAB_RU;
-        const uint8_t* pw = peso_int8 + size_t(base) * size_t(K);
-        const uint32_t trazida[2] = {*reinterpret_cast<const uint32_t*>(pw + size_t(lane) * 128u),
-                                     *reinterpret_cast<const uint32_t*>(pw + size_t(min(lane + 32, K / 64 - 1)) * 128u)};
-        auto ler = [&](int c, uint4 (&w)[2]) {
-            const uint4* p = reinterpret_cast<const uint4*>(pw + size_t(c) * 32u);
-            w[0] = p[0];
-            w[1] = p[1];
-        };
         float acc[V_BORB];
 #pragma unroll
         for (int j = 0; j < V_BORB; ++j) acc[j] = 0.0f;
-        uint4 prox[2];
-        ler(lane, prox);
+        if constexpr (BITPACK) {
+            const uint64_t idx32_base = uint64_t(base) * uint64_t(K);
+            const uint32_t sb0 = __builtin_amdgcn_readfirstlane(uint32_t(idx32_base >> 9));
+            const uint32_t desl0 = uint32_t(__builtin_bit_cast(bitpack_int8_lossless::PtrConstU64Bitpack, vis_bp.cabecalhos)[sb0]);
+            const uint32_t trazida[2] = {
+                vis_bp.dados_u32[min(desl0 + uint32_t(lane) * 32u, pal_max_bp)],
+                vis_bp.dados_u32[min(desl0 + uint32_t(min(lane + 32, K / 64 - 1)) * 32u, pal_max_bp)],
+            };
+            auto pct_prox = bitpack_int8_lossless::pedir_subbloco32_linear_bitpack<false>(
+                vis_bp, idx32_base + uint64_t(lane) * 32ull);
 #pragma unroll 1
-        for (int i = 0; i < NL; ++i) {
-            const uint4 w0 = prox[0], w1 = prox[1];
-            if (i + 1 < NL) ler(lane + f3s::ONDA * (i + 1), prox);
-            const int c = lane + f3s::ONDA * i;
-            const int rr = c / FPL;
-            const int kc = c - rr * FPL;
-            const uint32_t w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
-            f3s::meio2 wq[16];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) f3s::int8x4_para_meio2(w[j], wq[2 * j], wq[2 * j + 1]);
-#pragma unroll
-            for (int mm = 0; mm < M; ++mm) {
-                const uint4* xp = reinterpret_cast<const uint4*>(x_f16 + size_t(mm) * size_t(K / 2)) + kc;
-                float p = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const uint4 xv = xp[j * (K / 32)];
-                    p = f3s::dot2(wq[4 * j + 0], f3s::como_meio2(xv.x), p);
-                    p = f3s::dot2(wq[4 * j + 1], f3s::como_meio2(xv.y), p);
-                    p = f3s::dot2(wq[4 * j + 2], f3s::como_meio2(xv.z), p);
-                    p = f3s::dot2(wq[4 * j + 3], f3s::como_meio2(xv.w), p);
+            for (int i = 0; i < NL; ++i) {
+                const auto pct_cur = pct_prox;
+                if (i + 1 < NL) {
+                    pct_prox = bitpack_int8_lossless::pedir_subbloco32_linear_bitpack<false>(
+                        vis_bp, idx32_base + uint64_t(lane + f3s::ONDA * (i + 1)) * 32ull);
                 }
+                bitpack_int8_lossless::i32x4_bitpack m0_bp{}, m1_bp{};
+                bitpack_int8_lossless::desempacotar_subbloco32_v4i32_bitpack(pct_cur, m0_bp, m1_bp);
+                const uint4 w0 = __builtin_bit_cast(uint4, m0_bp);
+                const uint4 w1 = __builtin_bit_cast(uint4, m1_bp);
+                const int c = lane + f3s::ONDA * i;
+                const int rr = c / FPL;
+                const int kc = c - rr * FPL;
+                const uint32_t w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+                f3s::meio2 wq[16];
 #pragma unroll
-                for (int q = 0; q < f3s::CAB_RU; ++q) acc[q * M + mm] = (rr == q) ? acc[q * M + mm] + p : acc[q * M + mm];
-                if ((mm & 3) == 3) __builtin_amdgcn_sched_barrier(0);   // sem ela, a ativação de todos os tokens entra junta em registradores
+                for (int j = 0; j < 8; ++j) f3s::int8x4_para_meio2(w[j], wq[2 * j], wq[2 * j + 1]);
+#pragma unroll
+                for (int mm = 0; mm < M; ++mm) {
+                    const uint4* xp = reinterpret_cast<const uint4*>(x_f16 + size_t(mm) * size_t(K / 2)) + kc;
+                    float p = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint4 xv = xp[j * (K / 32)];
+                        p = f3s::dot2(wq[4 * j + 0], f3s::como_meio2(xv.x), p);
+                        p = f3s::dot2(wq[4 * j + 1], f3s::como_meio2(xv.y), p);
+                        p = f3s::dot2(wq[4 * j + 2], f3s::como_meio2(xv.z), p);
+                        p = f3s::dot2(wq[4 * j + 3], f3s::como_meio2(xv.w), p);
+                    }
+#pragma unroll
+                    for (int q = 0; q < f3s::CAB_RU; ++q) acc[q * M + mm] = (rr == q) ? acc[q * M + mm] + p : acc[q * M + mm];
+                    if ((mm & 3) == 3) __builtin_amdgcn_sched_barrier(0);
+                }
             }
+            asm volatile("" : : "v"(trazida[0]), "v"(trazida[1]));
+        } else {
+            const uint8_t* pw = peso_int8 + size_t(base) * size_t(K);
+            const uint32_t trazida[2] = {*reinterpret_cast<const uint32_t*>(pw + size_t(lane) * 128u),
+                                         *reinterpret_cast<const uint32_t*>(pw + size_t(min(lane + 32, K / 64 - 1)) * 128u)};
+            auto ler = [&](int c, uint4 (&w)[2]) {
+                const uint4* p = reinterpret_cast<const uint4*>(pw + size_t(c) * 32u);
+                w[0] = p[0];
+                w[1] = p[1];
+            };
+            uint4 prox[2];
+            ler(lane, prox);
+#pragma unroll 1
+            for (int i = 0; i < NL; ++i) {
+                const uint4 w0 = prox[0], w1 = prox[1];
+                if (i + 1 < NL) ler(lane + f3s::ONDA * (i + 1), prox);
+                const int c = lane + f3s::ONDA * i;
+                const int rr = c / FPL;
+                const int kc = c - rr * FPL;
+                const uint32_t w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+                f3s::meio2 wq[16];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) f3s::int8x4_para_meio2(w[j], wq[2 * j], wq[2 * j + 1]);
+#pragma unroll
+                for (int mm = 0; mm < M; ++mm) {
+                    const uint4* xp = reinterpret_cast<const uint4*>(x_f16 + size_t(mm) * size_t(K / 2)) + kc;
+                    float p = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint4 xv = xp[j * (K / 32)];
+                        p = f3s::dot2(wq[4 * j + 0], f3s::como_meio2(xv.x), p);
+                        p = f3s::dot2(wq[4 * j + 1], f3s::como_meio2(xv.y), p);
+                        p = f3s::dot2(wq[4 * j + 2], f3s::como_meio2(xv.z), p);
+                        p = f3s::dot2(wq[4 * j + 3], f3s::como_meio2(xv.w), p);
+                    }
+#pragma unroll
+                    for (int q = 0; q < f3s::CAB_RU; ++q) acc[q * M + mm] = (rr == q) ? acc[q * M + mm] + p : acc[q * M + mm];
+                    if ((mm & 3) == 3) __builtin_amdgcn_sched_barrier(0);   // sem ela, a ativação de todos os tokens entra junta em registradores
+                }
+            }
+            asm volatile("" : : "v"(trazida[0]), "v"(trazida[1]));
         }
-        asm volatile("" : : "v"(trazida[0]), "v"(trazida[1]));
         f3s::reduzir_borboleta<V_BORB>(acc, lane);
         const uint32_t n = uint32_t(base + r);
         const int32_t chave = u6_chave(megakernel::amostragem::pontos_sorteio(sorteio, acc[0] * escala[n],

@@ -20,8 +20,9 @@
  *   ReservaPrefillGrandeHIP, LoteDecodeMTPHIP e os auxiliares do arquivo); não é um cabeçalho autônomo. Com duas vagas ou
  *   mais, o re-draft vai avulso, para os drafts unidos das vagas convergirem num lançamento só, e a base da cabeça podada
  *   é comum: a vaga 0 guarda base e cauda, as outras só a cauda de 4224 linhas. Com uma vaga, o re-draft vai fundido nos
- *   drafts unidos (draft-passo-m1x3-r<k>) e não há conjunto nem espera de drafts. A comparação de bits é com uma vaga na
- *   mesma rota; a rota GPU não implica igualdade com a rota NPU.
+ *   drafts unidos (draft-passo-m1x3-r<k>) e não há conjunto nem espera de drafts. A comparação de bits vale dentro da
+ *   mesma cardinalidade/rota aritmética (com VERIFY_DENSAS_WMMA ativo, V >= 3 usa WMMA cooperativo nas densas INT8/HC e
+ *   V <= 2 usa VALU); a rota GPU também não implica igualdade com a rota NPU.
  */
 #pragma once
 
@@ -666,7 +667,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         const std::function<const uint8_t*(const uint8_t*,const char*)> mapearDelta=
             [&bancoDeltaE8M0](const uint8_t* ptr,const char* ctx) { return bancoDeltaE8M0.mapear_escala_moe(ptr,ctx); };
         pesosVerifyM16=criar_pesos_verify_m16_hip(
-            F4.ls,seqs.at(0).v.at(s4).end,&plano,yarnFreqDev,mapearDelta);
+            F4.ls,seqs.at(0).v.at(s4).end,&plano,yarnFreqDev,mapearDelta,o.bitpack_int8_mascara);
         // Substitui verify-m4 B1 (V = 1, M = 4) por ExecutorVerifyLoteHIP<1>.
         for(uint32_t k=0;k<N;++k) {
             ParamVerifyLoteFabrica pv{};
@@ -960,7 +961,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         {
             const auto& redraft1=formas.at(sm[1]);
             auto vinculosDraft=resolver_draft_prefill_bloco(
-                redraft1.ls,q.v.at(sm[1]).end,propriedades_modelo::ENTRADAS_MXFP4 && plano.gdn_mxfp4_modo!=0,paginasPoolFp8);
+                redraft1.ls,q.v.at(sm[1]).end,propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4 && plano.gdn_mxfp4_modo!=0,paginasPoolFp8);
             if(yarnFreqDev) vinculosDraft.frequencias=reinterpret_cast<uint64_t>(yarnFreqDev);
             vinculosDraft.mscaleYarn=yarnMscale;
             x.draftBloco=std::make_unique<ExecutorDraftPrefillBlocoHIP>(

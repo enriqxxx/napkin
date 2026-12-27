@@ -495,6 +495,12 @@ inline std::vector<Ligacao> sintetizar_forma_alvo_qwen(const Plano& plano,
     constexpr uint64_t MOE_BANCO_W = uint64_t(MOE_LINHAS_ROTEADOR) * MOE_INTERMEDIARIO * OCULTO / 2u;
     constexpr uint64_t MOE_BANCO_S = uint64_t(MOE_LINHAS_ROTEADOR) * MOE_INTERMEDIARIO * OCULTO / 32u;
 
+    const bool mxfp4_seletivo = propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && plano.gdn_mxfp4;
+    const uint64_t linhas_qsa_ent_man =
+        mxfp4_seletivo ? uint64_t(propriedades_modelo::QSA_LINHAS_MXFP4_SELETIVO) : uint64_t(ATENCAO_LINHAS_ENTRADA);
+    const uint64_t linhas_gdn_ent_man =
+        mxfp4_seletivo ? uint64_t(propriedades_modelo::GDN_LINHAS_VZ_MXFP4) : uint64_t(GDN_LINHAS_ENTRADA);
+
     for (int c = 0; c < CAMADAS; ++c) {
         const std::string L = prefixo_camada_qwen(c);
         const bool eh_qsa = ((c + 1) % INTERVALO_ATENCAO == 0);
@@ -505,8 +511,8 @@ inline std::vector<Ligacao> sintetizar_forma_alvo_qwen(const Plano& plano,
         if (eh_qsa) {
             anexar_estados_qsa_manifesto(man, L + ".self_attn.w8a16.", contexto);
             adicionar_buf_manifesto(man, L + ".qsa.entrada.peso", "fp8", "peso",
-                                    uint64_t(ATENCAO_LINHAS_ENTRADA) * OCULTO);
-            adicionar_buf_manifesto(man, L + ".qsa.entrada.escala", "f32", "peso", ATENCAO_LINHAS_ENTRADA);
+                                    linhas_qsa_ent_man * OCULTO);
+            adicionar_buf_manifesto(man, L + ".qsa.entrada.escala", "f32", "peso", linhas_qsa_ent_man);
             adicionar_buf_manifesto(man, L + ".qsa.o_proj.peso", "fp8", "peso", uint64_t(OCULTO) * ATENCAO_DIM);
             adicionar_buf_manifesto(man, L + ".qsa.o_proj.escala", "f32", "peso", OCULTO);
             adicionar_buf_manifesto(man, L + ".qsa.q_norm", "f32", "peso", ATENCAO_DIM_CABECA);
@@ -527,8 +533,8 @@ inline std::vector<Ligacao> sintetizar_forma_alvo_qwen(const Plano& plano,
             adicionar_buf_manifesto(man, L + ".linear_attn.rec.decaimento", "f32", "estado",
                                     uint64_t(GDN_CABECAS_V) * 4u * uint64_t(cap));
             adicionar_buf_manifesto(man, L + ".gdn.in_proj.peso", "fp8", "peso",
-                                    uint64_t(GDN_LINHAS_ENTRADA) * OCULTO);
-            adicionar_buf_manifesto(man, L + ".gdn.in_proj.escala", "f32", "peso", GDN_LINHAS_ENTRADA);
+                                    linhas_gdn_ent_man * OCULTO);
+            adicionar_buf_manifesto(man, L + ".gdn.in_proj.escala", "f32", "peso", linhas_gdn_ent_man);
             adicionar_buf_manifesto(man, L + ".gdn.out_proj.peso", "fp8", "peso", uint64_t(OCULTO) * GDN_DIM_V);
             adicionar_buf_manifesto(man, L + ".gdn.out_proj.escala", "f32", "peso", OCULTO);
             adicionar_buf_manifesto(man, L + ".gdn.conv_w", "f32", "peso", uint64_t(GDN_CANAIS_CONV) * 4u);

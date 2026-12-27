@@ -20,8 +20,9 @@ std::shared_ptr<PesosModeloVerifyM16> criar_pesos_verify_m16_hip(
     const std::vector<uint64_t>& end,
     const Plano* plano,
     const float* yarn_freq_dev,
-    const std::function<const uint8_t*(const uint8_t*, const char*)>& mapear_delta_e8m0) {
-    auto p = std::make_shared<PesosModeloVerifyM16>(resolver_pesos_verify_m16(ls, end, plano));
+    const std::function<const uint8_t*(const uint8_t*, const char*)>& mapear_delta_e8m0,
+    uint32_t bitpack_int8_mascara) {
+    auto p = std::make_shared<PesosModeloVerifyM16>(resolver_pesos_verify_m16(ls, end, plano, bitpack_int8_mascara));
     if (yarn_freq_dev) {
         for (int c = 0; c < int(dimensoes_modelo::CAMADAS); ++c) {
             if (p->camadas[size_t(c)].qsa) {

@@ -49,8 +49,9 @@ struct Banco {
     uint64_t bytes=0;
     int camada=-1;
     uint64_t endereco=0;
-    uint64_t bytes_delta_e8m0=0;  ///< > 0 quando o banco E8M0 MoE já reside comprimido em Delta-E8M0 na VRAM
-    uint64_t bytes_uteis=0;       ///< bytes sem a folga entre linhas (alinhados a 256 B); igual a bytes nos bancos contínuos
+    uint64_t bytes_delta_e8m0=0;    ///< > 0 quando o banco E8M0 MoE já reside comprimido em Delta-E8M0 na VRAM
+    uint64_t bytes_uteis=0;         ///< bytes sem a folga entre linhas (alinhados a 256 B); igual a bytes nos bancos contínuos
+    uint64_t bytes_bitpack_int8=0;  ///< > 0 quando o banco `U8_BITPACK_I8` reside comprimido em Bitpack-INT8 na VRAM
 };
 
 /** Tensor do checkpoint (cabeçalho safetensors). */
@@ -146,6 +147,32 @@ constexpr uint64_t GDN_LINHAS=uint64_t(dimensoes_modelo::GDN_LINHAS_ENTRADA),
     HC_H=uint64_t(dimensoes_modelo::OCULTO),
     HC_BAIXO=uint64_t(dimensoes_modelo::HC_POSTO);
 constexpr size_t SHARDS_CHECKPOINT=(dimensoes_modelo::MODELO_ID==2) ? 33u : 131u;
+
+/**
+ * Classifica um banco INT8 residente (`I8`, `.peso`) candidato ao overlay `Bitpack-INT8` sem perda (`δ = 0`).
+ *
+ * @param b banco de peso do `Plano`
+ * @param linhas saída: linhas lógicas `N` da matriz
+ * @param colunas saída: colunas lógicas `K` da matriz (múltiplo de 32)
+ * @param passo_bruto saída: passo em bytes entre linhas no banco `I8` bruto
+ * @param classe_bit saída: máscara da classe (`1` = `lm_head`)
+ * @return bool `true` se `b` é `global.lm_head.peso` elegível ao `Bitpack-INT8` sem perda (`δ = 0`)
+ * @llmdoc Mantém `global.lm_head.peso` bruto intacto para o prefill/cabeça podada/refino WMMA `V>=3` e registra
+ *   `global.lm_head.bitpack` para a cabeça VALU e WMMA densa estocástica do decode.
+ */
+inline bool descrever_banco_bitpack_int8(const Banco& b,uint32_t& linhas,uint32_t& colunas,
+                                         uint32_t& passo_bruto,uint32_t& classe_bit) noexcept {
+    if((propriedades_modelo::BITPACK_INT8_MASCARA_PADRAO & 1u)==0u)
+        return false;
+    if(b.classe!="peso" || b.dtype!="I8" || b.nome!="global.lm_head.peso")
+        return false;
+    linhas=uint32_t(dimensoes_modelo::VOCABULARIO);
+    colunas=uint32_t(dimensoes_modelo::OCULTO);
+    passo_bruto=colunas;
+    classe_bit=1u;
+    const uint64_t bytes_esp=((uint64_t(linhas)*uint64_t(passo_bruto)+255ull)/256ull)*256ull;
+    return b.bytes==bytes_esp && (colunas%32u)==0u && ((uint64_t(linhas)*uint64_t(colunas))%512ull)==0ull;
+}
 
 /**
  * Lê o cabeçalho de um shard safetensors.
@@ -355,14 +382,17 @@ inline int interpretar_gdn_mxfp4(const std::string& v) {
  * @param x tensor
  * @param cam camada
  * @param d recebe o destino
- * @param gdn_mxfp4_modo 0 (tudo em INT8) ou o modo --fast do modelo: `out_proj` da GDN em MXFP4 e, quando o
- *   modelo tem ENTRADAS_MXFP4, também `qkv+z` da GDN (camadas 1 em diante) e as densas da QSA
+ * @param gdn_mxfp4_modo 0 (tudo em INT8) ou o modo `--fast` do modelo: no modo 6 (`ENTRADAS_MXFP4`, Flash-Next),
+ *   `out_proj` da GDN (`cam >= 0`), `qkv+z` da GDN (`cam >= 1`) e as densas da QSA em MXFP4; no modo 3
+ *   (`ENTRADAS_MXFP4_SELETIVO`, Qwen4), `GDN v|z` + `out_proj` (`cam >= 0`) e `QSA gate|v` + `o_proj` em MXFP4
  * @return bool
  * @throws std::runtime_error: forma ou dtype fora do contrato
- * @llmdoc `L00.gdn.in_proj` permanece sempre INT8 para preservar `PesosBImutaveisE3` da NPU E3; HC, PLE, `lm_head` e
- *   `embed_tokens` permanecem em INT8/F32. Com a entrada da GDN em MXFP4, `Lii.gdn.in_proj` preserva a forma
- *   `[GDN_LINHAS, H/2]` com as últimas `2*GDN_CABECAS_V` linhas zeradas e os pesos `b|a` ficam em
- *   `Lii.gdn.in_proj_ab` INT8.
+ * @llmdoc Na rota `ENTRADAS_MXFP4` (modo 6), `L00.gdn.in_proj` permanece INT8 para os pesos `B` da NPU E3 e as camadas
+ *   `>= 1` mantêm `[GDN_LINHAS, H/2]` em MXFP4 com `b|a` em `Lii.gdn.in_proj_ab` INT8. Na rota `ENTRADAS_MXFP4_SELETIVO`
+ *   (modo 3), todas as camadas GDN (`cam >= 0`) mantêm `q|k` em `Lii.gdn.in_proj_qk` INT8 (fonte dos pesos `B` da NPU E3)
+ *   e `b|a` em `Lii.gdn.in_proj_ab` INT8, gravando `v|z` em `Lii.gdn.in_proj` (`U8_MXFP4_DENSA`), enquanto a QSA separa
+ *   `Q|k|indexer` em `Lii.qsa.entrada_int8` INT8 e `gate|v` em `Lii.qsa.entrada` MXFP4. HC, PLE, `lm_head` e
+ *   `embed_tokens` permanecem em INT8/F32.
  */
 inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& resto,const TensorCru& x,int cam,Destino& d,
                              int gdn_mxfp4_modo=0) {
@@ -395,6 +425,8 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
         IDX_DIM=uint64_t(dimensoes_modelo::INDEXADOR_DIM_CABECA),
         ATN_DC=uint64_t(dimensoes_modelo::ATENCAO_DIM_CABECA);
     const bool entradas_mx=propriedades_modelo::ENTRADAS_MXFP4 && gdn_mxfp4_modo!=0;
+    const bool entradas_sel=propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && gdn_mxfp4_modo!=0;
+    const bool mtp_qsa_out_mx=propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4 && gdn_mxfp4_modo!=0;
     std::smatch g;
     if(std::regex_match(resto,g,re_in)) {
         const std::string parte=g[1];
@@ -404,6 +436,10 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
         if(entradas_mx && cam>=1 && cam<int(CAMADA_MTP)) {
             if(parte=="b" || parte=="a") d=destino_int8(p,pre+".gdn.in_proj_ab",2*GDN_HV,H,parte=="b" ? 0 : GDN_HV,cam);
             else d=destino_mxfp4_densa(p,pre+".gdn.in_proj",GDN_LINHAS,H,l0,cam);
+        } else if(entradas_sel && cam>=0 && cam<int(CAMADA_MTP)) {
+            if(parte=="b" || parte=="a") d=destino_int8(p,pre+".gdn.in_proj_ab",2*GDN_HV,H,parte=="b" ? 0 : GDN_HV,cam);
+            else if(parte=="z") d=destino_mxfp4_densa(p,pre+".gdn.in_proj",uint64_t(propriedades_modelo::GDN_LINHAS_VZ_MXFP4),H,GDN_DV,cam);
+            else throw std::runtime_error("selective GDN in_proj_qkv must be split in montar_plano: "+x.nome);
         } else {
             d=destino_int8(p,pre+".gdn.in_proj",GDN_LINHAS,H,l0,cam);
         }
@@ -424,8 +460,13 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
         const std::string parte=g[1];
         const uint64_t n=parte=="q_proj" ? ATN_Q_PORTA : parte=="indexer.index_qk_proj" ? IDX_LIN : ATN_KV;
         exigir_forma(x,"BF16",{n,H});
-        if(entradas_mx && cam>=0) {
+        if((entradas_mx && cam>=0) || (mtp_qsa_out_mx && cam==int(CAMADA_MTP))) {
             d=destino_mxfp4_densa(p,pre+".qsa.entrada",QSA_ENTRADA_LINHAS,H,entrada.at(parte),cam);
+        } else if(entradas_sel && cam>=0 && cam<int(CAMADA_MTP)) {
+            if(parte=="k_proj") d=destino_int8(p,pre+".qsa.entrada_int8",uint64_t(propriedades_modelo::QSA_LINHAS_INT8_SELETIVO),H,ATN_DIM,cam);
+            else if(parte=="v_proj") d=destino_mxfp4_densa(p,pre+".qsa.entrada",uint64_t(propriedades_modelo::QSA_LINHAS_MXFP4_SELETIVO),H,ATN_DIM,cam);
+            else if(parte=="indexer.index_qk_proj") d=destino_int8(p,pre+".qsa.entrada_int8",uint64_t(propriedades_modelo::QSA_LINHAS_INT8_SELETIVO),H,ATN_DIM+ATN_KV,cam);
+            else throw std::runtime_error("selective QSA q_proj must be split in montar_plano: "+x.nome);
         } else {
             d=destino_int8(p,pre+".qsa.entrada",QSA_ENTRADA_LINHAS,H,entrada.at(parte),cam);
         }
@@ -433,8 +474,8 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
     }
     if(resto=="self_attn.o_proj.weight") {
         exigir_forma(x,"BF16",{H,ATN_DIM});
-        d=entradas_mx && cam>=0 ? destino_mxfp4_densa(p,pre+".qsa.o_proj",H,ATN_DIM,0,cam)
-                                : destino_int8(p,pre+".qsa.o_proj",H,ATN_DIM,0,cam);
+        d=mtp_qsa_out_mx && cam>=0 ? destino_mxfp4_densa(p,pre+".qsa.o_proj",H,ATN_DIM,0,cam)
+                                   : destino_int8(p,pre+".qsa.o_proj",H,ATN_DIM,0,cam);
         return true;
     }
     if(std::regex_match(resto,g,re_nq)) {
@@ -481,6 +522,8 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
     if(gdn_mxfp4_modo!=0 && gdn_mxfp4_modo!=propriedades_modelo::MODO_MXFP4_RAPIDO)
         throw std::runtime_error("gdn_mxfp4="+std::to_string(gdn_mxfp4_modo)+" is not a mode of this model");
     const bool entradas_mx=propriedades_modelo::ENTRADAS_MXFP4 && gdn_mxfp4_modo!=0;
+    const bool entradas_sel=propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && gdn_mxfp4_modo!=0;
+    const bool mtp_qsa_out_mx=propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4 && gdn_mxfp4_modo!=0;
     std::vector<std::filesystem::path> shards;
     for(const auto& e:std::filesystem::directory_iterator(pasta_cabecalhos))
         if(e.path().extension()==".safetensors") shards.push_back(e.path());
@@ -506,6 +549,31 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
         else if(x.nome!="lm_head.weight") throw std::runtime_error("tensor outside the plan: "+x.nome);
         Destino d;
         std::smatch e;
+        if(entradas_sel && cam>=0 && cam<int(CAMADA_MTP) && resto=="linear_attn.in_proj_qkv.weight") {
+            constexpr uint64_t GDN_CONV_CH=uint64_t(dimensoes_modelo::GDN_CANAIS_CONV);
+            constexpr uint64_t QK_LIN=uint64_t(propriedades_modelo::GDN_LINHAS_QK_INT8);
+            constexpr uint64_t V_LIN=uint64_t(dimensoes_modelo::GDN_DIM_V);
+            exigir_forma(x,"BF16",{GDN_CONV_CH,HC_H});
+            TensorCru x_qk=x; x_qk.forma={QK_LIN,HC_H}; x_qk.bytes=QK_LIN*HC_H*2u;
+            p.tensores.push_back({x_qk,destino_int8(p,pre+".gdn.in_proj_qk",QK_LIN,HC_H,0,cam)});
+            TensorCru x_v=x; x_v.forma={V_LIN,HC_H}; x_v.inicio=x.inicio+x_qk.bytes; x_v.bytes=V_LIN*HC_H*2u;
+            p.tensores.push_back({x_v,destino_mxfp4_densa(p,pre+".gdn.in_proj",uint64_t(propriedades_modelo::GDN_LINHAS_VZ_MXFP4),HC_H,0,cam)});
+            continue;
+        }
+        if(entradas_sel && cam>=0 && cam<int(CAMADA_MTP) && resto=="self_attn.q_proj.weight") {
+            constexpr uint64_t ATN_Q_PORTA=uint64_t(dimensoes_modelo::ATENCAO_LINHAS_Q_PORTA);
+            constexpr uint64_t CAB_Q=uint64_t(dimensoes_modelo::ATENCAO_CABECAS_Q);
+            constexpr uint64_t DIM_CAB=uint64_t(dimensoes_modelo::ATENCAO_DIM_CABECA);
+            exigir_forma(x,"BF16",{ATN_Q_PORTA,HC_H});
+            const uint64_t bytes_fatia=DIM_CAB*HC_H*2u;
+            for(uint64_t h_idx=0;h_idx<CAB_Q;++h_idx) {
+                TensorCru x_q=x; x_q.forma={DIM_CAB,HC_H}; x_q.inicio=x.inicio+(2u*h_idx)*bytes_fatia; x_q.bytes=bytes_fatia;
+                p.tensores.push_back({x_q,destino_int8(p,pre+".qsa.entrada_int8",uint64_t(propriedades_modelo::QSA_LINHAS_INT8_SELETIVO),HC_H,h_idx*DIM_CAB,cam)});
+                TensorCru x_g=x; x_g.forma={DIM_CAB,HC_H}; x_g.inicio=x.inicio+(2u*h_idx+1u)*bytes_fatia; x_g.bytes=bytes_fatia;
+                p.tensores.push_back({x_g,destino_mxfp4_densa(p,pre+".qsa.entrada",uint64_t(propriedades_modelo::QSA_LINHAS_MXFP4_SELETIVO),HC_H,h_idx*DIM_CAB,cam)});
+            }
+            continue;
+        }
         if(destino_contrato(p,pre,resto,x,cam,d,gdn_mxfp4_modo)) {
         } else if(std::regex_match(resto,e,re_expert)) {
             const uint32_t ex=e[2].matched ? uint32_t(std::stoul(e[2])) : EXPERT_COMPARTILHADO;
@@ -536,7 +604,7 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
             d.banco=p.banco("peso",pre+".moe.shared_gate","BF16",x.bytes,forma_texto({HC_H}),cam);
         } else if(x.dtype=="BF16" && x.forma.size()==2) {  // _eh_int8: todo BF16 2D fora do router/shared_gate (densas FC do MTP em MXFP4 com entradas_mx)
             const std::string nome_sem=sem_weight(resto);
-            if(entradas_mx && cam==int(CAMADA_MTP) && (nome_sem=="fc_embedding" || nome_sem=="fc_hidden")) {
+            if(mtp_qsa_out_mx && cam==int(CAMADA_MTP) && (nome_sem=="fc_embedding" || nome_sem=="fc_hidden")) {
                 d=destino_mxfp4_densa(p,pre+"."+nome_sem,x.forma[0],x.forma[1],0,cam);
             } else if(cam<0) {  // embed_tokens e lm_head: linhas contínuas, lidas por kernels próprios
                 d=destino_int8_com_passo(p,pre+"."+nome_sem,x.forma[0],x.forma[1],0,cam,x.forma[1]);
@@ -585,6 +653,34 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
         const auto freq=frequencias_rope(uint32_t(double(config["head_dim"].inteiro())*config["partial_rotary_factor"].numero),
                                          config["rope_parameters"]["rope_theta"].numero);
         p.calculados.push_back({p.banco("peso","global.rope_freq","F32",freq.size()*4,forma_texto({freq.size()}),-1),freq});
+    }
+    // Banco `bfp16ebs8` pré-formatado para a NPU E3 (`L00.gdn.in_proj_npu_b`), preenchido na carga do residente:
+    // camada 0 do perfil padrão no Qwen4 (`ENTRADAS_MXFP4_SELETIVO`, ~18,7 GiB residentes); camadas adicionais (e o
+    // Qwen3.8, onde os ~62,7 GiB residentes preservam a folga da abertura local dedicada de 64 GiB) usam formatação
+    // dinâmica em `SessaoE3::montar()` (`B_fallback`) na abertura da troca.
+    if constexpr (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO) {
+        const auto& tipos_npu=config["layer_types"].lista;
+        constexpr uint64_t bytes_npu_b=uint64_t(dimensoes_modelo::GDN_DIM_V)*(uint64_t(dimensoes_modelo::OCULTO)/8ull)*9ull;
+        for(size_t i=0;i<tipos_npu.size();++i) {
+            if(tipos_npu[i].str()!="linear_attention") continue;
+            if(i!=0u) continue;
+            char b[8];std::snprintf(b,sizeof b,"L%02d",int(i));
+            p.banco("peso",std::string(b)+".gdn.in_proj_npu_b","U8_E3_B",bytes_npu_b,forma_texto({bytes_npu_b}),int(i));
+        }
+    }
+    // Banco `U8_BITPACK_I8` sem perda (`δ = 0`) para `global.lm_head` no decode, comprimido e verificado na GPU
+    // durante a carga do residente sem tocar no banco `I8` bruto do prefill e do refino WMMA `V>=3`.
+    {
+        const size_t n_bancos_base=p.bancos.size();
+        for(size_t idx_b=0;idx_b<n_bancos_base;++idx_b) {
+            uint32_t lin_bp=0u,col_bp=0u,passo_bp=0u,cls_bp=0u;
+            if(!descrever_banco_bitpack_int8(p.bancos[idx_b],lin_bp,col_bp,passo_bp,cls_bp)) continue;
+            const std::string nome_orig=p.bancos[idx_b].nome;
+            const int cam_orig=p.bancos[idx_b].camada;
+            const std::string nome_bp=nome_orig.substr(0,nome_orig.size()-5)+".bitpack";
+            p.banco("peso",nome_bp,"U8_BITPACK_I8",uint64_t(lin_bp)*uint64_t(col_bp),
+                    forma_texto({lin_bp,col_bp}),cam_orig);
+        }
     }
     // Estado do decode (forma do F6; ver @llmdoc).
     const auto& tipos=config["layer_types"].lista;

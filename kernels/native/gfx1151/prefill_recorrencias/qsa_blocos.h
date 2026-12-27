@@ -1122,8 +1122,8 @@ static __global__ __launch_bounds__(32 * (PARTES < PARTES_CHEIAS_FUNDIDA ? PARTE
             const int i = int(threadIdx.x) + j * int(blockDim.x);
             if (i < SAIDAS_RODADA) {
                 const int c = i / DIM, d = i % DIM, hl = r * CABECAS_RODADA_FUNDIDA + c;
-                gates[r][j] = p.entrada[size_t(m[r * CABECAS_RODADA_FUNDIDA / Q_POR_KV]) * LINHAS_ENTRADA +
-                                        (g * Q_POR_KV + hl % Q_POR_KV) * 2 * DIM + DIM + d];
+                gates[r][j] = f3_qsahc::ler_porta_atencao_QSA(
+                    p, size_t(m[r * CABECAS_RODADA_FUNDIDA / Q_POR_KV]), g * Q_POR_KV + hl % Q_POR_KV, d);
             }
         }
     int ativas_linha[LINHAS];
@@ -1282,7 +1282,7 @@ static __global__ __launch_bounds__(32 * (PARTES < PARTES_CHEIAS_FUNDIDA ? PARTE
         for (int i = int(threadIdx.x) + GATES_ANTECIPADOS_FUNDIDA * int(blockDim.x); i < SAIDAS_RODADA;
              i += int(blockDim.x)) {
             const int c = i / DIM, d = i % DIM, h = cabeca + c;
-            publicar(i, p.entrada[size_t(linha_m) * LINHAS_ENTRADA + h * 2 * DIM + DIM + d]);
+            publicar(i, f3_qsahc::ler_porta_atencao_QSA(p, size_t(linha_m), h, d));
         }
         sincronizar_CTA_LDS();
     }

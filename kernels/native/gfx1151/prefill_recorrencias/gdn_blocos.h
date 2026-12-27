@@ -54,6 +54,7 @@ struct BuffersGDN {
     float* historico_b;          ///< F32[10240][3], distinto de historico_a
     uint16_t* saida;             ///< BF16[M][6144], entrada do out_proj grande
     bool projecaoBlocada = false; ///< Decisão do executor compartilhada com o produtor; falso conserva o leitor linear.
+    bool vzBlocadaBF16 = false;   ///< Verdadeiro quando `v` e `z` na projeção blocada estão compactados em `BF16` (`δ = 0`).
 };
 
 /** Coluna do primeiro b na projeção de produção qkv|z|b|a. */
@@ -731,6 +732,72 @@ __device__ __forceinline__ void tirar_canal_gdn(const CanalCruGDN& canal, float 
     }
 }
 
+/** Par de dwords (`4 × BF16`, `8 B`) para carga `global_load_b64` com `saddr` nas fatias `v` e `z` em BF16 compacto. */
+typedef uint32_t Tupla2U32GDN __attribute__((ext_vector_type(2)));
+using CanalCruBF16GDN = Tupla2U32GDN[2];
+
+/** Endereço de um elemento `(token, canal)` de `v` ou `z` (`canal >= 2 * GDN_DIM_QK`) na bijeção blocada `BF16` (`δ = 0`). */
+__device__ __forceinline__ const uint16_t* ponteiro_projecao_GDN_VZ_bf16(
+    const float* proj, uint32_t token, uint32_t canal, uint32_t canais) {
+    constexpr uint32_t BASE_VZ = uint32_t(2 * dimensoes_modelo::GDN_DIM_QK);
+    return reinterpret_cast<const uint16_t*>(
+               proj + (size_t(token / 16u) * canais + BASE_VZ) * 16u) +
+           size_t(canal - BASE_VZ) * 16u + (token & 1u) * 8u + ((token & 15u) / 2u);
+}
+
+/** Pede em lote `N` canais `BF16` (`v` ou `z`) da projeção blocada, cortando `50%` dos bytes DRAM e `50%` dos VGPRs. */
+template <int N>
+__device__ __forceinline__ void pedir_canais_bf16_gdn(
+    const float* __restrict__ proj, uint32_t primeiro, int n, int via,
+    const int (&bases)[N], CanalCruBF16GDN (&canais)[N]) {
+    const uint32_t deslocamento =
+        renovar_deslocamento_GDN(uint32_t(via), primeiro) * 16u * uint32_t(sizeof(uint16_t));
+    if (n == LOTE_GDN && (primeiro & 7u) == 0u) {
+        using DoisU32Globais = const __attribute__((address_space(1))) Tupla2U32GDN;
+#pragma unroll
+        for (int f = 0; f < N; ++f)
+#pragma unroll
+            for (int paridade = 0; paridade < 2; ++paridade) {
+                const uint16_t* ptr = ponteiro_projecao_GDN_VZ_bf16(
+                    proj, primeiro + uint32_t(paridade), uint32_t(bases[f]), uint32_t(f3_gdn::LINHAS_IN));
+                canais[f][paridade] = *(DoisU32Globais*)(
+                    prender_endereco_SGPR_GDN((ByteGlobalGDN*)ptr) + deslocamento);
+            }
+        return;
+    }
+    using MeioGlobalGDN = const __attribute__((address_space(1))) uint16_t;
+#pragma unroll
+    for (int f = 0; f < N; ++f) {
+        uint16_t lidos[2][4];
+#pragma unroll
+        for (int tt = 0; tt < LOTE_GDN; ++tt) {
+            const uint32_t token = primeiro + uint32_t(tt < n ? tt : n - 1);
+            const uint16_t* ptr = ponteiro_projecao_GDN_VZ_bf16(
+                proj, token, uint32_t(bases[f]), uint32_t(f3_gdn::LINHAS_IN));
+            lidos[tt & 1][tt >> 1] = *(MeioGlobalGDN*)(
+                prender_endereco_SGPR_GDN((ByteGlobalGDN*)ptr) + deslocamento);
+        }
+#pragma unroll
+        for (int paridade = 0; paridade < 2; ++paridade) {
+            canais[f][paridade][0] = uint32_t(lidos[paridade][0]) | (uint32_t(lidos[paridade][1]) << 16);
+            canais[f][paridade][1] = uint32_t(lidos[paridade][2]) | (uint32_t(lidos[paridade][3]) << 16);
+        }
+    }
+}
+
+/** Desempacota sem perda (`δ = 0`) os `8` valores `BF16` de `pedir_canais_bf16_gdn` no ponto exato de uso. */
+__device__ __forceinline__ void tirar_canal_bf16_gdn(const CanalCruBF16GDN& canal, float (&s)[LOTE_GDN]) {
+#pragma unroll
+    for (int paridade = 0; paridade < 2; ++paridade) {
+        Tupla2U32GDN par = canal[paridade];
+        asm volatile("" : "+v"(par));
+        s[0 + paridade] = __uint_as_float(par[0] << 16);
+        s[2 + paridade] = __uint_as_float(par[0] & 0xffff0000u);
+        s[4 + paridade] = __uint_as_float(par[1] << 16);
+        s[6 + paridade] = __uint_as_float(par[1] & 0xffff0000u);
+    }
+}
+
 /**
  * Tokens de um lote.
  * @param lote índice do lote
@@ -763,7 +830,7 @@ __device__ __forceinline__ int tokens_do_lote_gdn(uint32_t lote, uint32_t tokens
  *   preparado durante o lote L das waves de colunas, com as cargas do L + 2 já pedidas. No começo de cada lote estas waves
  *   trazem ao cache escalar as linhas de q e k dele, com destino nulo. Num lote parcial os históricos voltam ao token n − 1.
  */
-template <bool PROJECAO_BLOCADA, bool EXTREMOS_FUNDIDOS>
+template <bool PROJECAO_BLOCADA, bool EXTREMOS_FUNDIDOS, bool VZ_BF16 = false>
 __device__ __forceinline__ void preparar_grupo_gdn(const BuffersGDN& buffers, uint32_t tokens, int grupo,
     const float* __restrict__ conv_ent, float* __restrict__ conv_sai, LDSColunasGDN& lds, uint32_t inicio, uint32_t inicioHistorico) {
     using f3_gdn::DIM;
@@ -796,10 +863,16 @@ __device__ __forceinline__ void preparar_grupo_gdn(const BuffersGDN& buffers, ui
     const float dtb = p.dtb[hPortas];
 
     /** Valores crus de um lote: os canais da via e a entrada da sua porta (a na wave 0, b na wave 1). */
-    struct Carga {
+    struct CargaFP32 {
         CanalCruGDN canais[CANAIS];
         float porta;
     };
+    struct CargaVZBF16 {
+        CanalCruGDN canais_qk[2];
+        CanalCruBF16GDN canais_v[CABECAS_POR_GRUPO_GDN];
+        float porta;
+    };
+    using Carga = std::conditional_t<VZ_BF16, CargaVZBF16, CargaFP32>;
     /**
      * Pede os valores crus de um lote.
      * @param c saída: cargas do lote
@@ -811,7 +884,16 @@ __device__ __forceinline__ void preparar_grupo_gdn(const BuffersGDN& buffers, ui
     const auto pedir = [&](Carga& c, uint32_t lote) __attribute__((always_inline)) {
         const uint32_t primeiro = inicio + lote * LOTE_GDN;
         const int n = tokens_do_lote_gdn(lote, tokens);
-        pedir_canais_gdn<PROJECAO_BLOCADA>(proj, primeiro, n, x, bases, c.canais);
+        if constexpr (VZ_BF16) {
+            const int bases_qk[2] = {bases[0], bases[1]};
+            int bases_v[CABECAS_POR_GRUPO_GDN];
+#pragma unroll
+            for (int j = 0; j < CABECAS_POR_GRUPO_GDN; ++j) bases_v[j] = bases[2 + j];
+            pedir_canais_gdn<true>(proj, primeiro, n, x, bases_qk, c.canais_qk);
+            pedir_canais_bf16_gdn(proj, primeiro, n, x, bases_v, c.canais_v);
+        } else {
+            pedir_canais_gdn<PROJECAO_BLOCADA>(proj, primeiro, n, x, bases, c.canais);
+        }
         c.porta = 0.f;
         if (onda < 2) {
             const int tt = int(renovar_deslocamento_GDN(uint32_t(x), primeiro)) % LOTE_GDN;
@@ -846,7 +928,12 @@ __device__ __forceinline__ void preparar_grupo_gdn(const BuffersGDN& buffers, ui
          */
         const auto convoluir = [&](int f, float (&s)[LOTE_GDN]) __attribute__((always_inline)) {
             float fila[HIST + LOTE_GDN], bruto[LOTE_GDN];
-            tirar_canal_gdn(c.canais[f], bruto);
+            if constexpr (VZ_BF16) {
+                if (f < 2) tirar_canal_gdn(c.canais_qk[f], bruto);
+                else tirar_canal_bf16_gdn(c.canais_v[f - 2], bruto);
+            } else {
+                tirar_canal_gdn(c.canais[f], bruto);
+            }
 #pragma unroll
             for (int i = 0; i < HIST + LOTE_GDN; ++i) fila[i] = i < HIST ? hist[f][i] : bruto[i - HIST];
 #pragma unroll
@@ -949,7 +1036,7 @@ __device__ __forceinline__ void preparar_grupo_gdn(const BuffersGDN& buffers, ui
  *   Por lote: pede a porta de saída z do lote; tira da LDS o preparo do corrente e o fator RMS do anterior e grava a saída
  *   do anterior; avança os tokens; uma barreira. Os grupos das normas são somados de 0 na ordem dos grupos.
  */
-template <bool PROJECAO_BLOCADA, bool EXTREMOS_FUNDIDOS>
+template <bool PROJECAO_BLOCADA, bool EXTREMOS_FUNDIDOS, bool VZ_BF16 = false>
 __device__ __forceinline__ void recorrer_cabeca_colunas(const BuffersGDN& buffers, uint32_t tokens, int grupo, LDSColunasGDN& lds,
                                                         uint32_t inicio) {
     using f3_gdn::DIM;
@@ -973,7 +1060,7 @@ __device__ __forceinline__ void recorrer_cabeca_colunas(const BuffersGDN& buffer
     const int baseZ[1] = {f3_gdn::LINHA_Z + h * DIM};
     uint16_t* const saida = buffers.saida + size_t(inicio) * f3_gdn::DV + h * DIM;
 
-    CanalCruGDN z[1];
+    std::conditional_t<VZ_BF16, CanalCruBF16GDN, CanalCruGDN> z[1];
     float saidaO[LOTE_GDN];
     /**
      * Grava a saída BF16 de um lote já avançado.
@@ -990,7 +1077,8 @@ __device__ __forceinline__ void recorrer_cabeca_colunas(const BuffersGDN& buffer
 #pragma unroll
         for (int g = 0; g < ONDAS_GDN; ++g) soma += lds.normasSaida[lote & 1][cabeca][xLote % LOTE_GDN][g];
         const int fatores = __float_as_int(rsqrtf(__builtin_fmaf(soma, 1.f / DIM, EPS_RMS)));
-        tirar_canal_gdn(z[0], bruto);
+        if constexpr (VZ_BF16) tirar_canal_bf16_gdn(z[0], bruto);
+        else tirar_canal_gdn(z[0], bruto);
         inverter_logisticas_gdn(bruto, sigmoideZ);
         const uint32_t deslocamento = uint32_t(xLote) * uint32_t(sizeof(uint16_t));
         ByteGlobalGDN* const linhaSaida = prender_endereco_SGPR_GDN((ByteGlobalGDN*)(saida + size_t(lote) * LOTE_GDN * f3_gdn::DV));
@@ -1028,7 +1116,8 @@ __device__ __forceinline__ void recorrer_cabeca_colunas(const BuffersGDN& buffer
         e.escalaK = dividir_escala_gdn(ehQ ? 0.08838834764831845f : 1.f, sqrtf(norma + 1e-6f));   // 1/sqrt(128) em q
         e.escalaQ = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(e.escalaK), 0x160 + LOTE_GDN, 0xf, 0xf, false));
         if (lote) publicar(lote - 1, LOTE_GDN);
-        pedir_canais_gdn<PROJECAO_BLOCADA>(buffers.projecao, inicio + lote * LOTE_GDN, n, x, baseZ, z);
+        if constexpr (VZ_BF16) pedir_canais_bf16_gdn(buffers.projecao, inicio + lote * LOTE_GDN, n, x, baseZ, z);
+        else pedir_canais_gdn<PROJECAO_BLOCADA>(buffers.projecao, inicio + lote * LOTE_GDN, n, x, baseZ, z);
         Tupla8GDN somaV = __builtin_shufflevector(soma0, soma1, 0, 1, 2, 3, 4, 5, 6, 7);
         const Tupla8GDN sigmoideV = __builtin_shufflevector(sig0, sig1, 0, 1, 2, 3, 4, 5, 6, 7);
         avancar_lote_colunas_gdn(S, somaV, sigmoideV, e, &bancoQKGDN[grupo][lote % RANHURAS_QK_GDN][0][0], uint32_t(n));
@@ -1074,13 +1163,13 @@ __device__ __forceinline__ void recorrer_cabeca_colunas(const BuffersGDN& buffer
  * @llmdoc Os dois papéis passam pelas mesmas lotes + 1 barreiras: a primeira entrega o lote 0 e cada uma das outras encerra um
  *   lote das colunas e entrega o seguinte.
  */
-template <bool PROJECAO_BLOCADA, bool EXTREMOS_FUNDIDOS>
+template <bool PROJECAO_BLOCADA, bool EXTREMOS_FUNDIDOS, bool VZ_BF16 = false>
 __device__ __forceinline__ void recorrer_grupo_gdn(const BuffersGDN& buffers, int grupo, const float* __restrict__ entrada,
     float* __restrict__ saida, uint32_t inicio, uint32_t tokens, LDSColunasGDN& lds, uint32_t inicioHistorico = 0) {
     if (__builtin_amdgcn_readfirstlane(int(threadIdx.x)) < THREADS_COLUNAS_GDN)
-        recorrer_cabeca_colunas<PROJECAO_BLOCADA, EXTREMOS_FUNDIDOS>(buffers, tokens, grupo, lds, inicio);
+        recorrer_cabeca_colunas<PROJECAO_BLOCADA, EXTREMOS_FUNDIDOS, VZ_BF16>(buffers, tokens, grupo, lds, inicio);
     else
-        preparar_grupo_gdn<PROJECAO_BLOCADA, EXTREMOS_FUNDIDOS>(buffers, tokens, grupo, entrada, saida, lds, inicio, inicioHistorico);
+        preparar_grupo_gdn<PROJECAO_BLOCADA, EXTREMOS_FUNDIDOS, VZ_BF16>(buffers, tokens, grupo, entrada, saida, lds, inicio, inicioHistorico);
 }
 
 /**
@@ -1115,7 +1204,13 @@ recorrer_gdn_bloco(BuffersGDN buffers, const float* entrada, float* saida, uint3
 static __global__ void __launch_bounds__(THREADS_GDN)
 recorrer_gdn_bloco_blocado(BuffersGDN buffers, const float* entrada, float* saida, uint32_t inicio, uint32_t tokens) {
     __shared__ LDSColunasGDN rascunho;
-    recorrer_grupo_gdn<true, false>(buffers, int(blockIdx.x), entrada, saida, inicio, tokens, rascunho);
+    recorrer_grupo_gdn<true, false, false>(buffers, int(blockIdx.x), entrada, saida, inicio, tokens, rascunho);
+}
+
+static __global__ void __launch_bounds__(THREADS_GDN)
+recorrer_gdn_bloco_blocado_vz_bf16(BuffersGDN buffers, const float* entrada, float* saida, uint32_t inicio, uint32_t tokens) {
+    __shared__ LDSColunasGDN rascunho;
+    recorrer_grupo_gdn<true, false, true>(buffers, int(blockIdx.x), entrada, saida, inicio, tokens, rascunho);
 }
 
 /** CTAs do lançamento compactado: 5/4 dos grupos, uma por WGP do gfx1151. */
@@ -1192,6 +1287,7 @@ __device__ __forceinline__ uint32_t sortear_grupo_compactado_gdn(bool livre) {
  *   palavra. Sem grupo, a CTA inteira sai. HW_ID1 só decide a classe da CTA, ou seja, só o tempo: a partição dos
  *   grupos é a de sortear_grupo_compactado_gdn para qualquer valor lido. A LDS é a dos kernels sem compactação.
  */
+template <bool VZ_BF16 = false>
 __device__ __forceinline__ void recorrer_compactado_gdn(const BuffersGDN& buffers, uint32_t inicioHistorico,
     uint32_t inicio, uint32_t tokens, LDSColunasGDN& lds) {
     uint32_t* const entrega = reinterpret_cast<uint32_t*>(&lds);
@@ -1206,7 +1302,7 @@ __device__ __forceinline__ void recorrer_compactado_gdn(const BuffersGDN& buffer
     __syncthreads();
     if (grupo == SEM_GRUPO_GDN) return;
     const bool primeiraFaixa = inicio == 0;
-    recorrer_grupo_gdn<true, true>(buffers, int(grupo), primeiraFaixa ? buffers.historico_a : buffers.historico_b,
+    recorrer_grupo_gdn<true, true, VZ_BF16>(buffers, int(grupo), primeiraFaixa ? buffers.historico_a : buffers.historico_b,
         primeiraFaixa ? buffers.historico_b : buffers.historico_a, inicio, tokens, lds, inicioHistorico);
 }
 
@@ -1225,7 +1321,13 @@ __device__ __forceinline__ void recorrer_compactado_gdn(const BuffersGDN& buffer
 static __global__ void __launch_bounds__(THREADS_GDN)
 recorrer_gdn_bloco_extremos_compactados(BuffersGDN buffers, uint32_t inicioHistorico, uint32_t inicio, uint32_t tokens) {
     __shared__ LDSColunasGDN rascunho;
-    recorrer_compactado_gdn(buffers, inicioHistorico, inicio, tokens, rascunho);
+    recorrer_compactado_gdn<false>(buffers, inicioHistorico, inicio, tokens, rascunho);
+}
+
+static __global__ void __launch_bounds__(THREADS_GDN)
+recorrer_gdn_bloco_extremos_compactados_vz_bf16(BuffersGDN buffers, uint32_t inicioHistorico, uint32_t inicio, uint32_t tokens) {
+    __shared__ LDSColunasGDN rascunho;
+    recorrer_compactado_gdn<true>(buffers, inicioHistorico, inicio, tokens, rascunho);
 }
 
 /**
@@ -1342,11 +1444,14 @@ inline uint32_t executar_gdn_bloco(const ContratoBloco& contrato, BuffersGDN buf
         if (!metade || !buffers.projecaoBlocada || controle.registros != 0)
             throw std::invalid_argument("split GDN input outside the fused-ends cut");
         const uint32_t inicioHistorico = uint32_t(controle.historico);
-        hipLaunchKernelGGL(recorrer_gdn_bloco_extremos_compactados, dim3(CTAS_COMPACTADAS_GDN), dim3(THREADS_GDN), 0,
+        const auto krnCompact = buffers.vzBlocadaBF16
+            ? recorrer_gdn_bloco_extremos_compactados_vz_bf16
+            : recorrer_gdn_bloco_extremos_compactados;
+        hipLaunchKernelGGL(krnCompact, dim3(CTAS_COMPACTADAS_GDN), dim3(THREADS_GDN), 0,
                           fluxo, buffers, inicioHistorico, 0u, metade);
         conferir_lancamento_gdn(hipGetLastError());
         sobreposicao.lancarEntrada(sobreposicao.contextoEntrada, metade, contrato.tokens - metade);
-        hipLaunchKernelGGL(recorrer_gdn_bloco_extremos_compactados, dim3(CTAS_COMPACTADAS_GDN), dim3(THREADS_GDN), 0,
+        hipLaunchKernelGGL(krnCompact, dim3(CTAS_COMPACTADAS_GDN), dim3(THREADS_GDN), 0,
                           fluxo, buffers, inicioHistorico, metade, contrato.tokens - metade);
         conferir_lancamento_gdn(hipGetLastError());
         sobreposicao.lancar(sobreposicao.contexto, 0, metade);
@@ -1362,7 +1467,10 @@ inline uint32_t executar_gdn_bloco(const ContratoBloco& contrato, BuffersGDN buf
     uint32_t lancamentos = 1;
     for (uint32_t inicio = 0; inicio < contrato.tokens;) {
         const uint32_t fim = inicio < metade ? metade : contrato.tokens;
-        if (buffers.projecaoBlocada)
+        if (buffers.projecaoBlocada && buffers.vzBlocadaBF16)
+            hipLaunchKernelGGL(recorrer_gdn_bloco_blocado_vz_bf16, dim3(GRUPOS_GDN), dim3(THREADS_GDN), 0, fluxo,
+                              buffers, entrada, saida, inicio, fim - inicio);
+        else if (buffers.projecaoBlocada)
             hipLaunchKernelGGL(recorrer_gdn_bloco_blocado, dim3(GRUPOS_GDN), dim3(THREADS_GDN), 0, fluxo,
                               buffers, entrada, saida, inicio, fim - inicio);
         else

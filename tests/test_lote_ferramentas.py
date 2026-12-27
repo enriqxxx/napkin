@@ -113,7 +113,11 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
         return self.criar_lote(4, 65536, **extra)
 
     def test_quatro_vagas_simultaneas_cada_uma_com_suas_ferramentas(self):
-        """Quatro pedidos numa troca: cada vaga usa só as ferramentas e o `single_call` do próprio pedido."""
+        """Quatro pedidos numa troca: cada vaga usa só as ferramentas e o `single_call` do próprio pedido.
+
+        @llmdoc A vaga b chama uma ferramenta que só o pedido a oferece: a chamada sai com diagnóstico, para o cliente
+                devolver o erro ao modelo, e com os valores em texto, porque o schema da vaga a não vale nela.
+        """
         motor = self.criar_producao_B4()
         self.assertEqual((motor.capacidade, motor.contexto_max), (4, 65536))
         pedidos = {
@@ -140,9 +144,8 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
         self.assertNotIn("tool_diagnostics", fim_a)
 
         fim_b = resultados["b"][-1]
-        self.assertEqual(chamadas_de(resultados["b"]), [])
-        self.assertEqual(fim_b["reason"], "end_turn")
-        self.assertEqual(tmr.texto_de(resultados["b"]), ROTEIRO["[[B]]"])
+        self.assertEqual(chamadas_de(resultados["b"]), [("ler", {"caminho": "/b", "linhas": "3"})])
+        self.assertEqual((fim_b["reason"], tmr.texto_de(resultados["b"])), ("tool_call", PREENCHIMENTO.rstrip()))
         self.assertEqual(len(fim_b["tool_diagnostics"]), 1)
         self.assertIn("'ler'", fim_b["tool_diagnostics"][0])
 

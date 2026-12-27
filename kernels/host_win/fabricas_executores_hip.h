@@ -24,6 +24,7 @@
 #include <vector>
 #include "estado_vaga_qwen_hip.h"
 #include "modo_serve.h"
+#include "../native/gfx1151/modelos/propriedades_modelo.h"
 
 namespace megakernel::engram {
 class TabelaPLE;
@@ -148,22 +149,24 @@ struct ParamDFlash2Fabrica {
 };
 
 /**
- * Resolve e prepara os pesos compartilhados de verify M16 (incluindo YaRN e overlay Delta-E8M0 quando ativos).
+ * Resolve e prepara os pesos compartilhados de verify M16 (incluindo YaRN, Delta-E8M0 e Bitpack-INT8 quando ativos).
  *
  * @param ls ligações da forma F4
  * @param end endereços GPU da vaga 0
  * @param plano plano de pesos residentes
  * @param yarn_freq_dev frequências YaRN na GPU (ou nullptr)
- * @param banco_delta_e8m0 pool Delta-E8M0 da sessão (ou nullptr)
+ * @param mapear_delta_e8m0 callback obrigatório de mapeamento de escalas no pool Delta-E8M0 da sessão
+ * @param bitpack_int8_mascara máscara de classes Bitpack-INT8 (padrão `propriedades_modelo::BITPACK_INT8_MASCARA_PADRAO`)
  * @return std::shared_ptr<PesosModeloVerifyM16> descritor compartilhado de pesos do verify
- * @throws std::runtime_error banco ausente ou erro HIP
+ * @throws std::runtime_error banco ausente, callback nulo ou erro HIP
  */
 std::shared_ptr<PesosModeloVerifyM16> criar_pesos_verify_m16_hip(
     const std::vector<Ligacao>& ls,
     const std::vector<uint64_t>& end,
     const Plano* plano,
     const float* yarn_freq_dev,
-    const std::function<const uint8_t*(const uint8_t*, const char*)>& mapear_delta_e8m0);
+    const std::function<const uint8_t*(const uint8_t*, const char*)>& mapear_delta_e8m0,
+    uint32_t bitpack_int8_mascara = propriedades_modelo::BITPACK_INT8_MASCARA_PADRAO);
 
 /**
  * Resolve e prepara os pesos compartilhados do draft M16 (incluindo cabeça base MXFP4 e YaRN).

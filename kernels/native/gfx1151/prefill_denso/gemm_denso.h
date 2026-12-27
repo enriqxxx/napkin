@@ -330,6 +330,21 @@ __device__ __forceinline__ float sigmoide_exata(float valor) {
 }
 
 /**
+ * Mapeia o canal local `n` de um sub-lançamento denso para a coluna canônica do banco de saída F32.
+ * @param p parâmetros densos (usa `mapaColunaSaida` e `deslocamentoColunaSaida`).
+ * @param n canal local calculado pelo kernel (`0..p.n-1`).
+ * @return Coluna canônica em `0..p.passoSaidaF32-1`.
+ * @llmdoc Todos os mapeamentos seletivos preservam fronteiras de 256 canais (portanto múltiplos de 16 e de 8).
+ */
+__device__ __forceinline__ int mapear_coluna_saida_densa(const ParametrosDensos& p, int n) noexcept {
+    if (p.mapaColunaSaida == 1u)
+        return propriedades_modelo::mapear_linha_qsa_int8_seletivo(p.deslocamentoColunaSaida + n);
+    if (p.mapaColunaSaida == 2u)
+        return propriedades_modelo::mapear_linha_qsa_mxfp4_seletivo(p.deslocamentoColunaSaida + n);
+    return p.deslocamentoColunaSaida + n;
+}
+
+/**
  * Publica uma saída densa ou um canal do HC baixo.
  * @tparam MODO epílogo, exceto HC cima que fecha quarteto no kernel.
  * @param p bancos e forma.
@@ -344,7 +359,8 @@ __device__ __forceinline__ float sigmoide_exata(float valor) {
 template <ModoSaidaDensa MODO>
 __device__ __forceinline__ void publicar_denso(const ParametrosDensos& p, int m, int n, float valor) {
     if (m >= p.m || n >= p.n) return;
-    if constexpr (MODO == ModoSaidaDensa::F32) p.saidaF32[size_t(m) * p.passoSaidaF32 + n] = valor;
+    if constexpr (MODO == ModoSaidaDensa::F32)
+        p.saidaF32[size_t(m) * size_t(p.passoSaidaF32) + size_t(mapear_coluna_saida_densa(p, n))] = valor;
     else {
         static_assert(MODO == ModoSaidaDensa::HC_BAIXO, "HC up requires per-quartet epilogue");
         if (n < dimensoes_modelo::HC_POSTO) {
@@ -1698,6 +1714,8 @@ gemm_denso_blocos(const ParametrosDensos p) {
                     }
                 }
                 if constexpr (PROJECAO_BLOCADA) {
+                    const uint32_t nSaida = uint32_t(mapear_coluna_saida_densa(p, n));
+                    const uint32_t nTotal = uint32_t(p.passoSaidaF32 > 0 ? p.passoSaidaF32 : p.n);
                     #pragma unroll
                     for (int grupo = 0; grupo < 2; ++grupo) {
                         float produtos[4];
@@ -1709,7 +1727,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
                         // No bloco M2048 selecionado, as quatro guardas de linha são iguais e verdadeiras.
                         if (primeiroToken < p.m && primeiroToken + 6 < p.m && n < nEfetivo) {
                             float* destino = p.saidaF32 + posicao_projecao_GDN_blocada(
-                                uint32_t(primeiroToken), uint32_t(n), uint32_t(p.n));
+                                uint32_t(primeiroToken), nSaida, nTotal);
                             __builtin_memcpy(destino, produtos, sizeof(produtos));
                         } else if (primeiroToken < p.m && n < nEfetivo) {
                             // Borda de cauda não múltipla de 16 (ex.: M=1841): grava só os tokens válidos na mesma bijeção.
@@ -1718,20 +1736,21 @@ gemm_denso_blocos(const ParametrosDensos p) {
                                 const int tokValido = primeiroToken + 2 * elemento;
                                 if (tokValido < p.m) {
                                     p.saidaF32[posicao_projecao_GDN_blocada(
-                                        uint32_t(tokValido), uint32_t(n), uint32_t(p.n))] = produtos[elemento];
+                                        uint32_t(tokValido), nSaida, nTotal)] = produtos[elemento];
                                 }
                             }
                         }
                     }
                 } else if constexpr (PROJECAO_QSA_BLOCADA) {
-                    if (canal_QK_projecao_QSA(uint32_t(n))) {
+                    const uint32_t nSaida = uint32_t(mapear_coluna_saida_densa(p, n));
+                    if (canal_QK_projecao_QSA(nSaida)) {
                         float produtos[8];
                         #pragma unroll
                         for (int v = 0; v < 8; ++v) produtos[v] = total[v] * escala;
                         const int primeiroToken = m0 + wm * 32 + f * 16 + metade;
                         if (primeiroToken < p.m && primeiroToken + 14 < p.m && n < p.n) {
                             float* destino = p.saidaF32 + posicao_projecao_QSA_blocada(
-                                uint32_t(primeiroToken), uint32_t(n));
+                                uint32_t(primeiroToken), nSaida);
                             __builtin_memcpy(destino, produtos, sizeof(produtos));
                         } else if (primeiroToken < p.m && n < p.n) {
                             #pragma unroll
@@ -1739,7 +1758,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
                                 const int tokValido = primeiroToken + 2 * v;
                                 if (tokValido < p.m) {
                                     p.saidaF32[posicao_projecao_QSA_blocada(
-                                        uint32_t(tokValido), uint32_t(n))] = produtos[v];
+                                        uint32_t(tokValido), nSaida)] = produtos[v];
                                 }
                             }
                         }

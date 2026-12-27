@@ -130,6 +130,22 @@ struct LinhasInt8M16 {
     __device__ __forceinline__ float unidade(int linha) const { return escala[linha]; }
 };
 
+/** Fonte `Bitpack-INT8` sem perda (`δ = 0`) da `lm_head` do alvo para a linha de corte de `cabeca_triagem_vivas_m16`. */
+struct LinhasBitpackInt8M16 {
+    const uint8_t* banco;  ///< banco `U8_BITPACK_I8` (`global.lm_head.bitpack`)
+    const float* escala;   ///< [linhas]
+    /** @param linha linha @param c coluna @return float peso exato em unidades de `passo` (`δ = 0`) */
+    __device__ __forceinline__ float valor(int linha, int c) const {
+        const auto vis = bitpack_int8_lossless::abrir_visao_bitpack_int8(banco);
+        return float(bitpack_int8_lossless::ler_escalar_bitpack_int8(
+            vis, uint32_t(dimensoes_modelo::OCULTO), uint32_t(linha), uint32_t(c)));
+    }
+    /** @param linha linha @param maior maior módulo da linha, sem uso @return float escala da linha */
+    __device__ __forceinline__ float passo(int linha, float /*maior*/) const { return escala[linha]; }
+    /** @param linha linha @return float quanto vale uma unidade de `valor` */
+    __device__ __forceinline__ float unidade(int linha) const { return escala[linha]; }
+};
+
 /** Fonte MXFP4 em ladrilhos do empacotamento: a base da cabeça podada do rascunho. */
 struct LinhasMXFP4M16 {
     const uint8_t* peso;    ///< ladrilhos [OCULTO/32][16][16 B] a cada PASSO_LADRILHO_CABECA bytes

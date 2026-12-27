@@ -13,8 +13,9 @@ Responsabilidades:
 @package napkin.server.motor
 @llmdoc Funções puras e um índice sem E/S. O KV mora nos estados GPU da troca aberta e morre com ela, então quem
         encerra a troca esquece os prefixos (`CondutorLote.esquecer_prefixos`). Toda linha de uma requisição de base 0 ou
-        múltipla de 2048 começa num múltiplo de 2048, e a partição em segmentos de 2048 sai igual à da mesma requisição
-        recalculada.
+        múltipla de 2048 começa num múltiplo de 2048: os sub-blocos de recorrência/atenção de 2048 saem iguais aos da
+        requisição recalculada (e, com `MOE_M8C` ativo, pedaços com 4096 ou mais tokens cheios antes da cauda — 4096,
+        6144 ou 8192 — unificam a CSR MoE desses sub-blocos cheios, usando segmentos de 2048 quando `< 4096`).
 """
 
 from __future__ import annotations
