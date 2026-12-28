@@ -461,14 +461,14 @@
       "partes": [
         {
           "nome": "napkin-qwen4-35b-a3b-engine-linux.tar.001",
-          "bytes": 23941120,
-          "sha256": "4d6779b9936e9e61d3acb4a1f9521a135b84c5cf660ec5aa457083ee74b86024"
+          "bytes": 24801280,
+          "sha256": "145e0c71d04416adc9aee9c86fc8718f6591c219efe06ff1367130150e07d930"
         }
       ],
       "binarios": {
-        "libnapkin-engine.so": "0c0a64d5ae99a9c0f1b7bc5c974f9608aa62826d9c0605c4c14f867a11935182",
-        "napkin-resident": "deb1b63f7022b9fbe2a34a67d440b3c26a54a7b057bbb095da5da8c039d8f4d6",
-        "build-receipt.tsv": "81afd341aa74573fd2b98ca7a6603c4d3a4586b02f5346efaf6072ae6fa93d62"
+        "libnapkin-engine.so": "84aecd5be395d45e2942d51d3d2996e48f9665d06958a92fc2722d455d43026a",
+        "napkin-resident": "21a0f42ead82cacb197551a4c1afa160861234a8e2d962bfaa6fa0651b751c64",
+        "build-receipt.tsv": "b134a0821d1ea944b7e4fa8b5c2ac8d203510b83ff177c06fd853f328578d38c"
       },
       "requisitos": {
         "glibc": "2.38",
@@ -481,14 +481,14 @@
       "partes": [
         {
           "nome": "napkin-qwen4-35b-a3b-engine.tar.001",
-          "bytes": 24883200,
-          "sha256": "06fdcb221a864edaaacd9a5b14cc5ebba5c55f5bfe4ce18be5f2ad49a2c0e613"
+          "bytes": 25118720,
+          "sha256": "bc464b8eee8456833b47f7a1fe526e20bd4b89ee11d1166b1adbe36e33100721"
         }
       ],
       "binarios": {
-        "napkin-engine.dll": "0761157add5509c7ac9f8d198006cc811a017efe8216a35cde380c43e2386290",
-        "napkin-resident.exe": "fe1025a26af4010e9c0cfaaea1188c050ca0c912eec51d0f58746e72ba58e98b",
-        "build-receipt.tsv": "1fb7d07b32dc390a2b071b612b11e0d52f4db3aaf1fb575b08449e9bf83df40e"
+        "napkin-engine.dll": "bd21e26eae711f9aab84965eaec2d58e020e22492fd4f41f51492b0c7b72df20",
+        "napkin-resident.exe": "c1f317d67f958e025eceedd98fb8e07797a9de5ba9a57f218762145bd2f53ea4",
+        "build-receipt.tsv": "7567d8e525fde9f7a6fe267abc19226b93ec0bea237b67be1567c7c1fbc16055"
       }
     }
   }

@@ -69,8 +69,8 @@
   "artefatos": [
     {
       "caminho": "npu/densa_M2048_K1536_N1024_lr_urtp.e3",
-      "bytes": 972,
-      "sha256": "dd9aec0344b87710bd7b3c2c5aa4195e0a7a23f703a7563306287ad5d1331600"
+      "bytes": 774,
+      "sha256": "27b023e0935cc6a983954e5759fba27a8dfbe5ca1d2aad4d2379d3ef584546b0"
     },
     {
       "caminho": "npu/densa_M2048_K1536_N1024_lr_urtp/e3_x1bf16_M2048_K1536_N1024_c64a16k128n128_lr_urtp.bin",
@@ -79,8 +79,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K1536_N1024_lr_urtp/e3_x1bf16_M2048_K1536_N1024_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 572820,
-      "sha256": "782bc67f4b9df66d5d7ff6f4e98dea13060cb16c301f7371de74a4192a5701ba"
+      "bytes": 564459,
+      "sha256": "fa1f776247824ecdb2b4b4c37e6dfe15a360fd50dacfd4d80d55c4dec6ac48af"
     },
     {
       "caminho": "npu/densa_M2048_K1536_N1024_lr_urtp/e3_x1bf16_M2048_K1536_N1024_c64a16k128n128_lr_urtp.xclbin",
@@ -89,8 +89,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K1536_N2048_lr_urtp.e3",
-      "bytes": 972,
-      "sha256": "bf253dff5c3f8daf79caf8cb9a2166885328b56a059467dd40ef98f433fa54ba"
+      "bytes": 774,
+      "sha256": "17edcac66e267c9f4804371a153f1c6dc1376c10115848727e76c87b77510e06"
     },
     {
       "caminho": "npu/densa_M2048_K1536_N2048_lr_urtp/e3_x1bf16_M2048_K1536_N2048_c64a16k128n128_lr_urtp.bin",
@@ -99,8 +99,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K1536_N2048_lr_urtp/e3_x1bf16_M2048_K1536_N2048_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 639630,
-      "sha256": "9d0a024d142874b9729f7ecf8a29302b204f0c7b1c5a241a6658694ceffc16bb"
+      "bytes": 631269,
+      "sha256": "5764050a49defe5cc5be3b604b4df199522330f00b4dda5047c22ed3c9b4207e"
     },
     {
       "caminho": "npu/densa_M2048_K1536_N2048_lr_urtp/e3_x1bf16_M2048_K1536_N2048_c64a16k128n128_lr_urtp.xclbin",
@@ -109,8 +109,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K1536_N3072_lr_urtp.e3",
-      "bytes": 972,
-      "sha256": "ce6b8d49d780e7bbf2db7f3bd2e611943e2f77180d0db269ae3cdf2dfd864af4"
+      "bytes": 774,
+      "sha256": "6ab1d913442787b462e119ab34e274fd900d99b0ab4e41832f2ab7adac4822a7"
     },
     {
       "caminho": "npu/densa_M2048_K1536_N3072_lr_urtp/e3_x1bf16_M2048_K1536_N3072_c64a16k128n128_lr_urtp.bin",
@@ -119,8 +119,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K1536_N3072_lr_urtp/e3_x1bf16_M2048_K1536_N3072_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 707174,
-      "sha256": "dc8492e0204359b9d7eb443bb3ad31fabe8b7fe9f513b5c5e298733ae37c6bd7"
+      "bytes": 698813,
+      "sha256": "a995d88821de326c808d8076019590f45b235d3f089621a0b5c6f472fcb502ad"
     },
     {
       "caminho": "npu/densa_M2048_K1536_N3072_lr_urtp/e3_x1bf16_M2048_K1536_N3072_c64a16k128n128_lr_urtp.xclbin",
@@ -129,8 +129,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K1536_N4096_lr_urtp.e3",
-      "bytes": 972,
-      "sha256": "92f5e9e5b0e345508ba11981411c58de6b872db7f668b8dc9e9e2b3de919cf18"
+      "bytes": 774,
+      "sha256": "7df92da808ef0de783964ef43136f11d3915fecd57ff3ebee5dc7e3a643710cc"
     },
     {
       "caminho": "npu/densa_M2048_K1536_N4096_lr_urtp/e3_x1bf16_M2048_K1536_N4096_c64a16k128n128_lr_urtp.bin",
@@ -139,8 +139,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K1536_N4096_lr_urtp/e3_x1bf16_M2048_K1536_N4096_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 774590,
-      "sha256": "e516b60339702ce12c51e35ac2f3432303da9e41a9721f772e05f55ac3d09af0"
+      "bytes": 766229,
+      "sha256": "bc5e3ff4c7e41b6054bd7ef1d31bb72f9d1817de6cf403fb5f82c18a2a70bf2d"
     },
     {
       "caminho": "npu/densa_M2048_K1536_N4096_lr_urtp/e3_x1bf16_M2048_K1536_N4096_c64a16k128n128_lr_urtp.xclbin",
@@ -149,8 +149,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K1536_N6144_lr_urtp.e3",
-      "bytes": 972,
-      "sha256": "36b52928a5d413cd8d69873d7853d043de31bb5b2ec04d7754e1daa4c1114404"
+      "bytes": 774,
+      "sha256": "0f5c74b120377a74054d5102254e2ef9b0862539089c0d66a5a49ebb83608b8d"
     },
     {
       "caminho": "npu/densa_M2048_K1536_N6144_lr_urtp/e3_x1bf16_M2048_K1536_N6144_c64a16k128n128_lr_urtp.bin",
@@ -159,8 +159,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K1536_N6144_lr_urtp/e3_x1bf16_M2048_K1536_N6144_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 911716,
-      "sha256": "cc6d49352340c90be2b36cf0d3cfef77f0e7fed0192cd314641210f27fcce4fb"
+      "bytes": 903355,
+      "sha256": "b83ea9ffe7b101c7aae879f41ee8aa2ccfb4631d062983a485471ac85abc96ce"
     },
     {
       "caminho": "npu/densa_M2048_K1536_N6144_lr_urtp/e3_x1bf16_M2048_K1536_N6144_c64a16k128n128_lr_urtp.xclbin",
@@ -179,14 +179,14 @@
       "partes": [
         {
           "nome": "napkin-mistral-5-nano-engine-linux.tar.001",
-          "bytes": 3184640,
-          "sha256": "2ad39a2cc9e7b11ebe5b7c0a45c2cd3c79e90a4122872bf2a0a1962adb556a9b"
+          "bytes": 7966720,
+          "sha256": "a3d5a54e2a2721ab54b0cf67e7b408f595a7ea9e7b9a9b7f7ca0e98e4ca81d69"
         }
       ],
       "binarios": {
-        "libnapkin-engine.so": "83ea794040c4e4cbd653d3fd6731030466787637f5f0cbf8683ded5c5c08939b",
-        "napkin-resident": "8dd94773bab1a24d253a882bab65efdc95daceb34b4a69511ca57e56699af3a5",
-        "build-receipt.tsv": "6a0ccbb5fe40e5bcf23ffab58e8c3a6d9078bb861211f626d6feebbe096e82c0"
+        "libnapkin-engine.so": "1a6a055bc35e22a7191d9958da1840cdc108fea04c164fa887243bf0a2e0d93b",
+        "napkin-resident": "12332a5eac0eb1e1b1233f13f22bc2e83cfec60dfe2bf29265a7baa1616bb204",
+        "build-receipt.tsv": "4125a7c95a3014348c35ec57f96ad72c312d4fa70f816179d8989ab9783d8216"
       },
       "requisitos": {
         "glibc": "2.38",
@@ -199,14 +199,14 @@
       "partes": [
         {
           "nome": "napkin-mistral-5-nano-engine.tar.001",
-          "bytes": 3788800,
-          "sha256": "00395ca7d7a374470f9637a190151c069e7a234dbc2acc5a606d4fce12bc784a"
+          "bytes": 8591360,
+          "sha256": "3995c25f7e2d547f5707950d81321d9572390058c8f94ac1c932a7ecc171a8d4"
         }
       ],
       "binarios": {
-        "napkin-engine.dll": "df5d9428a89411ff4e42535c43d6af29116309f5797a31ea5a9714ff45eda160",
-        "napkin-resident.exe": "686ce1f2fa5bd58a34a60896ab6117bab25ea5ff0084e58701eb6af9cc1ed505",
-        "build-receipt.tsv": "6c26b0fd84feb2114b55fcd7fd786d179625dc6f87065594d4d7dedbfc942986"
+        "napkin-engine.dll": "3fd36a7a10449866832e64b1caaa1757126ec1c6246670c6f9eade5b22e3c660",
+        "napkin-resident.exe": "67547b59aef3b057f8455067186a93cb1dda7629d798a8bbfa2655032bffa88d",
+        "build-receipt.tsv": "27b673bff452ca8e055a5bcbd2d799e59b9b3dab2566dab385df3c59d04b4145"
       }
     }
   },
