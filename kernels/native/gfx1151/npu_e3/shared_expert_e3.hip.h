@@ -65,17 +65,17 @@ inline constexpr int N_SHARED_DN_REAL_E3 = dimensoes_modelo::OCULTO;
 /** @llmdoc Colunas físicas `N` múltiplas de `1024` de `down` (`2048` no `Qwen4`, `3072` com zero-pad no `Flash-Next`). */
 inline constexpr int N_SHARED_DN_E3 = ((N_SHARED_DN_REAL_E3 + 1023) / 1024) * 1024;
 
-/** @llmdoc Macro-slots do `shared_expert`: cada macro-slot comporta até `8192` linhas (`4 × 2048`), cobrindo `S = 1..16` sem reuso intra-camada. */
-inline constexpr uint32_t SLOTS_ANEL_SHARED_E3 = 8u;
+/** @llmdoc Macro-slots do `shared_expert`: cada macro-slot comporta até `8192` linhas (`4 × 2048`), cobrindo `S = 1..16` sem reuso intra-camada (`5` slots no `Flash-Next` preservando orçamento de RAM/GTT para `4 × 65536` BF16; `8` no `Qwen4`). */
+inline constexpr uint32_t SLOTS_ANEL_SHARED_E3 = propriedades_modelo::FLASH_NEXT ? 5u : 8u;
 /** @llmdoc Capacidade máxima de linhas por macro-slot do `shared_expert` (`8192`). */
 inline constexpr uint32_t LINHAS_MACRO_SHARED_E3 = 8192u;
 
-/** @llmdoc Slots do anel de lotes agrupados (`8` especialistas por lote) do MoE roteado na NPU (`20` slots > `MAX_LOTES_MOE_NPU`). */
-inline constexpr uint32_t SLOTS_ANEL_MOE_ROTEADO_E3 = 20u;
+/** @llmdoc Slots do anel de lotes agrupados (`8` especialistas por lote) do MoE roteado na NPU (`8` slots no `Flash-Next` cobrindo `auto`/`eco` com `0` sobreposição; `20` slots > `MAX_LOTES_MOE_NPU` no `Qwen4`). */
+inline constexpr uint32_t SLOTS_ANEL_MOE_ROTEADO_E3 = propriedades_modelo::FLASH_NEXT ? 8u : 20u;
 /** @llmdoc Especialistas agrupados por chamada XRT de MoE roteado (`8`). */
 inline constexpr uint32_t GRUPOS_MOE_ROTEADO_E3 = moe_grande::SLOTS_POR_LOTE_MOE_NPU;
-/** @llmdoc Altura máxima de linhas por especialista num slot do anel de MoE roteado (`512`). */
-inline constexpr uint32_t M_MAX_SLOT_MOE_ROTEADO_E3 = 512u;
+/** @llmdoc Altura máxima de linhas por especialista num slot do anel de MoE roteado (`256` no `Flash-Next`, `512` no `Qwen4`). */
+inline constexpr uint32_t M_MAX_SLOT_MOE_ROTEADO_E3 = propriedades_modelo::FLASH_NEXT ? 256u : 512u;
 /** @llmdoc Quantidade de especialistas roteados mais quentes por camada pré-formatados e pré-sincronizados em `B_pool` (`128` no `Qwen4`, `32` no `Flash-Next` para preservar o orçamento de RAM de `64 GiB`). */
 inline constexpr uint32_t E_CACHE_MOE_ROTEADO_E3 = propriedades_modelo::FLASH_NEXT ? 32u : 128u;
 
@@ -930,13 +930,16 @@ class PonteSwiGLUCPUAVX2E3 {
       atual_ = fila_.front();
       fila_.pop_front();
       processando_ = true;
-      lk.unlock();
-
       total_q32_atual_ = atual_.pref_q32[atual_.num_grupos];
       erro_atual_.store(0u, std::memory_order_relaxed);
       fios_prontos_.store(0u, std::memory_order_relaxed);
-      if (total_q32_atual_ > 0u) {
+      const uint32_t tot_lote = total_q32_atual_;
+      if (tot_lote > 0u) {
         geracao_fios_.fetch_add(1ull, std::memory_order_release);
+      }
+      lk.unlock();
+
+      if (tot_lote > 0u) {
         cv_fios_.notify_all();
         executar_fatia_indice(0u);
         while (fios_prontos_.load(std::memory_order_acquire) < (NUM_FIOS - 1u)) {
@@ -971,20 +974,36 @@ public:
   PonteSwiGLUCPUAVX2E3 &operator=(const PonteSwiGLUCPUAVX2E3 &) = delete;
   ~PonteSwiGLUCPUAVX2E3() { fechar(); }
 
-  /** Inicia as 4 threads persistentes do pool CPU AVX2.
+  /** Inicia as 4 threads persistentes do pool CPU AVX2, desfazendo criações parciais se `std::thread` lançar.
    * @return void */
   void iniciar() {
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::unique_lock<std::mutex> lk(mtx_);
     if (iniciada_) return;
     parar_ = false;
     cancelado_ = false;
     processando_ = false;
     geracao_fios_.store(0ull, std::memory_order_relaxed);
     parar_fios_.store(false, std::memory_order_relaxed);
-    for (uint32_t i = 0u; i < (NUM_FIOS - 1u); ++i) {
-      fios_aux_[i] = std::thread(&PonteSwiGLUCPUAVX2E3::laco_auxiliar, this, i + 1u);
+    try {
+      for (uint32_t i = 0u; i < (NUM_FIOS - 1u); ++i) {
+        fios_aux_[i] = std::thread(&PonteSwiGLUCPUAVX2E3::laco_auxiliar, this, i + 1u);
+      }
+      fio_lider_ = std::thread(&PonteSwiGLUCPUAVX2E3::laco_lider, this);
+    } catch (...) {
+      parar_ = true;
+      parar_fios_.store(true, std::memory_order_release);
+      cv_fios_.notify_all();
+      cv_lider_.notify_all();
+      lk.unlock();
+      if (fio_lider_.joinable()) fio_lider_.join();
+      for (auto &f : fios_aux_) {
+        if (f.joinable()) f.join();
+      }
+      lk.lock();
+      parar_ = false;
+      parar_fios_.store(false, std::memory_order_relaxed);
+      throw;
     }
-    fio_lider_ = std::thread(&PonteSwiGLUCPUAVX2E3::laco_lider, this);
     iniciada_ = true;
   }
 
@@ -1078,7 +1097,10 @@ public:
     }
     cv_lider_.notify_all();
     if (fio_lider_.joinable()) fio_lider_.join();
-    parar_fios_.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      parar_fios_.store(true, std::memory_order_release);
+    }
     cv_fios_.notify_all();
     for (auto &f : fios_aux_) {
       if (f.joinable()) f.join();

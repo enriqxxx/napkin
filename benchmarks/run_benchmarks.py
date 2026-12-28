@@ -333,7 +333,7 @@ def _resumir_notas_memoria(memorias_por_modo: dict) -> str:
 
 
 def gerar_relatorio_markdown(dados: dict, *, incluir_referencia_qwen4: bool = True) -> str:
-    """Formata o dicionário completo (Normal + Fast) em Markdown limpo para `BENCHMARKS.md` (GitHub + Reddit).
+    """Formata o dicionário completo (Normal + Fast) em Markdown limpo para o histórico `benchmarks/HISTORY.md`.
 
     @param dados Estrutura do JSON medido (`metadata`, `memory_by_mode_and_batch`, `results`).
     @param incluir_referencia_qwen4 Quando verdadeiro (padrão), inclui a seção claramente rotulada de referência de
@@ -797,7 +797,7 @@ def gerar_relatorio_markdown(dados: dict, *, incluir_referencia_qwen4: bool = Tr
             f"## {prox_sec}. Rendering This Report",
             "",
             "```powershell",
-            "# Render the core 144-cell report (Sections 1-12.2) on CPU from the recorded JSON without overwriting BENCHMARKS.md:",
+            "# Render the v1.0.0 tables of benchmarks/HISTORY.md on CPU from the recorded JSON:",
             "python benchmarks\\run_benchmarks.py --output-markdown benchmarks\\BENCHMARKS_144.md",
             "```",
             "",
@@ -811,7 +811,7 @@ def main() -> int:
 
     @return int Código de saída (`0` em sucesso).
     @throws FileNotFoundError JSON ausente.
-    @llmdoc `--output-markdown` é obrigatório para nunca sobrescrever `BENCHMARKS.md` por omissão.
+    @llmdoc `--output-markdown` é obrigatório para nunca sobrescrever um relatório por omissão.
     """
     parser = argparse.ArgumentParser(
         description="Render the official NAPKIN 144-cell benchmark report from the recorded JSON (CPU only)."

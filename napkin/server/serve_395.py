@@ -35,18 +35,20 @@ _TRAVA_CACHE_CFG = threading.Lock()
 
 
 @functools.lru_cache(maxsize=16)
-def _carregar_eos_em_cache(caminho_resolvido, mtime_ns, tamanho):
-    """Lê e valida eos_token_id com invalidação por (caminho, mtime_ns, tamanho).
+def _carregar_eos_em_cache(caminho, dev, ino, mtime_ns, tamanho):
+    """Lê e valida eos_token_id com invalidação por (caminho, dev, ino, mtime_ns, tamanho).
 
-    @param caminho_resolvido: caminho absoluto de generation_config.json
+    @param caminho: caminho de generation_config.json
+    @param dev: st_dev do arquivo
+    @param ino: st_ino do arquivo
     @param mtime_ns: carimbo de modificação em nanossegundos
     @param tamanho: tamanho do arquivo em bytes
     @return: frozenset de ids EOS
     @throws ValueError: eos_token_id ausente
-    @llmdoc A1.7a: evita reler e fazer json.loads do disco a cada requisição.
+    @llmdoc A1.7a: evita reler e fazer json.loads do disco a cada requisição, detectando troca de symlink via dev/ino.
     """
-    del mtime_ns, tamanho
-    cfg = json.loads(Path(caminho_resolvido).read_text(encoding='utf-8'))
+    del dev, ino, mtime_ns, tamanho
+    cfg = json.loads(Path(caminho).read_text(encoding='utf-8'))
     eos = cfg.get('eos_token_id')
     if eos is None:
         raise ValueError('generation_config without eos_token_id')
@@ -54,20 +56,22 @@ def _carregar_eos_em_cache(caminho_resolvido, mtime_ns, tamanho):
 
 
 @functools.lru_cache(maxsize=16)
-def _carregar_template_em_cache(caminho_resolvido, mtime_ns, tamanho):
+def _carregar_template_em_cache(caminho, dev, ino, mtime_ns, tamanho):
     """Compila e cacheia o template Jinja2 de tokenizer_config.json com invalidação por stat.
 
-    @param caminho_resolvido: caminho absoluto de tokenizer_config.json
+    @param caminho: caminho de tokenizer_config.json
+    @param dev: st_dev do arquivo
+    @param ino: st_ino do arquivo
     @param mtime_ns: carimbo de modificação em nanossegundos
     @param tamanho: tamanho do arquivo em bytes
     @return: jinja2.Template compilado
     @throws ValueError: chat_template ausente
     @llmdoc A1.7a: evita reler JSON e recompilar Jinja2 a cada chamada a montar_prompt.
     """
-    del mtime_ns, tamanho
+    del dev, ino, mtime_ns, tamanho
     import jinja2
     import jinja2.ext
-    cfg = json.loads(Path(caminho_resolvido).read_text(encoding='utf-8'))
+    cfg = json.loads(Path(caminho).read_text(encoding='utf-8'))
     modelo = cfg.get('chat_template')
     if not modelo:
         raise ValueError('tokenizer_config without chat_template')
@@ -117,12 +121,12 @@ def ids_eos(pasta_pesos):
     @return: frozenset de ids
     @throws FileNotFoundError: generation_config.json ausente
     @throws ValueError: eos_token_id ausente
-    @llmdoc A1.7a: consulta os.stat() para invalidar automaticamente se o arquivo mudar no disco.
+    @llmdoc A1.7a: consulta os.stat() sem GetFinalPathNameByHandleW para invalidar se o arquivo mudar no disco.
     """
-    caminho = (Path(pasta_pesos) / 'generation_config.json').resolve()
+    caminho = os.path.join(os.fspath(pasta_pesos), 'generation_config.json')
     st = os.stat(caminho)
     with _TRAVA_CACHE_CFG:
-        return _carregar_eos_em_cache(str(caminho), st.st_mtime_ns, st.st_size)
+        return _carregar_eos_em_cache(caminho, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def montar_prompt(pasta_pesos, mensagens, **variaveis):
@@ -134,12 +138,12 @@ def montar_prompt(pasta_pesos, mensagens, **variaveis):
     @return: str
     @throws FileNotFoundError: tokenizer_config.json ausente
     @throws ValueError: tokenizer_config sem chat_template, ou exceção levantada pelo template
-    @llmdoc A1.7a: template Jinja2 compilado uma vez por (caminho, mtime_ns, tamanho).
+    @llmdoc A1.7a: template Jinja2 compilado uma vez por (caminho, dev, ino, mtime_ns, tamanho), sem Path.resolve().
     """
-    caminho = (Path(pasta_pesos) / 'tokenizer_config.json').resolve()
+    caminho = os.path.join(os.fspath(pasta_pesos), 'tokenizer_config.json')
     st = os.stat(caminho)
     with _TRAVA_CACHE_CFG:
-        template = _carregar_template_em_cache(str(caminho), st.st_mtime_ns, st.st_size)
+        template = _carregar_template_em_cache(caminho, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     return template.render(messages=mensagens, add_generation_prompt=True, **variaveis)
 
 

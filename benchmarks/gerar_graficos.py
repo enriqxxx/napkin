@@ -2,7 +2,7 @@
 
 Responsabilidades:
 - Ler diretamente os dados brutos medidos em `benchmarks/results_ryzen_ai_max_395_85w.json` (sem valores inventados);
-- Produzir 4 visualizações de alta resolução em tema escuro GitHub (`#0d1117`) para `BENCHMARKS.md`:
+- Produzir 4 visualizações de alta resolução em tema escuro GitHub (`#0d1117`) para `benchmarks/HISTORY.md`:
   1. `01_decode_scaling_b1_to_b4.png`: escalabilidade de decode (`B=1, 2, 4`) `avg` + picos `max tok/s` (`--fast` vs Normal);
   2. `02_context_scaling_0_to_32k.png`: estabilidade de decode de `0` até `32,768` tokens de contexto (`B=1` e `B=4`);
   3. `03_cold_prefill_85w.png`: cold prefill `100%` frio (`cached_tokens = 0`) a 85 W (`Qwen3.8-Flash-Next` + `Qwen4-35B-A3B`);
@@ -427,7 +427,7 @@ def gerar_grafico_03_cold_prefill(indice: dict) -> Path:
         max(float(indice[("normal", 1, 8192, k)]["prefill_tok_s"]["max"]) for k in ORDEM_CARGAS),
         float(indice[("normal", 1, 8192, "prose")]["prefill_tok_s"]["avg"]),
     ]
-    # Valores exatos da validação A-B-B-A 85 W na Seção 12 de BENCHMARKS.md
+    # Valores exatos da validação A-B-B-A 85 W, em benchmarks/HISTORY.md
     q4_vals = [3009.0, 2731.0, 2551.0]
 
     bars_fn = ax1.bar(x1 - w1 / 2 - 0.02, fn_vals, width=w1, color="#ef4444", alpha=0.92, label="Qwen3.8-Flash-Next (48L · 512E)", zorder=3)

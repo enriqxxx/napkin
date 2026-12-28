@@ -807,12 +807,13 @@ static __global__ void combinar_HC_prefill(f3_qsahc::ParamHCNorma parametros, ui
 constexpr uint32_t THREADS_COMBINACAO_FUNDIDA = 256;
 /**
  * @llmdoc Ondas por SIMD de combinar_residuo_adiado_normar_HC, mínimo e máximo do
- *   amdgpu_waves_per_eu: 12 ondas/SIMD no Flash-Next (acomodando `w_reg[4][10]` pré-carregado 1× por CTA dentro do teto
- *   de 120 VGPRs, 0 B/lane de spill) e 8 ondas/SIMD no Qwen4 (4 CTAs/WGP, acomodando 29,2 KiB de LDS/CTA <= 32 KiB/CU
+ *   amdgpu_waves_per_eu: 6 ondas/SIMD no Flash-Next (3 CTAs/WGP × 36,7 KiB de LDS <= 128 KiB/WGP para o cache de 9
+ *   fatias de `shared.C_dn` + 4 escalares `uint32_t` da 10ª fatia + `w_reg[4][10]` + `v[4][10]` dentro do teto de 256
+ *   VGPRs, 0 B/lane de spill) e 8 ondas/SIMD no Qwen4 (4 CTAs/WGP, acomodando 29,2 KiB de LDS/CTA <= 32 KiB/CU
  *   para o cache de 7 fatias de shared.C_dn + 4 escalares uint32_t da 8ª fatia + `w_reg[4][8]` em ~95 VGPRs, 0 B/lane
  *   de spill e rajada contínua de 40 cargas não-temporais em RESIDUO_A).
  */
-constexpr int ONDAS_SIMD_COMBINACAO_FUNDIDA = propriedades_modelo::FLASH_NEXT ? 12 : 8;
+constexpr int ONDAS_SIMD_COMBINACAO_FUNDIDA = propriedades_modelo::FLASH_NEXT ? 6 : 8;
 /**
  * @llmdoc CTAs de combinar_residuo_adiado_normar_HC: uma por WGP, 160 das 1.280 vagas de onda da placa. A combinação é
  *   limitada pela banda e já enche o barramento com elas; as vagas que sobram recebem o GEMM que o executor M8B lança ao
@@ -904,77 +905,8 @@ combinar_residuo_adiado_normar_HC(
         for (int e = 0; e < POR; ++e)
             w_reg[r][e] = w_norma[r * HIDDEN + t + 256 * e];
 
-    if constexpr (propriedades_modelo::FLASH_NEXT) {
-        __shared__ float lds_fat_at[HC];
-        __shared__ float lds_fat_moe[HC];
-        for (uint32_t m = blockIdx.x; m < tokens; m += gridDim.x) {
-            __syncthreads();
-            if (t < HC) {
-                lds_fat_at[t] = fatoresAtencao[m * HC + t];
-                float logit = p.inject[m * HC + t];
-                asm volatile("" : "+v"(logit));
-                lds_fat_moe[t] = fator_injecao_HC(logit);
-            }
-            __syncthreads();
-            float v[HC][POR];
-#pragma unroll
-            for (int e = 0; e < POR; ++e) {
-                const float a_e = __builtin_nontemporal_load(&p.y_bloco[size_t(m) * HIDDEN + t + 256 * e]);
-#pragma unroll
-                for (int r = 0; r < HC; ++r) {
-                    const float x_ant = __builtin_nontemporal_load(&p.x[(size_t(m) * HC + r) * HIDDEN + t + 256 * e]);
-                    v[r][e] = fmaf(a_e, lds_fat_at[r], x_ant);
-                }
-            }
-            __builtin_amdgcn_sched_barrier(0);
-            const bool ler_gpu = !moeNPU.contadores_gpu ||
-                (moeNPU.contadores_gpu[size_t(m) * moe_grande::BLOCOS_ACUMULADOR] != 0u);
-            float soma[HC];
-#pragma unroll
-            for (int r = 0; r < HC; ++r) soma[r] = 0.0f;
-#pragma unroll
-            for (int e = 0; e < POR; ++e) {
-                const size_t col = size_t(t + 256 * e);
-                float y_e = ler_gpu ? __builtin_nontemporal_load(&parcelas[size_t(m) * moe_grande::PASSO_ACUMULADOR + col]) : 0.0f;
-                if (moeNPU.y_bf16) {
-                    y_e += __uint_as_float(uint32_t(moeNPU.y_bf16[size_t(m) * HIDDEN + col]) << 16);
-                }
-#pragma unroll
-                for (int r = 0; r < HC; ++r) {
-                    const size_t base = (size_t(m) * HC + r) * HIDDEN;
-                    v[r][e] = fmaf(y_e, lds_fat_moe[r], v[r][e]);
-                    __builtin_nontemporal_store(v[r][e], &p.x_saida[base + t + 256 * e]);
-                    soma[r] += v[r][e] * v[r][e];
-                }
-            }
-#pragma unroll
-            for (int r = 0; r < HC; ++r) {
-                const float s = f3_qsahc::soma_wave32(soma[r]);
-                if ((t & 31) == 0) parciais[0][r][t >> 5] = s;
-            }
-            __syncthreads();
-            uint16_t* __restrict__ const normado = p.normado;
-#pragma unroll
-            for (int r = 0; r < HC; ++r) {
-                const size_t base = size_t(m) * dimensoes_modelo::PASSO_NORMADO + r * HIDDEN;
-                float s = 0.0f;
-#pragma unroll
-                for (int w = 0; w < 8; ++w) s += parciais[0][r][w];
-                const float rr = rsqrtf(s / float(HIDDEN) + f3_qsahc::EPS);
-#pragma unroll
-                for (int e = 0; e < POR; ++e) {
-                    const uint32_t proprio = uint32_t(f3_qsahc::f32_para_bf16(v[r][e] * rr * (1.0f + w_reg[r][e])));
-                    const uint32_t viz = __shfl_xor(proprio, 1, 32);
-                    if ((t & 1) == 0) {
-                        *reinterpret_cast<uint32_t*>(&normado[base + t + 256 * e]) = proprio | (viz << 16);
-                    }
-                }
-            }
-        }
-        return;
-    }
-    constexpr int FATIAS_LDS_SH = (POR > 1) ? (POR - 1) : POR;
-    static_assert(POR <= 8, "non-Flash-Next direct shared.C_dn path expects POR <= 8");
+    constexpr int FATIAS_LDS_SH = (POR > 1) ? (POR - 1) : 1;
+    static_assert(POR <= 10, "direct shared.C_dn path expects POR <= 10");
     __shared__ float lds_fat_at_b8[8][HC];
     __shared__ float lds_fat_moe_b8[8][HC];
     __shared__ float lds_w_sh_b8[8];
@@ -1211,9 +1143,7 @@ inline void enfileirar_combinacao_residuo_adiado_normar_HC(const f3_qsahc::Param
     }
     exigir_intervalos_disjuntos(intervalos, numIntervalos, "deferred prefill combination");
     const uint32_t blocos_m8 = (tokens + 7u) >> 3;
-    const uint32_t ctas = propriedades_modelo::FLASH_NEXT
-        ? std::min(tokens, maxCTAs)
-        : std::min(blocos_m8, maxCTAs);
+    const uint32_t ctas = std::min(blocos_m8, maxCTAs);
     hipLaunchKernelGGL(combinar_residuo_adiado_normar_HC, dim3(ctas),
                        dim3(THREADS_COMBINACAO_FUNDIDA), 0, stream, parametros, fatoresAtencao, parcelas, erro, tokens,
                        contadoresHCBaixo, quantidadeContadores, moeNPU);

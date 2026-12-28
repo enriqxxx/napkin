@@ -43,6 +43,7 @@ import math
 import os
 import re
 import struct
+import sys
 import urllib.error
 from pathlib import Path
 
@@ -387,7 +388,11 @@ def molde_do_modelo(modelo: dict) -> dict:
     @throws SystemExit As de `carregar_molde`.
     """
     molde = carregar_molde(id_motor(modelo))
-    return {**molde, "modelo": modelo["id"], "variante": True} if modelo.get("base") else molde
+    return (
+        {**molde, "modelo": modelo["id"], "modelo_base": id_motor(modelo), "variante": True}
+        if modelo.get("base")
+        else molde
+    )
 
 
 def combinacoes(molde: dict, *, incluir_yarn: bool = False) -> list[tuple[int, int]]:
@@ -521,9 +526,14 @@ def escolher_combinacao(molde: dict, vagas_pedidas: int | None, contexto_pedido:
         assert medida is not None
         exige_gpu = (medida["gpu_gib"] + MARGEM_MEMORIA_GIB) * GIB
         exige_host = (medida["host_gib"] + MARGEM_MEMORIA_GIB) * GIB
+        # No Linux o motor põe na RAM o que não cabe na GPU (kernels/host_win/memoria_transbordo_linux.h).
+        transborda = max(0, exige_gpu - livre_gpu) if sys.platform == "linux" else 0
+        if transborda and livre_host >= exige_host + transborda:
+            return v, c
         if livre_gpu < exige_gpu:
             motivos.append(f"{v}x{c}: needs {exige_gpu / GIB:.1f} GiB of free GPU memory with the weights loaded, "
-                           f"this machine has {livre_gpu / GIB:.1f} GiB")
+                           f"this machine has {livre_gpu / GIB:.1f} GiB"
+                           + (f" and {livre_host / GIB:.1f} GiB of available RAM" if transborda else ""))
         elif livre_host < exige_host:
             motivos.append(f"{v}x{c}: needs {exige_host / GIB:.1f} GiB of free RAM, this machine has "
                            f"{livre_host / GIB:.1f} GiB available now")
@@ -877,7 +887,8 @@ def kv_cache_padrao(molde: dict) -> str:
 def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas: int, contexto: int,
                         pasta_pacote: Path, pasta_motor: Path, gdn_mxfp4: int, modo: str,
                         kv_cache: str = "bf16",
-                        kv_pool_tokens: int | None = None, usar_yarn: bool = False) -> Path:
+                        kv_pool_tokens: int | None = None, usar_yarn: bool = False,
+                        modo_eco: bool = False) -> Path:
     """Monta o manifesto da combinação e a configuração do motor real para o residente vivo.
 
     @param molde Molde do modelo.
@@ -892,6 +903,8 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
     @param kv_cache Formato do KV cache QSA: `"bf16"` (padrão δ=0) ou `"fp8"` (opt-in OCP FP8 E4M3FN).
     @param kv_pool_tokens Capacidade total do pool KV compartilhado em tokens (`--kv-pool`, múltiplo de 16), ou None.
     @param usar_yarn Verdadeiro com `--yarn` para habilitar contextos com `yarn_fator > 1`.
+    @param modo_eco Verdadeiro com `--eco-mode` (`< 40 W`, injeta `prefill_NPU_moe_lotes=eco` nos motores Qwen ou
+           `prefill_NPU_lookahead=maximo` no `Mistral 5 Nano`).
     @return Path A configuração (`<id>-<modo>-<N>x<T>.json`), conferida por `conferir_perfis_vagas`.
     @throws SystemExit Combinação inexistente ou marcador desconhecido; ValueError perfil recusado pelo servidor.
     """
@@ -908,6 +921,19 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
     argv = argv_combinacao(molde, vagas, contexto, pasta_pacote, dados_registro["contrato_carga"], motor_dll,
                            gdn_mxfp4, incluir_yarn=usar_yarn)
     motor_nativo = molde.get("motor_nativo")
+    if modo_eco:
+        modelo_base_eco = molde.get("modelo_base", molde["modelo"])
+        if modelo_base_eco not in ("qwen4-35b-a3b", "qwen3.8-flash-next", "mistral-5-nano") or gdn_mxfp4 == 0:
+            raise SystemExit(
+                f"{molde['modelo']}: --eco-mode requires qwen4-35b-a3b, qwen3.8-flash-next or mistral-5-nano "
+                "in --fast mode"
+            )
+        if motor_nativo == "mistral5":
+            argv = [a for a in argv if not a.startswith("prefill_NPU_lookahead=")]
+            argv.append("prefill_NPU_lookahead=maximo")
+        else:
+            argv = [a for a in argv if not a.startswith("prefill_NPU_moe_lotes=")]
+            argv.append("prefill_NPU_moe_lotes=eco")
     if kv_cache not in suportados:
         raise SystemExit(
             f"{molde['modelo']}: this engine supports {', '.join(suportados).upper()} KV cache only "
@@ -948,10 +974,11 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
     yarn_fator = float(prog["yarn_fator"]) if prog.get("yarn_fator") else None
     if yarn_fator is not None and not usar_yarn:
         raise SystemExit(f"{molde['modelo']}: context {contexto} requires --yarn")
+    sufixo_eco = "-eco" if modo_eco else ""
     sufixo_kv = "-kvfp8" if kv_cache == "fp8" else ""
     sufixo_pool = f"-pool{lote_kv_paginas * 16 // 1024}k" if lote_kv_paginas is not None else ""
     sufixo_yarn = "-yarn" if yarn_fator is not None else ""
-    base = f"{molde['modelo']}-{modo}-{chave_combinacao(vagas, contexto)}{sufixo_kv}{sufixo_pool}{sufixo_yarn}"
+    base = f"{molde['modelo']}-{modo}{sufixo_eco}-{chave_combinacao(vagas, contexto)}{sufixo_kv}{sufixo_pool}{sufixo_yarn}"
     manifesto = pasta_motor / f"{base}-manifest.json"
     gravar_json(manifesto, {"versao": "manifesto-napkin-v1", "modelo": molde["modelo"], "vagas": vagas,
                             "contexto": contexto, "argumentos_HOST": argv})

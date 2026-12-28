@@ -4,7 +4,7 @@ NAPKIN is open source under the [Apache-2.0](LICENSE) license: you are free to u
 
 ## Reporting bugs
 
-Open an issue with the **Bug report** form and fill in the OS (Windows 11 or Linux / WSL2), APU and memory split, graphics and NPU driver versions (if applicable), ROCm SDK version, model and mode, NAPKIN commit and the steps to reproduce. The output of `napkin doctor` answers most of these at once. Reports without a way to reproduce are hard to act on.
+Open an issue with the **Bug report** form and fill in the OS (Windows 11 or Linux / WSL2), APU and memory split, graphics and NPU driver versions, ROCm SDK version, model and mode, NAPKIN commit and the steps to reproduce. The output of `napkin doctor` answers most of these at once. Reports without a way to reproduce are hard to act on.
 
 Security issues go through **Security → Report a vulnerability**, never through a public issue.
 

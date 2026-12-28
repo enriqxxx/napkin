@@ -1036,9 +1036,10 @@ union AreaAtencaoFundidaQSA {
 
 /**
  * @llmdoc Ondas por SIMD da atenção fundida, mínimo e máximo do amdgpu_waves_per_eu: 10 ondas = até 144 VGPRs no Qwen4,
- *   e 9 = até 168 no Flash, que tem 12 cabeças Q por cabeça KV. Só o alocador e o escalonador mudam: mesmas operações.
+ *   e 8 = até 192 VGPRs no Flash (12 cabeças Q por cabeça KV, 2 CTAs de 8 ondas por CU = 8 ondas/SIMD reais com 0 B/lane
+ *   de spill). Só o alocador e o escalonador mudam: mesmas operações.
  */
-constexpr int ONDAS_SIMD_ATENCAO_FUNDIDA_QSA = f3_qsahc::Q_POR_KV > 8 ? 9 : 10;
+constexpr int ONDAS_SIMD_ATENCAO_FUNDIDA_QSA = f3_qsahc::Q_POR_KV > 8 ? 8 : 10;
 /** @llmdoc Ondas por SIMD da mesma atenção com LINHAS_DENSAS_QSA linhas por onda: 7 ondas = até 212 VGPRs. */
 constexpr int ONDAS_SIMD_ATENCAO_DENSA_QSA = 7;
 /** @llmdoc Ondas por SIMD do par com seleção: a LDS só deixa três CTAs por WGP, então 6 ondas, com até 252 VGPRs. */

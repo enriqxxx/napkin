@@ -33,15 +33,19 @@ namespace megakernel::host_win {
 /**
  * Texto de uma exceção guardada, para as linhas de falha do HOST.
  * @param falha exceção guardada (nula quando nenhuma foi registrada)
- * @return std::string what() da exceção, `excecao_nao_padrao` para tipo fora de std::exception ou `nao_registrada`
- *   para ponteiro nulo
+ * @return std::string what() da exceção e das causas aninhadas, separados por `: `; `excecao_nao_padrao` para tipo fora
+ *   de std::exception ou `nao_registrada` para ponteiro nulo
  * @throws std::bad_alloc sem memória para a string
  * @llmdoc Só relança e captura a própria exceção guardada; não chama HIP nem o driver.
  */
 inline std::string descrever_falha_HOST(std::exception_ptr falha) {
     if(!falha) return "nao_registrada";
     try { std::rethrow_exception(falha); }
-    catch(const std::exception& erro) { return erro.what(); }
+    catch(const std::exception& erro) {
+        const auto* aninhada=dynamic_cast<const std::nested_exception*>(&erro);
+        if(!aninhada || !aninhada->nested_ptr()) return erro.what();
+        return std::string(erro.what())+": "+descrever_falha_HOST(aninhada->nested_ptr());
+    }
     catch(...) { return "excecao_nao_padrao"; }
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Instalador Linux/WSL do ambiente NAPKIN (Fase 1A GPU-only via ROCm, sem PyTorch).
+# Instalador Linux/WSL do ambiente NAPKIN (ROCm e NPU XDNA 2 via amdxdna, sem PyTorch).
 #
 # Responsabilidades:
 # - conferir Linux e Python 3.12+ (`python3` + módulo `venv`);
@@ -88,10 +88,14 @@ set +e
 codigo_doctor=$?
 set -e
 
+if (( codigo_doctor != 0 )); then
+  printf 'Fix the failed checks above before running inference.\n' >&2
+  exit "$codigo_doctor"
+fi
 printf '\nInstallation done. Next steps from %s:\n' "$raiz"
 printf '  ./napkin.sh pull                       # menu: downloads the weights and the prebuilt engine\n'
 printf '  ./napkin.sh resident --fast --model <model id>\n'
-printf '  ./napkin.sh serve --model <model id> --no-npu\n'
+printf '  ./napkin.sh serve --model <model id>\n'
 printf 'After a git pull, run this installer again: a new version may need new Python packages.\n'
 printf 'To compile the engine yourself, run ./napkin.sh build <model id> after the pull.\n'
 exit "$codigo_doctor"

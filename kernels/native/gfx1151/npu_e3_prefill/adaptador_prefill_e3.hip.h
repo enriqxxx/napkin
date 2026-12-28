@@ -75,6 +75,7 @@ inline void resolver_macro_subbloco_shared_E3(
  * @param com_saida verdadeiro quando o pipeline zero-drain de `out_proj / o_proj` está habilitado
  * @param com_moe_roti verdadeiro quando os lotes agrupados `moe_G8_*` de especialistas roteados estão habilitados
  * @param com_hc_baixo verdadeiro quando o pipeline zero-drain de `hc_down` (`4 × K=2048, N=1024`) está habilitado
+ * @param roti_so_qsa verdadeiro quando `B_pool` de especialistas roteados é montado apenas nas camadas que alimentam janelas QSA (`Flash-Next` em `auto`)
  * @return size_t bytes totais dos BOs XRT que a montagem vai adquirir
  * @throws std::exception artefato ausente, ilegível, de outra forma ou com `.xclbin` divergente do canônico `_lr_urtp`
  * @llmdoc Lê os metadados e os binários inteiros; `montar()` lê de novo e conserva os bytes então lidos.
@@ -82,7 +83,7 @@ inline void resolver_macro_subbloco_shared_E3(
 inline size_t conferir_artefato_entrada_E3(const std::filesystem::path& diretorio, size_t num_camadas = 1,
                                            bool com_shared = false, bool com_lookahead = false,
                                            bool com_saida = false, bool com_moe_roti = false,
-                                           bool com_hc_baixo = false) {
+                                           bool com_hc_baixo = false, bool roti_so_qsa = false) {
     const bool precisa_urtp = ((com_shared || com_moe_roti) && e3::MODELO_SUPORTA_SHARED_E3) ||
                               (com_saida && e3::MODELO_SUPORTA_SAIDA_DENSA_E3) ||
                               (com_hc_baixo && e3::MODELO_SUPORTA_HC_BAIXO_E3) ||
@@ -155,6 +156,7 @@ inline size_t conferir_artefato_entrada_E3(const std::filesystem::path& diretori
     if (com_moe_roti && e3::MODELO_SUPORTA_SHARED_E3) {
         static constexpr int MS_RT[2] = {256, 512};
         for (const int m_rt : MS_RT) {
+            if (m_rt > int(e3::M_MAX_SLOT_MOE_ROTEADO_E3)) continue;
             const auto n_gu = e3::nome_metadados_moe_lr_urtp_E3(m_rt, e3::K_SHARED_GU_E3, e3::N_SHARED_GU_E3);
             const auto n_dn = e3::nome_metadados_moe_lr_urtp_E3(m_rt, e3::K_SHARED_DN_E3, e3::N_SHARED_DN_E3);
             if (!std::filesystem::is_regular_file(diretorio / n_gu, erro))
@@ -170,7 +172,7 @@ inline size_t conferir_artefato_entrada_E3(const std::filesystem::path& diretori
         }
     }
     if ((com_shared || com_moe_roti) && e3::MODELO_SUPORTA_SHARED_E3) {
-        total += e3::bytes_BO_moe_E3(size_t(dimensoes_modelo::CAMADAS), com_shared, com_moe_roti);
+        total += e3::bytes_BO_moe_E3(size_t(dimensoes_modelo::CAMADAS), com_shared, com_moe_roti, roti_so_qsa);
     }
     if (com_hc_baixo && e3::MODELO_SUPORTA_HC_BAIXO_E3) {
         const auto cam_hc = diretorio / e3::nome_metadados_saida_metade_urtp_E3();
@@ -272,7 +274,6 @@ class CoordenadorPrefillE3 final : public PlugPrefillE3 {
     int32_t camadaMoEAberta_ = -1;  ///< camada com fase MoE submetida aguardando `enfileirar_acumulo_moe_camada`
     bool guMoESubmetido_ = false;  ///< verdadeiro quando `MOE_GU` da onda corrente já entrou em `fila_moe_urgente_`
     bool ponteMoEEntrePortaEReducao_ = false;  ///< verdadeiro quando `ponte_swiglu` roda entre `porta` e `reducao`
-    bool hcBaixoSomente4k_ = false;  ///< verdadeiro quando `prefill_NPU_hc_baixo=auto` restringe `HC_baixo` a `S == 2` ou ondas QSA
     e3::ItemFilaMoECamadaE3 itemMoEAberto_{};  ///< descritor corrente da fase MoE submetida
 
     /** Fecha o trabalhador e a sessão; marca retenção se não destruir.
@@ -394,10 +395,8 @@ public:
                          bool habilitarShared = false,
                          int32_t lotesMoERoti = 0,
                          std::vector<e3::EntradaCamadaHCBaixoMontagemE3> camadasHCBaixo = {},
-                         bool habilitarHCBaixo = false,
-                         bool hcBaixoSomente4k = false)
-        : alocacoes_(std::move(alocacoes)), camadas_(std::move(camadas)), erroE3_(static_cast<unsigned*>(reserva)),
-          hcBaixoSomente4k_(hcBaixoSomente4k) {
+                         bool habilitarHCBaixo = false)
+        : alocacoes_(std::move(alocacoes)), camadas_(std::move(camadas)), erroE3_(static_cast<unsigned*>(reserva)) {
         slotPorCamada_.fill(-1);
         if (camadas_.empty() || camadas_.size() > e3::CAMADAS_GDN_MODELO)
             throw std::invalid_argument("invalid list of ceded GDN layers for E3 session");
@@ -413,8 +412,10 @@ public:
         const bool comLookahead = (modoLookahead != e3::ModoLookaheadDensoE3::DESLIGADO && !camadasLookahead.empty());
         const bool comSaida = (modoSaida != e3::ModoSaidaDensaE3::DESLIGADO && !camadasSaida.empty());
         const bool comHCBaixoEfetivo = comLookahead && comSaida && !camadasHCBaixo.empty() && habilitarHCBaixo;
+        const bool rotiSoQSA = propriedades_modelo::FLASH_NEXT && (lotesMoERoti == -1);
         (void)conferir_artefato_entrada_E3(
-            diretorio, camadas_.size(), comSharedEfetivo, comLookahead, comSaida, comMoERoTiEfetivo, comHCBaixoEfetivo);
+            diretorio, camadas_.size(), comSharedEfetivo, comLookahead, comSaida, comMoERoTiEfetivo,
+            comHCBaixoEfetivo, rotiSoQSA);
         if (!reserva || reinterpret_cast<uintptr_t>(reserva) % 256)
             throw std::invalid_argument("host E3 reservation missing or misaligned");
         (void)e3::arrendar_regiao_E3(alocacoes_, reserva, BYTES_RESERVA_E3);
@@ -770,7 +771,7 @@ public:
 
     /** @copydoc PlugPrefillE3::plano_lotes_moe_roteado */
     std::pair<uint32_t, uint32_t> plano_lotes_moe_roteado(uint32_t subblocosCheios,
-                                                          bool ehQSA = false) const noexcept override {
+                                                          bool ehQSA) const noexcept override {
         if (!usa_moe_roteado_NPU()) return {0u, 512u};
         return sessao_->plano_lotes_moe_roteado(subblocosCheios, ehQSA);
     }
@@ -1120,12 +1121,14 @@ public:
         return sessao_ && montada_ && !invalida_ && !retida_ && sessao_->tem_hc_baixo();
     }
 
-    /** @copydoc PlugPrefillE3::usa_hc_baixo_subblocos_NPU */
+    /** @copydoc PlugPrefillE3::usa_hc_baixo_subblocos_NPU
+     * @llmdoc Em `prefill_NPU_hc_baixo=auto` (ou `nao`), `usarHCBaixo` é falso na montagem (preservando a localidade do
+     *   MALL de 32 MB na GPU); quando `prefill_NPU_hc_baixo=sim`, o pipeline `hc_down` na NPU fica ativo para os
+     *   sub-blocos cedidos. */
     bool usa_hc_baixo_subblocos_NPU(uint32_t subblocos, bool ehOndaQSA = false) const noexcept override {
         (void)subblocos;
         (void)ehOndaQSA;
-        if (!usa_hc_baixo_NPU()) return false;
-        return !hcBaixoSomente4k_;
+        return usa_hc_baixo_NPU();
     }
 
     /** @copydoc PlugPrefillE3::max_subblocos_hc_baixo_onda */

@@ -31,6 +31,8 @@ Responsabilidades:
 
 from __future__ import annotations
 
+from array import array
+import concurrent.futures
 import json
 import os
 import struct
@@ -154,32 +156,45 @@ def ids_ngram_token(k: ConstantesPLE, anterior2: int, anterior1: int, token: int
     return ids
 
 
-def ids_ngram_trecho(k: ConstantesPLE, tokens: list[int], inicio: int, fim: int, eos: int) -> np.ndarray:
+def ids_ngram_trecho(k: ConstantesPLE, tokens: list[int] | array | np.ndarray, inicio: int, fim: int,
+                     eos: int) -> np.ndarray:
     """Ids n-gram distintos, em ordem crescente, dos tokens [inicio, fim) do prompt.
 
     @param k constantes do hash.
-    @param tokens prompt inteiro.
+    @param tokens prompt inteiro (`list[int]`, `array('q')` ou `np.ndarray`).
     @param inicio primeiro token do trecho.
     @param fim um depois do último token do trecho.
     @param eos token que interrompe o n-grama.
     @return np.ndarray ids I64 distintos ordenados.
     @throws ValueError trecho vazio ou fora do prompt, ou token negativo.
-    @llmdoc A conta de ids_ngram_token no trecho inteiro de uma vez: em Python puro, um bloco de 2.048 tokens prenderia o
-            GIL por dezenas de ms, enquanto as outras vagas decodificam. Os anteriores vêm do próprio prompt; antes do
-            token 0 o contexto é {EOS, EOS}, o `contexto_` com que o modo serve abre a requisição (modo_serve.h). Como os
-            ids de uma posição só dependem dela e das duas anteriores, o resultado é o mesmo da partição do HOST em
-            linhas, sub-blocos e recortes de 64.
+    @llmdoc A conta de ids_ngram_token no trecho inteiro de uma vez: aceita buffer C contíguo (`array('q')` ou
+            `np.ndarray`) para evitar conversão de `PyLong` sob o GIL durante o prefill. Os anteriores vêm do próprio
+            prompt; antes do token 0 o contexto é `{EOS, EOS}` (`contexto_` inicial do `modo_serve.h`), de modo que o
+            resultado é idêntico à partição do HOST em linhas, sub-blocos e recortes de 64.
     """
     import numpy as np
 
     if not 0 <= inicio < fim <= len(tokens):
         raise ValueError("n-gram span outside the prompt: [%d, %d) of %d" % (inicio, fim, len(tokens)))
-    trecho = np.array([eos] * max(0, 2 - inicio) + tokens[max(0, inicio - 2):fim], dtype=np.int64)
+    faltam_eos = max(0, 2 - inicio)
+    fatia_ini = max(0, inicio - 2)
+    if isinstance(tokens, np.ndarray) and tokens.dtype == np.int64:
+        corpo = tokens[fatia_ini:fim]
+        trecho = np.concatenate((np.full(faltam_eos, eos, dtype=np.int64), corpo)) if faltam_eos else corpo
+    elif isinstance(tokens, array) and tokens.typecode == "q":
+        vista = np.frombuffer(tokens, dtype=np.int64)[fatia_ini:fim]
+        trecho = np.concatenate((np.full(faltam_eos, eos, dtype=np.int64), vista)) if faltam_eos else vista
+    else:
+        trecho = np.array([eos] * faltam_eos + list(tokens[fatia_ini:fim]), dtype=np.int64)
     if trecho.min() < 0:
         raise ValueError("negative n-gram token")
     anterior2, anterior1, token = (trecho[d:d + fim - inicio].astype(np.uint64) for d in range(3))
     m0, m1, m2 = (np.uint64(m & MASCARA_64) for m in k.multiplicadores)
-    tamanhos, deslocamentos = np.array(k.tamanhos, np.int64), np.array(k.deslocamentos, np.int64)
+    tamanhos = getattr(k, "_tamanhos_np", None)
+    deslocamentos = getattr(k, "_deslocamentos_np", None)
+    if tamanhos is None or deslocamentos is None:
+        tamanhos, deslocamentos = np.array(k.tamanhos, np.int64), np.array(k.deslocamentos, np.int64)
+        k._tamanhos_np, k._deslocamentos_np = tamanhos, deslocamentos
     bigrama = token * m0 ^ anterior1 * m1
     vivo = (anterior1 != eos) & (anterior2 != eos)
     trigrama = bigrama ^ np.where(vivo, anterior2, np.uint64(eos)) * m2
@@ -357,7 +372,11 @@ class MapaTabelaPLE:
         ids = np.asarray(ids, np.int64)
         for extremo in (ids.min(), ids.max()):
             self.localizar(int(extremo))
-        arquivo, inicio, _ = np.array(self.shards, np.int64)[ids // self.linhas_shard].T
+        shards_np = getattr(self, "_shards_np", None)
+        if shards_np is None:
+            shards_np = np.array(self.shards, np.int64)
+            self._shards_np = shards_np
+        arquivo, inicio, _ = shards_np[ids // self.linhas_shard].T
         deslocamento = inicio + ids % self.linhas_shard * self.largura
         primeira, ultima = deslocamento // PAGINA, (deslocamento + self.largura - 1) // PAGINA
         # Arquivo nos bits altos, com um vão entre arquivos: páginas de arquivos diferentes nunca são vizinhas.
@@ -438,6 +457,8 @@ class PedidoPaginasWin32:
                     api.CloseHandle(arquivo)
                     raise OSError(codigo, "MapViewOfFile %s" % caminho)
                 self._vistas.append((arquivo, mapa, base))
+            import numpy as np
+            self._bases_np: np.ndarray | None = np.array([b for _a, _m, b in self._vistas], np.int64)
         except BaseException:
             self.fechar()
             raise
@@ -462,7 +483,9 @@ class PedidoPaginasWin32:
         """
         import numpy as np
 
-        bases = np.array([base for _arquivo, _mapa, base in self._vistas], np.int64)
+        bases = self._bases_np
+        if bases is None or not len(bases):
+            raise RuntimeError("PLE shard views are already closed")
         # WIN32_MEMORY_RANGE_ENTRY são dois inteiros de 64 bits: endereço e bytes.
         entradas = np.stack([bases[faixas[:, 0]] + faixas[:, 1], faixas[:, 2]], 1)
         ponteiro = entradas.ctypes.data_as(self._ctypes.POINTER(self._FaixaMemoria))
@@ -477,6 +500,7 @@ class PedidoPaginasWin32:
         @llmdoc Idempotente.
         """
         vistas, self._vistas = self._vistas, []
+        self._bases_np = None
         for arquivo, mapa, base in vistas:
             self._api.UnmapViewOfFile(base)
             self._api.CloseHandle(mapa)
@@ -549,15 +573,21 @@ def fatias_pedido(n: int) -> int:
     return min(FATIAS_MAXIMAS, -(-n // FAIXAS_MINIMAS_POR_FATIA))
 
 
-def pedir_em_fatias(pedido, faixas: np.ndarray) -> tuple[int, int, int]:
+def pedir_em_fatias(pedido, faixas: np.ndarray,
+                    executor: concurrent.futures.ThreadPoolExecutor | None = None,
+                    fios_prioridade: set[int] | None = None,
+                    trava_prioridade: threading.Lock | None = None) -> tuple[int, int, int]:
     """Pede as faixas em fatias contíguas paralelas e espera todas.
 
     @param pedido PedidoPaginasWin32 ou PedidoPaginasPOSIX.
     @param faixas faixas em ordem.
+    @param executor pool persistente opcional (`PreaquecimentoEngram`), evitando `CreateThread` a cada sub-bloco.
+    @param fios_prioridade conjunto de `ident` de threads do pool que já baixaram prioridade.
+    @param trava_prioridade trava para `fios_prioridade`.
     @return tuple (fatias, fatias recusadas, último código de recusa ou 0).
     @throws OSError prioridade recusada numa fatia (o primeiro erro, depois de juntar todas as threads).
-    @llmdoc A fatia 0 roda na thread chamadora (que já está abaixo do normal); as demais em threads próprias que
-            baixam a prioridade antes de pedir. O ctypes solta o GIL durante a chamada ao sistema.
+    @llmdoc A fatia 0 roda na thread chamadora (que já está abaixo do normal); as demais no pool persistente (quando
+            fornecido) ou em threads próprias que baixam a prioridade antes de pedir.
     """
     n = len(faixas)
     total = fatias_pedido(n)
@@ -573,22 +603,39 @@ def pedir_em_fatias(pedido, faixas: np.ndarray) -> tuple[int, int, int]:
         """
         try:
             if f:
-                pedido.baixar_prioridade()
+                if fios_prioridade is not None and trava_prioridade is not None:
+                    ident = threading.get_ident()
+                    if ident not in fios_prioridade:
+                        pedido.baixar_prioridade()
+                        with trava_prioridade:
+                            fios_prioridade.add(ident)
+                else:
+                    pedido.baixar_prioridade()
             codigos[f] = pedido.pedir(faixas[n * f // total:n * (f + 1) // total])
         except BaseException as erro:
             erros[f] = erro
 
-    threads = [threading.Thread(target=fatia, args=(f,), daemon=True) for f in range(1, total)]
-    iniciadas: list[threading.Thread] = []
-    try:
-        for thread in threads:
-            thread.start()
-            iniciadas.append(thread)
-        if total:
+    if executor is not None and total > 1:
+        futuros: list[concurrent.futures.Future] = []
+        try:
+            for f in range(1, total):
+                futuros.append(executor.submit(fatia, f))
             fatia(0)
-    finally:
-        for thread in iniciadas:
-            thread.join()
+        finally:
+            for fut in futuros:
+                fut.result()
+    else:
+        threads = [threading.Thread(target=fatia, args=(f,), daemon=True) for f in range(1, total)]
+        iniciadas: list[threading.Thread] = []
+        try:
+            for thread in threads:
+                thread.start()
+                iniciadas.append(thread)
+            if total:
+                fatia(0)
+        finally:
+            for thread in iniciadas:
+                thread.join()
     for erro in erros:
         if erro is not None:
             raise erro
@@ -624,14 +671,20 @@ class PreaquecimentoRequisicao:
     """
 
     def __init__(self, mapa: MapaTabelaPLE, pedido, tokens: list[int], pedacos: list[tuple[int, int]],
-                 adiante: int = ADIANTE_PEDACOS):
+                 adiante: int = ADIANTE_PEDACOS,
+                 executor: concurrent.futures.ThreadPoolExecutor | None = None,
+                 fios_prioridade: set[int] | None = None,
+                 trava_prioridade: threading.Lock | None = None):
         """Prepara sem criar a thread.
 
         @param mapa mapa da tabela.
         @param pedido PedidoPaginasWin32 ou PedidoPaginasPOSIX.
-        @param tokens prompt inteiro (copiado).
+        @param tokens prompt inteiro (copiado em `array('q')` C-contíguo).
         @param pedacos [inicio, fim) de cada pedaço.
         @param adiante pedaços liberados à frente do enviado.
+        @param executor pool persistente opcional para as fatias paralelas.
+        @param fios_prioridade conjunto opcional de threads já rebaixadas no pool.
+        @param trava_prioridade trava de `fios_prioridade`.
         @return None
         @throws ValueError adiante negativo ou lista de pedaços vazia.
         @llmdoc Na criação os pedaços 0..adiante já ficam liberados (o preparo da troca roda antes do primeiro envio).
@@ -639,7 +692,14 @@ class PreaquecimentoRequisicao:
         if adiante < 0 or not pedacos:
             raise ValueError("prewarming requires adiante >= 0 and at least one chunk")
         self._mapa, self._pedido = mapa, pedido
-        self._tokens, self._pedacos, self._adiante = list(tokens), list(pedacos), adiante
+        try:
+            self._tokens: list[int] | array = array("q", tokens)
+        except (OverflowError, TypeError):
+            self._tokens = list(tokens)
+        self._pedacos, self._adiante = list(pedacos), adiante
+        self._executor = executor
+        self._fios_prioridade = fios_prioridade
+        self._trava_prioridade = trava_prioridade
         self._condicao = threading.Condition()
         self._liberado = adiante
         self._cancelado = False
@@ -724,7 +784,12 @@ class PreaquecimentoRequisicao:
                                            self._mapa.eos)
                     faixas, paginas = self._mapa.faixas(ids)
                     recibo["ids_ms"] = round(recibo["ids_ms"] + self._agora_ms() - comeco, 3)
-                    fatias, recusadas, codigo = pedir_em_fatias(self._pedido, faixas)
+                    fatias, recusadas, codigo = pedir_em_fatias(
+                        self._pedido, faixas,
+                        executor=self._executor,
+                        fios_prioridade=self._fios_prioridade,
+                        trava_prioridade=self._trava_prioridade,
+                    )
                     for campo, valor in (("distinct_ids", len(ids)), ("pages", paginas), ("ranges", len(faixas)),
                                          ("slices", fatias), ("refused_slices", recusadas)):
                         recibo[campo] += valor
@@ -758,6 +823,13 @@ class PreaquecimentoEngram:
         else:
             self.pedido = PedidoPaginasPOSIX(self.mapa.arquivos)
 
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, FATIAS_MAXIMAS - 1),
+            thread_name_prefix="preaquecimento-fatia",
+        )
+        self._fios_prioridade: set[int] = set()
+        self._trava_prioridade = threading.Lock()
+
     def iniciar(self, tokens: list[int], plano: list[int], *, base: int = 0) -> PreaquecimentoRequisicao | None:
         """Começa o pré-aquecimento dos pedaços de uma requisição.
 
@@ -774,12 +846,20 @@ class PreaquecimentoEngram:
         pedacos = [(base + inicio, base + fim) for inicio, fim in pedacos_do_plano(plano)]
         if not pedacos:
             return None
-        return PreaquecimentoRequisicao(self.mapa, self.pedido, tokens, pedacos).iniciar()
+        return PreaquecimentoRequisicao(
+            self.mapa, self.pedido, tokens, pedacos,
+            executor=getattr(self, "_executor", None),
+            fios_prioridade=getattr(self, "_fios_prioridade", None),
+            trava_prioridade=getattr(self, "_trava_prioridade", None),
+        ).iniciar()
 
     def fechar(self) -> None:
-        """Fecha as vistas.
+        """Encerra o pool de fatias e fecha as vistas.
 
         @return None
         @llmdoc Idempotente; sem requisição em curso.
         """
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=True)
         self.pedido.fechar()

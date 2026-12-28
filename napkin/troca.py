@@ -208,7 +208,8 @@ def _gravar_fase(estado: dict[str, Any] | None, fase: str, **campos: Any) -> Non
 
 
 def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: int | None, contexto: int | None,
-              argumentos: argparse.Namespace) -> None:
+              argumentos: argparse.Namespace, *, posse_energia_eco: bool = False,
+              watts_serve_eco: int | None = None) -> tuple[bool, int | None]:
     """Põe no ar o modelo, o modo e o perfil pedidos e atualiza as opções do `napkin serve`.
 
     @param estado Registro da troca (as fases são gravadas nele) ou None na volta à origem.
@@ -217,25 +218,52 @@ def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: i
     @param argumentos Opções do `napkin serve`: `modelo_servido`, `motor_configuracao`, `vagas` e `contexto` saem
            atualizados; `kv_cache` e `no_memory_check` são mantidos (quando o modelo destino não aceita o
            `kv_cache` da sessão, aplica `kv_cache_padrao` do molde destino sem alterar `argumentos.kv_cache`).
-    @return None
+    @param posse_energia_eco Verdadeiro quando o processo `napkin serve` (e não o residente) detém o teto de potência eco.
+    @param watts_serve_eco Watts aplicados pelo `napkin serve` quando `posse_energia_eco` é verdadeiro.
+    @return tuple[bool, int | None] Novo par `(posse_energia_eco, watts_serve_eco)` após a troca.
     @throws SystemExit Falha ao parar ou subir o residente, ou combinação que não cabe (`configuracao_do_modelo`).
     @llmdoc O residente só é parado e subido quando o modelo ou o modo mudam; a troca de perfil do mesmo modelo só
-            monta a configuração nova.
+            monta a configuração nova. Quando um novo residente sobe com `--eco-mode`, a posse do teto passa a ele.
     """
     from . import cli, pacote
     from . import residente as modulo_residente
     modelo_alvo = cli.modelo_por_id(modelo_id)
     molde_destino = pacote.molde_do_modelo(modelo_alvo)
     cli.validar_politica_npu_modelo(modelo_alvo, molde_destino)
+    eco_atual = bool(getattr(argumentos, "eco_mode", False))
+    eco_destino = bool(
+        eco_atual
+        and cli.variantes.id_motor(modelo_alvo) in cli.MODELOS_MODO_ECO
+        and modo == "fast"
+    )
+    watts_troca_eco: int | None = None
     if modelo_carregado() != (modelo_id, modo):
         _gravar_fase(estado, "pausando_atual")
         if modulo_residente.parar_residente(cli.PASTA_DADOS_RESIDENTE) != 0:
             raise SystemExit("the resident did not stop")
+        posse_energia_eco = False
+        watts_serve_eco = None
         _gravar_fase(estado, "instalando_destino")
-        opcoes = ["resident", "--model", modelo_id] + (["--fast"] if modo == "fast" else [])
+        flag_modo = ["--eco-mode"] if eco_destino else (["--fast"] if modo == "fast" else [])
+        opcoes = ["resident", "--model", modelo_id] + flag_modo
         codigo = cli.resident(cli.montar_argumentos().parse_args(opcoes))
         if codigo != 0:
             raise SystemExit(f"the resident of {modelo_id} did not start (code {codigo})")
+    elif eco_destino:
+        from . import energia as modulo_energia
+        guarda_ativa = modulo_energia.caminho_guarda_eco(cli.PASTA_DADOS_RESIDENTE).is_file()
+        if posse_energia_eco and guarda_ativa:
+            watts_troca_eco = watts_serve_eco
+        else:
+            registro_atual = cli.PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
+            residente_tem_eco = bool(
+                registro_atual.is_file()
+                and json.loads(registro_atual.read_text(encoding="utf-8")).get("modo_eco")
+            )
+            if not residente_tem_eco and not guarda_ativa:
+                watts_troca_eco = modulo_energia.aplicar_limite_potencia_eco(cli.PASTA_DADOS_RESIDENTE)
+                posse_energia_eco = watts_troca_eco is not None
+                watts_serve_eco = watts_troca_eco
     _gravar_fase(estado, "subindo_destino")
     suportados = pacote.kv_caches_suportados(molde_destino)
     padrao_destino = pacote.kv_cache_padrao(molde_destino)
@@ -265,16 +293,30 @@ def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: i
             print(f"napkin: notice: dropping {', '.join(descartadas)} when switching to {modelo_id} "
                   "(model-specific options are not carried across different models).",
                   file=sys.stderr, flush=True)
+    if eco_atual and not eco_destino:
+        from . import energia as modulo_energia
+        print(
+            f"napkin: notice: leaving --eco-mode when switching to {modelo_id} ({modo} mode).",
+            file=sys.stderr,
+            flush=True,
+        )
+        modulo_energia.restaurar_potencia_eco(cli.PASTA_DADOS_RESIDENTE)
+        posse_energia_eco = False
+        watts_serve_eco = None
     configuracao, vagas_servidas = cli.configuracao_do_modelo(
         modelo_id, vagas, contexto, not argumentos.no_memory_check, kv_cache=kv_destino,
         kv_pool=kv_pool_destino,
-        usar_yarn=yarn_destino)
+        usar_yarn=yarn_destino,
+        modo_eco=eco_destino,
+        limite_potencia_eco_w=watts_troca_eco)
     argumentos.modelo_servido = modelo_id
     argumentos.motor_configuracao = configuracao
     argumentos.vagas = vagas_servidas
     argumentos.contexto = contexto
     argumentos.kv_pool = kv_pool_destino
     argumentos.yarn = yarn_destino
+    argumentos.eco_mode = eco_destino
+    return posse_energia_eco, watts_serve_eco
 
 
 def _modo_origem_config(configuracao: Path) -> str:
@@ -296,12 +338,15 @@ def _modo_origem_config(configuracao: Path) -> str:
     return "normal" if gdn == "0" else "fast"
 
 
-def executar_troca(argumentos: argparse.Namespace) -> None:
+def executar_troca(argumentos: argparse.Namespace, *, posse_energia_eco: bool = False,
+                   watts_serve_eco: int | None = None) -> tuple[bool, int | None]:
     """Faz a troca pedida pelo `/chat` depois que o servidor saiu com CODIGO_SAIDA_TROCA.
 
     @param argumentos Opções do `napkin serve`, atualizadas para subir o servidor de novo (destino, ou a origem
            quando a troca falha).
-    @return None
+    @param posse_energia_eco Verdadeiro quando o `napkin serve` detém o teto de potência eco antes da troca.
+    @param watts_serve_eco Watts aplicados pelo `napkin serve` quando `posse_energia_eco` é verdadeiro.
+    @return tuple[bool, int | None] Novo par `(posse_energia_eco, watts_serve_eco)` após concluir a troca ou o rollback.
     @throws SystemExit Arquivo de estado sem troca em andamento; residente morto e modo de origem ilegível; troca e volta
             à origem que falham as duas.
     @llmdoc A troca que falha grava `fase="erro"` com o motivo e sem `em_andamento` (o modal mostra o erro quando o
@@ -318,13 +363,23 @@ def executar_troca(argumentos: argparse.Namespace) -> None:
     carregado = modelo_carregado()
     modo_origem = carregado[1] if carregado else _modo_origem_config(argumentos.motor_configuracao)
     origem = (argumentos.modelo_servido, modo_origem, argumentos.vagas, argumentos.contexto)
+    eco_origem = bool(getattr(argumentos, "eco_mode", False))
     print(f"Switching to {modelo_id} ({modo} mode, {vagas} slot{'s' if vagas > 1 else ''} of {contexto:,} tokens), "
           "requested from the chat ...", flush=True)
     try:
         _gravar_fase(estado, "preparando")
-        _carregar(estado, modelo_id, modo, vagas, contexto, argumentos)
+        return _carregar(
+            estado, modelo_id, modo, vagas, contexto, argumentos,
+            posse_energia_eco=posse_energia_eco,
+            watts_serve_eco=watts_serve_eco,
+        )
     except (SystemExit, Exception) as erro:
         motivo = str(erro) or type(erro).__name__
         _gravar_fase(estado, "erro", em_andamento=False, erro=motivo)
+        argumentos.eco_mode = eco_origem
         print(f"The switch failed: {motivo}\nGoing back to {origem[0]} ({origem[1]} mode) ...", flush=True)
-        _carregar(None, origem[0], origem[1], origem[2], origem[3], argumentos)
+        return _carregar(
+            None, origem[0], origem[1], origem[2], origem[3], argumentos,
+            posse_energia_eco=posse_energia_eco,
+            watts_serve_eco=watts_serve_eco,
+        )

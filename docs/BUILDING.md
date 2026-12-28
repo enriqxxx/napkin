@@ -32,7 +32,7 @@ A later `napkin pull` keeps your build and says so. To go back to the published 
 | MSVC Build Tools and the Windows SDK | `winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"` |
 | XRT SDK, for the NPU | The XRT SDK for Windows in `C:\Xilinx\XRT`, or in the folder of `XILINX_XRT` |
 
-`napkin doctor` shows what is missing. The binaries also run on machines without an NPU driver.
+`napkin doctor` shows what is missing. Building does not require a live NPU. Running any model does, on both operating systems.
 
 ## Compare your build with the release
 
@@ -62,11 +62,12 @@ PYTHONPATH=. pytest -q tests/
 | `tests/` | Tests that need no GPU |
 | `tools/` | How the NPU kernels and the draft vocabulary are made |
 
-## Render the benchmark report and the charts
+## Render the benchmark tables and the charts
 
 ```powershell
 pip install matplotlib
-python benchmarks\grafico_readme.py                                                 # the chart of the README
-python benchmarks\gerar_graficos.py                                                 # the charts of BENCHMARKS.md
-python benchmarks\run_benchmarks.py --output-markdown benchmarks\BENCHMARKS_144.md  # sections 1 to 12.2 of BENCHMARKS.md
+python benchmarks\grafico_readme.py                                                 # the chart of README.md and BENCHMARKS.md
+python benchmarks\grafico_readme.py --tabelas                                       # the speed tables of the same two pages
+python benchmarks\gerar_graficos.py                                                 # the v1.0.0 charts of benchmarks\HISTORY.md
+python benchmarks\run_benchmarks.py --output-markdown benchmarks\BENCHMARKS_144.md  # the v1.0.0 tables of benchmarks\HISTORY.md
 ```

@@ -21,15 +21,15 @@ instead of `.\napkin`.
 
 | Component | Windows 11 |
 | :--- | :--- |
-| **Processor** | AMD Ryzen AI Max+ 395 (`gfx1151` GPU, optional XDNA 2 NPU) with 128 GB of memory |
+| **Processor** | AMD Ryzen AI Max+ 395 (`gfx1151` GPU and XDNA 2 NPU) with 128 GB of memory |
 | **Windows** | Windows 11, build 22000 or later |
 | **Memory split** | 64 GB assigned to the GPU (Variable Graphics Memory, or UMA frame buffer in the BIOS) |
 | **Page file** | 64 GB or more |
 | **Graphics driver** | AMD Adrenalin `32.0.32029.2010` or later |
-| **NPU driver** | Optional: `32.0.20102.4480` or later. Without it, the GPU reads the whole prompt |
+| **NPU driver** | Required for every model. Tested with AMD XRT driver `32.0.20102.4480` |
 | **Disk** | 123 GB for Qwen3.8-Flash-Next, 42 GB for Qwen4-35B-A3B, 60 GB for Mistral 5 Nano |
 | **Python** | 3.12 (`winget install -e --id Python.Python.3.12`) |
-| **Power**, only to repeat our numbers | High performance plan, 85 W for SPL, sPPT and fPPT, CPU boost off |
+| **Power**, only to repeat our numbers | High performance plan, CPU boost off, and 93 W for SPL, sPPT and fPPT. `napkin doctor` warns about any limit other than 85 W, the one of our tests up to v2.7.0; it is not an error |
 
 `installer\install.ps1` installs the rest: the Python packages inside `.venv`, and ROCm 10.3 once per user, in a folder that all the
 clones share. You can run it again at any time.
@@ -38,21 +38,52 @@ Keep the Windows session unlocked while you measure: a locked session makes the 
 
 ## Linux and WSL2
 
-NAPKIN runs on the GPU only on Linux. We test it on WSL2; bare-metal Linux uses the same code, but we have not measured it.
+All models require the XDNA 2 NPU. On native Linux the engine uses the `amdxdna` driver directly, without the XRT SDK.
+**Keep the IOMMU enabled.** The driver needs it to access the NPU on the Ryzen AI Max+ 395. Check `cat /proc/cmdline` for
+`iommu=off` or `amd_iommu=off`. If either is present, remove it from the kernel boot options and reboot.
+
+Run `./napkin.sh doctor` and check the NPU line. The user running the engine needs read and write access to `/dev/accel/accel0`.
+In a container, the host must expose this device as well as the GPU. If WSL2 only exposes the GPU, use native Windows or Linux instead.
 
 | Component | Requirement |
 | :--- | :--- |
 | **ROCm** | 10.3: `amdrocm-core-sdk10.3-gfx1151` in `/opt/rocm`, from the AMD [release-candidate repository](https://rc.repo.amd.com/rocm/core/packages/), or the wheels of `install.sh --install-rocm-wheel`. Do not use 10.2 on WSL2: it hangs with several kernels queued ([TheRock#10097](https://github.com/ROCm/TheRock/issues/10097)) |
 | **System libraries** | glibc 2.38 and the libstdc++ of GCC 13.2, or later (Ubuntu 24.04 has both). On an older system, [compile the engine](BUILDING.md) |
+| **Kernel** | 7.0 or later on native Linux: older ones do not load the current NPU firmware |
+| **NPU firmware** | `1.1.2.65` or later, on native Linux ([how to install it](#npu-firmware-on-linux)) |
 | **Python** | 3.12 or later |
 
 `napkin pull` installs the engine of the system it runs on. When the published engine cannot run on your machine, it says why, installs
 the other files and points to `napkin build`.
 
-On WSL2:
+For file access and development on WSL2 (not a substitute for NPU access):
 
 - If the weights folder is on a Windows drive, such as `G:\NAPKIN\weights`, NAPKIN finds it as `/mnt/g/NAPKIN/weights`.
 - For the large models, set `memory=96GB` under `[wsl2]` in `%USERPROFILE%\.wslconfig` and run `wsl --shutdown`.
+
+### NPU firmware on Linux
+
+The `linux-firmware` package of Ubuntu 24.04 only has version `1.0.0.166`. With it the engine starts, but the first NPU batch fails and the
+request returns HTTP 500. Check the version that is loaded:
+
+```bash
+cat /sys/class/accel/accel0/device/fw_version
+```
+
+If it is older than `1.1.2.65`, install the current one from the official
+[linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/main/amdnpu/17f0_11) repository, with the engine stopped:
+
+```bash
+d=/lib/firmware/updates/amdnpu/17f0_11
+sudo mkdir -p $d
+sudo curl -fL -o $d/npu.sbin.1.1.2.65 https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/amdnpu/17f0_11/npu.sbin.1.1.2.65
+echo "3e3c996ef1e562e96ee4c4d90faa9faf1132c72da3af1bcf35d592cc34903fed  $d/npu.sbin.1.1.2.65" | sha256sum -c
+sudo ln -sfn npu.sbin.1.1.2.65 $d/npu_7.sbin
+sudo modprobe -r amdxdna && sudo modprobe amdxdna
+```
+
+Then check the version again. The driver loads this file at every boot; nothing is written to the chip. Keep the name `npu_7.sbin`: kernels
+before 7.0 only look for `npu.sbin` and cannot use this firmware. `./napkin.sh doctor` warns when the version is too old.
 
 ## Which ROCm NAPKIN uses
 
@@ -153,7 +184,27 @@ Or in two steps, without questions:
 - `resident` loads the weights and leaves them in GPU memory, in the background. `resident --stop` frees them.
 - `serve` starts the HTTP server. Ctrl+C stops the server; the weights stay loaded. It takes the mode, normal or `--fast`, from the
   resident.
-- `--no-npu` makes the GPU read the whole prompt, even with an NPU installed.
+- In both modes the engine requires an NPU session, including for imported models. There is no GPU-only mode. The GPU still decodes
+  tokens and handles short prompts that do not fill an NPU block. On Qwen, `--fast` offloads projections, shared experts and routed MoE
+  across every layer for long prompts; normal mode offloads part of the first layer. Mistral uses its own zero-drain NPU pipeline.
+
+### Eco mode (`--eco-mode`)
+
+`--eco-mode` runs any of the three models (`qwen4-35b-a3b`, `qwen3.8-flash-next`, `mistral-5-nano`) under **40 W** (default **36 W**
+SPL/sPPT/fPPT) while shifting additional prefill work onto the ~0.5 W XDNA 2 NPU:
+
+```powershell
+.\napkin serve --fast --eco-mode --model qwen4-35b-a3b
+.\napkin resident --fast --eco-mode --model mistral-5-nano
+```
+
+- Requires `--fast`.
+- **Automatic power management and restore:** on Windows 11, NAPKIN validates your active G-Helper profile, records its exact limits in
+  a local guard file before applying 36 W, and restores the original limits automatically on `Ctrl+C` (when owned by `serve`) or
+  `napkin resident --stop`. On native Linux, it writes `power1_cap` in `amdgpu` hwmon and restores the saved value on exit.
+- **Thermals and acoustics:** during sustained 16k–32k prefill at 35 W median, GPU temperature drops by **27–30 °C** (`56–58 °C` vs
+  `83–89 °C` at 93 W) and fan speed drops from `2,975 RPM` to `2,045–2,361 RPM`, while Qwen4-35B-A3B still sustains **2,429 tok/s**
+  prefill and **130 tok/s** code decode. See [BENCHMARKS.md](../BENCHMARKS.md#eco-mode---eco-mode-36-w-cap-speed-thermals--acoustics).
 
 ## Slots, context and memory
 
@@ -212,7 +263,7 @@ NAPKIN:
   messages: in the result of a tool, a scanned page becomes a note.
 - `thinking_budget`, `anti_loop`, `ignore_eos` and `cache_prompt` are supported. `cache_prompt: false` reads the whole prompt again.
 - `POST /v1/completions` takes a prompt without the chat template, as text or as token ids. On the Qwen models it returns up to 20 log
-  probabilities per token (`logprobs`); these requests do not use speculative decoding.
+  probabilities per token (`logprobs`); these requests do not use speculative decoding. Mistral 5 Nano answers `logprobs` with an error.
 - The answer lists in the `x-ignored-parameters` header the parameters that NAPKIN does not support, such as `min_p`.
 
 ## Network access

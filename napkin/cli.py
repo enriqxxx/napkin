@@ -117,6 +117,9 @@ DRIVER_GPU_TESTADO = (32, 0, 32029, 2010)
 DRIVER_NPU_TESTADO = (32, 0, 20102, 4480)
 """Versão mínima testada do driver da NPU da AMD."""
 
+FIRMWARE_NPU_LINUX_TESTADO = (1, 1, 2, 65)
+"""Versão mínima testada do firmware da NPU no Linux; com o 1.0.0.166 do Ubuntu 24.04 os lotes da NPU falham."""
+
 LIMITE_POTENCIA_W = 85
 """Limite de potência (SPL, sPPT e fPPT) em que os números do README foram medidos."""
 
@@ -717,11 +720,17 @@ def argv_residente(argumentos: argparse.Namespace) -> tuple[list[str], dict, int
             conforme o modo validado em `models/catalog.json`.
     """
     modelo, pesos = resolver_pesos(argumentos.model, argumentos.weights)
+    usa_eco = bool(getattr(argumentos, "eco_mode", False))
+    if usa_eco:
+        validar_modo_eco_modelo(modelo)
     executavel = resolver_kernels(modelo, argumentos.kernels)
     opcoes = [f"controle=napkin-{secrets.token_hex(16)}", f"contexto={modelo['context_max']}", "manter_vivo=1",
               "mxfp4_delta_e8m0=1"]
     modo_gdn = 0
-    if argumentos.fast:
+    if argumentos.fast or usa_eco:
+        if usa_eco and not argumentos.fast and not getattr(argumentos, "dry_run", False):
+            print("Eco mode implies --fast (selective MXFP4) to enable full-layer 1 W NPU prefill offload.",
+                  file=sys.stderr, flush=True)
         modo_fast = modelo.get("fast_mode")
         if not isinstance(modo_fast, int) or isinstance(modo_fast, bool) or modo_fast not in (1, 2, 3, 4, 5, 6):
             raise SystemExit(f"--fast is not configured for {modelo['id']} in {CATALOGO}")
@@ -860,10 +869,52 @@ def resident(argumentos: argparse.Namespace) -> int:
         return 0
     from . import pacote
     validar_politica_npu_modelo(modelo, pacote.molde_do_modelo(modelo))
+    usa_eco = bool(getattr(argumentos, "eco_mode", False))
+    watts_eco: int | None = None
+    aplicou_eco_local = False
+    guarda_eco_preexistente = False
+    if usa_eco:
+        registro_vivo = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
+        vivo_ant = modulo_residente.residente_registrado_vivo(registro_vivo)
+        if vivo_ant is not None:
+            modelo_ant = "?"
+            try:
+                modelo_ant = json.loads(registro_vivo.read_text(encoding="utf-8")).get("modelo", "?")
+            except (OSError, json.JSONDecodeError):
+                modelo_ant = "?"
+            raise SystemExit(
+                f"a resident is already running (PID {vivo_ant['PID']}, model {modelo_ant}); "
+                "stop it first with 'napkin resident --stop'"
+            )
+        from . import energia as modulo_energia
+        guarda_eco_preexistente = modulo_energia.caminho_guarda_eco(PASTA_DADOS_RESIDENTE).is_file()
+        watts_eco = modulo_energia.aplicar_limite_potencia_eco(PASTA_DADOS_RESIDENTE)
+        aplicou_eco_local = True
     motor_dll = os.path.join(os.path.dirname(argv[0]), NOME_DLL_MOTOR)
-    return modulo_residente.rodar_residente(argv, modelo=modelo, pasta_dados=PASTA_DADOS_RESIDENTE,
-                                            motor_dll=motor_dll, gdn_mxfp4=modo_gdn,
-                                            primeiro_plano=argumentos.foreground)
+    try:
+        return modulo_residente.rodar_residente(
+            argv,
+            modelo=modelo,
+            pasta_dados=PASTA_DADOS_RESIDENTE,
+            motor_dll=motor_dll,
+            gdn_mxfp4=modo_gdn,
+            primeiro_plano=argumentos.foreground,
+            modo_eco=usa_eco,
+            limite_potencia_eco_w=watts_eco,
+        )
+    except BaseException:
+        if aplicou_eco_local and not guarda_eco_preexistente:
+            from . import energia as modulo_energia
+            try:
+                modulo_energia.restaurar_potencia_eco(PASTA_DADOS_RESIDENTE)
+            except BaseException as erro_rest:
+                print(
+                    f"napkin: warning: could not restore eco power limits after resident failure ({erro_rest}); "
+                    "run 'napkin resident --stop' to retry.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        raise
 
 
 DISPOSITIVO_NPU_LINUX = Path("/dev/accel/accel0")
@@ -930,10 +981,27 @@ def validar_politica_npu_modelo(modelo: dict, molde: dict, *, estado_residente: 
         raise SystemExit(f"{modelo['id']}: NPU required but unavailable ({motivo})")
 
 
+MODELOS_MODO_ECO = ("qwen4-35b-a3b", "qwen3.8-flash-next", "mistral-5-nano")
+"""Motores base que suportam `--eco-mode` (`< 40 W`, `36 W` SPL/sPPT/fPPT + descarregamento estendido na NPU de `~1 W`)."""
+
+
+def validar_modo_eco_modelo(modelo: dict) -> None:
+    """Valida que `--eco-mode` (`< 40 W`) foi pedido para um motor suportado (`Qwen4`, `Flash-Next` ou `Mistral 5 Nano`).
+
+    @param modelo Entrada do catálogo ou variante importada.
+    @return None
+    @throws SystemExit Se o motor base do modelo não estiver em `MODELOS_MODO_ECO`.
+    """
+    if variantes.id_motor(modelo) not in MODELOS_MODO_ECO:
+        aceitos = ", ".join(MODELOS_MODO_ECO)
+        raise SystemExit(f"{modelo['id']}: --eco-mode is only supported on {aceitos} (< 40 W APU profile)")
+
+
 def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_pedido: int | None,
                            conferir_memoria: bool, kv_cache: str | None = None,
                            no_npu: bool = False, kv_pool: int | None = None,
-                           usar_yarn: bool = False) -> tuple[Path, int]:
+                           usar_yarn: bool = False, modo_eco: bool = False,
+                           limite_potencia_eco_w: int | None = None) -> tuple[Path, int]:
     """Monta a configuração do motor real de `serve --model` para o residente vivo.
 
     @param modelo_id Id do catálogo.
@@ -942,6 +1010,10 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
     @param conferir_memoria Falso com `--no-memory-check` (quem mede uma combinação nova).
     @param kv_cache Formato do KV cache QSA (`"bf16"` padrão δ=0 ou `"fp8"` opt-in OCP FP8 E4M3FN).
     @param no_npu Compatibilidade com chamadores antigos: somente False é aceito.
+    @param kv_pool Capacidade total do pool KV compartilhado em tokens (`--kv-pool`, múltiplo de 16), ou None.
+    @param usar_yarn Verdadeiro com `--yarn` para habilitar contextos com `yarn_fator > 1`.
+    @param modo_eco Verdadeiro com `--eco-mode` (`< 40 W`, ativa offload estendido na NPU nos 3 motores).
+    @param limite_potencia_eco_w Watts efetivamente aplicados pelo `serve` no sistema operacional, ou None.
     @return tuple[Path, int] A configuração gerada em `dados/motor` e as vagas.
     @throws SystemExit Modelo sem molde ou com o pacote incompleto, sem residente vivo, residente de outro modelo, sem
             `manter_vivo` ou Delta-E8M0, com um modo `gdn_mxfp4` que não é o normal nem o `fast_mode` do catálogo,
@@ -1012,13 +1084,42 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
     if no_npu:
         raise SystemExit("NPU acceleration is mandatory for all models")
     validar_politica_npu_modelo(modelo, molde, estado_residente=estado)
+    modo_eco_efetivo = bool(modo_eco or dados.get("modo_eco"))
+    if modo_eco_efetivo:
+        validar_modo_eco_modelo(modelo)
+        if gdn == 0:
+            raise SystemExit(
+                f"the running resident loaded {modelo['id']} in normal mode (gdn_mxfp4=0), which disables full-layer "
+                f"NPU offload; --eco-mode requires --fast. Run: napkin resident --stop && napkin serve --model "
+                f"{modelo['id']} --eco-mode"
+            )
     configuracao = pacote.montar_configuracao(molde, registro, dados, vagas, contexto, pasta_pacote,
                                               PASTA_DADOS_MOTOR, gdn, modo, kv_cache=kv_efetivo,
-                                              kv_pool_tokens=kv_pool, usar_yarn=usar_yarn)
+                                              kv_pool_tokens=kv_pool, usar_yarn=usar_yarn,
+                                              modo_eco=modo_eco_efetivo)
+    watts_efetivo = (
+        limite_potencia_eco_w
+        if limite_potencia_eco_w is not None
+        else dados.get("limite_potencia_eco_w")
+    )
+    if modo_eco_efetivo:
+        if isinstance(watts_efetivo, int) and not isinstance(watts_efetivo, bool):
+            etiqueta_eco = f", eco {watts_efetivo}W (<40W)"
+        else:
+            etiqueta_eco = ", eco NPU offload (no OS power cap)"
+            if dados.get("modo_eco") and limite_potencia_eco_w is None:
+                print(
+                    "napkin: warning: the running --eco-mode resident has no OS power cap applied "
+                    "(Linux power1_cap unavailable or not writable); running with eco NPU prefill offload only.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    else:
+        etiqueta_eco = ""
     etiqueta_kv = ", FP8 KV cache" if kv_efetivo == "fp8" else ""
     etiqueta_pool = f", KV pool {kv_pool:,}" if kv_pool is not None else ""
     etiqueta_yarn = ", YaRN" if usar_yarn else ""
-    print(f"Serving {modelo['name']} ({modo} mode{etiqueta_kv}{etiqueta_pool}{etiqueta_yarn}, NPU, "
+    print(f"Serving {modelo['name']} ({modo} mode{etiqueta_eco}{etiqueta_kv}{etiqueta_pool}{etiqueta_yarn}, NPU, "
           f"{vagas} slot{'s' if vagas > 1 else ''} of {contexto:,} tokens) with {configuracao}", flush=True)
     return configuracao, vagas
 
@@ -1115,10 +1216,11 @@ def package(argumentos: argparse.Namespace) -> int:
                                   pasta_pesos, modelo=modelo)
 
 
-def escolher_modelo_servido(ensaio: bool) -> str:
+def escolher_modelo_servido(ensaio: bool, *, modo_eco: bool = False) -> str:
     """Escolhe o modelo do `serve` sem `--model`: o do residente vivo ou, sem residente, o do menu, já carregado.
 
     @param ensaio Verdadeiro com `--dry-run`: não sobe o residente.
+    @param modo_eco Verdadeiro com `--eco-mode` (exige motor suportado em modo `--fast`).
     @return str Id do modelo a servir.
     @throws SystemExit Os de `escolher_modelo_baixado` e `validar_politica_npu_modelo`; sem residente vivo no
             `--dry-run`; sem terminal interativo para perguntar o modo; resposta de modo fora da lista; falha ao subir
@@ -1135,6 +1237,13 @@ def escolher_modelo_servido(ensaio: bool) -> str:
         dados_reg = json.loads(registro.read_text(encoding="utf-8"))
         modelo_id = dados_reg["modelo"]
         modelo_vivo = modelo_por_id(modelo_id)
+        if modo_eco:
+            validar_modo_eco_modelo(modelo_vivo)
+            if (dados_reg.get("estado") or {}).get("gdn_mxfp4_modo", 0) == 0:
+                raise SystemExit(
+                    f"the running resident loaded {modelo_id} in normal mode (gdn_mxfp4=0); --eco-mode requires --fast. "
+                    f"Run: napkin resident --stop && napkin serve --model {modelo_id} --eco-mode"
+                )
         validar_politica_npu_modelo(modelo_vivo, pacote.molde_do_modelo(modelo_vivo),
                                     estado_residente=dados_reg.get("estado"))
         print(f"Serving {modelo_id}, the model loaded in the running resident", flush=True)
@@ -1143,9 +1252,13 @@ def escolher_modelo_servido(ensaio: bool) -> str:
         raise SystemExit("no resident is running: start one with 'napkin resident' (or run 'napkin serve' without "
                          "--dry-run to choose a model and load it)")
     modelo = escolher_modelo_baixado()
+    if modo_eco:
+        validar_modo_eco_modelo(modelo)
     validar_politica_npu_modelo(modelo, pacote.molde_do_modelo(modelo))
     opcoes = ["resident", "--model", modelo["id"]]
-    if modelo.get("fast_mode") is not None:
+    if modo_eco:
+        opcoes.append("--fast")
+    elif modelo.get("fast_mode") is not None:
         if not sys.stdin.isatty():
             raise SystemExit(f"no resident is running: start one with 'napkin resident --model {modelo['id']}' "
                              "(add --fast for the fast mode)")
@@ -1270,38 +1383,95 @@ def serve(argumentos: argparse.Namespace) -> int:
     """
     if not argumentos.dry_run:
         exigir_pacote_servidor()
+    usa_eco = bool(getattr(argumentos, "eco_mode", False))
+    if usa_eco and (argumentos.motor_configuracao is not None or argumentos.motor_simulado):
+        raise SystemExit("--eco-mode cannot be combined with --engine-config or --simulated")
     if argumentos.modelo_servido is None and (argumentos.contexto is not None or argumentos.no_memory_check
                                               or argumentos.kv_cache is not None
                                               or argumentos.kv_pool is not None or argumentos.yarn):
         raise SystemExit("--context, --kv-cache, --kv-pool, --yarn and --no-memory-check need --model")
+    if argumentos.modelo_servido is not None and usa_eco and not argumentos.dry_run:
+        from . import residente as modulo_residente
+        registro_pre = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
+        if modulo_residente.residente_registrado_vivo(registro_pre) is None:
+            modelo_pre = modelo_por_id(argumentos.modelo_servido)
+            validar_modo_eco_modelo(modelo_pre)
+            codigo_res = resident(montar_argumentos().parse_args(["resident", "--model", modelo_pre["id"], "--fast"]))
+            if codigo_res != 0:
+                raise SystemExit(f"the resident did not start (code {codigo_res})")
     if argumentos.modelo_servido is None and argumentos.motor_configuracao is None and not argumentos.motor_simulado:
-        argumentos.modelo_servido = escolher_modelo_servido(argumentos.dry_run)
+        argumentos.modelo_servido = escolher_modelo_servido(argumentos.dry_run, modo_eco=usa_eco)
         if sys.stdin.isatty() and not argumentos.dry_run:
             if argumentos.vagas is None and argumentos.contexto is None:
                 argumentos.vagas = perguntar_vagas(argumentos.modelo_servido)
             if argumentos.kv_cache is None:
                 argumentos.kv_cache = perguntar_kv_cache(argumentos.modelo_servido)
-    if argumentos.modelo_servido is not None:
-        argumentos.motor_configuracao, argumentos.vagas = configuracao_do_modelo(
-            argumentos.modelo_servido, argumentos.vagas, argumentos.contexto, not argumentos.no_memory_check,
-            kv_cache=argumentos.kv_cache,
-            kv_pool=argumentos.kv_pool, usar_yarn=bool(argumentos.yarn))
-    principal_servidor = PASTA_SERVIDOR.joinpath(*MODULO_SERVIDOR.split("."), "__main__.py")
-    ausente = "the HTTP server is not in this package yet"
-    if argumentos.modelo_servido is None or argumentos.dry_run:
-        return executar_ou_mostrar(argv_servidor(argumentos), principal_servidor, ausente, PASTA_SERVIDOR,
-                                   argumentos.dry_run)
-    from . import troca as modulo_troca
-    ambiente = dict(os.environ, **{modulo_troca.VARIAVEL_CATALOGO: str(modulo_troca.CAMINHO_CATALOGO),
-                                   modulo_troca.VARIAVEL_LANCADOR: "1"})
-    while True:
-        modulo_troca.escrever_catalogo(argumentos.vagas, kv_cache=argumentos.kv_cache,
-                                       kv_pool=argumentos.kv_pool, usar_yarn=bool(argumentos.yarn))
-        codigo = executar_ou_mostrar(argv_servidor(argumentos), principal_servidor, ausente, PASTA_SERVIDOR, False,
-                                     ambiente=ambiente)
-        if codigo != modulo_troca.CODIGO_SAIDA_TROCA:
-            return codigo
-        modulo_troca.executar_troca(argumentos)
+    residente_dono_eco = False
+    posse_energia_eco = False
+    watts_serve_eco: int | None = None
+    try:
+        if argumentos.modelo_servido is not None:
+            from . import residente as modulo_residente
+            registro_atual = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
+            if registro_atual.is_file() and modulo_residente.residente_registrado_vivo(registro_atual) is not None:
+                residente_dono_eco = bool(json.loads(registro_atual.read_text(encoding="utf-8")).get("modo_eco"))
+                if residente_dono_eco:
+                    usa_eco = True
+                    argumentos.eco_mode = True
+            if usa_eco and not residente_dono_eco and not argumentos.dry_run:
+                from . import energia as modulo_energia
+                validar_modo_eco_modelo(modelo_por_id(argumentos.modelo_servido))
+                watts_serve_eco = modulo_energia.aplicar_limite_potencia_eco(PASTA_DADOS_RESIDENTE)
+                posse_energia_eco = watts_serve_eco is not None
+            argumentos.motor_configuracao, argumentos.vagas = configuracao_do_modelo(
+                argumentos.modelo_servido, argumentos.vagas, argumentos.contexto, not argumentos.no_memory_check,
+                kv_cache=argumentos.kv_cache,
+                kv_pool=argumentos.kv_pool, usar_yarn=bool(argumentos.yarn), modo_eco=usa_eco,
+                limite_potencia_eco_w=watts_serve_eco)
+        principal_servidor = PASTA_SERVIDOR.joinpath(*MODULO_SERVIDOR.split("."), "__main__.py")
+        ausente = "the HTTP server is not in this package yet"
+        if argumentos.modelo_servido is None or argumentos.dry_run:
+            return executar_ou_mostrar(argv_servidor(argumentos), principal_servidor, ausente, PASTA_SERVIDOR,
+                                       argumentos.dry_run)
+        from . import troca as modulo_troca
+        ambiente = dict(os.environ, **{modulo_troca.VARIAVEL_CATALOGO: str(modulo_troca.CAMINHO_CATALOGO),
+                                       modulo_troca.VARIAVEL_LANCADOR: "1"})
+        while True:
+            modulo_troca.escrever_catalogo(argumentos.vagas, kv_cache=argumentos.kv_cache,
+                                           kv_pool=argumentos.kv_pool, usar_yarn=bool(argumentos.yarn))
+            codigo = executar_ou_mostrar(argv_servidor(argumentos), principal_servidor, ausente, PASTA_SERVIDOR, False,
+                                         ambiente=ambiente)
+            if codigo != modulo_troca.CODIGO_SAIDA_TROCA:
+                return codigo
+            posse_energia_eco, watts_serve_eco = modulo_troca.executar_troca(
+                argumentos,
+                posse_energia_eco=posse_energia_eco,
+                watts_serve_eco=watts_serve_eco,
+            )
+            if posse_energia_eco and not getattr(argumentos, "eco_mode", False):
+                posse_energia_eco = False
+                watts_serve_eco = None
+    finally:
+        if posse_energia_eco:
+            from . import energia as modulo_energia
+            from . import residente as modulo_residente
+            reg_fim = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
+            dono_residente_fim = False
+            if reg_fim.is_file() and modulo_residente.residente_registrado_vivo(reg_fim) is not None:
+                try:
+                    dono_residente_fim = bool(json.loads(reg_fim.read_text(encoding="utf-8")).get("modo_eco"))
+                except (OSError, json.JSONDecodeError):
+                    dono_residente_fim = False
+            if not dono_residente_fim:
+                try:
+                    modulo_energia.restaurar_potencia_eco(PASTA_DADOS_RESIDENTE)
+                except BaseException as erro_rest:
+                    print(
+                        f"napkin: warning: could not restore eco power limits while exiting serve ({erro_rest}); "
+                        "run 'napkin resident --stop' to restore your previous power limits.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
 
 def importar(argumentos: argparse.Namespace) -> int:
@@ -1467,7 +1637,7 @@ def conferir_npu() -> Resultado:
     """Confere a NPU e o driver dela.
 
     @return Resultado No Windows, falha sem a NPU ou sem `xrt-smi`, aviso com driver mais antigo que o testado;
-            no Linux, falha sem acesso ao dispositivo XDNA.
+            no Linux, falha sem acesso ao dispositivo XDNA, aviso com firmware mais antigo que o testado ou ilegível.
     @llmdoc Windows lê Win32_PnPSignedDriver + `System32\\AMD\\xrt-smi.exe`; Linux verifica `/dev/accel/accel0`, que o
             driver `amdxdna` do kernel cria, e lê a versão do firmware no sysfs. O WSL2 não expõe a NPU.
     """
@@ -1477,13 +1647,22 @@ def conferir_npu() -> Resultado:
                              "Run NAPKIN on Windows or native Linux with the NPU driver.")
         disponivel, motivo = npu_disponivel()
         if disponivel:
-            firmware = Path("/sys/class/accel/accel0/device/fw_version")
-            versao_fw = f", firmware {firmware.read_text(encoding='ascii').strip()}" if firmware.is_file() else ""
-            return Resultado("NPU", "ok", f"{DISPOSITIVO_NPU_LINUX}{versao_fw}")
+            testado = ".".join(map(str, FIRMWARE_NPU_LINUX_TESTADO))
+            dica = (f"Install the current NPU firmware (tested: {testado}): "
+                    "see \"NPU firmware on Linux\" in docs/GUIDE.md.")
+            try:
+                texto_fw = Path("/sys/class/accel/accel0/device/fw_version").read_text(encoding="ascii").strip()
+                antigo = versao(texto_fw) < FIRMWARE_NPU_LINUX_TESTADO
+            except (OSError, ValueError):
+                return Resultado("NPU", "warn", f"{DISPOSITIVO_NPU_LINUX}, unknown firmware version", dica)
+            if antigo:
+                return Resultado("NPU", "warn",
+                                 f"{DISPOSITIVO_NPU_LINUX}, firmware {texto_fw} is too old: NPU batches fail", dica)
+            return Resultado("NPU", "ok", f"{DISPOSITIVO_NPU_LINUX}, firmware {texto_fw}")
         sem_permissao = DISPOSITIVO_NPU_LINUX.exists()
         return Resultado("NPU", "fail", f"NPU required: {motivo}",
                          "Add your user to the group of the device and log in again: sudo usermod -aG render $USER"
-                         if sem_permissao else "To use the NPU, run a kernel with the amdxdna driver (6.14 or later).")
+                         if sem_permissao else "To use the NPU, run a kernel with the amdxdna driver (7.0 or later).")
     drivers = como_lista(powershell_json(
         "Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -eq 'NPU Compute Accelerator Device' }"
         " | Select-Object DeviceName, DriverVersion"))
@@ -2292,6 +2471,9 @@ def montar_argumentos() -> argparse.ArgumentParser:
     residente.add_argument("--fast", dest="fast", action=OpcaoUnica, nargs=0, const=True, default=False,
                            help="opt-in fast mode: requantize validated GDN/QSA/MTP dense projections to MXFP4 W4A16 "
                            "at load time (uses fast_mode from models/catalog.json; same weights on disk)")
+    residente.add_argument("--eco-mode", dest="eco_mode", action="store_true", default=False,
+                           help="opt-in < 40 W (36 W SPL/sPPT/fPPT) eco profile: implies --fast, shifts extra "
+                           "prefill work onto the ~1 W NPU and restores power limits on --stop")
     residente.add_argument("--foreground", action="store_true",
                            help="keep the resident attached to this window until Ctrl+C (default: it stays loaded "
                            "in the background and this command returns)")
@@ -2329,6 +2511,9 @@ def montar_argumentos() -> argparse.ArgumentParser:
     servir.add_argument("--yarn", dest="yarn", action="store_true", default=False,
                         help="with --model: opt-in YaRN RoPE scaling for contexts above native max_position_embeddings "
                         "(e.g. 524288 on Qwen3.8-Flash-Next; not needed on Qwen4-35B-A3B which is 1M native)")
+    servir.add_argument("--eco-mode", dest="eco_mode", action="store_true", default=False,
+                        help="opt-in < 40 W (36 W SPL/sPPT/fPPT) eco profile: enforces 36 W while serving, "
+                        "offloads extra prefill work to the ~1 W NPU and restores power limits on exit")
     servir.add_argument("--no-memory-check", dest="no_memory_check", action="store_true",
                         help="with --model, package authors: serve a slots x context the template has not measured "
                         "yet (the engine fails at start if it does not fit)")

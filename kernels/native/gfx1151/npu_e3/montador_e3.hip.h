@@ -29,6 +29,9 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -78,12 +81,26 @@ inline void exigir_forma_shared_E3(const Forma &forma, int k_esp, int n_esp, con
   exigir_forma_moe_E3(forma, LINHAS_BLOCO_E3, k_esp, n_esp, nome);
 }
 
+/** Indica se a camada `c` (`0 .. num_camadas - 1`) pode receber lotes `moe_roteado` na política ativa.
+ * @param c índice da camada (`0 .. num_camadas - 1`)
+ * @param num_camadas total de camadas do modelo
+ * @param roti_so_qsa verdadeiro no `Flash-Next` em modo `auto` (`lotes_roti_cfg == -1`), onde apenas janelas QSA usam `moe_roteado`
+ * @return bool verdadeiro nas camadas QSA e nas camadas GDN imediatamente anteriores a uma QSA (`Onda B` cruzada com `Onda A` da QSA) */
+constexpr bool camada_elegivel_b_pool_roti_E3(size_t c, size_t num_camadas, bool roti_so_qsa) noexcept {
+  if (!roti_so_qsa) return true;
+  constexpr size_t I = size_t(dimensoes_modelo::INTERVALO_ATENCAO);
+  constexpr size_t CAMADA_PLE_E3 = 1u;
+  if (((c + 1u) % I) == 0u) return true;
+  return (c + 1u < num_camadas) && (c + 1u > CAMADA_PLE_E3) && (((c + 2u) % I) == 0u);
+}
+
 /** Bytes totais dos BOs XRT do pipeline zero-drain da Metade B MoE (`shared_expert` `GU+DN` + `moe_roteado` opcional).
- * @param num_camadas camadas MoE do modelo (`40` no Qwen4)
+ * @param num_camadas camadas MoE do modelo (`40` no Qwen4, `48` no Flash-Next)
  * @param com_shared verdadeiro quando `shared_expert` `GU+DN` está ativo
  * @param com_roti verdadeiro quando lotes agrupados de especialistas roteados `moe_G8_*` estão ativos
+ * @param roti_so_qsa verdadeiro quando `B_pool` é montado apenas nas camadas que alimentam janelas QSA (`Flash-Next` em `auto`)
  * @return size_t bytes arredondados a 64 KiB */
-inline size_t bytes_BO_moe_E3(size_t num_camadas, bool com_shared, bool com_roti) {
+inline size_t bytes_BO_moe_E3(size_t num_camadas, bool com_shared, bool com_roti, bool roti_so_qsa = false) {
   const auto arredondar = [](size_t bytes) { return (bytes + 65535u) / 65536u * 65536u; };
   size_t total = 0u;
   if (com_shared) {
@@ -103,7 +120,11 @@ inline size_t bytes_BO_moe_E3(size_t num_camadas, bool com_shared, bool com_roti
     const size_t c_dn = arredondar(m_tot * size_t(N_SHARED_DN_E3) * 2u);
     const size_t pool_b_gu = arredondar(size_t(E_CACHE_MOE_ROTEADO_E3) * size_t(N_SHARED_GU_E3) * size_t(K_SHARED_GU_E3 / 8) * 9u);
     const size_t pool_b_dn = arredondar(size_t(E_CACHE_MOE_ROTEADO_E3) * size_t(N_SHARED_DN_E3) * size_t(K_SHARED_DN_E3 / 8) * 9u);
-    total += size_t(SLOTS_ANEL_MOE_ROTEADO_E3) * (a_gu + c_gu + a_dn + c_dn) + num_camadas * (pool_b_gu + pool_b_dn);
+    size_t cam_roti = 0u;
+    for (size_t c = 0u; c < num_camadas; ++c) {
+      if (camada_elegivel_b_pool_roti_E3(c, num_camadas, roti_so_qsa)) ++cam_roti;
+    }
+    total += size_t(SLOTS_ANEL_MOE_ROTEADO_E3) * (a_gu + c_gu + a_dn + c_dn) + cam_roti * (pool_b_gu + pool_b_dn);
   }
   return total;
 }
@@ -249,7 +270,10 @@ class SessaoE3 final : public ControleSessaoE3 {
         contexto = std::make_unique<xrt::hw_context>(
             dispositivo, binario->get_uuid(),
             xrt::hw_context::cfg_param_type{{"gops", 50000u}});
-      } catch (const std::exception &) {
+      } catch (const std::exception &ex_qos) {
+        std::fprintf(stderr, "NPU E3 notice: hw_context gops=50000 unavailable (%s); using default QoS context\n",
+                     ex_qos.what());
+        std::fflush(stderr);
         contexto = std::make_unique<xrt::hw_context>(dispositivo, binario->get_uuid());
       }
       kernel = std::make_unique<xrt::kernel>(*contexto, kernels[0].get_name());
@@ -574,7 +598,8 @@ class SessaoE3 final : public ControleSessaoE3 {
           }
           ninstr_dst = static_cast<uint32_t>(art.instrucoes.size() / 4u);
         };
-        for (int i = 0; i < 2; ++i) {
+        constexpr int NUM_FORMAS_RT = (M_MAX_SLOT_MOE_ROTEADO_E3 >= 512u) ? 2 : 1;
+        for (int i = 0; i < NUM_FORMAS_RT; ++i) {
           carregar_inst_roti(
               nome_metadados_moe_lr_urtp_E3(MS_RT[i], K_SHARED_GU_E3, N_SHARED_GU_E3),
               MS_RT[i], K_SHARED_GU_E3, N_SHARED_GU_E3, inst_roti_gu[i], ninstr_roti_gu[i], patches_roti_gu[i]);
@@ -601,8 +626,9 @@ class SessaoE3 final : public ControleSessaoE3 {
         }
 
         // Seleciona os `E_CACHE_MOE_ROTEADO_E3` especialistas roteados de maior norma L2 do roteador por camada e
-        // pré-formata `B_pool_gu[c]` e `B_pool_dn[c]` reusando `C_roti_dn[0..19]` (`0 B` de `hipMalloc` extra!).
-        constexpr uint32_t EX_POR_SLOT_STAGING = propriedades_modelo::FLASH_NEXT ? 2u : 4u;
+        // pré-formata `B_pool_gu[c]` e `B_pool_dn[c]` reusando `C_roti_dn` (`0 B` de `hipMalloc` extra!).
+        constexpr uint32_t EX_POR_SLOT_STAGING =
+            (M_MAX_SLOT_MOE_ROTEADO_E3 >= 512u) ? (propriedades_modelo::FLASH_NEXT ? 2u : 4u) : 1u;
         static_assert((E_CACHE_MOE_ROTEADO_E3 % EX_POR_SLOT_STAGING) == 0u,
                       "E_CACHE_MOE_ROTEADO_E3 must be divisible by EX_POR_SLOT_STAGING");
         const size_t num_cam = entradas_shared.size();
@@ -610,10 +636,15 @@ class SessaoE3 final : public ControleSessaoE3 {
         const size_t cap_pool_dn = arredondar(bytes_B_roti_dn);
         if (cap_c_dn < size_t(EX_POR_SLOT_STAGING) * (bytes_B_gu + bytes_B_dn))
           throw std::logic_error("MoE E3 C_roti_dn buffer too small for B_pool staging");
+        const bool roti_so_qsa = propriedades_modelo::FLASH_NEXT && (lotes_moe_cfg == -1);
+        const auto camada_usa_roti = [&](size_t c) noexcept -> bool {
+          return camada_elegivel_b_pool_roti_E3(c, num_cam, roti_so_qsa);
+        };
         B_pool_gu.resize(num_cam);
         B_pool_dn.resize(num_cam);
         mascaras_cache_roti.assign(num_cam, std::array<uint32_t, moe_grande::PALAVRAS_MASCARA_MOE_NPU>{});
         for (size_t c = 0; c < num_cam; ++c) {
+          if (!camada_usa_roti(c)) continue;
           B_pool_gu[c] = std::make_unique<xrt::bo>(dispositivo, cap_pool_gu, xrt::bo::flags::host_only, grp_B);
           B_pool_dn[c] = std::make_unique<xrt::bo>(dispositivo, cap_pool_dn, xrt::bo::flags::host_only, grp_B);
         }
@@ -621,6 +652,7 @@ class SessaoE3 final : public ControleSessaoE3 {
         float *normas_gpu = static_cast<float *>(C_roti_dn[0].GPU);
         grafo.iniciar_GPU(0);
         for (size_t c = 0; c < num_cam; ++c) {
+          if (!camada_usa_roti(c)) continue;
           hipLaunchKernelGGL(pontuar_norma_roteador_E3, dim3(uint32_t(dimensoes_modelo::EXPERTS)), dim3(256), 0,
                              grafo.obter_fluxo(0), entradas_shared[c].roteador_w,
                              normas_gpu + c * size_t(dimensoes_modelo::EXPERTS));
@@ -631,6 +663,7 @@ class SessaoE3 final : public ControleSessaoE3 {
         const float *normas_host = C_roti_dn[0].buffer->map<const float *>();
         std::vector<std::array<uint32_t, E_CACHE_MOE_ROTEADO_E3>> ids_cache(num_cam);
         for (size_t c = 0; c < num_cam; ++c) {
+          if (!camada_usa_roti(c)) continue;
           std::array<uint32_t, dimensoes_modelo::EXPERTS> ord{};
           for (uint32_t e = 0u; e < uint32_t(dimensoes_modelo::EXPERTS); ++e) ord[e] = e;
           const float *nc = normas_host + c * size_t(dimensoes_modelo::EXPERTS);
@@ -648,6 +681,7 @@ class SessaoE3 final : public ControleSessaoE3 {
 
         constexpr uint32_t GRUPOS_POR_PASSO = SLOTS_ANEL_MOE_ROTEADO_E3;
         for (size_t c = 0; c < num_cam; ++c) {
+          if (!camada_usa_roti(c)) continue;
           const auto &e = entradas_shared[c];
           uint8_t *dst_pool_gu = B_pool_gu[c]->map<uint8_t *>();
           uint8_t *dst_pool_dn = B_pool_dn[c]->map<uint8_t *>();
@@ -659,7 +693,7 @@ class SessaoE3 final : public ControleSessaoE3 {
               const uint32_t k0 = base_k + g4 * EX_POR_SLOT_STAGING;
               const uint4 ids4 = make_uint4(
                   ids_cache[c][k0],
-                  ids_cache[c][k0 + 1u],
+                  (EX_POR_SLOT_STAGING > 1u) ? ids_cache[c][k0 + 1u] : 0u,
                   (EX_POR_SLOT_STAGING > 2u) ? ids_cache[c][k0 + 2u] : 0u,
                   (EX_POR_SLOT_STAGING > 3u) ? ids_cache[c][k0 + 3u] : 0u);
               hipLaunchKernelGGL(preparar_B_pool_grupo4_MXFP4_E3, dim3(64, EX_POR_SLOT_STAGING), dim3(256), 0,
@@ -2595,9 +2629,11 @@ class SessaoE3 final : public ControleSessaoE3 {
     const uint32_t n_rt = item.num_lotes_roti;
     const uint32_t total_jobs = n_sh + n_rt;
     if (total_jobs == 0u) return;
-    if (total_jobs > ProgramaSharedExpertE3::MAX_JOBS_MOE_CAMADA) {
+    if (total_jobs > ProgramaSharedExpertE3::MAX_JOBS_MOE_CAMADA || n_rt > SLOTS_ANEL_MOE_ROTEADO_E3 ||
+        (n_rt > 0u && ((item.m_tile_roti != 256u && item.m_tile_roti != 512u) ||
+                       item.m_tile_roti > M_MAX_SLOT_MOE_ROTEADO_E3))) {
       marcar_erro_moe_camada(
-          std::make_exception_ptr(std::out_of_range("MoE E3 layer jobs exceed MAX_JOBS_MOE_CAMADA")),
+          std::make_exception_ptr(std::out_of_range("MoE E3 layer jobs or m_tile_roti exceed ring capacity")),
           "overflow_jobs_moe", false);
       return;
     }
@@ -2611,7 +2647,6 @@ class SessaoE3 final : public ControleSessaoE3 {
     const size_t bytes_c_gu_rt = size_t(linhas_lote_rt) * size_t(N_SHARED_GU_E3) * 2u;
     const size_t bytes_a_dn_rt = size_t(linhas_lote_rt) * size_t(K_SHARED_DN_E3 / 8) * 9u;
     const size_t bytes_c_dn_rt = size_t(linhas_lote_rt) * size_t(N_SHARED_DN_E3) * 2u;
-    constexpr uint32_t CHUNKS_POR_B16 = uint32_t(K_SHARED_DN_E3 / 8) / 8u;
 
     const char *etapa_inl = "wait_a_gu_moe";
     ert_cmd_state ert_inl = ERT_CMD_STATE_NEW;
@@ -2713,6 +2748,10 @@ class SessaoE3 final : public ControleSessaoE3 {
       aplicar_patches_b_moe_E3(bo_inst.map<uint32_t *>(), shared.patches_roti_gu[idx_rt_forma],
                                cx.idx_pool_slot, shared.bytes_B_gu);
       bo_inst.sync(XCL_BO_SYNC_BO_TO_DEVICE, bo_inst.size(), 0);
+      if (item.camada >= shared.B_pool_gu.size() || !shared.B_pool_gu[item.camada]) {
+        etapa_inl = "b_pool_gu_ausente";
+        throw std::logic_error("E3 routed MoE B_pool_gu not mounted for layer");
+      }
       auto &bo_a = *shared.A_roti_gu[sl].buffer;
       cmd.set_arg(1, bo_inst);
       cmd.set_arg(2, shared.ninstr_roti_gu[idx_rt_forma]);
@@ -2774,6 +2813,10 @@ class SessaoE3 final : public ControleSessaoE3 {
       aplicar_patches_b_moe_E3(bo_inst.map<uint32_t *>(), shared.patches_roti_dn[idx_rt_forma],
                                cx.idx_pool_slot, shared.bytes_B_dn);
       bo_inst.sync(XCL_BO_SYNC_BO_TO_DEVICE, bo_inst.size(), 0);
+      if (item.camada >= shared.B_pool_dn.size() || !shared.B_pool_dn[item.camada]) {
+        etapa_inl = "b_pool_dn_ausente";
+        throw std::logic_error("E3 routed MoE B_pool_dn not mounted for layer");
+      }
       auto &bo_a = *shared.A_roti_dn[sl].buffer;
       cmd.set_arg(1, bo_inst);
       cmd.set_arg(2, shared.ninstr_roti_dn[idx_rt_forma]);
@@ -3300,13 +3343,13 @@ public:
   }
 
   /** Resolve `(num_lotes, m_tile)` de especialistas roteados cedidos à NPU para `subblocos_cheios` (`S_onda`). */
-  std::pair<uint32_t, uint32_t> plano_lotes_moe_roteado(uint32_t subblocos_cheios, bool eh_qsa = false) const noexcept {
+  std::pair<uint32_t, uint32_t> plano_lotes_moe_roteado(uint32_t subblocos_cheios, bool eh_qsa) const noexcept {
     if (!shared.ativo_roti || subblocos_cheios == 0u) return {0u, 256u};
-    const uint32_t teto_s = moe_grande::MAX_LOTES_MOE_NPU;
+    const uint32_t teto_s = std::min<uint32_t>(moe_grande::MAX_LOTES_MOE_NPU, SLOTS_ANEL_MOE_ROTEADO_E3);
     if (shared.lotes_roti_cfg > 0) {
-      const bool m512 = (shared.lotes_roti_cfg > 100);
+      const bool m512 = (M_MAX_SLOT_MOE_ROTEADO_E3 >= 512u) && (shared.lotes_roti_cfg > 100);
       const uint32_t m_tile = m512 ? 512u : 256u;
-      const uint32_t alvo_onda = uint32_t(m512 ? (shared.lotes_roti_cfg - 100) : shared.lotes_roti_cfg);
+      const uint32_t alvo_onda = uint32_t((shared.lotes_roti_cfg > 100) ? (shared.lotes_roti_cfg - 100) : shared.lotes_roti_cfg);
       if constexpr (!propriedades_modelo::FLASH_NEXT) {
         if (subblocos_cheios < 2u) return {0u, m_tile};
       }
@@ -3317,9 +3360,25 @@ public:
       return {esc <= teto_s ? esc : teto_s, m_tile};
     }
     if (shared.lotes_roti_cfg == 0) return {0u, 256u};
+    if (shared.lotes_roti_cfg == -2) {
+      if constexpr (propriedades_modelo::FLASH_NEXT) {
+        if (subblocos_cheios == 1u) return {4u, 256u};
+        if (subblocos_cheios == 2u) return {6u, 256u};
+        return {8u, 256u};
+      }
+      if (subblocos_cheios == 1u) {
+        return {eh_qsa ? 7u : 5u, 256u};
+      }
+      constexpr uint32_t TETO_ECO_MALL = 13u;
+      const uint32_t alvo_onda_2sub = eh_qsa ? 7u : 5u;
+      const uint32_t esc_eco = std::min<uint32_t>(TETO_ECO_MALL, (alvo_onda_2sub * subblocos_cheios) / 2u);
+      return {esc_eco, 512u};
+    }
     if constexpr (propriedades_modelo::FLASH_NEXT) {
+      if (!eh_qsa) return {0u, 256u};
       if (subblocos_cheios == 1u) return {1u, 256u};
-      return {2u, 256u};
+      if (subblocos_cheios == 2u) return {3u, 256u};
+      return {4u, 256u};
     }
     if (!eh_qsa || subblocos_cheios < 2u) return {0u, 512u};
     const uint32_t esc_qsa = std::min<uint32_t>(teto_s, (3u * subblocos_cheios) / 2u);
@@ -3753,9 +3812,11 @@ public:
                                          const float *csr_coefs, uint32_t *erro_moe,
                                          float *pesos_roti_vram, uint32_t m_tile,
                                          hipStream_t fluxo) {
-    if (!shared.ativo_roti || camada >= shared.bancos_moe_gpu.size() || !num_lotes ||
-        num_lotes > SLOTS_ANEL_MOE_ROTEADO_E3 || !plano_vram || !entrada_x || !csr_tokens ||
-        !csr_coefs || !erro_moe || !pesos_roti_vram || (m_tile != 256u && m_tile != 512u))
+    if (!shared.ativo_roti || camada >= shared.bancos_moe_gpu.size() ||
+        camada >= shared.B_pool_gu.size() || !shared.B_pool_gu[camada] || !shared.B_pool_dn[camada] ||
+        !num_lotes || num_lotes > SLOTS_ANEL_MOE_ROTEADO_E3 || !plano_vram || !entrada_x || !csr_tokens ||
+        !csr_coefs || !erro_moe || !pesos_roti_vram ||
+        (m_tile != 256u && m_tile != 512u) || m_tile > M_MAX_SLOT_MOE_ROTEADO_E3)
       throw std::invalid_argument("invalid routed MoE E3 preparation arguments");
     if (shared_abortado_.load(std::memory_order_acquire))
       throw std::runtime_error("MoE E3 session already aborted");

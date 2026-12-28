@@ -237,7 +237,7 @@ public:
 
     /** @copydoc PlugPrefillE3::plano_lotes_moe_roteado */
     std::pair<uint32_t,uint32_t> plano_lotes_moe_roteado(uint32_t subblocosCheios,
-        bool ehQSA = false) const noexcept override {
+        bool ehQSA) const noexcept override {
         return sessao_.coordenador().plano_lotes_moe_roteado(subblocosCheios,ehQSA);
     }
 

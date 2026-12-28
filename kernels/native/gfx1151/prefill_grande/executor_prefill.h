@@ -1181,7 +1181,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
         trabalho.roteador.matriz_compartilhada = camada.portaCompartilhada;
         moe_grande::enfileirar_roteador(trabalho.roteador, fluxo);
         const auto [lotesRoTi, mTileRoTi] = cedeRoTi
-            ? configuracao.npu->plano_lotes_moe_roteado(1u)
+            ? configuracao.npu->plano_lotes_moe_roteado(1u, camada.QSA)
             : std::pair<uint32_t, uint32_t>{0u, 512u};
         const bool cedeMoECamada = cedeShared || (lotesRoTi > 0u);
         moe_grande::AreasVRAMMoENPU areasMoENPU{};

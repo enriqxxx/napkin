@@ -4,8 +4,8 @@
  *   contexto, os buffers e os comandos; esperar o término; tirar do cache da CPU o que a NPU vai ler e escrever.
  * @package megakernel.gfx1151.NPU.E3
  * @llmdoc Mesmos nomes e mesma semântica do XRT nas chamadas usadas, para o motor ter uma fonte só; o que o motor não
- *   chama não existe aqui. Não depende de biblioteca: só da interface do kernel (`drm/amdxdna_accel.h`, estável desde a
- *   6.14), declarada abaixo porque nem toda distribuição instala esse cabeçalho. A NPU não enxerga o cache da CPU:
+ *   chama não existe aqui. Não depende de biblioteca: só da interface do kernel (`drm/amdxdna_accel.h`; o buffer em
+ *   memória do processo exige a 6.18), declarada abaixo porque nem toda distribuição instala esse cabeçalho. A NPU não enxerga o cache da CPU:
  *   `bo::sync` descarrega a faixa nos dois sentidos, e a primeira submissão de cada buffer o descarrega inteiro, para
  *   que uma linha suja da montagem não caia depois sobre o que a NPU gravou.
  */
@@ -115,8 +115,12 @@ struct Dispositivo {
     (void)::ioctl(fd, FECHAR_GEM, &f);
   }
 
-  ConsultarBO criar(TipoBO tipo, size_t bytes, const char *nome) {
-    CriarBO c{0, 0, bytes, tipo, 0};
+  /** @param memoria memória do processo que vira o buffer; nulo deixa o driver alocar */
+  ConsultarBO criar(TipoBO tipo, size_t bytes, const char *nome, void *memoria = nullptr) {
+    // amdxdna_drm_va_tbl com uma entrada; dmabuf_fd -1 = memória do processo.
+    struct { int32_t dmabuf_fd; uint32_t entradas; uint64_t vaddr, bytes; } tabela{
+        -1, 1, reinterpret_cast<uint64_t>(memoria), bytes};
+    CriarBO c{0, memoria ? reinterpret_cast<uint64_t>(&tabela) : 0, bytes, tipo, 0};
     chamar(fd, CRIAR_BO, &c, nome);
     ConsultarBO i{};
     i.handle = c.handle;
@@ -151,6 +155,16 @@ struct Buffer {
   Buffer(std::shared_ptr<Dispositivo> d, TipoBO t, size_t pedidos) : dono(std::move(d)), tipo(t), bytes(pedidos) {
     if (!pedidos) throw std::invalid_argument("NPU: empty buffer");
     const size_t capacidade = (pedidos + 4095) & ~size_t{4095};
+    // O COMPARTILHADO é registrado na GPU (hipHostRegister), que recusa o mapa do driver (get_user_pages -14):
+    // ele nasce de memória do processo, entregue à NPU.
+    if (tipo == COMPARTILHADO) {
+      host = ::mmap(nullptr, capacidade, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+      if (host == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "NPU: allocate a buffer");
+      try { handle = dono->criar(tipo, capacidade, "create a buffer", host).handle; }
+      catch (...) { ::munmap(host, capacidade); throw; }
+      endereco = reinterpret_cast<uint64_t>(host);
+      return;
+    }
     const auto info = dono->criar(tipo, capacidade, "create a buffer");
     handle = info.handle;
     if (tipo == DISPOSITIVO) {
@@ -169,8 +183,8 @@ struct Buffer {
   Buffer(const Buffer &) = delete;
   Buffer &operator=(const Buffer &) = delete;
   ~Buffer() {
-    if (tipo != DISPOSITIVO) ::munmap(host, (bytes + 4095) & ~size_t{4095});
     dono->soltar(handle);
+    if (tipo != DISPOSITIVO) ::munmap(host, (bytes + 4095) & ~size_t{4095});
   }
 };
 

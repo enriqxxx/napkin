@@ -1,7 +1,7 @@
 /**
  * Pipeline zero-drain na NPU XDNA 2 (`_lr_urtp`, fatias `K = 1536` residentes em MemTile com `0,00 ms` de troca de PDI)
- * para as projeções densas (`GDP w_in_proj`, `GDP wo`, `DSA wq`, `DSA wo`, `DENSA_PURA w1`, `MoE shared_w1` e
- * `MoE shared_w2`) dos 44 blocos físicos do Mistral 5 Nano (`OCULTO = 3072`).
+ * para as projeções densas (`GDP w_in_proj`, `GDP wo`, `DSA wq`, `DSA wo`, `DENSA_PURA w1` e `MoE shared_w1`) dos
+ * 44 blocos físicos do Mistral 5 Nano (`OCULTO = 3072`).
  *
  * Responsabilidades:
  * - carregar os 5 contratos universais `(M = 2048, K = 1536, N in {1024, 2048, 3072, 4096, 6144})` sobre um único
@@ -331,8 +331,9 @@ __global__ __launch_bounds__(256) inline void preparar_X_k1536_m5_E3(
     uint32_t* __restrict__ erro_npu,
     uint64_t prazo_ciclos
 ) {
-    constexpr uint32_t GRUPOS_CTA = 16u;
-    __shared__ alignas(16) uint8_t lds_a[GRUPOS_CTA][144];
+    using VecU4M5 = uint32_t __attribute__((ext_vector_type(4)));
+    constexpr uint32_t ONDAS_CTA = 8u;
+    __shared__ alignas(16) uint8_t lds_onda_all[ONDAS_CTA][576];
     __shared__ uint32_t lds_erro;
     __shared__ uint32_t lds_ok;
 
@@ -374,75 +375,118 @@ __global__ __launch_bounds__(256) inline void preparar_X_k1536_m5_E3(
     }
 
     const uint32_t metade_k = (METADES_K > 1u) ? blockIdx.y : 0u;
-    const uint16_t* X_m = X + static_cast<size_t>(metade_k) * static_cast<size_t>(K_FATIA_M5_E3);
+    const uint32_t base_k_metade = metade_k * uint32_t(K_FATIA_M5_E3);
+    const uint16_t* X_m = X + static_cast<size_t>(base_k_metade);
     uint8_t* A_dst = (metade_k == 0u) ? A_dst0 : ((metade_k == 1u) ? A_dst1 : A_dst2);
-    const size_t grupos_k = static_cast<size_t>(forma.reducao / 8);
-    const size_t total_tiles = static_cast<size_t>(forma.linhas / 16) * grupos_k;
-    const uint32_t g = threadIdx.x >> 4;
-    const uint32_t tl = threadIdx.x & 15u;
-    uint32_t erro_local = 0u;
+    const uint32_t onda = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t tl0 = lane >> 2;
+    const uint32_t tl1 = 8u + tl0;
+    const uint32_t g_sub = lane & 3u;
+    uint8_t* lds_onda = lds_onda_all[onda];
 
-    for (size_t tile_base = static_cast<size_t>(blockIdx.x) * GRUPOS_CTA;
-         tile_base < total_tiles;
-         tile_base += static_cast<size_t>(gridDim.x) * GRUPOS_CTA) {
-        const size_t tile = tile_base + g;
-        if (tile < total_tiles) {
-            const int b = static_cast<int>(tile / grupos_k);
-            const int gk = static_cast<int>(tile % grupos_k);
-            const uint32_t linha = static_cast<uint32_t>(16 * b) + tl;
-            const uint32_t col_k = metade_k * uint32_t(K_FATIA_M5_E3) + static_cast<uint32_t>(gk) * 8u;
-            uint8_t* slot_lds = &lds_a[g][tl * 9u];
-            if (linha >= m_real || col_k >= k_limite) {
-                #pragma unroll
-                for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
-            } else {
-                const uint4 pkt = *reinterpret_cast<const uint4*>(
-                    X_m + static_cast<size_t>(linha) * passo_x + static_cast<size_t>(gk) * 8u);
-                const uint16_t v[8] = {
-                    static_cast<uint16_t>(pkt.x), static_cast<uint16_t>(pkt.x >> 16),
-                    static_cast<uint16_t>(pkt.y), static_cast<uint16_t>(pkt.y >> 16),
-                    static_cast<uint16_t>(pkt.z), static_cast<uint16_t>(pkt.z >> 16),
-                    static_cast<uint16_t>(pkt.w), static_cast<uint16_t>(pkt.w >> 16),
-                };
-                unsigned exp = 0u;
-                bool inv = false;
-                #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const unsigned a = (v[e] >> 7) & 255u;
-                    inv = inv || (a == 255u);
-                    exp = (exp > a) ? exp : a;
-                }
-                if (inv) {
-                    erro_local |= 1u;
-                    #pragma unroll
-                    for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
-                } else {
-                    bool tr = false;
-                    #pragma unroll
-                    for (int e = 0; e < 8; ++e) tr = tr || (cadeia_NPU_E3::mantissa_BF16(v[e], exp) > 127);
-                    if (tr && ++exp == 255u) {
-                        erro_local |= 2u;
-                        #pragma unroll
-                        for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
-                    } else {
-                        slot_lds[0] = static_cast<uint8_t>(exp);
-                        #pragma unroll
-                        for (int e = 0; e < 8; ++e) {
-                            const int m = cadeia_NPU_E3::mantissa_BF16(v[e], exp);
-                            slot_lds[e + 1] = static_cast<uint8_t>(static_cast<int8_t>(m < -128 ? -128 : (m > 127 ? 127 : m)));
-                        }
-                    }
-                }
-            }
+    const size_t quads_k32 = static_cast<size_t>(forma.reducao / 32);
+    const size_t blocos_m16 = static_cast<size_t>(forma.linhas / 16);
+    const size_t total_chunks = blocos_m16 * quads_k32;
+    const size_t passo_chunks = static_cast<size_t>(gridDim.x) * ONDAS_CTA;
+    const size_t chunk_ini = static_cast<size_t>(blockIdx.x) * ONDAS_CTA + onda;
+
+    auto carregar_par_x = [&](size_t chunk, uint4& p0, uint4& p1, uint32_t& b0_out, uint32_t& gk0_out)
+        __attribute__((always_inline)) {
+        const uint32_t b0 = static_cast<uint32_t>(chunk / quads_k32);
+        const uint32_t gk0 = static_cast<uint32_t>(chunk % quads_k32) * 4u;
+        b0_out = b0;
+        gk0_out = gk0;
+        const uint32_t col_lane = (gk0 + g_sub) * 8u;
+        const bool col_ok = (base_k_metade + col_lane) < k_limite;
+        const uint32_t r0 = (b0 << 4) + tl0;
+        const uint32_t r1 = (b0 << 4) + tl1;
+        p0 = (col_ok && r0 < m_real)
+            ? *reinterpret_cast<const uint4*>(X_m + static_cast<size_t>(r0) * passo_x + col_lane)
+            : make_uint4(0u, 0u, 0u, 0u);
+        p1 = (col_ok && r1 < m_real)
+            ? *reinterpret_cast<const uint4*>(X_m + static_cast<size_t>(r1) * passo_x + col_lane)
+            : make_uint4(0u, 0u, 0u, 0u);
+    };
+
+    auto quantizar_um = [&](const uint4& pkt, bool valido, uint8_t* slot_lds, uint32_t& erro_acc)
+        __attribute__((always_inline)) {
+        if (!valido) {
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
+            return;
         }
-        __syncthreads();
-        if (threadIdx.x < 144u) {
-            const int b0 = static_cast<int>(tile_base / grupos_k);
-            const int gk0 = static_cast<int>(tile_base % grupos_k);
-            auto* dst_u4 = reinterpret_cast<uint4*>(A_dst + cadeia_NPU_E3::indice_A(16 * b0, gk0, forma) * 9u);
-            dst_u4[threadIdx.x] = reinterpret_cast<const uint4*>(&lds_a[0][0])[threadIdx.x];
+        const uint16_t v[8] = {
+            static_cast<uint16_t>(pkt.x), static_cast<uint16_t>(pkt.x >> 16),
+            static_cast<uint16_t>(pkt.y), static_cast<uint16_t>(pkt.y >> 16),
+            static_cast<uint16_t>(pkt.z), static_cast<uint16_t>(pkt.z >> 16),
+            static_cast<uint16_t>(pkt.w), static_cast<uint16_t>(pkt.w >> 16),
+        };
+        unsigned exp = 0u;
+        bool inv = false;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const unsigned a = (v[e] >> 7) & 255u;
+            inv = inv || (a == 255u);
+            exp = (exp > a) ? exp : a;
         }
-        __syncthreads();
+        if (inv) {
+            erro_acc |= 1u;
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
+            return;
+        }
+        bool tr = false;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) tr = tr || (cadeia_NPU_E3::mantissa_BF16(v[e], exp) > 127);
+        if (tr && ++exp == 255u) {
+            erro_acc |= 2u;
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
+            return;
+        }
+        slot_lds[0] = static_cast<uint8_t>(exp);
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int m = cadeia_NPU_E3::mantissa_BF16(v[e], exp);
+            slot_lds[e + 1] = static_cast<uint8_t>(static_cast<int8_t>(m < -128 ? -128 : (m > 127 ? 127 : m)));
+        }
+    };
+
+    uint32_t erro_local = 0u;
+    uint4 p0_cur = make_uint4(0u, 0u, 0u, 0u), p1_cur = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t b0_cur = 0u, gk0_cur = 0u;
+    if (chunk_ini < total_chunks) {
+        carregar_par_x(chunk_ini, p0_cur, p1_cur, b0_cur, gk0_cur);
+    }
+
+    for (size_t chunk = chunk_ini; chunk < total_chunks; chunk += passo_chunks) {
+        const size_t chunk_prox = chunk + passo_chunks;
+        uint4 p0_prox = make_uint4(0u, 0u, 0u, 0u), p1_prox = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t b0_prox = 0u, gk0_prox = 0u;
+        if (chunk_prox < total_chunks) {
+            carregar_par_x(chunk_prox, p0_prox, p1_prox, b0_prox, gk0_prox);
+        }
+
+        const uint32_t base_r = b0_cur << 4;
+        const bool col_cur_ok = (base_k_metade + (gk0_cur + g_sub) * 8u) < k_limite;
+        quantizar_um(p0_cur, col_cur_ok && (base_r + tl0) < m_real, &lds_onda[(g_sub * 16u + tl0) * 9u], erro_local);
+        quantizar_um(p1_cur, col_cur_ok && (base_r + tl1) < m_real, &lds_onda[(g_sub * 16u + tl1) * 9u], erro_local);
+        cadeia_NPU_E3::sincronizar_onda_lds_E3();
+
+        auto* dst_u4 = reinterpret_cast<VecU4M5*>(
+            A_dst + cadeia_NPU_E3::indice_A(static_cast<int>(base_r), static_cast<int>(gk0_cur), forma) * 9u);
+        const auto* src_u4 = reinterpret_cast<const VecU4M5*>(lds_onda);
+        __builtin_nontemporal_store(src_u4[lane], &dst_u4[lane]);
+        if (lane < 4u) {
+            __builtin_nontemporal_store(src_u4[32u + lane], &dst_u4[32u + lane]);
+        }
+        cadeia_NPU_E3::sincronizar_onda_lds_E3();
+
+        p0_cur = p0_prox;
+        p1_cur = p1_prox;
+        b0_cur = b0_prox;
+        gk0_cur = gk0_prox;
     }
 
     if (erro_local) {
@@ -563,6 +607,7 @@ __global__ __launch_bounds__(256) inline void consumir_npu_m5_E3(
     __syncthreads();
 
     if (lds_ok) {
+        using VecU4M5 = uint32_t __attribute__((ext_vector_type(4)));
         __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
         const uint32_t grupos_canais = canais_npu >> 3;
         const uint32_t quad_grupos = grupos_canais >> 2;
@@ -575,34 +620,67 @@ __global__ __launch_bounds__(256) inline void consumir_npu_m5_E3(
         const uint32_t r_out = lane >> 2;
         const uint32_t c8_out = (lane & 3u) << 3;
         const size_t passo_q = static_cast<size_t>(gridDim.x) * ONDAS_CTA;
+        const size_t quad_ini = static_cast<size_t>(blockIdx.x) * ONDAS_CTA + onda;
 
-        for (size_t base_q = static_cast<size_t>(blockIdx.x) * ONDAS_CTA; base_q < total_quads; base_q += passo_q) {
-            const size_t quad = base_q + onda;
-            uint32_t b8 = 0u;
-            uint32_t qg = 0u;
-            if (quad < total_quads) {
+        auto carregar_quad = [&](size_t q_idx, uint4& raw0, uint4& raw1, uint4& raw2,
+                                 uint32_t& b8_out, uint32_t& qg_out) __attribute__((always_inline)) {
+            const uint32_t b8_l = static_cast<uint32_t>(q_idx / quad_grupos);
+            const uint32_t qg_l = static_cast<uint32_t>(q_idx % quad_grupos);
+            b8_out = b8_l;
+            qg_out = qg_l;
+            const size_t off_c = (static_cast<size_t>(b8_l) * grupos_canais + static_cast<size_t>(qg_l) * 4u) * 64u +
+                                 static_cast<size_t>(lane) * 8u;
+            const VecU4M5 v0 = __builtin_nontemporal_load(reinterpret_cast<const VecU4M5*>(c_src0 + off_c));
+            raw0 = make_uint4(v0[0], v0[1], v0[2], v0[3]);
+            if constexpr (METADES_K >= 2u) {
+                const VecU4M5 v1 = __builtin_nontemporal_load(reinterpret_cast<const VecU4M5*>(c_src1 + off_c));
+                raw1 = make_uint4(v1[0], v1[1], v1[2], v1[3]);
+            }
+            if constexpr (METADES_K == 3u) {
+                const VecU4M5 v2 = __builtin_nontemporal_load(reinterpret_cast<const VecU4M5*>(c_src2 + off_c));
+                raw2 = make_uint4(v2[0], v2[1], v2[2], v2[3]);
+            }
+        };
+
+        uint4 raw0_cur = make_uint4(0u, 0u, 0u, 0u);
+        uint4 raw1_cur = make_uint4(0u, 0u, 0u, 0u);
+        uint4 raw2_cur = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t b8_cur = 0u;
+        uint32_t qg_cur = 0u;
+        if (quad_ini < total_quads) {
+            carregar_quad(quad_ini, raw0_cur, raw1_cur, raw2_cur, b8_cur, qg_cur);
+        }
+
+        for (size_t quad = quad_ini; quad < total_quads; quad += passo_q) {
+            const size_t quad_prox = quad + passo_q;
+            uint4 raw0_prox = make_uint4(0u, 0u, 0u, 0u);
+            uint4 raw1_prox = make_uint4(0u, 0u, 0u, 0u);
+            uint4 raw2_prox = make_uint4(0u, 0u, 0u, 0u);
+            uint32_t b8_prox = 0u;
+            uint32_t qg_prox = 0u;
+            if (quad_prox < total_quads) {
+                carregar_quad(quad_prox, raw0_prox, raw1_prox, raw2_prox, b8_prox, qg_prox);
+            }
+
+            {
                 #pragma clang fp contract(off)
-                b8 = static_cast<uint32_t>(quad / quad_grupos);
-                qg = static_cast<uint32_t>(quad % quad_grupos);
-                const size_t off_c = (static_cast<size_t>(b8) * grupos_canais + static_cast<size_t>(qg) * 4u) * 64u +
-                                     static_cast<size_t>(lane) * 8u;
                 float vals[8];
-                cadeia_NPU_E3::desempacotar_C_u4_em_f32(*reinterpret_cast<const uint4*>(c_src0 + off_c), vals);
+                cadeia_NPU_E3::desempacotar_C_u4_em_f32(raw0_cur, vals);
                 if constexpr (METADES_K >= 2u) {
                     float vals1[8];
-                    cadeia_NPU_E3::desempacotar_C_u4_em_f32(*reinterpret_cast<const uint4*>(c_src1 + off_c), vals1);
+                    cadeia_NPU_E3::desempacotar_C_u4_em_f32(raw1_cur, vals1);
                     #pragma unroll
                     for (uint32_t i = 0u; i < 8u; ++i) vals[i] += vals1[i];
                 }
                 if constexpr (METADES_K == 3u) {
                     float vals2[8];
-                    cadeia_NPU_E3::desempacotar_C_u4_em_f32(*reinterpret_cast<const uint4*>(c_src2 + off_c), vals2);
+                    cadeia_NPU_E3::desempacotar_C_u4_em_f32(raw2_cur, vals2);
                     #pragma unroll
                     for (uint32_t i = 0u; i < 8u; ++i) vals[i] += vals2[i];
                 }
                 const uint32_t col_base = g_sub * 8u;
                 if (escala_int8) {
-                    const auto* e = reinterpret_cast<const float4*>(escala_int8 + qg * 32u + col_base);
+                    const auto* e = reinterpret_cast<const float4*>(escala_int8 + qg_cur * 32u + col_base);
                     const float4 e0 = e[0];
                     const float4 e1 = e[1];
                     vals[0] *= e0.x; vals[1] *= e0.y; vals[2] *= e0.z; vals[3] *= e0.w;
@@ -617,29 +695,34 @@ __global__ __launch_bounds__(256) inline void consumir_npu_m5_E3(
                     lds[onda][r_in][col_base + i] = megakernel::mistral5::f32_para_bf16(v);
                 }
             }
-            __syncthreads();
-            if (quad < total_quads) {
-                const uint32_t tok = b8 * 8u + r_out;
-                if (tok < m_real) {
-                    uint16_t* dst = saida_bf16 + static_cast<size_t>(tok) * passo_y + static_cast<size_t>(qg) * 32u + c8_out;
-                    uint4 pkt = *reinterpret_cast<const uint4*>(&lds[onda][r_out][c8_out]);
-                    if constexpr (SAIDA == megakernel::mistral5::SaidaGemmM5::SOMAR) {
-                        const uint4 ant = *reinterpret_cast<const uint4*>(dst);
-                        uint16_t res[8];
-                        const uint16_t* p_ant = reinterpret_cast<const uint16_t*>(&ant);
-                        const uint16_t* p_nov = reinterpret_cast<const uint16_t*>(&pkt);
-                        #pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            res[i] = megakernel::mistral5::f32_para_bf16(
-                                megakernel::mistral5::bf16_para_f32(p_ant[i]) +
-                                megakernel::mistral5::bf16_para_f32(p_nov[i]));
-                        }
-                        pkt = *reinterpret_cast<const uint4*>(res);
+            cadeia_NPU_E3::sincronizar_onda_lds_E3();
+
+            const uint32_t tok = b8_cur * 8u + r_out;
+            if (tok < m_real) {
+                uint16_t* dst = saida_bf16 + static_cast<size_t>(tok) * passo_y + static_cast<size_t>(qg_cur) * 32u + c8_out;
+                uint4 pkt = *reinterpret_cast<const uint4*>(&lds[onda][r_out][c8_out]);
+                if constexpr (SAIDA == megakernel::mistral5::SaidaGemmM5::SOMAR) {
+                    const uint4 ant = *reinterpret_cast<const uint4*>(dst);
+                    uint16_t res[8];
+                    const uint16_t* p_ant = reinterpret_cast<const uint16_t*>(&ant);
+                    const uint16_t* p_nov = reinterpret_cast<const uint16_t*>(&pkt);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        res[i] = megakernel::mistral5::f32_para_bf16(
+                            megakernel::mistral5::bf16_para_f32(p_ant[i]) +
+                            megakernel::mistral5::bf16_para_f32(p_nov[i]));
                     }
-                    *reinterpret_cast<uint4*>(dst) = pkt;
+                    pkt = *reinterpret_cast<const uint4*>(res);
                 }
+                *reinterpret_cast<uint4*>(dst) = pkt;
             }
-            __syncthreads();
+            cadeia_NPU_E3::sincronizar_onda_lds_E3();
+
+            raw0_cur = raw0_prox;
+            raw1_cur = raw1_prox;
+            raw2_cur = raw2_prox;
+            b8_cur = b8_prox;
+            qg_cur = qg_prox;
         }
     }
 
@@ -944,51 +1027,80 @@ class SessaoNPUMistral5E3 final {
         }
     }
 
+    /** Pedido de pré-formatação em lote de uma fatia `[n_canais, 1536]` para BO XRT `host_only` na montagem. */
+    struct PedidoFormatarBM5 {
+        std::unique_ptr<xrt::bo>* destino = nullptr;
+        const megakernel::host_win::mistral5::MatrizDensaGPU* matriz = nullptr;
+        uint32_t desl_linha = 0u;
+        uint32_t n_canais = 0u;
+        uint32_t desl_k = 0u;
+    };
+
     /**
-     * Pré-formata em GPU uma fatia `[n_canais, 1536]` de `host_win::mistral5::MatrizDensaGPU` usando `C_[0][0]` como
-     * buffer de estágio (`0 B` de `hipMalloc` extra) e copia para um novo BO XRT `host_only` sincronizado para a NPU.
+     * Pré-formata em lotes paralelos de até `2 * SLOTS_ANEL_M5_E3` (`24`) fatias `[n_canais, 1536]` usando os buffers já
+     * mapeados `C_[0..1][0..SLOTS_ANEL_M5_E3-1]` (`0 B` de `hipMalloc` extra e `1` única sincronização WDDM por lote de 24),
+     * copiando e sincronizando cada fatia para seu BO XRT `host_only`.
      *
-     * @param m matriz residente na GPU (`INT8PorCanal` ou `MXFP4Bloco32`)
-     * @param desl_linha canal inicial `[0 .. m.linhas - n_canais]`
-     * @param n_canais canais `N` da forma (`3072, 4096` ou `6144`)
-     * @param desl_k deslocamento em `K` (`0` ou `1536`)
+     * @param pedidos lista completa das fatias `B` dos 44 blocos físicos
      * @param grp_b `group_id(4)` do kernel XRT
      * @param st_fmt stream HIP temporário de montagem
-     * @return std::unique_ptr<xrt::bo> BO `host_only` pronto para consumo pelo Shim DMA
+     * @return void
      */
-    std::unique_ptr<xrt::bo> formatar_fatia_b_(const megakernel::host_win::mistral5::MatrizDensaGPU& m,
-                                               uint32_t desl_linha, uint32_t n_canais, uint32_t desl_k,
-                                               int grp_b, hipStream_t st_fmt) {
+    void formatar_lote_b_(const std::vector<PedidoFormatarBM5>& pedidos, int grp_b, hipStream_t st_fmt) {
         using megakernel::host_win::mistral5::FormatoMatrizDensa;
-        const uint8_t idx_f = indice_forma_por_canais(n_canais);
-        const auto& forma = formas_[idx_f];
-        const size_t bytes_b = static_cast<size_t>(forma.colunas) * static_cast<size_t>(forma.reducao / 8) * 9u;
-        const size_t cap_b = ((bytes_b + 65535u) / 65536u) * 65536u;
-        if (bytes_b > C_[0][0].capacidade) {
-            throw std::runtime_error("SessaoNPUMistral5E3: C_[0][0] staging buffer smaller than formatted B slice");
+        constexpr size_t LOTE_STAGING = 2u * size_t(SLOTS_ANEL_M5_E3);
+        for (size_t ini = 0u; ini < pedidos.size(); ini += LOTE_STAGING) {
+            const size_t fim = std::min(pedidos.size(), ini + LOTE_STAGING);
+            for (size_t j = ini; j < fim; ++j) {
+                const auto& p = pedidos[j];
+                const auto& m = *p.matriz;
+                const uint8_t idx_f = indice_forma_por_canais(p.n_canais);
+                const auto& forma = formas_[idx_f];
+                const size_t bytes_b = static_cast<size_t>(forma.colunas) * static_cast<size_t>(forma.reducao / 8) * 9u;
+                const size_t idx_buf = j - ini;
+                const BufferMapeadoM5E3& stg = C_[idx_buf / SLOTS_ANEL_M5_E3][idx_buf % SLOTS_ANEL_M5_E3];
+                if (bytes_b > stg.capacidade) {
+                    throw std::runtime_error("SessaoNPUMistral5E3: C_ staging buffer smaller than formatted B slice");
+                }
+                auto* stage_gpu = static_cast<uint8_t*>(stg.gpu);
+                const bool ao_lado = (j > ini);
+                if (m.formato == FormatoMatrizDensa::INT8PorCanal) {
+                    lancar_hip_(preparar_B_m5_int8_k1536_E3, dim3(256u), dim3(256u), st_fmt, ao_lado,
+                                reinterpret_cast<const int8_t*>(m.dados), stage_gpu,
+                                p.desl_linha, p.desl_k, m.colunas, forma);
+                } else if (m.formato == FormatoMatrizDensa::MXFP4Bloco32) {
+                    lancar_hip_(preparar_B_m5_mxfp4_k1536_E3, dim3(256u), dim3(256u), st_fmt, ao_lado,
+                                m.dados, m.escalas_e8m0, stage_gpu,
+                                p.desl_linha, p.desl_k, m.colunas, forma);
+                } else {
+                    throw std::runtime_error("SessaoNPUMistral5E3: unknown MatrizDensaGPU format during B assembly");
+                }
+            }
+            if (hipStreamSynchronize(st_fmt) != hipSuccess) {
+                throw std::runtime_error("SessaoNPUMistral5E3: GPU B batch formatting synchronization failed");
+            }
+            for (size_t j = ini; j < fim; ++j) {
+                const auto& p = pedidos[j];
+                const uint8_t idx_f = indice_forma_por_canais(p.n_canais);
+                const auto& forma = formas_[idx_f];
+                const size_t bytes_b = static_cast<size_t>(forma.colunas) * static_cast<size_t>(forma.reducao / 8) * 9u;
+                const size_t cap_b = ((bytes_b + 65535u) / 65536u) * 65536u;
+                const size_t idx_buf = j - ini;
+                const BufferMapeadoM5E3& stg = C_[idx_buf / SLOTS_ANEL_M5_E3][idx_buf % SLOTS_ANEL_M5_E3];
+                auto bo = std::make_unique<xrt::bo>(*dispositivo_, cap_b, xrt::bo::flags::host_only, grp_b);
+                void* dst = bo->map<void*>();
+                if (!dst) throw std::runtime_error("SessaoNPUMistral5E3: failed to map B host_only BO");
+                std::memcpy(dst, stg.host, bytes_b);
+                if (cap_b > bytes_b) std::memset(static_cast<uint8_t*>(dst) + bytes_b, 0, cap_b - bytes_b);
+                bo->sync(XCL_BO_SYNC_BO_TO_DEVICE, cap_b, 0u);
+                *p.destino = std::move(bo);
+            }
         }
-        auto* stage_gpu = static_cast<uint8_t*>(C_[0][0].gpu);
-        if (m.formato == FormatoMatrizDensa::INT8PorCanal) {
-            hipLaunchKernelGGL(preparar_B_m5_int8_k1536_E3, dim3(256u), dim3(256u), 0u, st_fmt,
-                               reinterpret_cast<const int8_t*>(m.dados), stage_gpu,
-                               desl_linha, desl_k, m.colunas, forma);
-        } else if (m.formato == FormatoMatrizDensa::MXFP4Bloco32) {
-            hipLaunchKernelGGL(preparar_B_m5_mxfp4_k1536_E3, dim3(256u), dim3(256u), 0u, st_fmt,
-                               m.dados, m.escalas_e8m0, stage_gpu,
-                               desl_linha, desl_k, m.colunas, forma);
-        } else {
-            throw std::runtime_error("SessaoNPUMistral5E3: unknown MatrizDensaGPU format during B assembly");
+        for (size_t h = 0u; h < 2u; ++h) {
+            for (size_t s = 0u; s < SLOTS_ANEL_M5_E3; ++s) {
+                std::memset(C_[h][s].host, 0, C_[h][s].capacidade);
+            }
         }
-        if (hipGetLastError() != hipSuccess || hipStreamSynchronize(st_fmt) != hipSuccess) {
-            throw std::runtime_error("SessaoNPUMistral5E3: GPU B formatting kernel failed");
-        }
-        auto bo = std::make_unique<xrt::bo>(*dispositivo_, cap_b, xrt::bo::flags::host_only, grp_b);
-        void* dst = bo->map<void*>();
-        if (!dst) throw std::runtime_error("SessaoNPUMistral5E3: failed to map B host_only BO");
-        std::memcpy(dst, C_[0][0].host, bytes_b);
-        if (cap_b > bytes_b) std::memset(static_cast<uint8_t*>(dst) + bytes_b, 0, cap_b - bytes_b);
-        bo->sync(XCL_BO_SYNC_BO_TO_DEVICE, cap_b, 0u);
-        return bo;
     }
 
     /**
@@ -1034,6 +1146,10 @@ class SessaoNPUMistral5E3 final {
                     &caixas_[slot], seq, formas_[idx_forma], d_erro_npu, PRAZO_CICLOS_GPU_M5_E3);
         {
             std::lock_guard<std::mutex> lk(mutex_);
+            if (falha_) std::rethrow_exception(falha_);
+            if (abortado_.load(std::memory_order_acquire)) {
+                throw std::runtime_error("SessaoNPUMistral5E3: session aborted before queue insertion");
+            }
             fila_.push_back(ItemFilaM5E3{
                 static_cast<uint8_t>(METADES_K), idx_forma,
                 static_cast<uint8_t>(slot), static_cast<uint8_t>(slot), 1u,
@@ -1106,7 +1222,16 @@ public:
         }
         quantidade_argumentos_ = static_cast<uint32_t>(n_args);
         dispositivo_->register_xclbin(*binario_);
-        contexto_ = std::make_unique<xrt::hw_context>(*dispositivo_, binario_->get_uuid());
+        try {
+            contexto_ = std::make_unique<xrt::hw_context>(
+                *dispositivo_, binario_->get_uuid(),
+                xrt::hw_context::cfg_param_type{{"gops", 50000u}});
+        } catch (const std::exception& ex_qos) {
+            std::fprintf(stderr, "NPU_M5_E3 notice: hw_context gops=50000 unavailable (%s); using default QoS context\n",
+                         ex_qos.what());
+            std::fflush(stderr);
+            contexto_ = std::make_unique<xrt::hw_context>(*dispositivo_, binario_->get_uuid());
+        }
         kernel_ = std::make_unique<xrt::kernel>(*contexto_, krns[0].get_name());
 
         const int grp_inst = kernel_->group_id(1);
@@ -1166,44 +1291,46 @@ public:
             }
         }
 
+        std::vector<PedidoFormatarBM5> pedidos_b;
+        pedidos_b.reserve(224u);
         for (uint32_t gi = 0u; gi < uint32_t(dimensoes_mistral5::CAMADAS_GDP); ++gi) {
             const auto& g = pesos.gdp[gi];
             esc_gdp_in_[gi] = (g.w_in_proj.formato == FormatoMatrizDensa::INT8PorCanal) ? g.w_in_proj.escalas_f32 : nullptr;
             const uint32_t n_faixas_6k = gdp_tem_moe[gi] ? 2u : 1u;
             for (uint32_t fx = 0u; fx < n_faixas_6k; ++fx) {
                 for (uint32_t h = 0u; h < 2u; ++h) {
-                    B_gdp_in_[gi][fx][h] = formatar_fatia_b_(g.w_in_proj, fx * 6144u, 6144u, h * 1536u, grp_b, st_fmt);
+                    pedidos_b.push_back({&B_gdp_in_[gi][fx][h], &g.w_in_proj, fx * 6144u, 6144u, h * 1536u});
                 }
             }
             esc_gdp_wo_[gi] = (g.wo.formato == FormatoMatrizDensa::INT8PorCanal) ? g.wo.escalas_f32 : nullptr;
-            B_gdp_wo_[gi] = formatar_fatia_b_(g.wo, 0u, 3072u, 0u, grp_b, st_fmt);
+            pedidos_b.push_back({&B_gdp_wo_[gi], &g.wo, 0u, 3072u, 0u});
         }
         for (uint32_t di = 0u; di < uint32_t(dimensoes_mistral5::CAMADAS_DSA); ++di) {
             const auto& d = pesos.dsa[di];
             esc_dsa_wq_[di] = (d.wq.formato == FormatoMatrizDensa::INT8PorCanal) ? d.wq.escalas_f32 : nullptr;
             for (uint32_t h = 0u; h < 2u; ++h) {
-                B_dsa_wq_[di][h] = formatar_fatia_b_(d.wq, 0u, 4096u, h * 1536u, grp_b, st_fmt);
+                pedidos_b.push_back({&B_dsa_wq_[di][h], &d.wq, 0u, 4096u, h * 1536u});
             }
             esc_dsa_wo_[di] = (d.wo.formato == FormatoMatrizDensa::INT8PorCanal) ? d.wo.escalas_f32 : nullptr;
             for (uint32_t h = 0u; h < 3u; ++h) {
-                B_dsa_wo_[di][h] = formatar_fatia_b_(d.wo, 0u, 3072u, h * 1536u, grp_b, st_fmt);
+                pedidos_b.push_back({&B_dsa_wo_[di][h], &d.wo, 0u, 3072u, h * 1536u});
             }
         }
         for (uint32_t mi = 0u; mi < uint32_t(dimensoes_mistral5::CAMADAS_MOE); ++mi) {
             const auto& bm = pesos.moe[mi];
             esc_moe_sh_w1_[mi] = (bm.shared_w1.formato == FormatoMatrizDensa::INT8PorCanal) ? bm.shared_w1.escalas_f32 : nullptr;
             for (uint32_t h = 0u; h < 2u; ++h) {
-                B_moe_sh_w1_[mi][h] = formatar_fatia_b_(bm.shared_w1, 0u, 4096u, h * 1536u, grp_b, st_fmt);
+                pedidos_b.push_back({&B_moe_sh_w1_[mi][h], &bm.shared_w1, 0u, 4096u, h * 1536u});
             }
         }
         for (uint32_t fi = 0u; fi < uint32_t(dimensoes_mistral5::CAMADAS_DENSA); ++fi) {
             const auto& f = pesos.densa[fi];
             esc_densa_w1_[fi] = (f.w1.formato == FormatoMatrizDensa::INT8PorCanal) ? f.w1.escalas_f32 : nullptr;
             for (uint32_t h = 0u; h < 2u; ++h) {
-                B_densa_w1_[fi][h] = formatar_fatia_b_(f.w1, 0u, 4096u, h * 1536u, grp_b, st_fmt);
+                pedidos_b.push_back({&B_densa_w1_[fi][h], &f.w1, 0u, 4096u, h * 1536u});
             }
         }
-        std::memset(C_[0][0].host, 0, C_[0][0].capacidade);
+        formatar_lote_b_(pedidos_b, grp_b, st_fmt);
 
         parar_ = false;
         em_execucao_ = false;
@@ -1279,6 +1406,10 @@ public:
                     &caixas_[s0], q0, formas_[4u], d_erro_npu, PRAZO_CICLOS_GPU_M5_E3);
         {
             std::lock_guard<std::mutex> lk(mutex_);
+            if (falha_) std::rethrow_exception(falha_);
+            if (abortado_.load(std::memory_order_acquire)) {
+                throw std::runtime_error("SessaoNPUMistral5E3: session aborted before 2-slice queue insertion");
+            }
             fila_.push_back(ItemFilaM5E3{2u, 4u, static_cast<uint8_t>(s0), static_cast<uint8_t>(s0), 0u, q0, q0,
                                          {B_gdp_in_[gi][0][0].get(), B_gdp_in_[gi][0][1].get(), nullptr}});
             fila_.push_back(ItemFilaM5E3{2u, 4u, static_cast<uint8_t>(s0), static_cast<uint8_t>(s1), 1u, q0, q1,
@@ -1431,7 +1562,10 @@ public:
      */
     void aguardar_ociosa() {
         std::unique_lock<std::mutex> lk(mutex_);
-        cv_.wait(lk, [&]() { return fila_.empty() && !em_execucao_; });
+        cv_.wait(lk, [&]() {
+            return !em_execucao_ &&
+                   (fila_.empty() || falha_ != nullptr || abortado_.load(std::memory_order_acquire));
+        });
         if (falha_) std::rethrow_exception(falha_);
     }
 

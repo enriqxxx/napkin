@@ -31,7 +31,7 @@
 //   prefill_NPU_lookahead=<modo>      lookahead zero-drain de entrada (auto|nao|sim|conservador|agressivo|equilibrado|maximo|cruzado|total; padrão auto)
 //   prefill_NPU_saida=<modo>          projeções out_proj/o_proj na NPU XDNA 2 (auto|nao|parcial|hibrido|misto|antecipado|total|adaptativo; padrão auto)
 //   prefill_NPU_shared=<auto|sim|nao> sobrepõe shared_expert GU+DN na NPU XDNA 2 em --fast (padrão auto)
-//   prefill_NPU_moe_lotes=<valor>     lotes agrupados moe_G8_* de especialistas quentes na NPU em --fast (auto|0..16[x256|x512]; padrão auto)
+//   prefill_NPU_moe_lotes=<valor>     lotes agrupados moe_G8_* de especialistas quentes na NPU em --fast (auto|eco|0..16[x256|x512]; padrão auto)
 //   prefill_NPU_hc_baixo=<auto|sim|nao> sobrepõe hc_attn/hc_mlp.hc_down na NPU XDNA 2 em --fast (padrão auto)
 //   bitpack_int8_mascara=<0|1>        compressão Bitpack-INT8 sem perda (δ = 0) da lm_head
 //   modo=serve, prefill_grande=2048, prefill_M8B=sim, lote_prefixo_reaproveitado=vaga e mxfp4_delta_e8m0=sim têm valor
@@ -128,6 +128,7 @@ struct OpcoesMistral5 {
     std::string prefill_npu_diretorio;
     uint64_t npu_mascara_camadas=(1ull<<dimensoes_mistral5::CAMADAS_FISICAS)-1ull;
     bool npu_usar_entrada=true;
+    bool npu_entrada_maxima=false;
     bool npu_usar_saida=true;
     bool npu_usar_shared=true;
 };
@@ -287,6 +288,7 @@ OpcoesMistral5 ler_opcoes_mistral5(int argc,char** argv) {
                v!="maximo" && v!="cruzado" && v!="total")
                 throw std::runtime_error("mistral5: invalid prefill_NPU_lookahead: "+v);
             o.npu_usar_entrada=(v!="nao");
+            o.npu_entrada_maxima=(v=="maximo" || v=="total");
             viu_npu_la=true;
         } else if(k=="prefill_NPU_saida") {
             if(viu_npu_out || v.empty()) throw std::runtime_error("mistral5: prefill_NPU_saida= repeated or empty");
@@ -790,7 +792,8 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 if(!exec.encerrar_sessao_npu()) g_m5_e3_fechado_limpo=false;
             }
         } guarda_npu_m5{executor};
-        executor.configurar_politica_npu(o.npu_usar_entrada,o.npu_usar_saida,o.npu_usar_shared,o.npu_mascara_camadas);
+        executor.configurar_politica_npu(
+            o.npu_usar_entrada,o.npu_usar_saida,o.npu_usar_shared,o.npu_mascara_camadas,o.npu_entrada_maxima);
         executor.montar_sessao_npu(std::filesystem::u8path(o.prefill_npu_diretorio));
 
 #if !defined(__HIP_DEVICE_COMPILE__)
@@ -1457,8 +1460,8 @@ struct Opcoes {
     std::string prefill_NPU_diretorio;  ///< artefatos E3 da rota NPU (obrigatório)
     std::vector<uint32_t> prefill_NPU_camadas;  ///< camadas GDN cedidas à NPU em ordem crescente
     std::string prefill_NPU_shared="auto";      ///< cede `shared_expert` `GU+DN` das camadas MoE à NPU XDNA 2 (`auto|sim|nao`)
-    std::string prefill_NPU_moe_lotes="auto";   ///< lotes agrupados `moe_G8_*` de especialistas quentes na NPU (`auto|0..16[x256|x512]`)
-    int32_t prefill_NPU_moe_lotes_cod=-1;       ///< valor canônico de `prefill_NPU_moe_lotes` (`-1` = `auto`, `0` = desligado, `1..16` = `x256`, `101..116` = `x512`)
+    std::string prefill_NPU_moe_lotes="auto";   ///< lotes agrupados `moe_G8_*` de especialistas quentes na NPU (`auto|eco|0..16[x256|x512]`)
+    int32_t prefill_NPU_moe_lotes_cod=-1;       ///< valor canônico de `prefill_NPU_moe_lotes` (`-2` = `eco`, `-1` = `auto`, `0` = desligado, `1..16` = `x256`, `101..116` = `x512`)
     std::string prefill_NPU_lookahead="auto";  ///< pipeline lookahead zero-drain (`auto|nao|sim|conservador|agressivo|equilibrado|maximo|cruzado|total`)
     std::string prefill_NPU_saida="auto";      ///< pipeline zero-drain de `out_proj/o_proj` (`auto|nao|parcial|hibrido|misto|antecipado|total|adaptativo`)
     std::string prefill_NPU_hc_baixo="auto";   ///< pipeline zero-drain de `hc_down` (`auto|sim|nao`)
@@ -1571,17 +1574,25 @@ Opcoes ler_opcoes(int argc,char** argv) {
         else if(k=="prefill_NPU_moe_lotes") {
             if(v=="auto") {
                 o.prefill_NPU_moe_lotes_cod=-1;
+            } else if(v=="eco") {
+                o.prefill_NPU_moe_lotes_cod=-2;
             } else {
+                constexpr int32_t TETO_LOTES_ROTI = int32_t(
+                    moe_grande::MAX_LOTES_MOE_NPU < cadeia_NPU_E3::SLOTS_ANEL_MOE_ROTEADO_E3
+                        ? moe_grande::MAX_LOTES_MOE_NPU
+                        : cadeia_NPU_E3::SLOTS_ANEL_MOE_ROTEADO_E3);
                 const auto posX = v.find('x');
                 if(posX != std::string::npos) {
                     const std::string sL = v.substr(0, posX);
                     const std::string sM = v.substr(posX + 1);
                     if(sM != "256" && sM != "512")
                         throw std::runtime_error("prefill_NPU_moe_lotes M_tile suffix accepts only x256 or x512: "+v);
-                    const int32_t nL = int32_t(ler_inteiro_opcao(k,sL,0,int(moe_grande::MAX_LOTES_MOE_NPU)));
+                    if(sM == "512" && cadeia_NPU_E3::M_MAX_SLOT_MOE_ROTEADO_E3 < 512u)
+                        throw std::runtime_error("prefill_NPU_moe_lotes x512 is unsupported when M_MAX_SLOT_MOE_ROTEADO_E3=256: "+v);
+                    const int32_t nL = int32_t(ler_inteiro_opcao(k,sL,0,int(TETO_LOTES_ROTI)));
                     o.prefill_NPU_moe_lotes_cod = (nL == 0) ? 0 : ((sM == "512") ? (100 + nL) : nL);
                 } else {
-                    o.prefill_NPU_moe_lotes_cod = int32_t(ler_inteiro_opcao(k,v,0,int(moe_grande::MAX_LOTES_MOE_NPU)));
+                    o.prefill_NPU_moe_lotes_cod = int32_t(ler_inteiro_opcao(k,v,0,int(TETO_LOTES_ROTI)));
                 }
             }
             o.prefill_NPU_moe_lotes=v;
@@ -1622,9 +1633,9 @@ Opcoes ler_opcoes(int argc,char** argv) {
         throw std::runtime_error("the NPU route (prefill_NPU, prefill_NPU_camadas and prefill_NPU_diretorio) is mandatory for Qwen");
     if(o.prefill_NPU_shared=="sim" && (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || o.gdn_mxfp4==0))
         throw std::runtime_error("prefill_NPU_shared=sim requires selective MXFP4 fast mode on a supported model");
-    if(o.prefill_NPU_moe_lotes_cod>0 &&
+    if((o.prefill_NPU_moe_lotes_cod>0 || o.prefill_NPU_moe_lotes_cod==-2) &&
        (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || o.gdn_mxfp4==0))
-        throw std::runtime_error("prefill_NPU_moe_lotes>0 requires selective MXFP4 fast mode on a supported model");
+        throw std::runtime_error("prefill_NPU_moe_lotes>0 or eco requires selective MXFP4 fast mode on a supported model");
     if((o.prefill_NPU_lookahead=="sim" || o.prefill_NPU_lookahead=="conservador" ||
         o.prefill_NPU_lookahead=="agressivo" || o.prefill_NPU_lookahead=="equilibrado" ||
         o.prefill_NPU_lookahead=="maximo" || o.prefill_NPU_lookahead=="cruzado" ||
@@ -1649,9 +1660,10 @@ Opcoes ler_opcoes(int argc,char** argv) {
         o.prefill_NPU_saida!="nao";
     const bool comHCBaixoOpt = comSaidaOpt && cadeia_NPU_E3::MODELO_SUPORTA_HC_BAIXO_E3 &&
         (o.prefill_NPU_hc_baixo=="sim");
+    const bool rotiSoQSAOpt = propriedades_modelo::FLASH_NEXT && (lotesMoEEfetivoOpt == -1);
     (void)prefill_grande::npu::conferir_artefato_entrada_E3(
         std::filesystem::path(o.prefill_NPU_diretorio),o.prefill_NPU_camadas.size(),comSharedOpt,
-        comLookaheadOpt,comSaidaOpt,comMoERoTiOpt,comHCBaixoOpt);
+        comLookaheadOpt,comSaidaOpt,comMoERoTiOpt,comHCBaixoOpt,rotiSoQSAOpt);
     return o;
 }
 
@@ -2681,6 +2693,7 @@ struct ReservaPrefillGrandeHIP {
                 o.prefill_NPU_saida!="nao";
             const bool usarHCBaixo = usarSaida && cadeia_NPU_E3::MODELO_SUPORTA_HC_BAIXO_E3 &&
                 (o.prefill_NPU_hc_baixo=="sim");
+            const bool rotiSoQSA = propriedades_modelo::FLASH_NEXT && (o.prefill_NPU_moe_lotes_cod == -1);
             extrasE3=mk_alocar(h.s,prefill_grande::npu::BYTES_RESERVA_E3);
             if(!extrasE3) throw std::runtime_error(std::string("prefill E3 reservation: ")+mk_erro(h.s));
             std::printf("serve reserve_E3_before_engram=%zu BO_XRT_E3=%zu layers_NPU=%zu lookahead_NPU=%s saida_NPU=%s hc_baixo_NPU=%s shared_expert_NPU=%s moe_roteado_NPU=%s max=%u\n",
@@ -2691,7 +2704,8 @@ struct ReservaPrefillGrandeHIP {
                                                                   usarLookahead,
                                                                   usarSaida,
                                                                   usarMoERoTi,
-                                                                  usarHCBaixo),
+                                                                  usarHCBaixo,
+                                                                  rotiSoQSA),
                 o.prefill_NPU_camadas.size(),
                 usarLookahead ? "yes" : "no",
                 usarSaida ? "yes" : "no",
@@ -3076,7 +3090,6 @@ std::shared_ptr<prefill_grande::npu::CoordenadorPrefillE3> criar_plug_prefill_E3
         (modoSaida != cadeia_NPU_E3::ModoSaidaDensaE3::DESLIGADO) &&
         cadeia_NPU_E3::MODELO_SUPORTA_HC_BAIXO_E3 &&
         (o.prefill_NPU_hc_baixo=="sim");
-    const bool hcBaixoSomente4k = (o.prefill_NPU_hc_baixo == "auto");
     auto camadasHCBaixo = usarHCBaixo
         ? camadas_hc_baixo_montagem_E3(plano)
         : std::vector<cadeia_NPU_E3::EntradaCamadaHCBaixoMontagemE3>{};
@@ -3084,7 +3097,7 @@ std::shared_ptr<prefill_grande::npu::CoordenadorPrefillE3> criar_plug_prefill_E3
         camadas_B_montagem_E3(plano,o.prefill_NPU_camadas),std::move(alocacoes),
         reinterpret_cast<void*>(reserva.extrasE3),std::move(camadasShared),
         modoLookahead,std::move(camadasLookahead),modoSaida,std::move(camadasSaida),
-        usarShared,lotesMoE,std::move(camadasHCBaixo),usarHCBaixo,hcBaixoSomente4k);
+        usarShared,lotesMoE,std::move(camadasHCBaixo),usarHCBaixo);
     h.donoE3.assumir(plug,h.dono);
     plug->montar();
     std::printf("serve prefill_NPU assembled layers_gdn=%zu lookahead_denso=%s saida_densa=%s hc_baixo=%s shared_expert=%s moe_roteado=%s\n",
@@ -3306,8 +3319,8 @@ int executar_motor(int argc,char** argv,const InterfaceMotor& residentes) {
         marcar_memoria_troca("motor_apos_sessao");
         std::printf("FIM ok falhas=0\n");
         return rc;
-    } catch(const std::exception& e) {
-        std::printf("RESULTADO host failed with exception: %s\n",e.what());
+    } catch(const std::exception&) {
+        std::printf("RESULTADO host failed with exception: %s\n",descrever_falha_HOST(std::current_exception()).c_str());
         std::fflush(stdout);
         const auto fechado=encerrar_E3_com_prazo(h.donoE3,"catch_main",std::current_exception(),&std::_Exit);
         g_e3_fechado_limpo=static_cast<bool>(fechado) && !fechado->impedimento && !fechado->houve_impedimento &&

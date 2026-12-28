@@ -1188,10 +1188,11 @@ def tem_token_visao(valor) -> bool:
 
     @param valor estrutura do template (dicts, listas, textos e escalares).
     @return bool
-    @llmdoc Decide se o prompt de texto puro pode seguir o caminho de sempre (sem nenhum token de visão escrito).
+    @llmdoc Decide se o prompt de texto puro pode seguir o caminho de sempre (sem nenhum token de visão escrito). Todos
+            os TOKENS_ESPECIAIS_VISAO começam por `<|`, então textos sem `<|` saem numa única busca C.
     """
     if isinstance(valor, str):
-        return any(token in valor for token in TOKENS_ESPECIAIS_VISAO)
+        return "<|" in valor and any(token in valor for token in TOKENS_ESPECIAIS_VISAO)
     if isinstance(valor, dict):
         return any(tem_token_visao(k) or tem_token_visao(v) for k, v in valor.items())
     if isinstance(valor, (list, tuple)):
@@ -1277,7 +1278,8 @@ def montar_ids_prompt(mensagens: list[dict], renderizar: Callable[[list[dict], l
             o tokenizador já separa o texto em cada token adicionado antes da BPE. Entre os trechos entra
             `<|vision_start|>` + tokens × `<|image_pad|>` + `<|vision_end|>`, a expansão do processador oficial.
     """
-    _, imagens_encontradas = _marcar_imagens(mensagens, lambda indice: "")
+    tem_lista_conteudo = any(isinstance(m.get("content"), list) for m in mensagens)
+    imagens_encontradas = _marcar_imagens(mensagens, lambda indice: "")[1] if tem_lista_conteudo else []
     if not imagens_encontradas and not tem_token_visao(mensagens) and not tem_token_visao(ferramentas):
         return PromptTokenizado(codificar(renderizar(mensagens, ferramentas) + prefixo_resposta))
     nonce = "mk" + secrets.token_hex(16)

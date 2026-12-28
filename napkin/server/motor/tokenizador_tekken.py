@@ -176,6 +176,7 @@ class TokenizadorTekken:
                 raise ValueError(f"{caminho}: base byte 0x{b:02x} missing from the Tekken BPE vocabulary")
 
         self._codificar_peca_cached = lru_cache(maxsize=65536)(self._codificar_peca_bpe)
+        self._cache_peca_str: dict[str, tuple[int, ...]] = {}
         self._trechos = CacheTrechos(self._codificar_trecho)
 
     def _pre_tokenizar(self, texto: str) -> list[str]:
@@ -266,11 +267,26 @@ class TokenizadorTekken:
 
         @param trecho texto; vazio não gera IDs.
         @return list[int] IDs Tekken v15.
+        @llmdoc Cache direto por `str` para peças de até `64` bytes UTF-8 elimina `encode("utf-8")` repetido por palavra
+                preservando o teto de memória contra entradas adversariais longas.
         """
         ids: list[int] = []
+        cache_str = self._cache_peca_str
+        estender = ids.extend
         for pedaco in self._pre_tokenizar(trecho):
-            if pedaco:
-                ids.extend(self._codificar_peca(pedaco.encode("utf-8")))
+            if not pedaco:
+                continue
+            guardado = cache_str.get(pedaco)
+            if guardado is not None:
+                estender(guardado)
+                continue
+            bruto = pedaco.encode("utf-8")
+            codificado = self._codificar_peca(bruto)
+            if len(bruto) <= 64:
+                if len(cache_str) >= 65536:
+                    cache_str.clear()
+                cache_str[pedaco] = codificado
+            estender(codificado)
         return ids
 
     def encode(self, texto: str, adicionar_bos: bool = False, reconhecer_especiais: bool = False) -> list[int]:

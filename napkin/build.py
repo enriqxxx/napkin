@@ -422,6 +422,15 @@ def argv_ligacao(f: Ferramentas, sdk_hip: Path | None = None) -> list[str]:
             "--hip-link"]
 
 
+def argv_transbordo() -> list[str]:
+    """`-include` que faz o hipMalloc do motor transbordar para a RAM no Linux.
+
+    @return list[str] Argumentos com o caminho relativo à pasta de preparo, como em `argv_fonte`.
+    @llmdoc No Windows o próprio driver transborda, então só as linhas de build do Linux usam isto.
+    """
+    return ["-include", str(Path("..") / "host_win" / "memoria_transbordo_linux.h")]
+
+
 def argv_fonte(fonte: Path) -> list[str]:
     """Fonte `.hip` no argv, sem nada que dependa da pasta do clone.
 
@@ -449,7 +458,7 @@ def argv_objeto_dll(f: Ferramentas, macros: list[str], fonte: Path, objeto: Path
         return [*argv_comum_host(f), *(f"-D{m}" for m in MACROS_FIXAS),
                 f"-I{FONTES}", f"-I{f.sdk / 'include' / 'hipccl'}", "-idirafter", str(f.xrt / "include"),
                 *macros, "-c", *argv_fonte(fonte), "-o", str(objeto)]
-    return [*argv_comum_host(f, sdk_hip), f"-I{FONTES}", f"-I{f.sdk / 'include'}",
+    return [*argv_comum_host(f, sdk_hip), f"-I{FONTES}", f"-I{f.sdk / 'include'}", *argv_transbordo(),
             "-fPIC", "-fvisibility=hidden", *macros, "-c", *argv_fonte(fonte), "-o", str(objeto)]
 
 
@@ -506,7 +515,8 @@ def argv_dll(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path | Non
                 str(f.kit_um / "dxcore.lib"), str(f.kit_um / "Gdi32.Lib"),
                 *argv_fonte(FONTES / "host_win" / "mk395_motor_hip.hip"), str(f.xrt / "lib" / "xrt_coreutil.lib"),
                 str(f.msvc / "delayimp.lib"), "-o", str(saida)]
-    return [*argv_comum_host(f, sdk_hip), *argv_ligacao(f, sdk_hip), "-shared", "-fPIC", "-fvisibility=hidden",
+    return [*argv_comum_host(f, sdk_hip), *argv_ligacao(f, sdk_hip), *argv_transbordo(), "-shared", "-fPIC",
+            "-fvisibility=hidden",
             *macros, *argv_fonte(FONTES / "host_win" / "mk395_motor_hip.hip"),
             "-lrt", "-ldl", "-pthread", "-o", str(saida)]
 

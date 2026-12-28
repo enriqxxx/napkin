@@ -24,7 +24,7 @@
  * @llmdoc Incluído no fim de executor_prefill.h. Só encadeia kernels que já existem, mais a CSR por
  *   segmentos (prefixar_grupos_preparar_faixas_segmentos). Quando a chamada possui ao menos um sub-bloco cheio de 2048
  *   linhas, `plug.usa_shared_NPU()` (`prefill_NPU_shared=auto|sim` em `--fast`) sobrepõe o `shared_expert` e
- *   `plug.usa_moe_roteado_NPU()` com `plano_lotes_moe_roteado > 0` (`prefill_NPU_moe_lotes=auto|1..16[x256|x512]` em
+ *   `plug.usa_moe_roteado_NPU()` com `plano_lotes_moe_roteado > 0` (`prefill_NPU_moe_lotes=auto|eco|1..16[x256|x512]` em
  *   `--fast`) sobrepõe lotes agrupados `moe_G8_*` de especialistas roteados quentes na NPU XDNA 2 pelos anéis coerentes
  *   zero-drain (enquanto os demais especialistas roteados rodam na GPU, com soma fundida em
  *   `combinar_residuo_adiado_normar_HC` nas camadas após a PLE). Até 2048
@@ -1309,7 +1309,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         }
         if (cedeMoEFatia) {
             const bool podeCombinarDiretoShared =
-                !propriedades_modelo::FLASH_NEXT && cedeLookaheadDenso && !acumSaida &&
+                cedeLookaheadDenso && !acumSaida &&
                 (subsSharedFatia > 0u) && (kFim <= MAX_SUBS_DIRETOS_M8B);
             if (podeCombinarDiretoShared) {
                 std::array<uint32_t, MAX_SUBS_DIRETOS_M8B> deslFatiaPorSub{};

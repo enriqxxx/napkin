@@ -49,7 +49,7 @@
       },
       "disk_gb": 42,
       "context_max": 1048576,
-      "notes": "Normal mode requantizes dense BF16 matrices to INT8 at load time; --fast (gdn_mxfp4=3) requantizes only GDN out_proj (layers 0-39) to MXFP4 W4A16 while keeping GDN in_proj in INT8 to preserve draft acceptance and quality. Native max_position_embeddings is 1,048,576 (no YaRN needed): with 19.7 GiB resident weights and the shared dynamic KV pool, 4 slots support 512k (2M pool = 23.7 GiB FP8 / 45.4 GiB BF16) or up to 1M per slot natively. disk_gb is the measured size of the converted weights folder."
+      "notes": "Normal mode requantizes dense BF16 matrices to INT8 at load time; --fast (gdn_mxfp4=3) requantizes to MXFP4 W4A16 the GDN out_proj, the v|z rows of the GDN in_proj (layers 1-39), the gate, v and o_proj of QSA and the dense projections of the MTP, while the GDN q|k and b|a rows and the QSA q, k and indexer stay in INT8. Native max_position_embeddings is 1,048,576 (no YaRN needed): with 19.7 GiB resident weights and the shared dynamic KV pool, 4 slots support 512k (2M pool = 23.7 GiB FP8 / 45.4 GiB BF16) or up to 1M per slot natively. disk_gb is the measured size of the converted weights folder."
     },
     {
       "id": "mistral-5-nano",

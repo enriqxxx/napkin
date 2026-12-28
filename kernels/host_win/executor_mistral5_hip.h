@@ -1074,6 +1074,8 @@ struct ArenaPrefillMistral5HIP {
     hipStream_t st_aux = nullptr;          ///< fluxo auxiliar não-bloqueante para sobreposição zero-drain NPU + GPU
     hipEvent_t ev_fork = nullptr;          ///< evento de bifurcação `st -> st_aux` sem medição de tempo
     hipEvent_t ev_join = nullptr;          ///< evento de junção `st_aux -> st` sem medição de tempo
+    hipEvent_t ev_pin[2] = {nullptr, nullptr}; ///< eventos de conclusão das cópias H2D de cada turno fixado
+    bool pin_em_uso[2] = {false, false};   ///< verdadeiro após gravar `ev_pin[slot]` em `st`
     void* bloco_host_pin_ = nullptr;       ///< staging host fixado de 2 turnos + latch coerente `erro_npu`
     int32_t* h_tokens_pin[2] = {nullptr, nullptr};
     int32_t* h_visao_pin[2] = {nullptr, nullptr};
@@ -1142,7 +1144,9 @@ struct ArenaPrefillMistral5HIP {
         buf_visao_idx = static_cast<int32_t*>(alocar(M * sizeof(int32_t)));
         if (hipStreamCreateWithFlags(&st_aux, hipStreamNonBlocking) != hipSuccess ||
             hipEventCreateWithFlags(&ev_fork, hipEventDisableTiming) != hipSuccess ||
-            hipEventCreateWithFlags(&ev_join, hipEventDisableTiming) != hipSuccess) {
+            hipEventCreateWithFlags(&ev_join, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_pin[0], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&ev_pin[1], hipEventDisableTiming) != hipSuccess) {
             liberar();
             throw std::runtime_error("ArenaPrefillMistral5HIP: failed to create auxiliary stream/events");
         }
@@ -1165,6 +1169,7 @@ struct ArenaPrefillMistral5HIP {
             throw std::runtime_error("ArenaPrefillMistral5HIP: hipHostGetDevicePointer failure");
         }
         d_erro_npu = static_cast<uint32_t*>(dev_err);
+        pin_em_uso[0] = pin_em_uso[1] = false;
         turno_pin = 0u;
         pronta = true;
     }
@@ -1172,6 +1177,14 @@ struct ArenaPrefillMistral5HIP {
     /** @return void @llmdoc Libera todos os buffers da arena na ordem inversa, sem lançar. */
     void liberar() noexcept {
         if (st_aux) { (void)hipStreamSynchronize(st_aux); }
+        for (int i = 0; i < 2; ++i) {
+            if (ev_pin[i]) {
+                if (pin_em_uso[i]) (void)hipEventSynchronize(ev_pin[i]);
+                (void)hipEventDestroy(ev_pin[i]);
+                ev_pin[i] = nullptr;
+            }
+            pin_em_uso[i] = false;
+        }
         if (ev_join) { (void)hipEventDestroy(ev_join); ev_join = nullptr; }
         if (ev_fork) { (void)hipEventDestroy(ev_fork); ev_fork = nullptr; }
         if (st_aux) { (void)hipStreamDestroy(st_aux); st_aux = nullptr; }
@@ -1300,6 +1313,8 @@ public:
      * @param usar_saida verdadeiro para `GDP wo` e `DSA wo`
      * @param usar_shared verdadeiro para `MoE shared_w1`
      * @param mascara_camadas máscara de bits dos blocos físicos `0..43` habilitados em `prefill_NPU_camadas`
+     * @param entrada_maxima verdadeiro em `prefill_NPU_lookahead=maximo|total` (`--eco-mode`), cedendo `100%` de `DSA wq`
+     *   (`4096` canais) e `6144` canais da 1ª onda de `GDP_PURO` à NPU de `~1 W`
      * @return void
      * @llmdoc Cada bit `b` (`0 <= b < CAMADAS_FISICAS`) habilita o descarregamento NPU no bloco físico `b`.
      */
@@ -1307,8 +1322,10 @@ public:
         bool usar_entrada,
         bool usar_saida,
         bool usar_shared,
-        uint64_t mascara_camadas = (1ull << dimensoes_mistral5::CAMADAS_FISICAS) - 1ull) const noexcept {
+        uint64_t mascara_camadas = (1ull << dimensoes_mistral5::CAMADAS_FISICAS) - 1ull,
+        bool entrada_maxima = false) const noexcept {
         npu_usar_entrada_ = usar_entrada;
+        npu_entrada_maxima_ = entrada_maxima;
         npu_usar_saida_ = usar_saida;
         npu_usar_shared_ = usar_shared;
         npu_mascara_camadas_ = mascara_camadas;
@@ -2333,6 +2350,12 @@ public:
         hipStream_t st = vaga.stream_exec;
 
         const uint32_t slot_pin = (ar.turno_pin++) & 1u;
+        if (ar.pin_em_uso[slot_pin]) {
+            if (hipEventSynchronize(ar.ev_pin[slot_pin]) != hipSuccess) {
+                throw std::runtime_error("ExecutorMistral5HIP::executar_prefill_bloco: H2D staging fence sync failed");
+            }
+            ar.pin_em_uso[slot_pin] = false;
+        }
         std::memcpy(ar.h_tokens_pin[slot_pin], tokens_ids_host, size_t(n_tokens) * sizeof(int32_t));
         if (hipMemcpyAsync(ar.buf_tokens_in, ar.h_tokens_pin[slot_pin], size_t(n_tokens) * sizeof(int32_t),
                            hipMemcpyHostToDevice, st) != hipSuccess) {
@@ -2345,6 +2368,10 @@ public:
                 throw std::runtime_error("ExecutorMistral5HIP::executar_prefill_bloco: H2D visao_idx failed");
             }
         }
+        if (hipEventRecord(ar.ev_pin[slot_pin], st) != hipSuccess) {
+            throw std::runtime_error("ExecutorMistral5HIP::executar_prefill_bloco: H2D staging fence record failed");
+        }
+        ar.pin_em_uso[slot_pin] = true;
 
         const bool tinha_anterior = vaga.ultimo_oculto_pronto;
         vaga.contaminada = true;
@@ -2403,15 +2430,16 @@ public:
         constexpr uint32_t PASSO_OCULTO = uint32_t(OCULTO) + FOLGA_LINHA_M5;
         const bool tem_alguma_familia_npu =
             (npu_usar_entrada_ || npu_usar_saida_ || npu_usar_shared_) && (npu_mascara_camadas_ != 0ull);
+        if (sessao_npu_ && !sessao_npu_->ativa()) sessao_npu_->aguardar_ociosa();
         if (!sessao_npu_ || !sessao_npu_->ativa() || !tem_alguma_familia_npu)
             throw std::runtime_error("mistral5: prefill requires an active NPU session");
         const bool usar_npu = n_tokens >= 1536u;
-        const uint32_t m_onda0 = usar_npu ? std::min<uint32_t>(2048u, n_tokens) : 0u;
-        const uint32_t m_onda1 = usar_npu ? (n_tokens - m_onda0) : 0u;
-        const bool duas_ondas_npu = (m_onda1 >= 768u);
-        const uint32_t m0_npu = duas_ondas_npu ? m_onda0 : n_tokens;
-        const uint32_t m1_npu = duas_ondas_npu ? m_onda1 : 0u;
-        const bool usa_pipeline_npu = usar_npu && (m0_npu <= 2048u);
+        const bool duas_ondas_npu = usar_npu && (n_tokens > 2048u);
+        const uint32_t m0_npu = !usar_npu
+            ? n_tokens
+            : (!duas_ondas_npu ? n_tokens : ((n_tokens >= 2816u) ? 2048u : ((n_tokens / 2u) & ~127u)));
+        const uint32_t m1_npu = duas_ondas_npu ? (n_tokens - m0_npu) : 0u;
+        const bool usa_pipeline_npu = usar_npu && (m0_npu <= 2048u) && (m1_npu <= 2048u);
 
         // Ramo roteado do MoE até o agrupamento dos tokens em passadas paralelas por expert.
         const uint32_t total_pares_moe = n_tokens * uint32_t(TOPK);
@@ -2598,7 +2626,7 @@ public:
                     } else {
                         passo_x = ler_residual_fatia(st, 0u, m0_npu, m1_npu == 0u, PASSO_OCULTO,
                                                      g.conexao.read_logit, g.attn_norm, ar.x_norm);
-                        const uint32_t c_in0_puro = (m1_npu > 0u) ? 4096u : 6144u;
+                        const uint32_t c_in0_puro = (npu_entrada_maxima_ || m1_npu == 0u) ? 6144u : 4096u;
                         const auto tk_in0 = sessao_npu_->enfileirar_gdp_in_faixa(gi, 0u, ar.x_norm, passo_x, m0_npu, st, ar.d_erro_npu, false, c_in0_puro);
                         npu_e3::TicketNPUM5 tk_in1{};
                         if (m1_npu > 0u) {
@@ -2757,7 +2785,7 @@ public:
                 const auto& bm = pesos_.moe[desc.indice_moe];  // todo bloco DSA tem MoE
                 if (usa_npu_bloco) {
                     const uint32_t mi = uint32_t(desc.indice_moe);
-                    const uint32_t c_wq_npu = npu_usar_entrada_ ? 2048u : 0u;
+                    const uint32_t c_wq_npu = npu_usar_entrada_ ? (npu_entrada_maxima_ ? 4096u : 3072u) : 0u;
                     passo_x = ler_residual_fatia(st, 0u, m0_npu, m1_npu == 0u, PASSO_OCULTO,
                                                  bm.shortcut_read_logit, bm.shortcut_pre_norm, ar.x_moe_norm,
                                                  d.conexao.read_logit, d.attn_norm, ar.x_norm, false);
@@ -2800,21 +2828,20 @@ public:
                     lancar_kernel(moe_roteador_sigmoid_bias_m16, dim3(n_tokens), dim3(32u), st, true,
                                   ar.buf_router_logits, bm.router_biases, ar.buf_expert_ids,
                                   ar.buf_expert_pesos, n_tokens, MOE_ESCALA_ROTEADO);
+                    lancar_kernel(moe_latente_agrupar_m5, dim3(1u), dim3(256u), st, false,
+                                  ar.buf_expert_ids, ar.buf_cnt_exp, ar.buf_off_exp, ar.buf_passa_exp,
+                                  ar.buf_passa_p0, ar.buf_num_passas, ar.buf_pares_tok, ar.buf_pares_slot, n_tokens);
                     if (npu_usar_entrada_) {
-                        sessao_npu_->consumir<SaidaGemmM5::GRAVAR>(tk_wq0, ar.buf_q, d.wq.linhas, m0_npu, st, ar.d_erro_npu, false);
+                        sessao_npu_->consumir<SaidaGemmM5::GRAVAR>(tk_wq0, ar.buf_q, d.wq.linhas, m0_npu, st, ar.d_erro_npu, true);
                         if (m1_npu > 0u) {
                             sessao_npu_->consumir<SaidaGemmM5::GRAVAR>(tk_wq1, ar.buf_q + uint64_t(m0_npu) * d.wq.linhas,
                                                                        d.wq.linhas, m1_npu, st, ar.d_erro_npu, false);
                         }
                     }
-
-                    lancar_kernel(moe_latente_agrupar_m5, dim3(1u), dim3(256u), st, false,
-                                  ar.buf_expert_ids, ar.buf_cnt_exp, ar.buf_off_exp, ar.buf_passa_exp,
-                                  ar.buf_passa_p0, ar.buf_num_passas, ar.buf_pares_tok, ar.buf_pares_slot, n_tokens);
                     const uint32_t densos = (vaga.posicao_atual < uint32_t(DSA_TOPK))
                                                 ? std::min<uint32_t>(n_tokens, uint32_t(DSA_TOPK) - vaga.posicao_atual) : 0u;
                     if (densos > 0u) {
-                        lancar_kernel(dsa_atender_mqa16_fp8_wmma_prefill_m5<true>, dim3(densos), dim3(64u), st, true,
+                        lancar_kernel(dsa_atender_mqa16_fp8_wmma_prefill_m5<true>, dim3(densos), dim3(64u), st, !npu_usar_entrada_,
                                       ar.buf_q, vaga.tabela_paginas, static_cast<const int32_t*>(nullptr),
                                       vaga.dsa_k_fp8[di], vaga.dsa_k_esc[di],
                                       vaga.dsa_v_fp8[di], vaga.dsa_v_esc[di], ar.buf_ffn_inter,
@@ -3072,7 +3099,7 @@ public:
                 hipStreamSynchronize(st) != hipSuccess) {
                 throw std::runtime_error("ExecutorMistral5HIP::executar_prefill_bloco: token sync failed");
             }
-            if (sessao_npu_ && sessao_npu_->ativa()) sessao_npu_->aguardar_ociosa();
+            if (sessao_npu_) sessao_npu_->aguardar_ociosa();
             if (ar.h_erro_npu && *ar.h_erro_npu != 0u) {
                 throw std::runtime_error("ExecutorMistral5HIP::executar_prefill_bloco: XDNA 2 NPU E3 prefill failure");
             }
@@ -3085,7 +3112,7 @@ public:
             if (hipStreamSynchronize(st) != hipSuccess) {
                 throw std::runtime_error("ExecutorMistral5HIP::executar_prefill_bloco: intermediate sync failed");
             }
-            if (sessao_npu_ && sessao_npu_->ativa()) sessao_npu_->aguardar_ociosa();
+            if (sessao_npu_) sessao_npu_->aguardar_ociosa();
             if (ar.h_erro_npu && *ar.h_erro_npu != 0u) {
                 throw std::runtime_error("ExecutorMistral5HIP::executar_prefill_bloco: XDNA 2 NPU E3 prefill failure");
             }
@@ -3231,7 +3258,7 @@ public:
             hipStreamSynchronize(st) != hipSuccess) {
             throw std::runtime_error("ExecutorMistral5HIP: token synchronization/read failed");
         }
-        if (sessao_npu_ && sessao_npu_->ativa()) sessao_npu_->aguardar_ociosa();
+        if (sessao_npu_) sessao_npu_->aguardar_ociosa();
         if (arena_prefill_.h_erro_npu && *arena_prefill_.h_erro_npu != 0u) {
             throw std::runtime_error("ExecutorMistral5HIP::executar_passo_alvo: XDNA 2 NPU E3 prefill failure");
         }
@@ -3662,6 +3689,7 @@ private:
     mutable std::unique_ptr<megakernel::mistral5::npu_e3::SessaoNPUMistral5E3> sessao_npu_;
     mutable uint64_t npu_mascara_camadas_ = (1ull << dimensoes_mistral5::CAMADAS_FISICAS) - 1ull;
     mutable bool npu_usar_entrada_ = true;
+    mutable bool npu_entrada_maxima_ = false;
     mutable bool npu_usar_saida_ = true;
     mutable bool npu_usar_shared_ = true;
     mutable bool npu_retida_ = false;

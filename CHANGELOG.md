@@ -2,13 +2,52 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
-## Unreleased
+## 2.9.0 (2026-12-28)
 
-`napkin import` converts other versions of the three models, such as a fine-tune, a merge or a LoRA, to the format of the engine.
+Full-layer zero-drain XDNA 2 NPU prefill across **all three engines** (Windows 11 and native Linux), **`--eco-mode` (< 40 W)** with
+27–30 °C lower GPU temperatures, `−7.07 GiB` lower host memory on Qwen3.8-Flash-Next, low-latency HTTP serving, and `napkin import`
+to convert fine-tunes, merges and LoRAs of the three models. The three engine packages are new: `engine-qwen4-35b-a3b-v9`,
+`engine-qwen3.8-flash-next-v9` and `engine-mistral-5-nano-v9`.
 
 ### Before you update
 
-- **Run the installer after `git pull`.** `napkin import` needs one more Python package, `gguf`.
+- **Stop the resident, then run `git pull`, the installer and `napkin pull all`, and load the weights again.** The installer adds one
+  Python package, `gguf`. The weights are not downloaded again. See [Updating](README.md#updating).
+- **Every model requires the XDNA 2 NPU**, including imported variants. Windows needs the AMD NPU driver (tested with `32.0.20102.4480`).
+  Native Linux needs kernel `7.0+`, `amdxdna`, access to `/dev/accel/accel0`, IOMMU enabled, and **NPU firmware `1.1.2.65` or later**
+  ([installation steps](docs/GUIDE.md#npu-firmware-on-linux)). Run `napkin doctor` before loading a model. There is no GPU-only mode.
+- **Qwen4-35B-A3B with `--fast` writes a different text than 2.8.0**, because more dense layers moved from INT8 to a 4-bit format.
+  The list is under [Engine](#engine). We have not measured the accuracy of the model with this change. The normal mode keeps these
+  layers in INT8.
+- **Mistral 5 Nano refuses `logprobs`**, with an error that says so.
+
+### Speed
+
+Tokens per second at **93 W**, `--fast`, `temperature 0`, thinking off, measured end-to-end through the HTTP server against the
+published **v2.8.0** HTTP `93 W` baseline (Native Linux `28/12` warm Engram cache; Windows 11 `28/12` Hot & Cold details and
+`+100`-token follow-ups are in [BENCHMARKS.md](BENCHMARKS.md)):
+
+| | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
+|---|---|---|---|
+| Prefill, 4k prompt | 1,682 → **2,004** Linux (**2,090** Win) | 3,417 → **4,505** Linux (**4,454** Win) | 2,462 → **3,107** Linux (**2,900** Win) |
+| Prefill, 8k prompt | 1,726 → **2,168** Linux (**2,243** Win) | 3,500 → **4,596** Linux (**4,583** Win) | 2,414 → **3,043** Linux (**2,852** Win) |
+| Prefill, 32k prompt | 1,749 → **2,094** Linux (**2,122** Win) | 3,507 → **4,333** Linux (**4,282** Win) | 2,363 → **2,934** Linux (**2,755** Win) |
+| Prefill, 256k prompt (Linux) | 1,524 → **1,777** | 2,986 → **3,392** | 1,907 → **2,218** |
+| Decode, code (`B=1`) | 75.7 → **77.9** Linux (**79.1** Win) | 183.4 → 182.7 Linux (176.6 Win) | 105.7 → **106.2** Linux (**109.8** Win) |
+| Decode, prose (`B=1`) | 50.9 → **51.8** Linux (**58.5** Win) | 108.7 → 92.7 Linux (**123.1** Win) | 87.5 → 87.1 Linux (**92.2** Win) |
+| Four requests together, mixed | 103.1 → 103.3 Linux (**109.7** Win) | 231.1 → 222.4 Linux (**259.0** Win) | 150.7 → **152.2** Linux (**153.5** Win) |
+| Follow-up `+100` TTFT (4k–32k, Win) | `238–275 ms` | **`109–148 ms`** | `182–235 ms` |
+
+### Eco mode (`--eco-mode`, < 40 W)
+
+- `napkin serve --fast --eco-mode` (and `napkin resident --fast --eco-mode`) caps APU package power to **36 W** (**35.0 W** sustained
+  median, **−62% power**) while offloading additional MoE and dense prefill projections to the ~0.5 W XDNA 2 NPU across all three models.
+- **Thermals & acoustics (Windows 11, 16k–32k sustained prefill):** GPU temperature drops **27–30 °C** (`56–58 °C` vs `83–89 °C` at
+  93 W), SoC drops `18–22 °C` (`53–55 °C`), and fan speed drops from `2,975 RPM` to `2,045–2,361 RPM`.
+- **Throughput at 35 W:** up to **2,429 tok/s** prefill and **130.2 tok/s** code decode on Qwen4-35B-A3B, **1,443 tok/s** prefill on
+  Mistral 5 Nano, and **1,115 tok/s** prefill on Qwen3.8-Flash-Next.
+- Automatically records the active power limits (G-Helper on Windows 11; `amdgpu` `power1_cap` on Linux) and restores them on exit or
+  `napkin resident --stop`.
 
 ### Importing models
 
@@ -26,10 +65,30 @@ Versions up to 2.2.0 are described in the [releases page](https://github.com/mav
 - `napkin import --help` has examples, and every option and format is in
   [the guide](docs/GUIDE.md#importing-other-versions-of-the-models).
 
+### Engine & HTTP server
+
+- **Full-layer zero-drain NPU on both Qwen models (`--fast`):** the NPU computes input projections, the shared expert (via an
+  `xrt::bo::flags::host_only` AVX2 SwiGLU bridge fused directly into `combinar_residuo_adiado_normar_HC`), and routed MoE batches across
+  every layer while the GPU runs the rest. All shapes share one `.xclbin` per model. Normal mode keeps only layer 0 on the NPU.
+- **Qwen4-35B-A3B (`--fast`):** the `v` and `z` rows of GDN input, the gate, `v` and output projections of QSA, and the dense layers of
+  the MTP moved to MXFP4; `q`, `k`, `b`, `a` of GDN and `q`, `k` and the indexer of QSA stay in INT8. `lm_head` is losslessly bitpacked
+  for decode, and `HC_baixo` runs on the GPU to preserve 32 MB MALL locality.
+- **Qwen3.8-Flash-Next (`−7.07 GiB` pinned host RAM):** ring-buffer sizing and QSA-window-only routed-MoE `B_pool` allocation cut
+  `BO_XRT_E3` from `19.12` to `12.05 GiB` with `100%` identical scheduling, enabling native `4 × 65,536` BF16 concurrent serving.
+- **Mistral 5 Nano:** zero-drain `_lr_urtp` NPU pipeline with lock-free Wave-576 quantizer, VecU4 non-temporal loads/stores, 24-slice
+  batched B-matrix formatting, balanced 2-wave NPU coverage on `2,049–2,815`-token blocks, and 75% DSA `wq` offload (`100%` in `--eco-mode`).
+- **Native Linux NPU & VRAM overflow:** `xrt_linux.h` allocates `COMPARTILHADO` BOs from process memory (`userptr`) accepted by both
+  `amdgpu` and `amdxdna`; `residente_pesos.hip` and `memoria_transbordo_linux.h` spill large GPU allocations to `hipHostMalloc` RAM on
+  Linux when dedicated 64 GB VRAM fills, unlocking Flash-Next 256k and `4 × 65k` on native Linux.
+- **Low-latency HTTP serving:** `TCP_NODELAY` + SSE flush in `llm-http-server`, persistent Engram prewarm pool, cached Tekken
+  tokenization, and single-pass vision markers trim client TTFT overhead.
+
 ### Fixes
 
-- When Hugging Face limits the requests, the download of Qwen4-35B-A3B in `napkin pull` waits for the time that the server
-  gives. Before, it could give up too early.
+- **Native Linux:** `napkin doctor` now checks the `amdxdna` firmware version (`1.1.2.65`+ required) and reports installed memory
+  accurately on 128 GB systems.
+- Nested E3/HIP exceptions in `mk395_host.cpp` now unwrap and print the underlying root cause instead of hiding it.
+- When Hugging Face limits requests, `napkin pull` for Qwen4-35B-A3B honors the server retry delay instead of failing early.
 
 ## 2.8.0 (2026-12-25)
 
@@ -58,7 +117,8 @@ slot of 262,144 tokens, and the last row has four slots of 65,536:
 
 A second test, with four slots, 85 W and alternated runs, also gives more speed in every row: 146.0 → 174.4 in JSON and 91.0 → 94.3 in
 prose. The engine accepts 1.51 drafted tokens per step instead of 1.24, and the 112 answers with one request had the same text
-with both weights. The prefill does not change. Both tests are in Section 12.8 of [BENCHMARKS.md](BENCHMARKS.md).
+with both weights. The prefill does not change. Both tests are in the
+[benchmark history](benchmarks/HISTORY.md#v280-the-new-mtp-weights-of-qwen4-35b-a3b).
 
 The table of the README is now measured at 93 W, the limit of the machine of the tests. The table of 2.7.0 was at 85 W, so part
 of the difference between the two comes from the power and from the variation between runs.
@@ -96,7 +156,7 @@ Each number is the median of two runs:
 | Decode, text that repeats the prompt | 124.1 → 133.8 | 226.4 → 280.9 |
 
 With `logprobs`, Qwen4-35B-A3B decodes at 43.3 tokens per second, and 2.6.1 at 29.6. Every case, with its conditions, is in
-Section 12.6 of [BENCHMARKS.md](BENCHMARKS.md).
+the [benchmark history](benchmarks/HISTORY.md#v270-compared-with-v261-the-two-qwen-models-at-85-w).
 
 In the tests, both models wrote the same text as 2.6.1, at `temperature 0` and at `temperature 0.7` with four seeds. The
 exception is Qwen4-35B-A3B with `logprobs`: 2.6.1 could write a text different from the one without `logprobs`. Now the two
@@ -162,7 +222,7 @@ Tokens per second on Windows 11, `--fast`, 4 slots, `temperature 0.7`, 85 W, aga
 | Four requests together, total | no proven change | 98.1 → 112.8 | 81.3 → 110.3 |
 
 In a conversation, each turn also reads fewer old tokens again, on the three models. Every case, with its interval and
-conditions, is in Section 12.5 of [BENCHMARKS.md](BENCHMARKS.md).
+conditions, is in the [benchmark history](benchmarks/HISTORY.md#v260-compared-with-v250-the-three-models-at-85-w).
 
 ### HTTP server
 

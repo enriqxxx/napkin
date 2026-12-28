@@ -159,11 +159,12 @@ public:
     /**
      * Devolve `(num_lotes, m_tile)` de especialistas roteados cedidos à NPU para `subblocosCheios` sub-blocos de 2048.
      * @param subblocosCheios quantidade de sub-blocos cheios de 2048 linhas (`1..16`)
+     * @param ehQSA verdadeiro quando a camada/janela MoE pertence a uma camada QSA
      * @return std::pair<uint32_t, uint32_t> par `(lotes_max, m_tile)` com `lotes_max <= moe_grande::MAX_LOTES_MOE_NPU` (`16`) e `m_tile` em `{256, 512}`
      * @llmdoc Consulta pura sem E/S.
      */
     virtual std::pair<uint32_t, uint32_t> plano_lotes_moe_roteado(uint32_t subblocosCheios,
-                                                                  bool ehQSA = false) const noexcept {
+                                                                  bool ehQSA) const noexcept {
         (void)subblocosCheios;
         (void)ehQSA;
         return {0u, 512u};

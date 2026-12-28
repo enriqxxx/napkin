@@ -399,7 +399,8 @@ def residente_registrado_vivo(registro: Path) -> dict | None:
 
 
 def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_dll: str, gdn_mxfp4: int,
-                    primeiro_plano: bool) -> int:
+                    primeiro_plano: bool, modo_eco: bool = False,
+                    limite_potencia_eco_w: int | None = None) -> int:
     """Sobe o residente de `napkin resident`, grava o registro e o deixa em segundo plano (ou até o Ctrl+C).
 
     @param argv Argv do residente (de `argv_residente`), com `controle=`, `pesos=` e `contexto=`.
@@ -408,6 +409,8 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
     @param motor_dll DLL do motor do mesmo build (`kernels\\<id>\\napkin-engine.dll`), gravada no registro.
     @param gdn_mxfp4 Modo `gdn_mxfp4` pedido (0 no modo normal).
     @param primeiro_plano Verdadeiro com `--foreground`: a CLI fica com o residente até o Ctrl+C.
+    @param modo_eco Verdadeiro quando o residente foi iniciado com `--eco-mode` (`< 40 W`).
+    @param limite_potencia_eco_w Teto de potência em Watts aplicado para `--eco-mode`, ou None.
     @return int 0 com o residente pronto em segundo plano ou encerrado pelo Ctrl+C; o código do residente se ele sair
             sozinho em primeiro plano.
     @throws SystemExit Outro residente registrado ainda vivo, ROCm SDK ausente ou falha na subida (com o log).
@@ -451,6 +454,8 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
             "residente_exe_sha256": hashlib.sha256(Path(argv[0]).read_bytes()).hexdigest(),
             "motor_dll": motor_dll,
             "modelo": modelo["id"],
+            "modo_eco": bool(modo_eco),
+            "limite_potencia_eco_w": limite_potencia_eco_w,
             "estado": vivo.estado,
             "pronto_s": vivo.pronto_s,
             "carga_inicial": linhas_carga(log),
@@ -461,11 +466,12 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
         raise
     print(f"Resident ready in {vivo.pronto_s:.1f} s (PID {vivo.identidade['PID']}). Registry: {registro}", flush=True)
     if not primeiro_plano:
+        flag_eco = " --eco-mode" if modo_eco else ""
         print("The weights stay on the GPU in the background. Next: napkin serve --model "
-              f"{modelo['id']}   (unload with: napkin resident --stop)", flush=True)
+              f"{modelo['id']}{flag_eco}   (unload with: napkin resident --stop)", flush=True)
         return 0
     print("Keep this window open; press Ctrl+C to unload the weights.", flush=True)
-    return manter_ate_interromper(vivo, registro)
+    return manter_ate_interromper(vivo, registro, restaurar_eco=bool(modo_eco))
 
 
 def parar_residente(pasta_dados: Path) -> int:
@@ -483,6 +489,8 @@ def parar_residente(pasta_dados: Path) -> int:
     vivo = residente_registrado_vivo(registro)
     if vivo is None:
         registro.unlink(missing_ok=True)
+        from . import energia as modulo_energia
+        modulo_energia.restaurar_potencia_eco(pasta_dados)
         print("No resident is running.", flush=True)
         return 0
     dados = json.loads(registro.read_text(encoding="utf-8"))
@@ -509,15 +517,18 @@ def parar_residente(pasta_dados: Path) -> int:
         if residente_registrado_vivo(registro) is not None:
             raise SystemExit(f"the resident (PID {pid}) is still running after the stop")
     registro.unlink(missing_ok=True)
+    from . import energia as modulo_energia
+    modulo_energia.restaurar_potencia_eco(pasta_dados)
     print("Resident stopped.", flush=True)
     return 0
 
 
-def manter_ate_interromper(vivo: ResidenteVivo, registro: Path) -> int:
+def manter_ate_interromper(vivo: ResidenteVivo, registro: Path, *, restaurar_eco: bool = False) -> int:
     """Espera o residente sair ou o Ctrl+C, encerrando pelo pipe no segundo caso.
 
     @param vivo Residente subido.
     @param registro Registro a apagar na saída.
+    @param restaurar_eco Verdadeiro para restaurar o teto de potência anterior ao sair.
     @return int 0 no encerramento pedido; o código do residente se ele sair sozinho.
     @llmdoc Ctrl+C e Ctrl+Break viram KeyboardInterrupt (o Ctrl+Break é o que chega a um console sem foco ou a um
             grupo de processo, como num teste automatizado).
@@ -553,3 +564,6 @@ def manter_ate_interromper(vivo: ResidenteVivo, registro: Path) -> int:
         return 0
     finally:
         registro.unlink(missing_ok=True)
+        if restaurar_eco:
+            from . import energia as modulo_energia
+            modulo_energia.restaurar_potencia_eco(registro.parent)

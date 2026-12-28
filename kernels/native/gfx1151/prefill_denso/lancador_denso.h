@@ -266,18 +266,20 @@ static __global__ void __launch_bounds__(256, 12) sobrescrever_portas_ab_denso_w
  * @param dados parâmetros já ajustados (m, x, saidaF32, passoSaidaF32).
  * @param blocada true para F32_GDN_BLOCADA, false para F32 linear.
  * @param fluxo stream HIP de execução.
+ * @param semBarreira true para despacho ao lado (`hipExtAnyOrderLaunch`).
  * @return void
  * @throws std::runtime_error falha HIP no lançamento.
- * @llmdoc Como gemm_denso_blocos MXFP4 restringe nEfetivo a [0, inicioAB) quando pesoAB está presente, os dois
- *   kernels gravam regiões disjuntas de saidaF32 e leem o mesmo dados.x já publicado antes da barreira anterior do
- *   stream. O despacho com hipExtAnyOrderLaunch preserva a sobreposição da 2ª metade da entrada GDN com a 1ª faixa
- *   compactada da recorrência e permite drenar as CTAs de b|a junto da última onda do GEMM MXFP4; o consumidor
- *   seguinte do stream (com barreira padrão) espera ambos.
+ * @llmdoc Usado exclusivamente no modo `--fast` (`gdn_mxfp4 != 0`, quando `pesoMXFP4` substitui `v|z` e `pesoAB` retém
+ *   as `64` ou `96` linhas INT8 de `b|a`): converte `INT8 -> BF16` sem perda (`|int8| <= 127` exato em BF16) e acumula
+ *   em FP32 via WMMA `16×16×16` (`128` threads/CTA tanto em `NT=64, FN=2` quanto em `NT=128, FN=4`), preservando
+ *   paridade determinística entre qualquer `M >= 1` dentro do modo `--fast`. Como `gemm_denso_blocos` MXFP4 restringe
+ *   `nEfetivo` a `[0, inicioAB)`, os dois kernels gravam regiões disjuntas de `saidaF32`; o despacho com
+ *   `hipExtAnyOrderLaunch` drena as CTAs de `b|a` junto da última onda do GEMM MXFP4.
  */
 inline void lancar_sobrescrever_portas_ab(const ParametrosDensos& dados, bool blocada, hipStream_t fluxo,
                                           bool semBarreira = true) {
     if (!dados.pesoAB) return;
-    if (dados.m >= 1 && (dados.k % 32 == 0) && dados.linhasAB == 64 && (dados.inicioAB >= 0)) {
+    if (dados.m >= 1 && (dados.k % 32 == 0) && (dados.linhasAB == 64 || dados.linhasAB == 96) && (dados.inicioAB >= 0)) {
         ParametrosDensos wmma{};
         wmma.peso = dados.pesoAB;
         wmma.escala = dados.escalaAB;
@@ -294,10 +296,14 @@ inline void lancar_sobrescrever_portas_ab(const ParametrosDensos& dados, bool bl
         wmma = completar_passos_densa(wmma);
         void* argumentosW[] = {&wmma};
         const dim3 gradeW(uint32_t((dados.m + 63) / 64));
-        const void* fnW = blocada
-            ? reinterpret_cast<const void*>(gemm_denso_blocos<64, 64, 32, 2, 1, ModoSaidaDensa::F32_GDN_BLOCADA>)
-            : reinterpret_cast<const void*>(gemm_denso_blocos<64, 64, 32, 2, 1, ModoSaidaDensa::F32>);
-        exigir_densa_hip(hipExtLaunchKernel(fnW, gradeW, dim3(128), argumentosW, 0, fluxo,
+        const void* fnW = (dados.linhasAB == 64)
+            ? (blocada
+                ? reinterpret_cast<const void*>(gemm_denso_blocos<64, 64, 32, 2, 1, ModoSaidaDensa::F32_GDN_BLOCADA>)
+                : reinterpret_cast<const void*>(gemm_denso_blocos<64, 64, 32, 2, 1, ModoSaidaDensa::F32>))
+            : (blocada
+                ? reinterpret_cast<const void*>(gemm_denso_blocos<64, 128, 32, 4, 1, ModoSaidaDensa::F32_GDN_BLOCADA>)
+                : reinterpret_cast<const void*>(gemm_denso_blocos<64, 128, 32, 4, 1, ModoSaidaDensa::F32>));
+        exigir_densa_hip(hipExtLaunchKernel(fnW, gradeW, dim3(128u), argumentosW, 0, fluxo,
                                             nullptr, nullptr, semBarreira ? hipExtAnyOrderLaunch : 0),
                          "launch GDN INT8 b/a gates WMMA");
         exigir_densa_hip(hipGetLastError(), "launch GDN INT8 b/a gates WMMA");

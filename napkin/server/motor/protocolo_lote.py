@@ -115,7 +115,7 @@ OPCOES_ROTA_NPU_OPCIONAIS = (
     "prefill_NPU_hc_baixo",
 )
 """Opções opt-in/auto da rota NPU do prefill (`prefill_NPU_shared=auto|sim|nao`,
-`prefill_NPU_moe_lotes=auto|0..16[x256|x512]`,
+`prefill_NPU_moe_lotes=auto|eco|0..16[x256|x512]`,
 `prefill_NPU_lookahead=auto|nao|sim|conservador|agressivo|equilibrado|maximo|cruzado|total`,
 `prefill_NPU_saida=auto|nao|parcial|hibrido|misto|antecipado|total|adaptativo`,
 `prefill_NPU_hc_baixo=auto|sim|nao`)."""
@@ -299,7 +299,10 @@ def _validar_opcoes_opcionais_npu(opcoes: dict[str, str]) -> None:
     if v_hc is not None and v_hc not in ("auto", "sim", "nao"):
         raise ValueError("prefill_NPU_hc_baixo accepts only auto, sim or nao: %r" % (v_hc,))
     v_ml = opcoes.get("prefill_NPU_moe_lotes")
-    if v_ml is not None and v_ml != "auto":
+    if v_ml == "eco":
+        if opcoes.get("gdn_mxfp4", "0") == "0":
+            raise ValueError("prefill_NPU_moe_lotes=eco requires selective MXFP4 fast mode (gdn_mxfp4 != 0)")
+    elif v_ml is not None and v_ml != "auto":
         if "x" in v_ml:
             s_l, _, s_m = v_ml.partition("x")
             if s_m not in ("256", "512"):
@@ -308,7 +311,7 @@ def _validar_opcoes_opcionais_npu(opcoes: dict[str, str]) -> None:
             s_l = v_ml
         if not s_l.isdecimal() or len(s_l) > 9 or not (0 <= int(s_l) <= MAX_LOTES_MOE_NPU_HOST):
             raise ValueError(
-                "prefill_NPU_moe_lotes requires an integer from 0 to %d (optionally with x256 or x512) or auto: %r"
+                "prefill_NPU_moe_lotes requires an integer from 0 to %d (optionally with x256 or x512), auto or eco: %r"
                 % (MAX_LOTES_MOE_NPU_HOST, v_ml)
             )
 

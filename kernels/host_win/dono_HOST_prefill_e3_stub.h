@@ -92,7 +92,7 @@ public:
     bool usa_moe_roteado_NPU() const noexcept override { return false; }
     /** @param subblocosCheios subblocos @param ehQSA camada QSA @return std::pair<uint32_t, uint32_t> `{0, 512}` @llmdoc Sem MoE NPU sem XRT. */
     std::pair<uint32_t, uint32_t> plano_lotes_moe_roteado(uint32_t subblocosCheios,
-                                                          bool ehQSA = false) const noexcept override {
+                                                          bool ehQSA) const noexcept override {
         (void)subblocosCheios;
         (void)ehQSA;
         return {0u, 512u};

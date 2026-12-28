@@ -343,6 +343,7 @@ void carregar(Residente& r) {
     }
     void* arena_perm=nullptr;
     void* arena_moe=nullptr;
+    bool moe_no_host=false;
     auto alinhar4k=[](uint64_t n) -> uint64_t { return (n+4095ull)&~4095ull; };
     if(total_perm) {
         total_perm=alinhar4k(total_perm);
@@ -351,8 +352,20 @@ void carregar(Residente& r) {
     }
     if(total_moe_bruto) {
         total_moe_bruto=alinhar4k(total_moe_bruto);
-        HIPR(hipMalloc(&arena_moe,size_t(total_moe_bruto)));
-        r.arenas.push_back(arena_moe);
+        // Só existe até a compressão. No Linux o hipMalloc não transborda para a RAM como no Windows: se o pico da carga
+        // não couber na GPU, o bruto fica em memória do host mapeada.
+        const hipError_t erro_moe=hipMalloc(&arena_moe,size_t(total_moe_bruto));
+#if !defined(_WIN32)
+        if(erro_moe==hipErrorOutOfMemory) {
+            (void)hipGetLastError();
+            arena_moe=nullptr;
+            HIPR(hipHostMalloc(&arena_moe,size_t(total_moe_bruto),hipHostMallocDefault));
+            moe_no_host=true;
+            std::printf("arena MoE bruta na RAM ate a compressao: %.2f GiB\n",total_moe_bruto/1073741824.0);
+        } else
+#endif
+        HIPR(erro_moe);
+        if(!moe_no_host) r.arenas.push_back(arena_moe);
     }
     uint64_t off_perm=0,off_moe=0;
     r.bancos.reserve(indices.size());
@@ -538,6 +551,10 @@ void carregar(Residente& r) {
                     bytes+=it.bytes_alinhados256;
                     off_c+=it.bytes_alinhados256;
                 }
+            }
+            if(moe_no_host) {
+                HIPR(hipHostFree(arena_moe));
+                arena_moe=nullptr;
             }
             if(arena_moe) {
                 HIPR(hipFree(arena_moe));

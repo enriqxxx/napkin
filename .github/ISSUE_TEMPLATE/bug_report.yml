@@ -23,8 +23,8 @@ body:
   - type: input
     id: drivers
     attributes:
-      label: Graphics driver version (and optional NPU driver on Windows)
-      description: On Windows, AMD Adrenalin graphics driver and optional AMD NPU (XRT) driver version if installed (`napkin doctor` prints both; omit NPU if running `--no-npu` or without XRT). On Linux, `amdgpu` kernel version (`uname -r`) and ROCm package version.
+      label: GPU and NPU driver versions
+      description: On Windows, AMD Adrenalin graphics driver and AMD NPU (XRT) driver versions (`napkin doctor` prints both). On Linux, kernel version (`uname -r`), ROCm version and NPU firmware reported by `napkin doctor`.
     validations:
       required: true
   - type: input
@@ -38,7 +38,7 @@ body:
     id: model
     attributes:
       label: Model and mode
-      description: e.g. `Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`, or `Mistral-5-Nano`, normal or `--fast`, `--kv-cache bf16|fp8`, and whether `--no-npu` or MTP was used.
+      description: e.g. `Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`, or `Mistral-5-Nano`, normal or `--fast`, `--kv-cache bf16|fp8`, and whether MTP was used.
     validations:
       required: true
   - type: input
