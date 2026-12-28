@@ -115,8 +115,8 @@
     },
     {
       "caminho": "npu/densa_M1024_K4096_N1024.e3",
-      "bytes": 929,
-      "sha256": "9e077a237686e5fca81881be9fb0a0fcf3912fc5754b58a27ba61cd266bcf132"
+      "bytes": 734,
+      "sha256": "365d740ef4af03cc4133451dcdf1fa7a909ae79d5c39b690d0f6b534e43dc4b9"
     },
     {
       "caminho": "npu/densa_M1024_K4096_N1024/e3_x1bf16_M1024_K4096_N1024_c256a32k128n64_l1.bin",
@@ -135,8 +135,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K2048_N1024_lr_urtp.e3",
-      "bytes": 969,
-      "sha256": "6436915d301d1ff352ff8dc076737abe332d38960cd22ef19a6de0e158747205"
+      "bytes": 774,
+      "sha256": "92f06b8b5fea3cc9f9c3e58ff768ef53cb5c2f13e38d32a605717b83f0f2228f"
     },
     {
       "caminho": "npu/densa_M2048_K2048_N1024_lr_urtp/e3_x1bf16_M2048_K2048_N1024_c64a16k128n128_lr_urtp.bin",
@@ -145,8 +145,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K2048_N1024_lr_urtp/e3_x1bf16_M2048_K2048_N1024_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 573034,
-      "sha256": "22fe4c8a74615d0a8a8047da3e642210fd250f0844ad652dfd3992f93d1b5e7e"
+      "bytes": 564511,
+      "sha256": "ef8a5341cd7e0fd63f8599b1d4c1642ba672774cf8920502315c45befa8716b4"
     },
     {
       "caminho": "npu/densa_M2048_K2048_N1024_lr_urtp/e3_x1bf16_M2048_K2048_N1024_c64a16k128n128_lr_urtp.xclbin",
@@ -155,8 +155,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K2048_N2048_lr_urtp.e3",
-      "bytes": 969,
-      "sha256": "d20b986f1d26a51efc50b1c73de6f617a7be02450d01e45646007f74c3684ee1"
+      "bytes": 774,
+      "sha256": "5add078625295e662a1127d5110f897ade7df824c155516312043de4fee5b025"
     },
     {
       "caminho": "npu/densa_M2048_K2048_N2048_lr_urtp/e3_x1bf16_M2048_K2048_N2048_c64a16k128n128_lr_urtp.bin",
@@ -165,8 +165,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K2048_N2048_lr_urtp/e3_x1bf16_M2048_K2048_N2048_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 639794,
-      "sha256": "8c5b99a96f9ba2719e4773766b030ec6b013f0a5f198ae4b492579615f3d2801"
+      "bytes": 631271,
+      "sha256": "28bbe937d883b0735bc754cee3122ce2ca9167bc00f38e3585e38600b7cb1fb7"
     },
     {
       "caminho": "npu/densa_M2048_K2048_N2048_lr_urtp/e3_x1bf16_M2048_K2048_N2048_c64a16k128n128_lr_urtp.xclbin",
@@ -175,8 +175,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K2048_N4096.e3",
-      "bytes": 930,
-      "sha256": "378a45dc8e7e3fba7aa150fb9685bdee1491cecabfec363d55e55f7c7b448c17"
+      "bytes": 735,
+      "sha256": "4b843efaccea16607e349a8c9011f35d88d7f5efac2be7f9b88dfccfe723ba0c"
     },
     {
       "caminho": "npu/densa_M2048_K2048_N4096/e3_x1bf16_M2048_K2048_N4096_c64a16k128n128_lr.bin",
@@ -195,8 +195,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K2048_N4096_lr_urtp.e3",
-      "bytes": 969,
-      "sha256": "f2730a4df4e67ae036582de242dd62f7caa0d33f14ba131b8c8752cc5f4d2c72"
+      "bytes": 774,
+      "sha256": "adc7aec63c08a5816f72a9fc77e702432bb9398523c8bd5260d71e3565763e49"
     },
     {
       "caminho": "npu/densa_M2048_K2048_N4096_lr_urtp/e3_x1bf16_M2048_K2048_N4096_c64a16k128n128_lr_urtp.bin",
@@ -205,8 +205,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K2048_N4096_lr_urtp/e3_x1bf16_M2048_K2048_N4096_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 774878,
-      "sha256": "06f47aa7b019c72295bb5eb0e3594ed4d7067a33d30daa475d38d70a3ae478ff"
+      "bytes": 766355,
+      "sha256": "a0bbfbd30bf19db1bf4b6cde0c8d5c585eb534d493cbd017ab2e57c5432375c3"
     },
     {
       "caminho": "npu/densa_M2048_K2048_N4096_lr_urtp/e3_x1bf16_M2048_K2048_N4096_c64a16k128n128_lr_urtp.xclbin",
@@ -215,8 +215,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K4096_N1024.e3",
-      "bytes": 930,
-      "sha256": "acc2f5747de7db81c378c230cc51b7721e4d4558c13169c4690e13afa6d9e497"
+      "bytes": 735,
+      "sha256": "624f2fb5b0b2258c9596f1ae639d9800d2f138967eb217c8098c8be057d59d5c"
     },
     {
       "caminho": "npu/densa_M2048_K4096_N1024/e3_x1bf16_M2048_K4096_N1024_c256a32k128n64_l1.bin",
@@ -235,8 +235,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K512_N2048_lr_urtp.e3",
-      "bytes": 962,
-      "sha256": "7c54683ec8f08bb10d1f1de4ff4ca3ec5091a707765820786790cdcd5ae68e45"
+      "bytes": 767,
+      "sha256": "ce6686c38884130b4a79e31c2a68677c2ba8feb2b92c76a09046c39e720c8e5a"
     },
     {
       "caminho": "npu/densa_M2048_K512_N2048_lr_urtp/e3_x1bf16_M2048_K512_N2048_c64a16k128n128_lr_urtp.bin",
@@ -245,8 +245,8 @@
     },
     {
       "caminho": "npu/densa_M2048_K512_N2048_lr_urtp/e3_x1bf16_M2048_K512_N2048_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 636902,
-      "sha256": "b630f8d7e9b383ab960bcf5ed576848282ecda6e8be9c4c87926e5651c127abe"
+      "bytes": 628379,
+      "sha256": "cfb1bd11f87cf87474eb973ebe2070fee0b3068ba464fb1b7ffc34915c00b188"
     },
     {
       "caminho": "npu/densa_M2048_K512_N2048_lr_urtp/e3_x1bf16_M2048_K512_N2048_c64a16k128n128_lr_urtp.xclbin",
@@ -255,8 +255,8 @@
     },
     {
       "caminho": "npu/densa_M256_K2048_N4096.e3",
-      "bytes": 923,
-      "sha256": "ed9d3198cb4d89a02f56be7c35a704299722700b2449eca1aee4a1f1a1008b96"
+      "bytes": 728,
+      "sha256": "6d4a9c833d87825ab7e1f59e856b79059b7f9add856b8513ce84f5799ff5668c"
     },
     {
       "caminho": "npu/densa_M256_K2048_N4096/e3_x1bf16_M256_K2048_N4096_c64a16k128n128_lr.bin",
@@ -275,8 +275,8 @@
     },
     {
       "caminho": "npu/densa_M4096_K2048_N1024_lr_urtp.e3",
-      "bytes": 969,
-      "sha256": "ba56ac6a84d90db22b705f4d2b2bd6e6814539046f82b028c56b258973c95215"
+      "bytes": 774,
+      "sha256": "2ea33696565c3b64179c668f89e0a66824aa4b2f428fffaabbc81a9a28cc93a1"
     },
     {
       "caminho": "npu/densa_M4096_K2048_N1024_lr_urtp/e3_x1bf16_M4096_K2048_N1024_c64a16k128n128_lr_urtp.bin",
@@ -285,8 +285,8 @@
     },
     {
       "caminho": "npu/densa_M4096_K2048_N1024_lr_urtp/e3_x1bf16_M4096_K2048_N1024_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 641935,
-      "sha256": "6e44acaec3e9c3c40531f2cf2937e30ed887a36652131ca36048f5263a6dcbc8"
+      "bytes": 633412,
+      "sha256": "5887f07a48bcef36ec6f33798b36803472a2003447b0d956ea7cdcd323794814"
     },
     {
       "caminho": "npu/densa_M4096_K2048_N1024_lr_urtp/e3_x1bf16_M4096_K2048_N1024_c64a16k128n128_lr_urtp.xclbin",
@@ -295,8 +295,8 @@
     },
     {
       "caminho": "npu/densa_M4096_K512_N2048_lr_urtp.e3",
-      "bytes": 962,
-      "sha256": "7348f47f79906111f5bc06ebb748e975f86790284234559af7a8aefd961edfb3"
+      "bytes": 767,
+      "sha256": "665430cb1e7aa79a7668c81b7647e09743c04a885e5938af53dce768123afc5c"
     },
     {
       "caminho": "npu/densa_M4096_K512_N2048_lr_urtp/e3_x1bf16_M4096_K512_N2048_c64a16k128n128_lr_urtp.bin",
@@ -305,8 +305,8 @@
     },
     {
       "caminho": "npu/densa_M4096_K512_N2048_lr_urtp/e3_x1bf16_M4096_K512_N2048_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 754777,
-      "sha256": "aafa60e4bffcb5c73d1d2207d453291ce302a009b35566d11d3a4fe13b77c542"
+      "bytes": 746254,
+      "sha256": "62d3b8f5cbbb38c036959db3defec92de0cba686ac86f3b671acf8e1913bade5"
     },
     {
       "caminho": "npu/densa_M4096_K512_N2048_lr_urtp/e3_x1bf16_M4096_K512_N2048_c64a16k128n128_lr_urtp.xclbin",
@@ -315,8 +315,8 @@
     },
     {
       "caminho": "npu/densa_M8192_K2048_N1024_lr_urtp.e3",
-      "bytes": 969,
-      "sha256": "80ca7775e9c97faa309865ab889d90d7bb083dd1005fad5d5882dadd99deb573"
+      "bytes": 774,
+      "sha256": "87eeb68091df0a7cfac9bd08c512dee5fa38204f4979e9fbf49fae1f9c4edeaa"
     },
     {
       "caminho": "npu/densa_M8192_K2048_N1024_lr_urtp/e3_x1bf16_M8192_K2048_N1024_c64a16k128n128_lr_urtp.bin",
@@ -325,8 +325,8 @@
     },
     {
       "caminho": "npu/densa_M8192_K2048_N1024_lr_urtp/e3_x1bf16_M8192_K2048_N1024_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 768334,
-      "sha256": "950c159f71d987fe447659383905bb790f850a2ddb4792b9287ce01761d9173d"
+      "bytes": 759811,
+      "sha256": "fa642fd00a6b55a3b74d8f8202ae3b580640aade3d1c8d56a34e1f99ea8dc93d"
     },
     {
       "caminho": "npu/densa_M8192_K2048_N1024_lr_urtp/e3_x1bf16_M8192_K2048_N1024_c64a16k128n128_lr_urtp.xclbin",
@@ -335,8 +335,8 @@
     },
     {
       "caminho": "npu/densa_M8192_K512_N2048_lr_urtp.e3",
-      "bytes": 963,
-      "sha256": "0515f8ebc4617b74ca8cb5f74c7f5a0335701b61e1a2e3f1cf56957cf04dfd3e"
+      "bytes": 768,
+      "sha256": "42fa608165a323e17fdacd37eee36f8218f624a7b3429698b42691d0f3b7a651"
     },
     {
       "caminho": "npu/densa_M8192_K512_N2048_lr_urtp/e3_x1bf16_M8192_K512_N2048_c64a16k128n128_lr_urtp.bin",
@@ -345,8 +345,8 @@
     },
     {
       "caminho": "npu/densa_M8192_K512_N2048_lr_urtp/e3_x1bf16_M8192_K512_N2048_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 990598,
-      "sha256": "fde8110471ca3b99c011eaf48c43c0425c5dd80aa979771f5c50850f22880fe9"
+      "bytes": 982075,
+      "sha256": "fab5f1a8d3cb215bc6cbb3c038e4aac1c4714bf69798ea62d6a0e155c9f294f3"
     },
     {
       "caminho": "npu/densa_M8192_K512_N2048_lr_urtp/e3_x1bf16_M8192_K512_N2048_c64a16k128n128_lr_urtp.xclbin",
@@ -355,8 +355,8 @@
     },
     {
       "caminho": "npu/moe_G8_M256_K2048_N1024_lr_urtp.e3",
-      "bytes": 974,
-      "sha256": "1d99b12b9d39c37bf1f6b09d6c411e6d44a77d8947f9952ebe5ab3cd1956b3df"
+      "bytes": 779,
+      "sha256": "b5db60ce0a7d7ec8d11cb81e12e2205b55409faf321bd56863f5ff89026906c1"
     },
     {
       "caminho": "npu/moe_G8_M256_K2048_N1024_lr_urtp/e3_x1bf16_G8_M256_K2048_N1024_c64a16k128n128_lr_urtp.bin",
@@ -365,8 +365,8 @@
     },
     {
       "caminho": "npu/moe_G8_M256_K2048_N1024_lr_urtp/e3_x1bf16_G8_M256_K2048_N1024_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 609089,
-      "sha256": "fe237367c8f45881a65c33ec4dd9c3ee976e93480e5c9b3fdb64f57deb2b93c8"
+      "bytes": 600566,
+      "sha256": "b4cefc4f98ec5f161911a539fc09894e781662e7b6e7d25c403243073b9b99f6"
     },
     {
       "caminho": "npu/moe_G8_M256_K2048_N1024_lr_urtp/e3_x1bf16_G8_M256_K2048_N1024_c64a16k128n128_lr_urtp.xclbin",
@@ -375,8 +375,8 @@
     },
     {
       "caminho": "npu/moe_G8_M256_K512_N2048_lr_urtp.e3",
-      "bytes": 967,
-      "sha256": "23b372edf1ba1eda145040e9db6c0946731fecf036f21f9704311cfe7a7e9c10"
+      "bytes": 772,
+      "sha256": "f1763acc1ef5e7d1b17f534cd195928cfffa6abe71abc45c5ed2ae10b7b2fc2b"
     },
     {
       "caminho": "npu/moe_G8_M256_K512_N2048_lr_urtp/e3_x1bf16_G8_M256_K512_N2048_c64a16k128n128_lr_urtp.bin",
@@ -385,8 +385,8 @@
     },
     {
       "caminho": "npu/moe_G8_M256_K512_N2048_lr_urtp/e3_x1bf16_G8_M256_K512_N2048_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 699813,
-      "sha256": "116d2cb802d03e184c84c46ea69285ea4da6d55ab63d80da1fe994ff60dff794"
+      "bytes": 691290,
+      "sha256": "dd05b0132c351570b956085f058edd9f5e66c96e91ae48c710f0f1fd234e3ae3"
     },
     {
       "caminho": "npu/moe_G8_M256_K512_N2048_lr_urtp/e3_x1bf16_G8_M256_K512_N2048_c64a16k128n128_lr_urtp.xclbin",
@@ -395,8 +395,8 @@
     },
     {
       "caminho": "npu/moe_G8_M512_K2048_N1024_lr_urtp.e3",
-      "bytes": 974,
-      "sha256": "54c3ef0c00ad60816e1c0db342299fad21f519b5ce3f191a31948f617cbe2e6d"
+      "bytes": 779,
+      "sha256": "436beaaf30057fa50f35a0c715239e75bd5924ecff5849f2c25325c7eb54c9b4"
     },
     {
       "caminho": "npu/moe_G8_M512_K2048_N1024_lr_urtp/e3_x1bf16_G8_M512_K2048_N1024_c64a16k128n128_lr_urtp.bin",
@@ -405,8 +405,8 @@
     },
     {
       "caminho": "npu/moe_G8_M512_K2048_N1024_lr_urtp/e3_x1bf16_G8_M512_K2048_N1024_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 671319,
-      "sha256": "69c0c384effe6f46678395ee09eda8aae4f17836c6df190abf44e5430480bd46"
+      "bytes": 662796,
+      "sha256": "3fc1ac8ac25d84eb8174456799db3c304c1e4f0fcc3cb464d8a112c6dc3ede1a"
     },
     {
       "caminho": "npu/moe_G8_M512_K2048_N1024_lr_urtp/e3_x1bf16_G8_M512_K2048_N1024_c64a16k128n128_lr_urtp.xclbin",
@@ -415,8 +415,8 @@
     },
     {
       "caminho": "npu/moe_G8_M512_K512_N2048_lr_urtp.e3",
-      "bytes": 967,
-      "sha256": "fc80902c84e3832400e25c5663397354efc9e2777baa3efad5c0b50c468e125c"
+      "bytes": 772,
+      "sha256": "53353dd1a7d54f307158516069992b4d603a555bba3e6d3d4b46e3a5f0aafea4"
     },
     {
       "caminho": "npu/moe_G8_M512_K512_N2048_lr_urtp/e3_x1bf16_G8_M512_K512_N2048_c64a16k128n128_lr_urtp.bin",
@@ -425,8 +425,8 @@
     },
     {
       "caminho": "npu/moe_G8_M512_K512_N2048_lr_urtp/e3_x1bf16_G8_M512_K512_N2048_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
-      "bytes": 816914,
-      "sha256": "d3bae706279211d47356ada3a0daacc3a31614fcfb41cef0f346e39ea456d1ae"
+      "bytes": 808391,
+      "sha256": "931207c4bc9b43c29102f65a4b15e582e103cccc1906dec173fa59ae9e54ad52"
     },
     {
       "caminho": "npu/moe_G8_M512_K512_N2048_lr_urtp/e3_x1bf16_G8_M512_K512_N2048_c64a16k128n128_lr_urtp.xclbin",
@@ -457,18 +457,18 @@
   },
   "release": {
     "linux": {
-      "tag": "engine-qwen4-35b-a3b-v8",
+      "tag": "engine-qwen4-35b-a3b-v9",
       "partes": [
         {
           "nome": "napkin-qwen4-35b-a3b-engine-linux.tar.001",
-          "bytes": 12410880,
-          "sha256": "f279b429429a4a496f27f95f4bc4ee808fa4f0f9271812475900998d9fe1ac66"
+          "bytes": 23941120,
+          "sha256": "4d6779b9936e9e61d3acb4a1f9521a135b84c5cf660ec5aa457083ee74b86024"
         }
       ],
       "binarios": {
-        "libnapkin-engine.so": "7720d67a3063af9fb125896042b4fa3c61b5827e8e767a6ea628706f09544b9b",
-        "napkin-resident": "ec6b8a97506a585f19af403baf395d6e8f831ff1843b040459d3f444722a8344",
-        "build-receipt.tsv": "aeb0bfad9d9a6841c03f11820f154da1c6eff1535086ef4b1366e536bfabdbf6"
+        "libnapkin-engine.so": "0c0a64d5ae99a9c0f1b7bc5c974f9608aa62826d9c0605c4c14f867a11935182",
+        "napkin-resident": "deb1b63f7022b9fbe2a34a67d440b3c26a54a7b057bbb095da5da8c039d8f4d6",
+        "build-receipt.tsv": "81afd341aa74573fd2b98ca7a6603c4d3a4586b02f5346efaf6072ae6fa93d62"
       },
       "requisitos": {
         "glibc": "2.38",
@@ -477,18 +477,18 @@
       }
     },
     "windows": {
-      "tag": "engine-qwen4-35b-a3b-v8",
+      "tag": "engine-qwen4-35b-a3b-v9",
       "partes": [
         {
           "nome": "napkin-qwen4-35b-a3b-engine.tar.001",
-          "bytes": 13004800,
-          "sha256": "c8afd099569d9f73b0dfe48be434a78e7aa2c4981f8087ce2d3b7fd203f2689a"
+          "bytes": 24883200,
+          "sha256": "06fdcb221a864edaaacd9a5b14cc5ebba5c55f5bfe4ce18be5f2ad49a2c0e613"
         }
       ],
       "binarios": {
-        "napkin-engine.dll": "69d94cba796298790f0e828aaba3fe563287c53ca30c2e3f94e8b85b4b9c243a",
-        "napkin-resident.exe": "0d324eb7e8c0ee61090ba63a22b45dadc5959550a98992431b96d1f1c2347b6f",
-        "build-receipt.tsv": "30ea6638d3293c2ba4b2cf97a8a6ace9abc0f795d787b48706c95df49ef6755b"
+        "napkin-engine.dll": "0761157add5509c7ac9f8d198006cc811a017efe8216a35cde380c43e2386290",
+        "napkin-resident.exe": "fe1025a26af4010e9c0cfaaea1188c050ca0c912eec51d0f58746e72ba58e98b",
+        "build-receipt.tsv": "1fb7d07b32dc390a2b071b612b11e0d52f4db3aaf1fb575b08449e9bf83df40e"
       }
     }
   }

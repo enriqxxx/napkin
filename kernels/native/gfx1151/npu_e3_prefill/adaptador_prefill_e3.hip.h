@@ -74,15 +74,18 @@ inline void resolver_macro_subbloco_shared_E3(
  * @param com_lookahead verdadeiro quando o pipeline lookahead denso de `in_proj` está habilitado
  * @param com_saida verdadeiro quando o pipeline zero-drain de `out_proj / o_proj` está habilitado
  * @param com_moe_roti verdadeiro quando os lotes agrupados `moe_G8_*` de especialistas roteados estão habilitados
+ * @param com_hc_baixo verdadeiro quando o pipeline zero-drain de `hc_down` (`4 × K=2048, N=1024`) está habilitado
  * @return size_t bytes totais dos BOs XRT que a montagem vai adquirir
  * @throws std::exception artefato ausente, ilegível, de outra forma ou com `.xclbin` divergente do canônico `_lr_urtp`
  * @llmdoc Lê os metadados e os binários inteiros; `montar()` lê de novo e conserva os bytes então lidos.
  */
 inline size_t conferir_artefato_entrada_E3(const std::filesystem::path& diretorio, size_t num_camadas = 1,
                                            bool com_shared = false, bool com_lookahead = false,
-                                           bool com_saida = false, bool com_moe_roti = false) {
+                                           bool com_saida = false, bool com_moe_roti = false,
+                                           bool com_hc_baixo = false) {
     const bool precisa_urtp = ((com_shared || com_moe_roti) && e3::MODELO_SUPORTA_SHARED_E3) ||
                               (com_saida && e3::MODELO_SUPORTA_SAIDA_DENSA_E3) ||
+                              (com_hc_baixo && e3::MODELO_SUPORTA_HC_BAIXO_E3) ||
                               (com_lookahead && (propriedades_modelo::ENTRADAS_MXFP4 || e3::TEM_FATIA3_QSA_SELETIVO_E3));
     const auto nome_ent = precisa_urtp ? e3::nome_metadados_entrada_urtp_E3() : e3::nome_metadados_entrada_E3();
     const auto caminho = diretorio / nome_ent;
@@ -169,6 +172,16 @@ inline size_t conferir_artefato_entrada_E3(const std::filesystem::path& diretori
     if ((com_shared || com_moe_roti) && e3::MODELO_SUPORTA_SHARED_E3) {
         total += e3::bytes_BO_moe_E3(size_t(dimensoes_modelo::CAMADAS), com_shared, com_moe_roti);
     }
+    if (com_hc_baixo && e3::MODELO_SUPORTA_HC_BAIXO_E3) {
+        const auto cam_hc = diretorio / e3::nome_metadados_saida_metade_urtp_E3();
+        if (!std::filesystem::is_regular_file(cam_hc, erro))
+            throw std::runtime_error("missing E3 HC_baixo 1024 artifact: " + e3::nome_metadados_saida_metade_urtp_E3());
+        const auto art_hc = e3::carregar_artefato_E3(cam_hc);
+        e3::exigir_forma_saida_E3(art_hc.forma, e3::N_FISICO_HC_BAIXO_E3, e3::nome_metadados_saida_metade_urtp_E3());
+        if (art_hc.binario != artefato.binario)
+            throw std::runtime_error("HC_baixo E3 artifact does not share the universal _lr_urtp xclbin");
+        total += e3::bytes_BO_hc_baixo_E3(art_hc.forma);
+    }
     return total;
 }
 
@@ -245,6 +258,7 @@ class CoordenadorPrefillE3 final : public PlugPrefillE3 {
     uint64_t proximoSeqSaida_ = 0;           ///< contador monotônico de sub-blocos cedidos em `out_proj / o_proj`
     std::array<std::array<uint64_t, e3::SLOTS_ANEL_SAIDA_DENSA_E3>, dimensoes_modelo::CAMADAS>
         seqSaidaPorCamadaSub_{};             ///< `seq` por `(camada, k)` em `out_proj / o_proj`
+    uint64_t proximoSeqHCBaixo_ = 0;         ///< contador monotônico de misturadores `hc_down` cedidos à NPU
     uint64_t proximoSeqShared_ = 0;  ///< contador monotônico de macro-itens `shared_expert` na sessão
     uint64_t seqBaseCamadaShared_ = 0;  ///< `seq` do primeiro macro-item preparado na camada atual
     uint32_t preparadosSubShared_ = 0;  ///< sub-blocos de 2048 preparados na camada atual
@@ -257,9 +271,9 @@ class CoordenadorPrefillE3 final : public PlugPrefillE3 {
     uint32_t mTileCamadaRoTi_ = 256;   ///< altura `M_tile` (`256` ou `512`) dos lotes roteados da camada atual
     int32_t camadaMoEAberta_ = -1;  ///< camada com fase MoE submetida aguardando `enfileirar_acumulo_moe_camada`
     bool guMoESubmetido_ = false;  ///< verdadeiro quando `MOE_GU` da onda corrente já entrou em `fila_moe_urgente_`
-    bool dnSharedSubmetido_ = false; ///< verdadeiro quando `MOE_DN` do `shared_expert` já foi submetido na onda atual
-    bool dnRoTiSubmetido_ = false;   ///< verdadeiro quando `MOE_DN` do `moe_roteado` já foi submetido na onda atual
-    e3::ItemFilaMoECamadaE3 itemMoEAberto_{};  ///< descritor corrente compartilhado entre `MOE_GU` e `MOE_DN`
+    bool ponteMoEEntrePortaEReducao_ = false;  ///< verdadeiro quando `ponte_swiglu` roda entre `porta` e `reducao`
+    bool hcBaixoSomente4k_ = false;  ///< verdadeiro quando `prefill_NPU_hc_baixo=auto` restringe `HC_baixo` a `S == 2` ou ondas QSA
+    e3::ItemFilaMoECamadaE3 itemMoEAberto_{};  ///< descritor corrente da fase MoE submetida
 
     /** Fecha o trabalhador e a sessão; marca retenção se não destruir.
      * @return void
@@ -277,11 +291,11 @@ class CoordenadorPrefillE3 final : public PlugPrefillE3 {
         numLotesCamadaRoTi_ = 0u;
         camadaMoEAberta_ = -1;
         guMoESubmetido_ = false;
-        dnSharedSubmetido_ = false;
-        dnRoTiSubmetido_ = false;
+        ponteMoEEntrePortaEReducao_ = false;
         itemMoEAberto_ = {};
         if (!sessao_) return;
-        if (sessao_->tem_lookahead_denso() || sessao_->tem_saida_densa()) sessao_->abortar_e_aguardar_lookahead_denso();
+        if (sessao_->tem_lookahead_denso() || sessao_->tem_saida_densa() || sessao_->tem_hc_baixo())
+            sessao_->abortar_e_aguardar_lookahead_denso();
         if (sessao_->tem_shared_expert() || sessao_->tem_moe_roteado()) sessao_->abortar_e_aguardar_shared();
         if (!sessao_->encerrar_trabalhador()) { reter(); return; }
         try {
@@ -378,8 +392,12 @@ public:
                          e3::ModoSaidaDensaE3 modoSaida = e3::ModoSaidaDensaE3::DESLIGADO,
                          std::vector<e3::EntradaCamadaSaidaDensaMontagemE3> camadasSaida = {},
                          bool habilitarShared = false,
-                         int32_t lotesMoERoti = 0)
-        : alocacoes_(std::move(alocacoes)), camadas_(std::move(camadas)), erroE3_(static_cast<unsigned*>(reserva)) {
+                         int32_t lotesMoERoti = 0,
+                         std::vector<e3::EntradaCamadaHCBaixoMontagemE3> camadasHCBaixo = {},
+                         bool habilitarHCBaixo = false,
+                         bool hcBaixoSomente4k = false)
+        : alocacoes_(std::move(alocacoes)), camadas_(std::move(camadas)), erroE3_(static_cast<unsigned*>(reserva)),
+          hcBaixoSomente4k_(hcBaixoSomente4k) {
         slotPorCamada_.fill(-1);
         if (camadas_.empty() || camadas_.size() > e3::CAMADAS_GDN_MODELO)
             throw std::invalid_argument("invalid list of ceded GDN layers for E3 session");
@@ -394,8 +412,9 @@ public:
         const bool comMoERoTiEfetivo = !camadasShared.empty() && (lotesMoERoti != 0);
         const bool comLookahead = (modoLookahead != e3::ModoLookaheadDensoE3::DESLIGADO && !camadasLookahead.empty());
         const bool comSaida = (modoSaida != e3::ModoSaidaDensaE3::DESLIGADO && !camadasSaida.empty());
+        const bool comHCBaixoEfetivo = comLookahead && comSaida && !camadasHCBaixo.empty() && habilitarHCBaixo;
         (void)conferir_artefato_entrada_E3(
-            diretorio, camadas_.size(), comSharedEfetivo, comLookahead, comSaida, comMoERoTiEfetivo);
+            diretorio, camadas_.size(), comSharedEfetivo, comLookahead, comSaida, comMoERoTiEfetivo, comHCBaixoEfetivo);
         if (!reserva || reinterpret_cast<uintptr_t>(reserva) % 256)
             throw std::invalid_argument("host E3 reservation missing or misaligned");
         (void)e3::arrendar_regiao_E3(alocacoes_, reserva, BYTES_RESERVA_E3);
@@ -403,7 +422,8 @@ public:
         sessao_ = e3::SessaoE3::criar(diretorio, camadas_, admissaoSessao_, std::move(camadasShared),
                                       modoLookahead, std::move(camadasLookahead),
                                       modoSaida, std::move(camadasSaida),
-                                      comSharedEfetivo, comMoERoTiEfetivo ? lotesMoERoti : 0);
+                                      comSharedEfetivo, comMoERoTiEfetivo ? lotesMoERoti : 0,
+                                      std::move(camadasHCBaixo), comHCBaixoEfetivo);
     }
 
     /** Compatibilidade para criação com apenas a camada 0. */
@@ -589,6 +609,19 @@ public:
                 if (!sessao_->comprovar_quiescencia_gpu_saida_densa())
                     falhar(sessao_->obter_estado(), "E3 output dense GPU stream quiescence proof");
             }
+            if (sessao_->tem_hc_baixo()) {
+                try { sessao_->aguardar_lookahead_denso_ocioso(); }
+                catch (...) {
+                    invalida_ = true;
+                    if (sessao_->obter_falha_fatal() || sessao_->obter_estado() == e3::EstadoOperacaoE3::INDETERMINADO)
+                        reter();
+                    else
+                        fechar_sessao();
+                    throw;
+                }
+                if (!sessao_->comprovar_quiescencia_gpu_hc_baixo())
+                    falhar(sessao_->obter_estado(), "E3 HC_baixo GPU stream quiescence proof");
+            }
             if (sessao_->tem_shared_expert() || sessao_->tem_moe_roteado()) {
                 try { sessao_->aguardar_shared_ocioso(); }
                 catch (...) {
@@ -736,9 +769,10 @@ public:
     }
 
     /** @copydoc PlugPrefillE3::plano_lotes_moe_roteado */
-    std::pair<uint32_t, uint32_t> plano_lotes_moe_roteado(uint32_t subblocosCheios) const noexcept override {
+    std::pair<uint32_t, uint32_t> plano_lotes_moe_roteado(uint32_t subblocosCheios,
+                                                          bool ehQSA = false) const noexcept override {
         if (!usa_moe_roteado_NPU()) return {0u, 512u};
-        return sessao_->plano_lotes_moe_roteado(subblocosCheios);
+        return sessao_->plano_lotes_moe_roteado(subblocosCheios, ehQSA);
     }
 
     /** @copydoc PlugPrefillE3::mascara_cache_moe_roteado */
@@ -750,7 +784,8 @@ public:
 
     /** @copydoc PlugPrefillE3::enfileirar_preparo_shared_M2048 */
     void enfileirar_preparo_shared_M2048(uint32_t camada, uint32_t k, uint32_t subblocosShared, uint32_t mReal,
-                                         const uint16_t* entradaMoE, hipStream_t fluxo) override {
+                                         const uint16_t* entradaMoE, hipStream_t fluxo,
+                                         uint32_t ctasEsperadosMacro = 0u) override {
         if (!usa_shared_NPU())
             throw std::logic_error("shared_expert E3 preparation called without an active shared_expert NPU session");
         if (!subblocosShared || k >= subblocosShared || k != preparadosSubShared_)
@@ -776,31 +811,22 @@ public:
         }
         const auto& mItem = macrosCamadaShared_[idxMacro];
         sessao_->lancar_preparo_subbloco_shared_M2048(
-            camada, k, mReal, entradaMoE, mItem.slot, k - inicioSub, subsDoMacro, mItem.seq, fluxo);
+            camada, k, mReal, entradaMoE, mItem.slot, k - inicioSub, subsDoMacro, mItem.seq, fluxo,
+            ctasEsperadosMacro);
         ++preparadosSubShared_;
-        if (preparadosSubShared_ == subblocosShared && numMacrosCamadaShared_ > 0u) {
-            e3::ItemFilaMoECamadaE3 itemGu{};
-            itemGu.camada = camada;
-            for (uint32_t j = 0u; j < numMacrosCamadaShared_; ++j) {
-                itemGu.macros_shared[j] = macrosCamadaShared_[j];
-            }
-            itemGu.num_macro_shared = numMacrosCamadaShared_;
-            if (camada <= 2u) {
-                prefill_denso::enviar_fluxo_sem_espera(fluxo);
-            }
-            sessao_->submeter_item_moe_gu(itemGu);
-            guMoESubmetido_ = true;
-        }
     }
 
     /** @copydoc PlugPrefillE3::enfileirar_preparo_moe_camada */
     void enfileirar_preparo_moe_camada(uint32_t camada, uint32_t subblocosCheios,
         const moe_grande::AreasVRAMMoENPU& areas, const uint16_t* entradaMoE,
-        const moe_grande::Agrupamento& agrup, hipStream_t fluxo) override {
+        const moe_grande::Agrupamento& agrup, hipStream_t fluxo,
+        bool ponteEntrePortaEReducao = false, bool urgenteAntesLookahead = true) override {
         if (camadaMoEAberta_ != -1)
             throw std::logic_error("MoE E3 layer preparation called while previous layer accumulation is still open");
         e3::ItemFilaMoECamadaE3 item{};
         item.camada = camada;
+        item.erro_moe_vram = agrup.erro;
+        item.urgente_antes_lookahead = urgenteAntesLookahead;
         if (usa_shared_NPU() && subblocosCheios > 0u) {
             if (camadaPreparoShared_ != int32_t(camada) || preparadosSubShared_ != subblocosCheios ||
                 !numMacrosCamadaShared_)
@@ -833,63 +859,77 @@ public:
         }
         itemMoEAberto_ = item;
         camadaMoEAberta_ = int32_t(camada);
-        if (!guMoESubmetido_) {
-            if (camada <= 2u) {
-                prefill_denso::enviar_fluxo_sem_espera(fluxo);
-            }
-            sessao_->submeter_item_moe_gu(itemMoEAberto_);
-            guMoESubmetido_ = true;
-        } else if (lotesRoTi > 0u) {
-            e3::ItemFilaMoECamadaE3 itemGuRoTi{};
-            itemGuRoTi.camada = camada;
-            itemGuRoTi.num_macro_shared = 0u;
-            itemGuRoTi.num_lotes_roti = lotesRoTi;
-            itemGuRoTi.m_tile_roti = item.m_tile_roti;
-            itemGuRoTi.seq_base_roti = item.seq_base_roti;
-            itemGuRoTi.plano_vram = item.plano_vram;
-            if (camada <= 2u) {
-                prefill_denso::enviar_fluxo_sem_espera(fluxo);
-            }
-            sessao_->submeter_item_moe_gu(itemGuRoTi);
+        ponteMoEEntrePortaEReducao_ = ponteEntrePortaEReducao;
+        if (!ponteEntrePortaEReducao) {
+            sessao_->lancar_ponte_moe_camada(itemMoEAberto_, seqBaseCamadaShared_, fluxo, false);
         }
-    }
-
-    /** @copydoc PlugPrefillE3::enfileirar_ponte_swiglu_moe_camada */
-    void enfileirar_ponte_swiglu_moe_camada(uint32_t camada, uint32_t* erroMoE, hipStream_t fluxo,
-                                            uint8_t mascaraAlvo = 3u) override {
-        if (camadaMoEAberta_ != int32_t(camada) || !guMoESubmetido_)
-            throw std::logic_error("MoE E3 single-stream SwiGLU bridge does not match open MoE layer");
-        const bool fazerSh = ((mascaraAlvo & 1u) != 0u) && (numMacrosCamadaShared_ > 0u) && !dnSharedSubmetido_;
-        const bool fazerRt = ((mascaraAlvo & 2u) != 0u) && (numLotesCamadaRoTi_ > 0u) && !dnRoTiSubmetido_;
-        if (!fazerSh && !fazerRt) return;
-        sessao_->lancar_ponte_swiglu_moe_camada(
-            fazerSh ? macrosCamadaShared_.data() : nullptr,
-            fazerSh ? numMacrosCamadaShared_ : 0u,
-            fazerSh ? seqBaseCamadaShared_ : 0ull,
-            fazerRt ? numLotesCamadaRoTi_ : 0u,
-            mTileCamadaRoTi_,
-            fazerRt ? seqBaseCamadaRoTi_ : 0ull,
-            erroMoE, fluxo);
         if (camada <= 2u) {
             prefill_denso::enviar_fluxo_sem_espera(fluxo);
         }
-        e3::ItemFilaMoECamadaE3 itemDn{};
-        itemDn.camada = camada;
-        if (fazerSh) {
-            for (uint32_t j = 0u; j < numMacrosCamadaShared_; ++j) {
-                itemDn.macros_shared[j] = macrosCamadaShared_[j];
+        sessao_->submeter_item_moe_gu(itemMoEAberto_);
+        guMoESubmetido_ = true;
+    }
+
+    /** @copydoc PlugPrefillE3::enfileirar_ponte_moe_entre_porta_e_reducao */
+    void enfileirar_ponte_moe_entre_porta_e_reducao(uint32_t camada, hipStream_t fluxo) override {
+        if (camadaMoEAberta_ != int32_t(camada) || !ponteMoEEntrePortaEReducao_)
+            throw std::logic_error("MoE E3 inter-stage SwiGLU bridge requires open MoE wave configured for inter-stage bridge");
+        sessao_->lancar_ponte_moe_camada(itemMoEAberto_, seqBaseCamadaShared_, fluxo, true);
+    }
+
+    /** @copydoc PlugPrefillE3::vincular_combinacao_direta_shared_onda */
+    void vincular_combinacao_direta_shared_onda(
+        uint32_t camada, uint32_t subsSharedOnda, const float* compartilhado,
+        const uint32_t* deslFatiaPorSub, const uint32_t* linhasPorSub, uint32_t ctasMaxPorSub,
+        DescritorCombinacaoDiretaSharedE3* saidaPorSub) override {
+        if (camadaMoEAberta_ != int32_t(camada))
+            throw std::logic_error("direct shared_expert C_dn combination requires open MoE wave");
+        if (!usa_shared_NPU() || !subsSharedOnda || !compartilhado || !deslFatiaPorSub || !linhasPorSub ||
+            !ctasMaxPorSub || !saidaPorSub)
+            throw std::invalid_argument("invalid direct shared_expert C_dn combination descriptor arguments");
+        const uint64_t prazo = sessao_->prazo_ciclos_shared();
+        for (uint32_t s = 0u; s < subsSharedOnda; ++s) {
+            uint32_t idxMacro = 0u, inicioSub = 0u, subsDoMacro = 0u;
+            resolver_macro_subbloco_shared_E3(s, subsSharedOnda, idxMacro, inicioSub, subsDoMacro);
+            if (idxMacro >= numMacrosCamadaShared_)
+                throw std::logic_error("direct shared_expert C_dn combination macro index out of bounds");
+            const auto& mItem = macrosCamadaShared_[idxMacro];
+            uint32_t ctasMacro = 0u;
+            for (uint32_t u = inicioSub; u < inicioSub + subsDoMacro; ++u) {
+                const uint32_t b8 = (linhasPorSub[u] + 7u) >> 3;
+                ctasMacro += (b8 < ctasMaxPorSub) ? b8 : ctasMaxPorSub;
             }
-            itemDn.num_macro_shared = numMacrosCamadaShared_;
-            dnSharedSubmetido_ = true;
+            uint32_t deslMacro = 0u;
+            for (uint32_t u = inicioSub; u < s; ++u) {
+                deslMacro += linhasPorSub[u];
+            }
+            DescritorCombinacaoDiretaSharedE3 d{};
+            d.c_dn_shared_8x8 = sessao_->ponteiro_c_dn_shared_gpu(mItem.slot);
+            d.compartilhado_shared = compartilhado + deslFatiaPorSub[s];
+            d.caixa_shared = sessao_->caixa_shared_slot(mItem.slot);
+            d.seq_shared = mItem.seq;
+            d.prazo_ciclos_shared = prazo;
+            d.desl_tok_macro = deslMacro;
+            d.tokens_shared_sub = linhasPorSub[s];
+            d.ctas_esperadas_macro = ctasMacro;
+            saidaPorSub[s] = d;
         }
-        if (fazerRt) {
-            itemDn.num_lotes_roti = numLotesCamadaRoTi_;
-            itemDn.m_tile_roti = itemMoEAberto_.m_tile_roti;
-            itemDn.seq_base_roti = itemMoEAberto_.seq_base_roti;
-            itemDn.plano_vram = itemMoEAberto_.plano_vram;
-            dnRoTiSubmetido_ = true;
+        preparadosSubShared_ = 0u;
+        numMacrosCamadaShared_ = 0u;
+        camadaPreparoShared_ = -1;
+        if (numLotesCamadaRoTi_ == 0u) {
+            camadaMoEAberta_ = -1;
+            guMoESubmetido_ = false;
+            ponteMoEEntrePortaEReducao_ = false;
+            itemMoEAberto_ = {};
         }
-        sessao_->submeter_item_moe_dn(itemDn);
+    }
+
+    /** @copydoc PlugPrefillE3::registrar_quiescencia_moe_direto */
+    void registrar_quiescencia_moe_direto(hipStream_t fluxo) override {
+        if (sessao_ && montada_ && !invalida_ && !retida_ && sessao_->tem_shared_expert()) {
+            sessao_->registrar_quiescencia_consumo_direto_shared(fluxo);
+        }
     }
 
     /** @copydoc PlugPrefillE3::enfileirar_acumulo_moe_camada */
@@ -899,15 +939,14 @@ public:
         bool reducaoJaDrenada = false) override {
         if (camadaMoEAberta_ != int32_t(camada))
             throw std::logic_error("MoE E3 layer accumulation does not match open MoE layer");
-        const uint32_t tokShared = (usa_shared_NPU() && numMacrosCamadaShared_ > 0u)
-            ? tokensSharedNPU : 0u;
+        const uint32_t tokShared = usa_shared_NPU() ? tokensSharedNPU : 0u;
         const bool gravarEv = (camada + 1u == uint32_t(dimensoes_modelo::CAMADAS));
         uint16_t* const yMoEBF16 = (acumulador == nullptr) ? areas.y_moe_npu : nullptr;
         sessao_->lancar_acumulo_moe_camada(
             tokensTotal, tokShared,
             macrosCamadaShared_.data(), numMacrosCamadaShared_, seqBaseCamadaShared_, compartilhado,
             (numLotesCamadaRoTi_ > 0u ? areas.plano : nullptr), numLotesCamadaRoTi_, mTileCamadaRoTi_, seqBaseCamadaRoTi_,
-            areas.c_dn_roti, areas.pesos_roti,
+            (numLotesCamadaRoTi_ > 0u ? areas.c_dn_roti : nullptr), areas.pesos_roti,
             aLinhas, areas.contadores_gpu,
             acumulador, passoAcumulador, erroMoE, fluxo, gravarEv, yMoEBF16, reducaoJaDrenada);
         preparadosSubShared_ = 0u;
@@ -916,8 +955,7 @@ public:
         numLotesCamadaRoTi_ = 0u;
         camadaMoEAberta_ = -1;
         guMoESubmetido_ = false;
-        dnSharedSubmetido_ = false;
-        dnRoTiSubmetido_ = false;
+        ponteMoEEntrePortaEReducao_ = false;
         itemMoEAberto_ = {};
     }
 
@@ -935,11 +973,10 @@ public:
         numLotesCamadaRoTi_ = 0u;
         camadaMoEAberta_ = -1;
         guMoESubmetido_ = false;
-        dnSharedSubmetido_ = false;
-        dnRoTiSubmetido_ = false;
+        ponteMoEEntrePortaEReducao_ = false;
         itemMoEAberto_ = {};
         if (!sessao_) return;
-        if (sessao_->tem_lookahead_denso() || sessao_->tem_saida_densa()) {
+        if (sessao_->tem_lookahead_denso() || sessao_->tem_saida_densa() || sessao_->tem_hc_baixo()) {
             sessao_->abortar_e_aguardar_lookahead_denso();
         }
         if (sessao_->tem_shared_expert() || sessao_->tem_moe_roteado()) {
@@ -988,7 +1025,9 @@ public:
     /** @copydoc PlugPrefillE3::enfileirar_consumo_lookahead_denso_M2048 */
     void enfileirar_consumo_lookahead_denso_M2048(
         uint32_t camada, bool ehQSA, uint32_t k, uint32_t subblocosElegiveis, uint32_t mReal,
-        const float* escalaInt8, float* saidaProjecao, uint32_t* erroMoE, hipStream_t fluxo) override {
+        const float* escalaInt8, float* saidaProjecao, uint32_t* erroMoE, hipStream_t fluxo,
+        const float* escalaAB = nullptr, bool semBarreira = true,
+        uint32_t metadeLinhas = 0u, uint8_t etapaMetade = 0u) override {
         if (!usa_lookahead_denso_NPU() || subblocosElegiveis < 2u || k >= subblocosElegiveis ||
             camada >= uint32_t(dimensoes_modelo::CAMADAS) ||
             preparadosPorCamadaLookahead_[camada] <= k ||
@@ -997,10 +1036,33 @@ public:
             seqLookaheadPorCamadaSub_[camada][k] == 0ull)
             throw std::logic_error("lookahead dense E3 consumption out of sequential order");
         const uint32_t fatias = fatias_lookahead_denso_M2048(ehQSA, k, subblocosElegiveis);
-        const uint64_t seq = seqLookaheadPorCamadaSub_[camada][k];
-        seqLookaheadPorCamadaSub_[camada][k] = 0ull;
-        sessao_->lancar_consumo_lookahead_denso_M2048(
-            camada, fatias, mReal, seq, ehQSA, escalaInt8, saidaProjecao, erroMoE, fluxo);
+        if (etapaMetade == 0u) {
+            const uint64_t seq = seqLookaheadPorCamadaSub_[camada][k];
+            seqLookaheadPorCamadaSub_[camada][k] = 0ull;
+            sessao_->lancar_consumo_lookahead_denso_M2048(
+                camada, fatias, mReal, seq, ehQSA, escalaInt8, saidaProjecao, erroMoE, fluxo, escalaAB, semBarreira);
+        } else {
+            constexpr uint32_t CTAS_GX_METADE0 = 40u;
+            constexpr uint32_t CTAS_GX_METADE1 = 12u; // 36 CTAs (3 fatias) nos 4 WGPs livres durante krnCompact(0, metade)
+            const uint32_t bMeio = metadeLinhas >> 4;
+            const uint32_t bFim = (mReal + 15u) >> 4;
+            if (ehQSA || (etapaMetade != 1u && etapaMetade != 2u) ||
+                bMeio == 0u || bMeio >= bFim || (metadeLinhas & 15u) != 0u)
+                throw std::invalid_argument("lookahead dense E3 split consumption requires GDN and 16-row aligned midpoint");
+            const uint32_t ctasTot = (CTAS_GX_METADE0 + CTAS_GX_METADE1) * fatias;
+            if (etapaMetade == 1u) {
+                const uint64_t seq = seqLookaheadPorCamadaSub_[camada][k];
+                sessao_->lancar_consumo_lookahead_denso_M2048(
+                    camada, fatias, mReal, seq, false, escalaInt8, saidaProjecao, erroMoE, fluxo, escalaAB, semBarreira,
+                    0u, bMeio, CTAS_GX_METADE0, ctasTot, /*fechar_camada_ev=*/false);
+                return;
+            }
+            const uint64_t seq = seqLookaheadPorCamadaSub_[camada][k];
+            seqLookaheadPorCamadaSub_[camada][k] = 0ull;
+            sessao_->lancar_consumo_lookahead_denso_M2048(
+                camada, fatias, mReal, seq, false, escalaInt8, saidaProjecao, erroMoE, fluxo, escalaAB, semBarreira,
+                bMeio, bFim, CTAS_GX_METADE1, ctasTot, /*fechar_camada_ev=*/true);
+        }
         ++consumidosPorCamadaLookahead_[camada];
         if (consumidosPorCamadaLookahead_[camada] == subblocosElegiveis) {
             if (preparadosPorCamadaLookahead_[camada] != subblocosElegiveis ||
@@ -1051,6 +1113,51 @@ public:
     /** @copydoc PlugPrefillE3::usa_saida_densa_NPU */
     bool usa_saida_densa_NPU() const noexcept override {
         return sessao_ && montada_ && !invalida_ && !retida_ && sessao_->tem_saida_densa();
+    }
+
+    /** @copydoc PlugPrefillE3::usa_hc_baixo_NPU */
+    bool usa_hc_baixo_NPU() const noexcept override {
+        return sessao_ && montada_ && !invalida_ && !retida_ && sessao_->tem_hc_baixo();
+    }
+
+    /** @copydoc PlugPrefillE3::usa_hc_baixo_subblocos_NPU */
+    bool usa_hc_baixo_subblocos_NPU(uint32_t subblocos, bool ehOndaQSA = false) const noexcept override {
+        (void)subblocos;
+        (void)ehOndaQSA;
+        if (!usa_hc_baixo_NPU()) return false;
+        return !hcBaixoSomente4k_;
+    }
+
+    /** @copydoc PlugPrefillE3::max_subblocos_hc_baixo_onda */
+    uint32_t max_subblocos_hc_baixo_onda(bool ehOndaQSA) const noexcept override {
+        (void)ehOndaQSA;
+        return 2u;
+    }
+
+    /** @copydoc PlugPrefillE3::enfileirar_preparo_hc_baixo_M2048 */
+    uint64_t enfileirar_preparo_hc_baixo_M2048(
+        uint32_t camada, bool ehMoE, uint32_t mReal,
+        const uint16_t* normadoX, uint32_t passoX, hipStream_t fluxo) override {
+        if (!usa_hc_baixo_NPU() || !comandosVinculados_)
+            throw std::logic_error("HC_baixo E3 preparation called outside an active bound batch");
+        const uint64_t seq = ++proximoSeqHCBaixo_;
+        const auto item = sessao_->lancar_preparo_hc_baixo_M2048(camada, ehMoE, mReal, normadoX, passoX, seq, fluxo);
+        if (camada <= 2u) {
+            prefill_denso::enviar_fluxo_sem_espera(fluxo);
+        }
+        sessao_->submeter_item_hc_baixo(item);
+        return seq;
+    }
+
+    /** @copydoc PlugPrefillE3::enfileirar_consumo_hc_baixo_M2048 */
+    void enfileirar_consumo_hc_baixo_M2048(
+        uint32_t camada, uint32_t mReal, uint64_t seq, const float* escalaBaixo,
+        uint16_t* baixoBF16, float* injecaoF32, uint32_t* erroMoE, hipStream_t fluxo,
+        bool gravarEvento, bool semBarreira = true) override {
+        if (!usa_hc_baixo_NPU() || seq == 0ull)
+            throw std::logic_error("HC_baixo E3 consumption called without an active prepared sequence");
+        sessao_->lancar_consumo_hc_baixo_M2048(
+            camada, mReal, seq, escalaBaixo, baixoBF16, injecaoF32, erroMoE, fluxo, gravarEvento, semBarreira);
     }
 
     /** @copydoc PlugPrefillE3::ondas_maximas_cruzamento_M8B */
@@ -1142,6 +1249,39 @@ public:
         sessao_->lancar_consumo_saida_densa_M2048(
             camada, canais, mReal, seq, escalaInt8, saidaF32, erroMoE, fluxo);
         seqSaidaPorCamadaSub_[camada][k] = 0ull;
+    }
+
+    /** @copydoc PlugPrefillE3::vincular_consumo_fundido_saida_densa_M2048 */
+    DescritorConsumoFundidoSaidaDensaE3 vincular_consumo_fundido_saida_densa_M2048(
+        uint32_t camada, bool ehQSA, uint32_t k, uint32_t subblocosElegiveis, const float* escalaInt8) override {
+        if (!usa_saida_densa_NPU())
+            throw std::logic_error("fused output dense E3 consumption called without an active output dense NPU session");
+        if (subblocosElegiveis < 2u || k >= subblocosElegiveis || camada >= uint32_t(dimensoes_modelo::CAMADAS))
+            throw std::logic_error("fused output dense E3 consumption out of sequential order");
+        const uint32_t canais = canais_saida_densa_M2048(ehQSA, k, subblocosElegiveis);
+        if (canais != uint32_t(dimensoes_modelo::OCULTO))
+            throw std::logic_error("fused output dense E3 consumption requires full OCULTO channels on NPU");
+        const uint64_t seq = seqSaidaPorCamadaSub_[camada][k];
+        if (seq == 0ull)
+            throw std::logic_error("fused output dense E3 consumption requested for unprepared sub-block");
+        const auto slotInfo = sessao_->obter_slot_saida_densa_fundida_M2048(camada, canais, seq);
+        seqSaidaPorCamadaSub_[camada][k] = 0ull;
+        DescritorConsumoFundidoSaidaDensaE3 d{};
+        d.c_src0 = slotInfo.c_src0;
+        d.c_src1 = slotInfo.c_src1;
+        d.c_src2 = slotInfo.c_src2;
+        d.caixa = slotInfo.caixa;
+        d.seq = seq;
+        d.prazo_ciclos = slotInfo.prazo_ciclos;
+        d.escala_int8 = escalaInt8;
+        return d;
+    }
+
+    /** @copydoc PlugPrefillE3::registrar_quiescencia_saida_densa_fundida */
+    void registrar_quiescencia_saida_densa_fundida(hipStream_t fluxo) override {
+        if (sessao_ && montada_ && !invalida_ && !retida_ && sessao_->tem_saida_densa()) {
+            sessao_->registrar_quiescencia_consumo_fundido_saida_densa(fluxo);
+        }
     }
 };
 

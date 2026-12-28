@@ -68,12 +68,12 @@ CONTEXTO = 65536
 
 
 def argv_lote_base(contexto: int) -> list[str]:
-    """Argv base de um perfil de vagas, como o do manifesto: rota 2048 com M8B, sem NPU e sem pedaço.
+    """Argv base de um perfil de vagas, como o do manifesto: rota 2048 com M8B e NPU, sem pedaço.
 
     @param contexto T por vaga.
     @return list[str] argv com `contexto=<T>`.
     """
-    return [a.replace("contexto=65536", "contexto=%d" % contexto) for a in ARGV_NPU if not a.startswith("prefill_NPU")]
+    return [a.replace("contexto=65536", "contexto=%d" % contexto) for a in ARGV_NPU]
 
 
 def gravar_perfil(pasta: Path, vagas: int, contexto: int, argv: list[str] | None = None) -> dict:
@@ -87,7 +87,7 @@ def gravar_perfil(pasta: Path, vagas: int, contexto: int, argv: list[str] | None
     dll.write_bytes(b"DLL de lote de %d vagas" % vagas)
     manifesto = pasta / ("manifesto-lote-%d.json" % vagas)
     manifesto.write_text(json.dumps({"argumentos_HOST": argv or argv_lote_base(contexto)}), encoding="utf-8")
-    return {"motor_dll": str(dll), "manifesto_referencia": str(manifesto), "lote_rota": "GPU_declarada",
+    return {"motor_dll": str(dll), "manifesto_referencia": str(manifesto), "lote_rota": "NPU_entrada",
             "lote_pedaco_M8B": 8192, "lote_prefixo_reaproveitado": "vaga"}
 
 

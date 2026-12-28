@@ -118,11 +118,17 @@ __device__ __forceinline__ void segurar_lote_K_QSA(f3_qsahc::v4u (&k)[LOTE_K_PRE
     asm("" : "+v"(k[0]), "+v"(k[1]), "+v"(k[2]), "+v"(k[3]));
 }
 /**
- * Linhas de V de um tile pedidas de uma vez: 2 (8 VGPRs por lane), em 8 lotes por
+ * Linhas de V de um tile pedidas de uma vez no trecho denso/unário: 4 (16 VGPRs por lane), em 4 lotes por
  * tile. Só muda quando as linhas de V chegam: cada o[h][j] continua recebendo uma fmaf por token, na ordem t = 0..15.
  */
-constexpr int LOTE_V_PREFILL = 2;
-static_assert((f3_qsahc::DIM / 16) % LOTE_K_PREFILL == 0 && f3_qsahc::TILE % LOTE_V_PREFILL == 0,
+constexpr int LOTE_V_PREFILL = 4;
+/**
+ * Linhas de V em voo no par com seleção (`atender_QSA_par_prefill`, 6 ondas/SIMD): 8 linhas (32 VGPRs por lane, 230
+ * VGPRs totais <= 252, `0` spill), escondendo a latência DRAM das páginas esparsas de V em 4× mais profundidade.
+ */
+constexpr int LOTE_V_PAR_QSA = 8;
+static_assert((f3_qsahc::DIM / 16) % LOTE_K_PREFILL == 0 && f3_qsahc::TILE % LOTE_V_PREFILL == 0 &&
+              (2 * f3_qsahc::TILE) % LOTE_V_PAR_QSA == 0,
               "K and V batches split the tile into whole parts");
 /**
  * Passo, em elementos BF16, entre as linhas de Q na LDS da atenção do prefill: DIM + 8 (528 B). Com o passo de 512 B
@@ -406,7 +412,8 @@ static_assert(dimensoes_modelo::ATENCAO_DIM_CABECA / 32 == 8,
  * Soma P·V de uma sequência de tokens nos numeradores, com as FMAs em pares VOPD.
  * @tparam TOKENS tokens, na ordem em que cada acumulador os recebe
  * @tparam CABECAS cabeças que cada token alimenta
- * @param v_bf16 as LOTE_V_PREFILL primeiras linhas de V, já pedidas
+ * @tparam LOTE_V linhas de V mantidas em voo no anel de registradores (`LOTE_V_PREFILL` ou `LOTE_V_PAR_QSA`)
+ * @param v_bf16 as LOTE_V primeiras linhas de V, já pedidas
  * @param ler_probabilidade chamável `float(int token, int cabeca)`: P em registrador escalar
  * @param carregar_linha chamável `uint4(int token)`: pede os 16 bytes de V da lane
  * @param acumular chamável `Vetor8FP32QSA&(int token, int cabeca)`: o acumulador da cabeça
@@ -416,13 +423,13 @@ static_assert(dimensoes_modelo::ATENCAO_DIM_CABECA / 32 == 8,
  *   leituras de P da região seguinte e, ao longo das 8 primeiras cabeças, a conversão do V do token seguinte; a linha de V que
  *   sai do lote dá lugar à próxima carga.
  */
-template <int TOKENS, int CABECAS, class LerP, class CarregarV, class Acumular>
-__device__ __forceinline__ void somar_valores_QSA(uint4 (&v_bf16)[LOTE_V_PREFILL], const LerP& ler_probabilidade,
+template <int TOKENS, int CABECAS, int LOTE_V, class LerP, class CarregarV, class Acumular>
+__device__ __forceinline__ void somar_valores_QSA(uint4 (&v_bf16)[LOTE_V], const LerP& ler_probabilidade,
                                                   const CarregarV& carregar_linha, const Acumular& acumular) {
     Vetor8FP32QSA vf;
 #pragma unroll
     for (int j = 0; j < 8; ++j) vf[j] = converter_elemento_BF16_QSA(v_bf16[0], j);
-    v_bf16[0] = carregar_linha(LOTE_V_PREFILL);
+    v_bf16[0] = carregar_linha(LOTE_V);
     float ph[CABECAS_REGIAO_QSA];
 #pragma unroll
     for (int i = 0; i < CABECAS_REGIAO_QSA; ++i) ph[i] = ler_probabilidade(0, i);
@@ -430,7 +437,7 @@ __device__ __forceinline__ void somar_valores_QSA(uint4 (&v_bf16)[LOTE_V_PREFILL
     for (int tk = 0; tk < TOKENS; ++tk) {
         asm volatile("" : "+v"(vf));
         Vetor8FP32QSA vf_seguinte;
-        const int seguinte = tk + 1, lote = seguinte % LOTE_V_PREFILL;
+        const int seguinte = tk + 1, lote = seguinte % LOTE_V;
 #pragma unroll
         for (int h0 = 0; h0 < CABECAS; h0 += CABECAS_REGIAO_QSA) {
             float ph_seguinte[CABECAS_REGIAO_QSA];
@@ -445,7 +452,7 @@ __device__ __forceinline__ void somar_valores_QSA(uint4 (&v_bf16)[LOTE_V_PREFILL
 #pragma unroll
                 for (int j = 0; j < 8; ++j) soma[j] = fmaf(ph[h - h0], vf[j], soma[j]);
                 if (seguinte < TOKENS && h < 8) vf_seguinte[h] = converter_elemento_BF16_QSA(v_bf16[lote], h);
-                if (seguinte + LOTE_V_PREFILL < TOKENS && h == 7) v_bf16[lote] = carregar_linha(seguinte + LOTE_V_PREFILL);
+                if (seguinte + LOTE_V < TOKENS && h == 7) v_bf16[lote] = carregar_linha(seguinte + LOTE_V);
             }
             __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
@@ -710,8 +717,8 @@ struct CaudaParQSA {
     uint4 valores[2][TOKENS_CAUDA_QSA];   ///< V da lane em BF16, por linha e token
 };
 
-/** Passos de K em voo na consulta do par: os 16 de uma vez não cabem em registradores com 16 cabeças acumuladas. */
-constexpr int LOTE_K_PAR_QSA = 8;
+/** Passos de K em voo na consulta do par: com 6 ondas/SIMD (252 VGPRs) e V fora da região viva de `consultar`, os 16 cabem inteiros. */
+constexpr int LOTE_K_PAR_QSA = 16;
 
 /** @llmdoc Um tile da consulta por chave do par: quatro grupos da união das duas listas, valores uniformes na onda. */
 struct TileParQSA {
@@ -814,15 +821,12 @@ __device__ __forceinline__ void atender_QSA_par_prefill(const f3_qsahc::ParamAte
         v4u k_metade[LOTE_K_PAR_QSA];
 #pragma unroll
         for (int d = 0; d < LOTE_K_PAR_QSA; ++d) k_metade[d] = linha_k[2 * d + metade];
+        segurar_lote_K_QSA(k_metade);
 #pragma unroll
         for (int dc0 = 0; dc0 < DIM / 16; ++dc0) {
-            const int dc = dc0 % LOTE_K_PAR_QSA;
-            const v4u k_passo = k_metade[dc];
-            if (dc0 + LOTE_K_PAR_QSA < DIM / 16) k_metade[dc] = linha_k[2 * (dc0 + LOTE_K_PAR_QSA) + metade];
-            __builtin_amdgcn_sched_barrier(0);
             union { uint4 u[2]; v16s v; } a, b;
-            a.u[0] = buscar_lane_QSA(indice_primeira, k_passo);
-            a.u[1] = buscar_lane_QSA(indice_segunda, k_passo);
+            a.u[0] = buscar_lane_QSA(indice_primeira, k_metade[dc0]);
+            a.u[1] = buscar_lane_QSA(indice_segunda, k_metade[dc0]);
             b.u[0] = linha_q[2 * dc0];
             b.u[1] = linha_q[2 * dc0 + 1];
             s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a.v, b.v, s);
@@ -873,9 +877,9 @@ __device__ __forceinline__ void atender_QSA_par_prefill(const f3_qsahc::ParamAte
         }
 #pragma unroll
         for (int v = 0; v < 8; ++v) maximo_local = fmaxf(maximo_local, prob[v]);
-        uint4 v_bf16[LOTE_V_PREFILL];
+        uint4 v_bf16[LOTE_V_PAR_QSA];
 #pragma unroll
-        for (int t = 0; t < LOTE_V_PREFILL; ++t) v_bf16[t] = carregar_linha_v(base_v, t);
+        for (int t = 0; t < LOTE_V_PAR_QSA; ++t) v_bf16[t] = carregar_linha_v(base_v, t);
         const int base_v_proxima = k + 1 < TILES ? enderecar_valores(k + 1) : 0;
         maximo_local = fmaxf(maximo_local, outra_linha16(maximo_local));
         const float maximo_novo = fmaxf(maximo_corrido, maximo_local);

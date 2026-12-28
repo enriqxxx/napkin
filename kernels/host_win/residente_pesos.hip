@@ -37,6 +37,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cerrno>
 #endif
 #include <hip/hip_runtime.h>
 #include <hip/hip_version.h>
@@ -87,9 +88,9 @@ constexpr wchar_t NOME_DLL_HIPRTC[]={L'h',L'i',L'p',L'r',L't',L'c',
  *  se um hiprtc de outra versão estiver acessível, ele carrega ao lado do preso. A garantia de que os dois batem vem
  *  de compilar residente e motor pela receita com o mesmo SDK. */
 constexpr const wchar_t* DLL_PRESAS[]={NOME_DLL_HIPRTC};
-/** DLL do runtime XRT da NPU no Windows: obrigatória e presa no processo nos modelos Qwen (a subida falha alto com
- *  `falha_win32` se `xrt_coreutil.dll` não carregar); opcional apenas no `mistral-5-nano`, que opera exclusivamente na
- *  rota `GPU_declarada` com `/DELAYLOAD:xrt_coreutil.dll`. */
+/** DLL do runtime XRT da NPU no Windows: obrigatória e presa no processo em todos os modelos suportados no Windows
+ *  (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next` e `Mistral 5 Nano`; a subida falha alto com `falha_win32` se
+ *  `xrt_coreutil.dll` não carregar). */
 constexpr wchar_t NOME_DLL_XRT[]=L"xrt_coreutil.dll";
 #endif
 
@@ -239,7 +240,7 @@ struct Residente {
     std::vector<void*> arenas;           ///< alocações raiz hipMalloc donas das fatias em `bancos`
     uint32_t trocas=0;
     bool contaminado=false;
-    bool npu_xrt_disponivel=false;  ///< true se xrt_coreutil.dll foi carregada e presa no processo
+    bool npu_xrt_disponivel=false;  ///< true se a NPU pode ser usada: xrt_coreutil.dll presa no processo (Windows) ou /dev/accel/accel0 acessível (Linux)
     std::string motivo;
     LUID luid{};             ///< adaptador do dispositivo HIP 0 (medidas DXCore/D3DKMT)
     MemoriaProcesso pronto;  ///< memória quando o residente ficou pronto (antes da primeira troca)
@@ -595,14 +596,9 @@ bool atender_motor(Residente& r,const json::Valor& pedido,CanalControle& canal) 
             return true;
         }
     }
-    if(!r.npu_xrt_disponivel) {
-        for(size_t i=1;i<argumentos.size();++i) {
-            const auto& ag=argumentos[i];
-            if(ag.rfind("prefill_NPU=",0)==0 && ag.size()>12) {
-                recusar("xrt_coreutil.dll unavailable in the resident (npu_xrt=0): prefill_NPU route refused before loading the DLL (on POSIX, use GPU_declarada / --no-npu; on Windows, install the AMD XRT NPU driver)","");
-                return true;
-            }
-        }
+    if(std::find(argumentos.begin()+1,argumentos.end(),"prefill_NPU=entrada")==argumentos.end()) {
+        recusar("resident requires prefill_NPU=entrada for every engine","");
+        return true;
     }
     std::printf("EXCHANGE %u start label=%s dll=%s arguments=%zu\n",troca,rotulo.c_str(),dll.c_str(),argumentos.size());
     std::fflush(stdout);
@@ -741,13 +737,9 @@ int main(int argc,char** argv) {
 #if defined(_WIN32)
         for(const wchar_t* presa:DLL_PRESAS)
             if(!LoadLibraryW(presa)) falha_win32("LoadLibraryW("+estreito(presa)+") to pin the DLL between exchanges");
-#if defined(MK395_MODELO_MISTRAL5_NANO)
-        r.npu_xrt_disponivel=(LoadLibraryW(NOME_DLL_XRT)!=nullptr);
-#else
         if(!LoadLibraryW(NOME_DLL_XRT))
             falha_win32("LoadLibraryW("+estreito(NOME_DLL_XRT)+"): NPU XRT runtime is mandatory on Windows");
         r.npu_xrt_disponivel=true;
-#endif
 #else
         {
             const std::string soname_hip="libhiprtc.so."+std::to_string(HIP_VERSION_MAJOR);
@@ -762,9 +754,10 @@ int main(int argc,char** argv) {
                 throw std::runtime_error(std::string("dlopen(")+soname_hip+"/libhiprtc.so) to pin between exchanges failed: "+(err ? err : "unknown error"));
             }
         }
-        r.npu_xrt_disponivel=false;
-        std::printf("resident warning: built without NPU/XRT support on Linux — use the GPU_declarada route (--no-npu)\n");
-        std::fflush(stdout);
+        const int npu=::open("/dev/accel/accel0",O_RDWR|O_CLOEXEC);
+        if(npu<0) throw std::runtime_error(std::string("NPU required: cannot open /dev/accel/accel0: ")+std::strerror(errno));
+        ::close(npu);
+        r.npu_xrt_disponivel=true;
 #endif
         carregar(r);
         auto canal=std::make_unique<CanalControle>(o.controle);

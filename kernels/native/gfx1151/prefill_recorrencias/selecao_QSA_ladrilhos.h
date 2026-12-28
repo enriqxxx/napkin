@@ -102,9 +102,22 @@ __device__ __forceinline__ int escolher_melhores_QSA(Ler ler, int n, f3_qsahc::T
         if (t < 256) area.hist[t] = 0;
         __syncthreads();
         const uint32_t prefixo = area.prefixo, mascara = area.mascara;
-        for (int i = t; i < n; i += VIAS) {
-            const uint32_t c = ler(i);
-            if ((c & mascara) == prefixo) atomicAdd(&area.hist[(c >> desloc) & 255], 1);
+        const int lane = t & 31;
+        for (int base_i = (t & ~31); base_i < n; base_i += VIAS) {
+            const int i = base_i + lane;
+            const bool dentro = i < n;
+            const uint32_t c = dentro ? ler(i) : 0u;
+            uint32_t ativos = __builtin_amdgcn_ballot_w32(dentro && ((c & mascara) == prefixo));
+            const uint32_t balde = (c >> desloc) & 255u;
+            while (ativos != 0u) {
+                const int lider = __ffs(int(ativos)) - 1;
+                const uint32_t alvo = uint32_t(__builtin_amdgcn_readlane(int(balde), lider));
+                const uint32_t iguais_b = __builtin_amdgcn_ballot_w32(balde == alvo) & ativos;
+                if (lane == lider) {
+                    atomicAdd(&area.hist[alvo], __popc(iguais_b));
+                }
+                ativos &= ~iguais_b;
+            }
         }
         __syncthreads();
         if (t < 32) f3_qsahc::fechar_passada_radix_QSA(desloc, area);
@@ -141,12 +154,12 @@ __device__ __forceinline__ int escolher_melhores_QSA(Ler ler, int n, f3_qsahc::T
  *   qualquer número de ladrilhos. Só o último ladrilho pode ter menos de 512 candidatos, então o candidato i está no
  *   ladrilho i / 512, na posição i % 512.
  */
-static __global__ __launch_bounds__(32 * ONDAS_SELECAO_QSA, 1) void selecionar_linha_QSA_prefill(
+static __global__ __launch_bounds__(32 * ONDAS_SELECAO_QSA, 2) void selecionar_linha_QSA_prefill(
     const f3_qsahc::ParamIndexador p) {
     using namespace f3_qsahc;
     constexpr int VIAS = 32 * ONDAS_SELECAO_QSA;
     __shared__ TrabalhoSelecaoQSA area;
-    __shared__ uint32_t chaves[GRUPOS_LADRILHO_SELECAO];
+    __shared__ alignas(16) uint32_t chaves[GRUPOS_LADRILHO_SELECAO];
     const int m = int(blockIdx.x), t = int(threadIdx.x);
     const int tamanho = p.comprimentos[m] + 1, grupos = tamanho / COMPRESSAO, cauda = tamanho - grupos * COMPRESSAO;
     int* const ids = p.ids + size_t(m) * TOKENS_MAX;
@@ -160,12 +173,22 @@ static __global__ __launch_bounds__(32 * ONDAS_SELECAO_QSA, 1) void selecionar_l
         for (int j = 0; j < COMPRESSAO; ++j) ids[destino * COMPRESSAO + j] = grupo * COMPRESSAO + j;
     };
     uint32_t* const banco = reinterpret_cast<uint32_t*>(p.escores) + size_t(m) * p.grupos_max;
+    const bool banco_alinhado16 = ((reinterpret_cast<uintptr_t>(banco) & 15u) == 0u);
     const auto ler_ladrilho = [&](int i) { return chaves[i]; };
     int escolhidos = 0, candidatos = 0;
     for (int inicio = 0; inicio < grupos; inicio += GRUPOS_LADRILHO_SELECAO) {
         const int n = min(GRUPOS_LADRILHO_SELECAO, grupos - inicio);
         __syncthreads();
-        for (int i = t; i < n; i += VIAS) chaves[i] = banco[inicio + i];
+        if (banco_alinhado16) {
+            const int q4 = n >> 2;
+            const auto* src4 = reinterpret_cast<const uint4*>(banco + inicio);
+            auto* dst4 = reinterpret_cast<uint4*>(chaves);
+            for (int q = t; q < q4; q += VIAS) dst4[q] = src4[q];
+            const int rem0 = q4 << 2;
+            if (rem0 + t < n) chaves[rem0 + t] = banco[inicio + rem0 + t];
+        } else {
+            for (int i = t; i < n; i += VIAS) chaves[i] = banco[inicio + i];
+        }
         __syncthreads();
         if (grupos <= GRUPOS_LADRILHO_SELECAO) {
             escolhidos = escolher_melhores_QSA(ler_ladrilho, n, area, publicar_grupo);
@@ -184,14 +207,27 @@ static __global__ __launch_bounds__(32 * ONDAS_SELECAO_QSA, 1) void selecionar_l
         }
     }
     if (candidatos) {
-        __syncthreads();
         const auto palavra = [](int i) {
             return size_t(i / CANDIDATOS_LADRILHO) * PALAVRAS_CANDIDATOS_LADRILHO + i % CANDIDATOS_LADRILHO;
         };
-        escolhidos = escolher_melhores_QSA([&](int i) { return banco[palavra(i)]; }, candidatos, area,
-                                           [&](int destino, int i) {
-                                               publicar_grupo(destino, int(banco[palavra(i) + CANDIDATOS_LADRILHO]));
-                                           });
+        constexpr int METADE_LDS_CHAVES = GRUPOS_LADRILHO_SELECAO / 2;
+        if (candidatos <= METADE_LDS_CHAVES) {
+            __syncthreads();
+            for (int i = t; i < candidatos; i += VIAS) {
+                const size_t idx_p = palavra(i);
+                chaves[i] = banco[idx_p];
+                chaves[METADE_LDS_CHAVES + i] = banco[idx_p + CANDIDATOS_LADRILHO];
+            }
+            __syncthreads();
+            escolhidos = escolher_melhores_QSA(
+                [&](int i) { return chaves[i]; }, candidatos, area,
+                [&](int destino, int i) { publicar_grupo(destino, int(chaves[METADE_LDS_CHAVES + i])); });
+        } else {
+            __syncthreads();
+            escolhidos = escolher_melhores_QSA(
+                [&](int i) { return banco[palavra(i)]; }, candidatos, area,
+                [&](int destino, int i) { publicar_grupo(destino, int(banco[palavra(i) + CANDIDATOS_LADRILHO])); });
+        }
     }
     if (t < cauda) ids[escolhidos * COMPRESSAO + t] = grupos * COMPRESSAO + t;
     if (t == 0) p.contagem[m] = escolhidos * COMPRESSAO + cauda;

@@ -144,7 +144,7 @@ class Ferramentas:
     """Caminhos das ferramentas de build.
 
     @llmdoc `sdk` é a raiz do ROCm SDK (devel no Windows; `/opt/rocm` ou `$ROCM_PATH` no Linux); `msvc`, `kit_um` e
-            `xrt` são `None` no Linux Fase 1 (GPU pura sem XRT).
+            `xrt` são `None` no Linux (NPU via amdxdna, sem o SDK XRT).
     """
 
     sdk: Path
@@ -239,7 +239,7 @@ def localizar_rocm_linux(permitir_extrair: bool = False) -> Path | None:
     @param permitir_extrair Verdadeiro somente no `napkin build` para permitir a descompactação única (~2 GB)
            via `python -m rocm_sdk path --root` sem timeout curto; falso em `doctor`/`faltas_ferramentas`.
     @return Path | None Pasta contendo `lib/llvm/bin/clang++`.
-    @llmdoc Usado pelo build nativo Linux (Fase 1 GPU pura, sem `hipcc` nem `clang-offload-bundler`). Aceita tanto
+    @llmdoc Usado pelo build nativo Linux (sem `hipcc` nem `clang-offload-bundler`). Aceita tanto
             instalação de sistema quanto as wheels da AMD, na mesma ordem de quem roda o motor (`rocm.instalacoes`);
             `hipcc` e `/opt/rocm-*` só valem na falta delas. Somente com `permitir_extrair=True` invoca
             `python -m rocm_sdk path --root` (sem timeout de 15 s que interromperia a extração inicial de ~2 GB).
@@ -323,7 +323,7 @@ def localizar_ferramentas(modelo_id: str, ensaio: bool, sem_perguntar: bool) -> 
     @return Ferramentas Caminhos encontrados.
     @throws SystemExit Com alguma ferramenta ausente (lista todas com como instalar) ou sem o ROCm do build.
     @llmdoc No Windows, confere MSVC, Windows SDK e XRT antes do ROCm, para não baixar o ROCm de um build que não vai
-            rodar; no Linux, só o ROCm é usado, sem MSVC nem XRT (Fase 1 GPU pura).
+            rodar; no Linux, só o ROCm é usado, sem MSVC nem o SDK XRT.
     """
     faltas = faltas_ferramentas()
     if faltas:
@@ -410,7 +410,7 @@ def argv_ligacao(f: Ferramentas, sdk_hip: Path | None = None) -> list[str]:
     @param f Ferramentas.
     @param sdk_hip Raiz opcional de shim para `-L` no Linux (padrão `f.sdk`); `-Wl,-rpath` usa sempre `f.sdk / 'lib'`.
     @return list[str] Argumentos de include e de ligação.
-    @llmdoc Windows usa XRT include + `lld-link.exe` com `/Brepro`; Linux Fase 1 liga contra `libamdhip64`/`libhiprtc`
+    @llmdoc Windows usa XRT include + `lld-link.exe` com `/Brepro`; Linux liga contra `libamdhip64`/`libhiprtc`
             com `-Wl,-rpath` apontando para o `f.sdk / 'lib'` permanente sem exigir XRT.
     """
     if eh_windows():
@@ -497,7 +497,7 @@ def argv_dll(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path | Non
     @param sdk_hip Raiz opcional de shim para ligação Linux (padrão `f.sdk`).
     @return list[str] Argv completo.
     @llmdoc Windows liga `xrt_coreutil.lib` com `/DELAYLOAD:xrt_coreutil.dll` e `delayimp.lib`. Linux compila com
-            `-shared -fPIC -fvisibility=hidden` sem XRT (Fase 1 GPU pura) e com `-lrt` (Clang não emite
+            `-shared -fPIC -fvisibility=hidden` sem o SDK XRT e com `-lrt` (Clang não emite
             `STB_GNU_UNIQUE`, dispensando a flag GCC-only `-fno-gnu-unique`).
     """
     if eh_windows():

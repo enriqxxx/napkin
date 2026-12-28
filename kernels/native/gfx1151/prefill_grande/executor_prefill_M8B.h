@@ -36,6 +36,7 @@
  */
 #pragma once
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 #include "memoria_M8B.h"
 #include "../dimensoes_modelo.h"
@@ -342,6 +343,10 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
     uint64_t baseLinhaTrabalhoMoE = 0;
     const uint16_t* yMoENPUTrabalho = nullptr;
     const uint32_t* contadoresGPUTrabalhoMoE = nullptr;
+    static constexpr uint32_t MAX_SUBS_DIRETOS_M8B = 16u;
+    std::array<npu::DescritorCombinacaoDiretaSharedE3, MAX_SUBS_DIRETOS_M8B> descDiretoSharedPorSub{};
+    bool usarCombinacaoDiretaShared = false;
+    bool usouConsumoSaidaFundido = false;
     prefill_denso::ParametrosDensos saidaSobreposta{};
     ContextoSaidaGDNSobreposta contextoSaidaGDN{};
     prefill_denso::ParametrosDensos entradaDividida{};
@@ -349,6 +354,17 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
     struct ContextoComplementoGDNLookahead {
         const prefill_denso::ParametrosDensos* densa = nullptr;
         uint32_t fatiasNPU = 0u;
+        npu::PlugPrefillE3* plug = nullptr;
+        uint32_t camada = 0u;
+        uint32_t k = 0u;
+        uint32_t subblocosElegiveis = 0u;
+        uint32_t mReal = 0u;
+        const float* escalaInt8 = nullptr;
+        const float* escalaAB = nullptr;
+        float* projecao = nullptr;
+        uint32_t* erro = nullptr;
+        uint32_t metadeLinhas = 0u;
+        bool dividirConsumoNPU = false;
         hipStream_t fluxo = nullptr;
     };
     ContextoComplementoGDNLookahead contextoComplementoGDN{};
@@ -357,6 +373,12 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             const auto& c = *static_cast<const ContextoComplementoGDNLookahead*>(contexto);
             prefill_denso::lancar_densa_complemento_GDN_linhas_lookahead_E3(
                 *c.densa, c.fatiasNPU, int(inicio), c.densa->m - int(inicio), true, c.fluxo);
+            if (c.dividirConsumoNPU) {
+                c.plug->enfileirar_consumo_lookahead_denso_M2048(
+                    c.camada, false, c.k, c.subblocosElegiveis, c.mReal,
+                    c.escalaInt8, c.projecao, c.erro, c.fluxo,
+                    c.escalaAB, /*semBarreira=*/true, c.metadeLinhas, /*etapaMetade=*/2u);
+            }
         };
     struct ContextoComplementoSaidaGDNE3 {
         const prefill_denso::ParametrosDensos* densa = nullptr;
@@ -411,7 +433,8 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
      *   Com inicio, todos os bancos avançam pelas linhas anteriores da fatia, e o NORMADO pelas do sub-bloco.
      */
     const auto combinar_MoE = [&](uint32_t k, const float* proximaNorma, bool final, uint32_t linhasMisturador,
-                                  uint32_t inicio, uint32_t m) {
+                                  uint32_t inicio, uint32_t m, uint16_t* normadoDestino = nullptr) {
+        uint16_t* const dstNormado = normadoDestino ? normadoDestino : normado;
         const uint64_t primeira = linha(k) + inicio;
         float* const a = residuoA + primeira * dimensoes_modelo::HC_LARGURA;
         float* const fatores = residuoB + linha(k) * dimensoes_modelo::HC_LARGURA + uint64_t(inicio) * dimensoes_modelo::HC_RAMOS;
@@ -424,13 +447,26 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         agrupamento.linhas += relMoE * moe_grande::PARCELAS;
         moe_grande::Saidas saidas = trabalhoMoE.saidas;
         saidas.parcelas += relMoE * moe_grande::PASSO_ACUMULADOR;
-        const ParcelaMoENPUCombinacao moeNPU{
+        ParcelaMoENPUCombinacao moeNPU{
             yMoENPUTrabalho ? (yMoENPUTrabalho + relMoE * dimensoes_modelo::OCULTO) : nullptr,
             contadoresGPUTrabalhoMoE ? (contadoresGPUTrabalhoMoE + relMoE * moe_grande::BLOCOS_ACUMULADOR) : nullptr};
+        if (usarCombinacaoDiretaShared && inicio == 0u && k < MAX_SUBS_DIRETOS_M8B &&
+            descDiretoSharedPorSub[k].c_dn_shared_8x8 != nullptr) {
+            const auto& d = descDiretoSharedPorSub[k];
+            moeNPU.c_dn_shared_8x8 = d.c_dn_shared_8x8;
+            moeNPU.compartilhado_shared = d.compartilhado_shared;
+            moeNPU.caixa_shared = d.caixa_shared;
+            moeNPU.seq_shared = d.seq_shared;
+            moeNPU.prazo_ciclos_shared = d.prazo_ciclos_shared;
+            moeNPU.desl_tok_macro = d.desl_tok_macro;
+            moeNPU.tokens_shared_sub = d.tokens_shared_sub;
+            moeNPU.ctas_esperadas_macro = d.ctas_esperadas_macro;
+        }
+        const uint32_t maxCTAsComb = cedeLookaheadDenso ? CTAS_COMBINACAO_FUNDIDA_DIRETA : CTAS_COMBINACAO_FUNDIDA;
         return enfileirar_combinacao_adiada_antes_misturador({a, saidaN + primeira * dimensoes_modelo::OCULTO,
             injecaoN + primeira * dimensoes_modelo::HC_RAMOS, a, proximaNorma,
-            normado + uint64_t(inicio) * dimensoes_modelo::PASSO_NORMADO}, fatores, m, capacidades, agrupamento, saidas,
-            final, temporariosHC, fluxo, linhasMisturador, moeNPU);
+            dstNormado + uint64_t(inicio) * dimensoes_modelo::PASSO_NORMADO}, fatores, m, capacidades, agrupamento, saidas,
+            final, temporariosHC, fluxo, linhasMisturador, moeNPU, maxCTAsComb);
     };
     /**
      * Enfileira o passo (camada, k): combinação da camada anterior do sub-bloco k e corpo da camada até o HC do MoE.
@@ -717,20 +753,59 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         enfileirar_misturador(camada.HCMoE, m, normado, baixo, injecao, entradaMoE, temporariosHC.first,
             temporariosHC.second, false, fluxo, contadoresMoE, true);
         if (cedeShared && k < subblocosShared) {
-            configuracao.npu->enfileirar_preparo_shared_M2048(indice, k, subblocosShared, m, entradaMoE, fluxo);
+            configuracao.npu->enfileirar_preparo_shared_M2048(
+                indice, k, subblocosShared, m, entradaMoE, fluxo);
         }
     };
     /**
-     * Conclui o preparo de `entrada_k` (`HCAtencao` + `preparar_X_denso_sinalizado_E3`) quando `combinar_MoE(k)` já
-     * foi enfileirado previamente (sobreposto à projeção complementar de `k - 1`).
+     * Executa `HCAtencao` (completo ou somente `HC_CIMA` após `HC_baixo` na NPU), captura tap DFlash2 opcional e
+     * enfileira o preparo coalescido `entradaLook -> lookahead_denso.A[slot]` sem poluir o MALL de 32 MiB.
      */
-    const auto concluir_preparo_lookahead = [&](uint32_t indice, uint32_t k, const uint32_t* contadoresAtencao) {
+    const auto executar_hc_atencao_e_preparo_lookahead = [&](uint32_t indice, uint32_t k,
+                                                             const uint32_t* contadoresAtencao, bool somenteCima,
+                                                             uint16_t* normadoAlvo) {
         const auto& camada = modelo.camadas[indice];
         const uint32_t m = linhas(k);
-        float* const a = residuoA + linha(k) * dimensoes_modelo::HC_LARGURA;
         float* const injecao = injecaoN + linha(k) * dimensoes_modelo::HC_RAMOS;
         uint16_t* const entradaLook = entradaMoEN + linha(k) * dimensoes_modelo::OCULTO;
         constexpr int passoEntrada = dimensoes_modelo::OCULTO;
+        if (somenteCima) {
+            enfileirar_misturador_cima(
+                camada.HCAtencao, m, normadoAlvo, baixo, entradaLook, fluxo, passoEntrada);
+        } else {
+            enfileirar_misturador(
+                camada.HCAtencao, m, normadoAlvo, baixo, injecao, entradaLook, temporariosHC.first,
+                temporariosHC.second, false, fluxo, contadoresAtencao, true, passoEntrada);
+        }
+        if constexpr (!dflash2::TAP_MODO_HC_MEAN_DF2) {
+            if (df2TailLen > 0u && dflash2::indice_tap_camada(int(indice)) >= 0) {
+                const uint64_t subIni = linha(k);
+                const uint64_t subFim = subIni + uint64_t(m);
+                const uint64_t ovIni = std::max<uint64_t>(subIni, df2RowIni);
+                const uint64_t ovFim = std::min<uint64_t>(subFim, uint64_t(n));
+                if (ovIni < ovFim) {
+                    const int tapIdx = dflash2::indice_tap_camada(int(indice));
+                    const uint32_t ovLen = uint32_t(ovFim - ovIni);
+                    hipLaunchKernelGGL(
+                        dflash2::dflash2_capturar_tap_mix_bf16, dim3(ovLen), dim3(256), 0, fluxo,
+                        entradaLook + size_t(ovIni - subIni) * size_t(passoEntrada),
+                        configuracao.tapsDFlash2Prefill +
+                            size_t(ovIni - df2RowIni) * size_t(dflash2::DIM_CONTEXTO_DF2),
+                        tapIdx, int(ovLen), passoEntrada);
+                    moe_grande::exigir_HIP(hipGetLastError());
+                }
+            }
+        }
+        configuracao.npu->enfileirar_preparo_lookahead_denso_M2048(
+            indice, camada.QSA, k, subblocosElegiveis, m, entradaLook, uint32_t(passoEntrada), fluxo);
+    };
+    /**
+     * Conclui o preparo de `entrada_k` (`HCAtencao` + preparo `lookahead_denso`) quando `combinar_MoE(k)` já
+     * foi enfileirado previamente.
+     */
+    const auto concluir_preparo_lookahead = [&](uint32_t indice, uint32_t k, const uint32_t* contadoresAtencao) {
+        const uint32_t m = linhas(k);
+        float* const a = residuoA + linha(k) * dimensoes_modelo::HC_LARGURA;
         if constexpr (dflash2::TAP_MODO_HC_MEAN_DF2) {
             if (df2TailLen > 0u) {
                 const int tapIdx = dflash2::indice_tap_camada(int(indice) - 1);
@@ -752,31 +827,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
                 }
             }
         }
-        enfileirar_misturador(camada.HCAtencao, m, normado, baixo, injecao, entradaLook, temporariosHC.first,
-            temporariosHC.second, false, fluxo, contadoresAtencao, true, passoEntrada);
-        if constexpr (!dflash2::TAP_MODO_HC_MEAN_DF2) {
-            if (df2TailLen > 0u) {
-                const int tapIdx = dflash2::indice_tap_camada(int(indice));
-                if (tapIdx >= 0) {
-                    const uint64_t subIni = linha(k);
-                    const uint64_t subFim = subIni + uint64_t(m);
-                    const uint64_t ovIni = std::max<uint64_t>(subIni, df2RowIni);
-                    const uint64_t ovFim = std::min<uint64_t>(subFim, uint64_t(n));
-                    if (ovIni < ovFim) {
-                        const uint32_t ovLen = uint32_t(ovFim - ovIni);
-                        hipLaunchKernelGGL(
-                            dflash2::dflash2_capturar_tap_mix_bf16, dim3(ovLen), dim3(256), 0, fluxo,
-                            entradaLook + size_t(ovIni - subIni) * size_t(passoEntrada),
-                            configuracao.tapsDFlash2Prefill +
-                                size_t(ovIni - df2RowIni) * size_t(dflash2::DIM_CONTEXTO_DF2),
-                            tapIdx, int(ovLen), passoEntrada);
-                        moe_grande::exigir_HIP(hipGetLastError());
-                    }
-                }
-            }
-        }
-        configuracao.npu->enfileirar_preparo_lookahead_denso_M2048(
-            indice, camada.QSA, k, subblocosElegiveis, m, entradaLook, uint32_t(passoEntrada), fluxo);
+        executar_hc_atencao_e_preparo_lookahead(indice, k, contadoresAtencao, false, normado);
     };
     /**
      * Fase 1 do pipeline lookahead zero-drain: prepara `entrada_k` (`[m, OCULTO]` BF16) na fatia livre
@@ -791,13 +842,11 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         float* const b = residuoB + linha(k) * dimensoes_modelo::HC_LARGURA;
         float* const saida = saidaN + linha(k) * dimensoes_modelo::OCULTO;
         float* const injecao = injecaoN + linha(k) * dimensoes_modelo::HC_RAMOS;
-        uint16_t* const entradaLook = entradaMoEN + linha(k) * dimensoes_modelo::OCULTO;
         int32_t* const comprimentos = comprimentosN + linha(k);
         const CapacidadesHC capacidades{uint64_t(m) * dimensoes_modelo::HC_LARGURA * 4,
             uint64_t(m) * dimensoes_modelo::OCULTO * 4, uint64_t(m) * dimensoes_modelo::HC_RAMOS * 4,
             uint64_t(m) * dimensoes_modelo::HC_LARGURA * 4, dimensoes_modelo::HC_LARGURA * 4,
             uint64_t(m) * dimensoes_modelo::PASSO_NORMADO * 2};
-        constexpr int passoEntrada = dimensoes_modelo::OCULTO;
         const uint32_t* contadoresAtencao = nullptr;
         if (indice == 0) {
             const EntradaPrefill dadosEntrada = com_multimodal({tokensN + linha(k), modelo.embedding,
@@ -844,31 +893,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             contadoresAtencao = enfileirar_norma_antes_misturador<false>(
                 {a, nullptr, nullptr, nullptr, camada.HCAtencao.norma, normado}, m, capacidades, false,
                 temporariosHC, fluxo);
-        enfileirar_misturador(camada.HCAtencao, m, normado, baixo, injecao, entradaLook, temporariosHC.first,
-            temporariosHC.second, false, fluxo, contadoresAtencao, true, passoEntrada);
-        if constexpr (!dflash2::TAP_MODO_HC_MEAN_DF2) {
-            if (df2TailLen > 0u) {
-                const int tapIdx = dflash2::indice_tap_camada(int(indice));
-                if (tapIdx >= 0) {
-                    const uint64_t subIni = linha(k);
-                    const uint64_t subFim = subIni + uint64_t(m);
-                    const uint64_t ovIni = std::max<uint64_t>(subIni, df2RowIni);
-                    const uint64_t ovFim = std::min<uint64_t>(subFim, uint64_t(n));
-                    if (ovIni < ovFim) {
-                        const uint32_t ovLen = uint32_t(ovFim - ovIni);
-                        hipLaunchKernelGGL(
-                            dflash2::dflash2_capturar_tap_mix_bf16, dim3(ovLen), dim3(256), 0, fluxo,
-                            entradaLook + size_t(ovIni - subIni) * size_t(passoEntrada),
-                            configuracao.tapsDFlash2Prefill +
-                                size_t(ovIni - df2RowIni) * size_t(dflash2::DIM_CONTEXTO_DF2),
-                            tapIdx, int(ovLen), passoEntrada);
-                        moe_grande::exigir_HIP(hipGetLastError());
-                    }
-                }
-            }
-        }
-        configuracao.npu->enfileirar_preparo_lookahead_denso_M2048(
-            indice, camada.QSA, k, subblocosElegiveis, m, entradaLook, uint32_t(passoEntrada), fluxo);
+        executar_hc_atencao_e_preparo_lookahead(indice, k, contadoresAtencao, false, normado);
     };
     /**
      * Fase 2A do pipeline lookahead zero-drain: executa na GPU o complemento de `in_proj`, consome as fatias de
@@ -906,10 +931,23 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             : 0u;
         const bool extremosFundidosGDN = !camada.QSA &&
             prefill_recorrencias::metade_sobreposicao_saida_gdn(linhasGDN) != 0u && controles[indice].registros == 0;
-        const bool dividirEntradaGDN = extremosFundidosGDN && fatiasNPU <= 2u;
         const int metadeEntradaGDN = int(prefill_recorrencias::metade_sobreposicao_saida_gdn(linhasGDN));
+        const bool dividirConsumoLookGDN =
+            propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && extremosFundidosGDN &&
+            (fatiasNPU == 3u) && (metadeEntradaGDN > 0) && ((metadeEntradaGDN & 15) == 0) &&
+            (int(m) - metadeEntradaGDN >= 128);
+        const bool dividirEntradaGDN =
+            (extremosFundidosGDN && fatiasNPU <= 2u && ((metadeEntradaGDN % 128) == 0) &&
+             (int(m) - metadeEntradaGDN >= 128)) ||
+            dividirConsumoLookGDN;
+        const float* const escAB = densa.escalaAB ? densa.escalaAB
+            : (densa.escala ? (densa.escala + dimensoes_modelo::GDN_LINHA_PORTAS) : nullptr);
         std::function<void()>* zeragem = indice == 0 && k == 0 ? configuracao.zeragemAdiada : nullptr;
         if (fatiasNPU > 0u) {
+            const bool complementoVazio = (!dividirEntradaGDN) &&
+                (propriedades_modelo::ENTRADAS_MXFP4
+                     ? (fatiasNPU == 3u)
+                     : (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && camada.QSA && fatiasNPU == 4u));
             if (dividirEntradaGDN) {
                 entradaDividida = densa;
                 prefill_denso::lancar_densa_complemento_GDN_linhas_lookahead_E3(
@@ -920,7 +958,10 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             }
             if (zeragem && *zeragem) std::exchange(*zeragem, nullptr)();
             configuracao.npu->enfileirar_consumo_lookahead_denso_M2048(
-                indice, camada.QSA, k, subblocosElegiveis, m, densa.escala, projecao, erro, fluxo);
+                indice, camada.QSA, k, subblocosElegiveis, m, densa.escala, projecao, erro, fluxo,
+                escAB, complementoVazio ? semBarreiraInicial : true,
+                dividirConsumoLookGDN ? uint32_t(metadeEntradaGDN) : 0u,
+                dividirConsumoLookGDN ? uint8_t(1u) : uint8_t(0u));
         } else if (dividirEntradaGDN) {
             entradaDividida = densa;
             prefill_denso::lancar_densa_entrada_GDN_linhas(entradaDividida, 0, metadeEntradaGDN, false, fluxo);
@@ -933,8 +974,12 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         uint32_t metadeSaidaGDN = 0;
         bool prepSaidaGDNDividida = false;
         if (camada.QSA) {
-            const bool qsaPortaBF16 = propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && (fatiasNPU >= 2u);
-            const bool qsaVBF16 = propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && (fatiasNPU >= 3u);
+            const bool qsaPortaBF16 =
+                (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO || propriedades_modelo::ENTRADAS_MXFP4) &&
+                (fatiasNPU >= 2u);
+            const bool qsaVBF16 =
+                (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO || propriedades_modelo::ENTRADAS_MXFP4) &&
+                (fatiasNPU >= 3u);
             auto preparar = camada.prepararQSA;
             preparar.entrada = projecao; preparar.comprimentos = comprimentos;
             preparar.q = cursor.reservar<uint16_t>(contrato.q);
@@ -964,7 +1009,8 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             GDN.historico_b = cursor.reservar<float>(contrato.historico_gdn);
             metadeSaidaGDN = prefill_recorrencias::metade_sobreposicao_saida_gdn(linhasGDN);
             prepSaidaGDNDividida =
-                !guarda && cedeSaida && (canaisSaidaNPU == uint32_t(dimensoes_modelo::OCULTO)) &&
+                cedeSaida &&
+                (canaisSaidaNPU == uint32_t(dimensoes_modelo::OCULTO)) &&
                 (metadeSaidaGDN != 0u) && ((metadeSaidaGDN & 15u) == 0u);
             saidaSobreposta = densa;
             saidaSobreposta.peso = camada.saida.peso; saidaSobreposta.escala = camada.saida.escala;
@@ -1000,7 +1046,11 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
                     if (fatiasNPU > 0u) {
                         sobreposicao.lancarEntrada = lancar_segunda_metade_complemento_GDN_lookahead;
                         sobreposicao.contextoEntrada = &contextoComplementoGDN;
-                        contextoComplementoGDN = {&entradaDividida, fatiasNPU, fluxo};
+                        contextoComplementoGDN = {
+                            &entradaDividida, fatiasNPU, configuracao.npu, indice, k, subblocosElegiveis, m,
+                            densa.escala, escAB, projecao, erro,
+                            uint32_t(metadeEntradaGDN), dividirConsumoLookGDN, fluxo
+                        };
                     } else {
                         sobreposicao.lancarEntrada = &lancar_segunda_metade_entrada_GDN;
                         sobreposicao.contextoEntrada = &contextoEntradaGDN;
@@ -1024,7 +1074,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         }
 
         if (cedeSaida) {
-            const bool semBarreiraPrepSaida = (!camada.QSA && !guarda && !extremosFundidosGDN);
+            const bool semBarreiraPrepSaida = (!camada.QSA && (!extremosFundidosGDN || guarda != 0u));
             if (prepSaidaGDNDividida) {
                 configuracao.npu->enfileirar_preparo_saida_densa_M2048(
                     indice, false, k, subblocosElegiveis, m, atencao,
@@ -1080,7 +1130,9 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
      * XDNA 2 em paralelo às recorrências subsequentes, executa `HCMoE(k)` e despacha `shared_expert(k)` à NPU.
      */
     const auto passo_pos_saida_lookahead = [&](uint32_t indice, uint32_t k,
-                                               uint32_t kSharedLocal, uint32_t subsSharedOnda) {
+                                               uint32_t kSharedLocal, uint32_t subsSharedOnda,
+                                               uint32_t kBaseOnda = 0u) {
+        (void)kBaseOnda;
         const auto& camada = modelo.camadas[indice];
         const uint32_t m = linhas(k);
         float* const a = residuoA + linha(k) * dimensoes_modelo::HC_LARGURA;
@@ -1092,17 +1144,44 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             uint64_t(m) * dimensoes_modelo::OCULTO * 4, uint64_t(m) * dimensoes_modelo::HC_RAMOS * 4,
             uint64_t(m) * dimensoes_modelo::HC_LARGURA * 4, dimensoes_modelo::HC_LARGURA * 4,
             uint64_t(m) * dimensoes_modelo::PASSO_NORMADO * 2};
-        if (cedeSaida) {
-            const float* escInt8 = camada.saida.pesoMXFP4 ? nullptr : camada.saida.escala;
-            configuracao.npu->enfileirar_consumo_saida_densa_M2048(
-                indice, camada.QSA, k, subblocosElegiveis, m, escInt8, saida, erro, fluxo);
-        }
         const bool adiarResiduoAtencao = indice + 1 != CAMADA_PLE;
-        const uint32_t* contadoresMoE = adiarResiduoAtencao ?
-            enfileirar_norma_adiando_residuo_antes_misturador({a, saida, injecao, nullptr, camada.HCMoE.norma,
-                normado}, b, m, capacidades, temporariosHC, fluxo) :
-            enfileirar_norma_antes_misturador<true>({a, saida, injecao, b, camada.HCMoE.norma, normado}, m,
-                capacidades, false, temporariosHC, fluxo, std::nullopt, indice == 0);
+        const float* const escInt8 = camada.saida.pesoMXFP4 ? nullptr : camada.saida.escala;
+        const bool fundirConsumoSaidaNorma =
+            cedeSaida && adiarResiduoAtencao &&
+            (configuracao.npu->canais_saida_densa_M2048(camada.QSA, k, subblocosElegiveis) ==
+             uint32_t(dimensoes_modelo::OCULTO));
+        const uint32_t* contadoresMoE = nullptr;
+        if (fundirConsumoSaidaNorma) {
+            const auto dSaida = configuracao.npu->vincular_consumo_fundido_saida_densa_M2048(
+                indice, camada.QSA, k, subblocosElegiveis, escInt8);
+            if (!dSaida.c_src0 || !dSaida.c_src1 ||
+                (dimensoes_modelo::SAIDA_MISTURADOR > 4096 && !dSaida.c_src2) ||
+                !dSaida.caixa || dSaida.seq == 0ull)
+                throw std::logic_error("fused output dense E3 consumption returned incomplete descriptor");
+            SaidaDensaNPUAdiada saidaNPU{};
+            saidaNPU.c_src0 = dSaida.c_src0;
+            saidaNPU.c_src1 = dSaida.c_src1;
+            saidaNPU.c_src2 = dSaida.c_src2;
+            saidaNPU.caixa = dSaida.caixa;
+            saidaNPU.seq = dSaida.seq;
+            saidaNPU.prazo_ciclos = dSaida.prazo_ciclos;
+            saidaNPU.escala_int8 = dSaida.escala_int8;
+            saidaNPU.erro_moe = erro;
+            contadoresMoE = enfileirar_norma_adiando_residuo_com_saida_npu_antes_misturador(
+                {a, saida, injecao, nullptr, camada.HCMoE.norma, normado},
+                b, m, capacidades, temporariosHC, saidaNPU, fluxo);
+            usouConsumoSaidaFundido = true;
+        } else {
+            if (cedeSaida) {
+                configuracao.npu->enfileirar_consumo_saida_densa_M2048(
+                    indice, camada.QSA, k, subblocosElegiveis, m, escInt8, saida, erro, fluxo);
+            }
+            contadoresMoE = adiarResiduoAtencao ?
+                enfileirar_norma_adiando_residuo_antes_misturador({a, saida, injecao, nullptr, camada.HCMoE.norma,
+                    normado}, b, m, capacidades, temporariosHC, fluxo) :
+                enfileirar_norma_antes_misturador<true>({a, saida, injecao, b, camada.HCMoE.norma, normado}, m,
+                    capacidades, false, temporariosHC, fluxo, std::nullopt, indice == 0);
+        }
         enfileirar_misturador(camada.HCMoE, m, normado, baixo, injecao, entradaMoE, temporariosHC.first,
             temporariosHC.second, false, fluxo, contadoresMoE, true);
         if (cedeShared && subsSharedOnda > 0u) {
@@ -1123,16 +1202,18 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
     const uint32_t antesDaCaudaGlobal = configuracao.guardarInicioUltimo
         ? uint32_t(linha(subblocos - 1))
         : (n / LINHAS_SUBBLOCO_M8B) * LINHAS_SUBBLOCO_M8B;
-    std::function<void()> fecharAcumuloMoEAdiado;
-    const auto drenar_acumulo_moe_adiado = [&]() {
+    std::function<void(bool)> fecharAcumuloMoEAdiado;
+    const auto drenar_acumulo_moe_adiado = [&](bool reducaoJaDrenada = false) {
         if (fecharAcumuloMoEAdiado) {
-            std::exchange(fecharAcumuloMoEAdiado, nullptr)();
+            std::exchange(fecharAcumuloMoEAdiado, nullptr)(reducaoJaDrenada);
         }
     };
     const auto enfileirar_moe_fatia = [&](uint32_t indice, uint32_t kIni, uint32_t kFim,
                                           bool permitirSharedFatia = true,
-                                          bool adiarAcumulo = false) {
-        drenar_acumulo_moe_adiado();
+                                          bool adiarAcumulo = false,
+                                          bool proxOndaComHCBaixo = false,
+                                          bool janelaSeguinteQSA = false) {
+        drenar_acumulo_moe_adiado(false);
         const auto& camada = modelo.camadas[indice];
         const uint32_t baseFatia = uint32_t(linha(kIni));
         const uint32_t fimFatia = uint32_t(linha(kFim));
@@ -1159,8 +1240,9 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         baseLinhaTrabalhoMoE = baseFatia;
         const bool cedeRoTi = (subblocosCheios > 0u) && (subsElegFatia > 0u) &&
             configuracao.npu && configuracao.npu->usa_moe_roteado_NPU();
+        const bool ehJanelaQSA = adiarAcumulo ? janelaSeguinteQSA : camada.QSA;
         const auto [lotesRoTi, mTileRoTi] = cedeRoTi
-            ? configuracao.npu->plano_lotes_moe_roteado(subsElegFatia)
+            ? configuracao.npu->plano_lotes_moe_roteado(subsElegFatia, ehJanelaQSA)
             : std::pair<uint32_t, uint32_t>{0u, 512u};
         const bool cedeMoEFatia = (subsSharedFatia > 0u) || (lotesRoTi > 0u);
         moe_grande::AreasVRAMMoENPU areasMoENPU{};
@@ -1185,62 +1267,106 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             ? nFatia
             : ((antesDaCaudaGlobal > baseFatia) ? (antesDaCaudaGlobal - baseFatia) : 0u);
         const bool adiarEfetivo = adiarAcumulo && cedeMoEFatia;
+        const bool usarM8C = propriedades_modelo::MOE_M8C &&
+            (antesDaCaudaGlobal >= 4096u) && (antesDaCaudaFatia >= 4096u);
+        const bool segmentoUnicoM8C = usarM8C && (antesDaCaudaFatia == nFatia);
+        (void)proxOndaComHCBaixo;
+        const bool usarPonteExplicita = false;
+        const bool portaSemBarreira = false;
+        const bool urgenteAntesLookahead = true;
         std::function<void(const moe_grande::Agrupamento&)> aposAgrupMoE;
-        std::function<void()> entrePortaReducaoMoE;
         if (cedeMoEFatia) {
             aposAgrupMoE = [&](const moe_grande::Agrupamento& ag) {
                 configuracao.npu->enfileirar_preparo_moe_camada(
-                    indice, subsSharedFatia, areasMoENPU, entradaFatia, ag, fluxo);
+                    indice, subsSharedFatia, areasMoENPU, entradaFatia, ag, fluxo,
+                    usarPonteExplicita, urgenteAntesLookahead);
             };
-            if (!adiarEfetivo) {
-                entrePortaReducaoMoE = [&]() {
-                    configuracao.npu->enfileirar_ponte_swiglu_moe_camada(
-                        indice, trabalhoMoE.agrupamento.erro, fluxo, 3u);
-                };
-            }
         }
         const auto* ptrAposAgrup = cedeMoEFatia ? &aposAgrupMoE : nullptr;
-        const auto* ptrEntrePortaReducao = (cedeMoEFatia && !adiarEfetivo) ? &entrePortaReducaoMoE : nullptr;
-        const bool usarM8C = propriedades_modelo::MOE_M8C &&
-            (antesDaCaudaGlobal >= 4096u) && (antesDaCaudaFatia >= 4096u);
+        std::function<void()> entrePortaEReducaoMoE;
+        if (usarPonteExplicita) {
+            entrePortaEReducaoMoE = [&]() {
+                configuracao.npu->enfileirar_ponte_moe_entre_porta_e_reducao(indice, fluxo);
+            };
+        }
+        const auto* ptrEntrePortaEReducao = usarPonteExplicita ? &entrePortaEReducaoMoE : nullptr;
         const uint32_t linhasSegmento = usarM8C ? antesDaCaudaFatia : LINHAS_SUBBLOCO_M8B;
         const bool acumSaida = (indice + 1 == CAMADA_PLE);
-        if (usarM8C && antesDaCaudaFatia == nFatia) {
+        if (segmentoUnicoM8C) {
             if (acumSaida)
                 moe_grande::enfileirar(entradaMoE, trabalhoMoE.agrupamento, camada.especialistas,
-                    trabalhoMoE.saidas, fluxo, ptrAposAgrup, ptrEntrePortaReducao);
+                    trabalhoMoE.saidas, fluxo, ptrAposAgrup, ptrEntrePortaEReducao, portaSemBarreira);
             else
                 moe_grande::enfileirar_sem_combinacao(entradaMoE, trabalhoMoE.agrupamento, camada.especialistas,
-                    trabalhoMoE.saidas, fluxo, ptrAposAgrup, ptrEntrePortaReducao);
+                    trabalhoMoE.saidas, fluxo, ptrAposAgrup, ptrEntrePortaEReducao, portaSemBarreira);
         } else {
             if (acumSaida)
                 moe_grande::enfileirar_segmentos(entradaMoE, trabalhoMoE.agrupamento, camada.especialistas,
-                    trabalhoMoE.saidas, fluxo, linhasSegmento, ptrAposAgrup, ptrEntrePortaReducao);
+                    trabalhoMoE.saidas, fluxo, linhasSegmento, ptrAposAgrup, ptrEntrePortaEReducao, portaSemBarreira);
             else
                 moe_grande::enfileirar_sem_combinacao_segmentos(entradaMoE, trabalhoMoE.agrupamento, camada.especialistas,
-                    trabalhoMoE.saidas, fluxo, linhasSegmento, ptrAposAgrup, ptrEntrePortaReducao);
+                    trabalhoMoE.saidas, fluxo, linhasSegmento, ptrAposAgrup, ptrEntrePortaEReducao, portaSemBarreira);
         }
         if (cedeMoEFatia) {
-            float* const dstAcum = acumSaida ? trabalhoMoE.saidas.saida : nullptr;
-            const uint32_t passoAcum = acumSaida ? uint32_t(dimensoes_modelo::OCULTO) : moe_grande::PASSO_ACUMULADOR;
-            yMoENPUTrabalho = acumSaida ? nullptr : areasMoENPU.y_moe_npu;
-            contadoresGPUTrabalhoMoE = (!acumSaida && lotesRoTi > 0u) ? areasMoENPU.contadores_gpu : nullptr;
-            float* const ptrComp = trabalhoMoE.roteador.compartilhado;
-            uint32_t* const ptrErr = trabalhoMoE.agrupamento.erro;
-            uint32_t* const ptrLinhas = trabalhoMoE.agrupamento.linhas;
-            if (adiarEfetivo) {
-                configuracao.npu->enfileirar_ponte_swiglu_moe_camada(indice, ptrErr, fluxo, 3u);
-                fecharAcumuloMoEAdiado = [=, &configuracao]() {
+            const bool podeCombinarDiretoShared =
+                !propriedades_modelo::FLASH_NEXT && cedeLookaheadDenso && !acumSaida &&
+                (subsSharedFatia > 0u) && (kFim <= MAX_SUBS_DIRETOS_M8B);
+            if (podeCombinarDiretoShared) {
+                std::array<uint32_t, MAX_SUBS_DIRETOS_M8B> deslFatiaPorSub{};
+                std::array<uint32_t, MAX_SUBS_DIRETOS_M8B> linhasPorSub{};
+                for (uint32_t s = 0u; s < subsSharedFatia; ++s) {
+                    deslFatiaPorSub[s] = uint32_t(linha(kIni + s)) - baseFatia;
+                    linhasPorSub[s] = linhas(kIni + s);
+                }
+                for (uint32_t k = kIni; k < kFim; ++k) descDiretoSharedPorSub[k] = {};
+                configuracao.npu->vincular_combinacao_direta_shared_onda(
+                    indice, subsSharedFatia, trabalhoMoE.roteador.compartilhado,
+                    deslFatiaPorSub.data(), linhasPorSub.data(), CTAS_COMBINACAO_FUNDIDA_DIRETA,
+                    &descDiretoSharedPorSub[kIni]);
+                usarCombinacaoDiretaShared = true;
+                yMoENPUTrabalho = nullptr;
+                contadoresGPUTrabalhoMoE = nullptr;
+                if (lotesRoTi > 0u) {
+                    float* const dstAcumRoTi = trabalhoMoE.saidas.parcelas;
+                    const uint32_t passoAcumRoTi = moe_grande::PASSO_ACUMULADOR;
+                    float* const ptrComp = trabalhoMoE.roteador.compartilhado;
+                    uint32_t* const ptrErr = trabalhoMoE.agrupamento.erro;
+                    uint32_t* const ptrLinhas = trabalhoMoE.agrupamento.linhas;
+                    if (adiarEfetivo) {
+                        fecharAcumuloMoEAdiado = [=, &configuracao](bool jaDrenada) {
+                            configuracao.npu->enfileirar_acumulo_moe_camada(
+                                indice, nFatia, tokensSharedFatia, areasMoENPU, ptrComp,
+                                ptrLinhas, dstAcumRoTi, passoAcumRoTi, ptrErr, fluxo, jaDrenada);
+                        };
+                    } else {
+                        configuracao.npu->enfileirar_acumulo_moe_camada(
+                            indice, nFatia, tokensSharedFatia, areasMoENPU, ptrComp,
+                            ptrLinhas, dstAcumRoTi, passoAcumRoTi, ptrErr, fluxo, /*reducaoJaDrenada=*/false);
+                    }
+                }
+            } else {
+                usarCombinacaoDiretaShared = false;
+                float* const dstAcum = acumSaida ? trabalhoMoE.saidas.saida : nullptr;
+                const uint32_t passoAcum = acumSaida ? uint32_t(dimensoes_modelo::OCULTO) : moe_grande::PASSO_ACUMULADOR;
+                yMoENPUTrabalho = acumSaida ? nullptr : areasMoENPU.y_moe_npu;
+                contadoresGPUTrabalhoMoE = (!acumSaida && lotesRoTi > 0u) ? areasMoENPU.contadores_gpu : nullptr;
+                float* const ptrComp = trabalhoMoE.roteador.compartilhado;
+                uint32_t* const ptrErr = trabalhoMoE.agrupamento.erro;
+                uint32_t* const ptrLinhas = trabalhoMoE.agrupamento.linhas;
+                if (adiarEfetivo) {
+                    fecharAcumuloMoEAdiado = [=, &configuracao](bool jaDrenada) {
+                        configuracao.npu->enfileirar_acumulo_moe_camada(
+                            indice, nFatia, tokensSharedFatia, areasMoENPU, ptrComp,
+                            ptrLinhas, dstAcum, passoAcum, ptrErr, fluxo, jaDrenada);
+                    };
+                } else {
                     configuracao.npu->enfileirar_acumulo_moe_camada(
                         indice, nFatia, tokensSharedFatia, areasMoENPU, ptrComp,
-                        ptrLinhas, dstAcum, passoAcum, ptrErr, fluxo, /*reducaoJaDrenada=*/true);
-                };
-            } else {
-                configuracao.npu->enfileirar_acumulo_moe_camada(
-                    indice, nFatia, tokensSharedFatia, areasMoENPU, ptrComp,
-                    ptrLinhas, dstAcum, passoAcum, ptrErr, fluxo, /*reducaoJaDrenada=*/false);
+                        ptrLinhas, dstAcum, passoAcum, ptrErr, fluxo, /*reducaoJaDrenada=*/false);
+                }
             }
         } else {
+            usarCombinacaoDiretaShared = false;
             yMoENPUTrabalho = nullptr;
             contadoresGPUTrabalhoMoE = nullptr;
         }
@@ -1267,7 +1393,8 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             ondaFim3[w] = cur;
         }
     }
-    const auto executar_recorrencia_onda_sub = [&](uint32_t indice, uint32_t k, bool inicioOnda) {
+    const auto executar_recorrencia_onda_sub = [&](uint32_t indice, uint32_t k, bool inicioOnda,
+                                                   bool aposPrepHCBaixo = false) {
         const auto& camada = modelo.camadas[indice];
         const bool guardouNoAnterior =
             configuracao.guardarCamada && (k > 0u) && ((k - 1u) + 2u == subblocos) &&
@@ -1276,8 +1403,8 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             ? configuracao.npu->canais_saida_densa_M2048(camada.QSA, k - 1u, subblocosElegiveis)
             : 0u;
         const bool semBarreiraComplemento =
-            (indice > CAMADA_PLE) && !inicioOnda &&
-            (canaisAnt == uint32_t(dimensoes_modelo::OCULTO) && !guardouNoAnterior);
+            (indice > CAMADA_PLE) &&
+            (aposPrepHCBaixo || (!inicioOnda && canaisAnt == uint32_t(dimensoes_modelo::OCULTO) && !guardouNoAnterior));
         passo_recorrencia_lookahead(indice, k, semBarreiraComplemento);
         if (configuracao.guardarCamada && k + 2 == subblocos &&
             (configuracao.guardarInicioUltimo || !linhasAntesGuarda)) {
@@ -1304,7 +1431,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             const uint32_t c = p / numOndasQ, w = p % numOndasQ;
             const uint32_t subsOnda = ondaFim3[w] - ondaIni3[w];
             for (uint32_t k = ondaIni3[w]; k < ondaFim3[w]; ++k) {
-                passo_pos_saida_lookahead(c, k, k - ondaIni3[w], cedeShared ? subsOnda : 0u);
+                passo_pos_saida_lookahead(c, k, k - ondaIni3[w], cedeShared ? subsOnda : 0u, ondaIni3[w]);
             }
             enfileirar_moe_fatia(c, ondaIni3[w], ondaFim3[w], true);
         };
@@ -1328,46 +1455,158 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             }
         }
     }
-    if (cruzamentoDuasOndas) {
-        for (uint32_t k = 0u; k < subblocos; ++k) {
-            executar_preparo_subbloco_lookahead(0u, k);
+    const bool cedeHCBaixoBase =
+        propriedades_modelo::ENTRADAS_MXFP4_SELETIVO &&
+        cruzamentoDuasOndas && configuracao.npu &&
+        configuracao.npu->usa_hc_baixo_subblocos_NPU(subblocos, false);
+    const bool cedeHCBaixoQSA =
+        propriedades_modelo::ENTRADAS_MXFP4_SELETIVO &&
+        cruzamentoDuasOndas && configuracao.npu &&
+        configuracao.npu->usa_hc_baixo_subblocos_NPU(subblocos, true);
+    const auto concluir_preparo_lookahead_apos_hc_baixo_npu = [&](uint32_t indiceAlvo, uint32_t kAlvo, uint64_t seqHC,
+                                                                  uint16_t* normadoSlot, bool gravarEvHC,
+                                                                  bool semBarreiraConsumo = false) {
+        const auto& camAlvo = modelo.camadas[indiceAlvo];
+        const uint32_t mAlvo = linhas(kAlvo);
+        float* const aAlvo = residuoA + linha(kAlvo) * dimensoes_modelo::HC_LARGURA;
+        float* const injAlvo = injecaoN + linha(kAlvo) * dimensoes_modelo::HC_RAMOS;
+        if constexpr (dflash2::TAP_MODO_HC_MEAN_DF2) {
+            if (df2TailLen > 0u) {
+                const int tapIdx = dflash2::indice_tap_camada(int(indiceAlvo) - 1);
+                if (tapIdx >= 0) {
+                    const uint64_t subIni = linha(kAlvo);
+                    const uint64_t subFim = subIni + uint64_t(mAlvo);
+                    const uint64_t ovIni = std::max<uint64_t>(subIni, df2RowIni);
+                    const uint64_t ovFim = std::min<uint64_t>(subFim, uint64_t(n));
+                    if (ovIni < ovFim) {
+                        const uint32_t ovLen = uint32_t(ovFim - ovIni);
+                        hipLaunchKernelGGL(
+                            dflash2::dflash2_capturar_tap_hc_mean_bf16, dim3(ovLen), dim3(256), 0, fluxo,
+                            aAlvo + size_t(ovIni - subIni) * size_t(dimensoes_modelo::HC_LARGURA),
+                            configuracao.tapsDFlash2Prefill +
+                                size_t(ovIni - df2RowIni) * size_t(dflash2::DIM_CONTEXTO_DF2),
+                            tapIdx, int(ovLen));
+                        moe_grande::exigir_HIP(hipGetLastError());
+                    }
+                }
+            }
         }
-    }
-    for (uint32_t indice = 0; !cruzamentoTresOndas && indice < modelo.camadas.size(); ++indice) {
-        const auto& camada = modelo.camadas[indice];
-        if (cruzamentoDuasOndas) {
-            for (uint32_t k = 0u; k < corteOnda; ++k) {
-                executar_recorrencia_onda_sub(indice, k, k == 0u);
+        configuracao.npu->enfileirar_consumo_hc_baixo_M2048(
+            indiceAlvo, mAlvo, seqHC, camAlvo.HCAtencao.escalaBaixo, baixo, injAlvo, erro, fluxo,
+            gravarEvHC, semBarreiraConsumo);
+        executar_hc_atencao_e_preparo_lookahead(indiceAlvo, kAlvo, nullptr, true, normadoSlot);
+        if (configuracao.guardarCamada && kAlvo + 2 == subblocos &&
+            (configuracao.guardarInicioUltimo || !linhasAntesGuarda)) {
+            const PontoGuarda pg = configuracao.guardarInicioUltimo ? PontoGuarda::FRONTEIRA : PontoGuarda::FIM;
+            if (indiceAlvo == CAMADA_PLE) (*configuracao.guardarCamada)(indiceAlvo, EstadosGuarda::PLE, pg);
+        }
+        if (indiceAlvo == CAMADA_PLE && kAlvo + 1 < subblocos) preparoEngram = preparar_engram(kAlvo + 1);
+    };
+    const auto executar_meia_onda_cruzada = [&](uint32_t indice, uint32_t kCurIni, uint32_t kCurFim,
+                                                bool temPrepOp, uint32_t indiceOp,
+                                                uint32_t kOpIni, uint32_t kOpFim, bool adiarAcum) {
+        const bool ondaQSA = modelo.camadas[indice].QSA;
+        const bool usarHCBaixoOnda = ondaQSA ? cedeHCBaixoQSA : cedeHCBaixoBase;
+        const uint32_t subsOnda = kCurFim - kCurIni;
+        const uint32_t subsOp = temPrepOp ? (kOpFim - kOpIni) : 0u;
+        const uint32_t maxSubsHC = configuracao.npu
+            ? configuracao.npu->max_subblocos_hc_baixo_onda(ondaQSA)
+            : (ondaQSA ? 2u : 1u);
+        const uint32_t subsHC = (usarHCBaixoOnda && (indiceOp > CAMADA_PLE) && (subsOp >= 1u))
+            ? std::min<uint32_t>(subsOp, maxSubsHC)
+            : 0u;
+        const bool ehUltimaOndaComPrep =
+            temPrepOp && (indiceOp + 1u == uint32_t(modelo.camadas.size())) && (kOpIni == corteOnda);
+        uint16_t* const normSlotsAtn[2] = {
+            normado + uint64_t(LINHAS_SUBBLOCO_M8B) * uint64_t(dimensoes_modelo::PASSO_NORMADO),
+            normado,
+        };
+        uint64_t seqsHC[2]{};
+        if (subsHC > 0u) {
+            drenar_acumulo_moe_adiado(false);
+            for (uint32_t s = 0u; s < subsHC; ++s) {
+                const uint32_t kAlvo = kOpIni + s;
+                const uint32_t mAlvo = linhas(kAlvo);
+                (void)combinar_MoE(
+                    kAlvo, modelo.camadas[indiceOp].HCAtencao.norma, false, mAlvo, 0, mAlvo, normSlotsAtn[s]);
+                seqsHC[s] = configuracao.npu->enfileirar_preparo_hc_baixo_M2048(
+                    indiceOp, /*ehMoE=*/false, mAlvo, normSlotsAtn[s],
+                    uint32_t(dimensoes_modelo::PASSO_NORMADO), fluxo);
             }
-            drenar_acumulo_moe_adiado();
-            if (indice > 0u) {
-                for (uint32_t k = corteOnda; k < subblocos; ++k) {
-                    executar_preparo_subbloco_lookahead(indice, k);
+        }
+        const bool intercalarPrepQSA = ondaQSA && temPrepOp && (subsHC >= 1u) && (subsOnda >= 2u);
+        const uint32_t kOpRestanteIni = kOpIni + subsHC;
+        uint32_t sHCConcluidos = 0u;
+        for (uint32_t k = kCurIni; k < kCurFim; ++k) {
+            const bool aposIntercalacao = intercalarPrepQSA && (k == kCurIni + 1u);
+            executar_recorrencia_onda_sub(
+                indice, k, (k == kCurIni) || aposIntercalacao, (k == kCurIni) && (subsHC > 0u));
+            if (intercalarPrepQSA && (k == kCurIni)) {
+                drenar_acumulo_moe_adiado(true);
+                const bool gravEv = ehUltimaOndaComPrep && (subsHC == 1u);
+                concluir_preparo_lookahead_apos_hc_baixo_npu(
+                    indiceOp, kOpIni, seqsHC[0], normSlotsAtn[0], gravEv, /*semBarreiraConsumo=*/false);
+                sHCConcluidos = 1u;
+            }
+        }
+        drenar_acumulo_moe_adiado(subsOnda > 0u);
+        if (temPrepOp && subsHC == 0u) {
+            const uint32_t posPorOp = (subsOp > 0u)
+                ? std::max<uint32_t>(1u, (subsOnda + subsOp - 1u) / subsOp)
+                : subsOnda;
+            uint32_t kOpCur = kOpRestanteIni;
+            uint32_t kPosCur = kCurIni;
+            while (kOpCur < kOpFim || kPosCur < kCurFim) {
+                if (kOpCur < kOpFim) {
+                    executar_preparo_subbloco_lookahead(indiceOp, kOpCur++);
+                }
+                for (uint32_t par = 0u; par < posPorOp && kPosCur < kCurFim; ++par, ++kPosCur) {
+                    passo_pos_saida_lookahead(
+                        indice, kPosCur, kPosCur - kCurIni, cedeShared ? subsOnda : 0u, kCurIni);
                 }
             }
-            for (uint32_t k = 0u; k < corteOnda; ++k) {
-                passo_pos_saida_lookahead(indice, k, k, cedeShared ? corteOnda : 0u);
-            }
-            enfileirar_moe_fatia(indice, 0u, corteOnda, true, true);
-
-            for (uint32_t k = corteOnda; k < subblocos; ++k) {
-                executar_recorrencia_onda_sub(indice, k, k == corteOnda);
-            }
-            drenar_acumulo_moe_adiado();
-            if (indice + 1u < modelo.camadas.size()) {
-                for (uint32_t k = 0u; k < corteOnda; ++k) {
-                    executar_preparo_subbloco_lookahead(indice + 1u, k);
+        } else {
+            if (temPrepOp) {
+                for (uint32_t s = sHCConcluidos; s < subsHC; ++s) {
+                    const bool gravEv = ehUltimaOndaComPrep && (s + 1u == subsHC);
+                    concluir_preparo_lookahead_apos_hc_baixo_npu(
+                        indiceOp, kOpIni + s, seqsHC[s], normSlotsAtn[s], gravEv, /*semBarreiraConsumo=*/false);
                 }
-            } else {
+                for (uint32_t k = kOpRestanteIni; k < kOpFim; ++k) {
+                    executar_preparo_subbloco_lookahead(indiceOp, k);
+                }
+            } else if (kCurIni == corteOnda && indice + 1u == modelo.camadas.size()) {
                 for (uint32_t k = 0u; k < corteOnda; ++k) {
                     const auto janela = planejar_janela_misturador_final(linhas(k));
                     (void)combinar_MoE(k, modelo.finalHC.norma, true, janela.linhas, 0, linhas(k));
                 }
             }
-            for (uint32_t k = corteOnda; k < subblocos; ++k) {
-                passo_pos_saida_lookahead(indice, k, k - corteOnda, cedeShared ? (subblocos - corteOnda) : 0u);
+            for (uint32_t k = kCurIni; k < kCurFim; ++k) {
+                passo_pos_saida_lookahead(indice, k, k - kCurIni, cedeShared ? subsOnda : 0u, kCurIni);
             }
-            enfileirar_moe_fatia(indice, corteOnda, subblocos, true, indice + 1u < modelo.camadas.size());
+        }
+        const bool proxEhSegundaMetade = (kCurIni == 0u);
+        const uint32_t idxProxOnda = proxEhSegundaMetade ? indice : (indice + 1u);
+        const uint32_t idxProxOp = proxEhSegundaMetade ? (indice + 1u) : (indice + 1u);
+        const bool proxOndaValida = (idxProxOnda < uint32_t(modelo.camadas.size())) &&
+                                    (idxProxOp < uint32_t(modelo.camadas.size())) &&
+                                    (idxProxOp > CAMADA_PLE);
+        const bool proxOndaQSA = proxOndaValida && modelo.camadas[idxProxOnda].QSA;
+        const bool proxOndaComHCBaixo = proxOndaValida && (proxOndaQSA ? cedeHCBaixoQSA : cedeHCBaixoBase);
+        enfileirar_moe_fatia(indice, kCurIni, kCurFim, true, adiarAcum, proxOndaComHCBaixo, proxOndaQSA);
+    };
+    if (cruzamentoDuasOndas) {
+        for (uint32_t k = 0u; k < corteOnda; ++k) {
+            executar_preparo_subbloco_lookahead(0u, k);
+        }
+    }
+    for (uint32_t indice = 0; !cruzamentoTresOndas && indice < modelo.camadas.size(); ++indice) {
+        if (cruzamentoDuasOndas) {
+            executar_meia_onda_cruzada(
+                indice, 0u, corteOnda, true, indice, corteOnda, subblocos, true);
+            executar_meia_onda_cruzada(
+                indice, corteOnda, subblocos, indice + 1u < modelo.camadas.size(), indice + 1u,
+                0u, corteOnda, indice + 1u < modelo.camadas.size());
             continue;
         }
         if (cedeLookaheadDenso) {
@@ -1379,7 +1618,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
                     executar_recorrencia_onda_sub(indice, k, k == 0u);
                 }
                 for (uint32_t k = 0; k < subblocosElegiveis; ++k) {
-                    passo_pos_saida_lookahead(indice, k, k, (cedeShared && k < subblocosShared) ? subblocosShared : 0u);
+                    passo_pos_saida_lookahead(indice, k, k, (cedeShared && k < subblocosShared) ? subblocosShared : 0u, 0u);
                 }
             } else {
                 for (uint32_t k = 0; k < subblocosElegiveis; ++k) {
@@ -1395,7 +1634,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
                         const PontoGuarda pg = configuracao.guardarInicioUltimo ? PontoGuarda::FRONTEIRA : PontoGuarda::FIM;
                         (*configuracao.guardarCamada)(indice, EstadosGuarda::RECORRENCIA, pg);
                     }
-                    passo_pos_saida_lookahead(indice, k, k, (cedeShared && k < subblocosShared) ? subblocosShared : 0u);
+                    passo_pos_saida_lookahead(indice, k, k, (cedeShared && k < subblocosShared) ? subblocosShared : 0u, 0u);
                 }
             }
             for (uint32_t k = subblocosElegiveis; k < subblocos; ++k) {
@@ -1423,6 +1662,12 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             const auto janela = planejar_janela_misturador_final(linhas(k));
             contadoresFinal = combinar_MoE(k, modelo.finalHC.norma, true, janela.linhas, 0, linhas(k));
         }
+    }
+    if (usarCombinacaoDiretaShared && configuracao.npu) {
+        configuracao.npu->registrar_quiescencia_moe_direto(fluxo);
+    }
+    if (usouConsumoSaidaFundido && configuracao.npu) {
+        configuracao.npu->registrar_quiescencia_saida_densa_fundida(fluxo);
     }
     if (!configuracao.pularCabeca) {
         const uint32_t m = linhas(ultimo);

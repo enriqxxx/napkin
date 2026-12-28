@@ -16,15 +16,12 @@
  *   `saidaN[k]`.
  *
  * @package megakernel.gfx1151.NPU.E3
- * @llmdoc Compilado exclusivamente no Windows (`_WIN32`), compartilhando o `.xclbin` universal MemTile-residente
+ * @llmdoc Compartilha o `.xclbin` universal MemTile-residente
  *   `_lr_urtp` de 8 colunas (`0,00 ms` de troca de PDI) com `in_proj` e `shared_gate_up`. Qualquer falha de
  *   quantização, `wait2`, `ERT` ou prazo sinaliza `moe_grande::SAIDA_DENSA_NPU_FALHOU` no latch de erro verificado em
  *   `moe_grande::concluir`.
  */
 #pragma once
-#ifndef _WIN32
-#error "saida_densa_e3 requires native Windows with XRT"
-#endif
 
 #include "denso_lookahead_e3.hip.h"
 #include <cstddef>
@@ -48,8 +45,11 @@ inline constexpr uint32_t METADES_K_SAIDA_DENSA_E3 =
         ? uint32_t(K_SAIDA_DENSA_E3 / K_METADE_SAIDA_DENSA_E3)
         : 2u;
 
-/** @llmdoc Máximo de canais `N` múltiplos de `1024` cedidos à NPU em `out_proj / o_proj` (`2048` no `Qwen4` e no `Flash-Next`). */
-inline constexpr int N_SAIDA_TOTAL_E3 = (int(dimensoes_modelo::OCULTO) / 1024) * 1024;
+/** @llmdoc Canais lógicos `OCULTO` cobertos pelo ramo integral de `out_proj / o_proj` (`2048` no `Qwen4`, `2560` no `Flash-Next`). */
+inline constexpr int N_SAIDA_LOGICO_E3 = int(dimensoes_modelo::OCULTO);
+
+/** @llmdoc Colunas físicas `N` múltiplas de `1024` do artefato `.e3` integral de saída (`2048` no `Qwen4`, `3072` com zero-pad no `Flash-Next`). */
+inline constexpr int N_SAIDA_TOTAL_E3 = ((int(dimensoes_modelo::OCULTO) + 1023) / 1024) * 1024;
 
 /** @llmdoc Metade de canais `N` (`1024`) na divisão parcial NPU + GPU. */
 inline constexpr int N_SAIDA_METADE_E3 = 1024;
@@ -59,7 +59,7 @@ inline constexpr bool MODELO_SUPORTA_SAIDA_DENSA_E3 =
     (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO || propriedades_modelo::ENTRADAS_MXFP4) &&
     (K_SAIDA_DENSA_E3 == int(METADES_K_SAIDA_DENSA_E3) * K_METADE_SAIDA_DENSA_E3) &&
     (METADES_K_SAIDA_DENSA_E3 == 2u || METADES_K_SAIDA_DENSA_E3 == 3u) &&
-    (N_SAIDA_TOTAL_E3 == 2048);
+    (N_SAIDA_TOTAL_E3 == 2048 || N_SAIDA_TOTAL_E3 == 3072);
 
 /** Política de repartição de `out_proj` GDN / `o_proj` QSA por sub-bloco `k` entre NPU XDNA 2 e GPU `gfx1151`. */
 enum class ModoSaidaDensaE3 : uint8_t {
@@ -99,13 +99,13 @@ inline void exigir_forma_saida_E3(const Forma &forma, int n_esp, const std::stri
 }
 
 /**
- * Escolhe quantos canais (`0`, `1024` ou `2048`) de `out_proj` / `o_proj` o sub-bloco `k` cede à NPU XDNA 2.
+ * Escolhe quantos canais lógicos (`0`, `1024` ou `N_SAIDA_LOGICO_E3`) de `out_proj` / `o_proj` o sub-bloco `k` cede à NPU XDNA 2.
  *
  * @param modo política ativa de saída densa
  * @param eh_qsa verdadeiro em camada QSA (`o_proj`), falso em camada GDN (`out_proj`); reservado pela interface comum
  * @param k índice do sub-bloco elegível (`0 .. subblocos_elegiveis - 1`)
  * @param subblocos_elegiveis quantidade de sub-blocos elegíveis (`m >= 1024`) na chamada
- * @return uint32_t `0`, `1024` ou `2048` canais calculados pela NPU
+ * @return uint32_t `0`, `1024` ou `N_SAIDA_LOGICO_E3` (`2048` no `Qwen4`, `2560` no `Flash-Next`) canais calculados pela NPU
  */
 constexpr uint32_t canais_saida_densa_E3(
     ModoSaidaDensaE3 modo, bool eh_qsa, uint32_t k, uint32_t subblocos_elegiveis) noexcept {
@@ -118,23 +118,22 @@ constexpr uint32_t canais_saida_densa_E3(
     case ModoSaidaDensaE3::HIBRIDO: {
       const uint32_t corte = subblocos_elegiveis / 2u;
       const bool borda_onda = (k + 1u == subblocos_elegiveis) ||
-          (subblocos_elegiveis >= 4u && k + 1u == corte);
-      return borda_onda ? uint32_t(N_SAIDA_METADE_E3) : uint32_t(N_SAIDA_TOTAL_E3);
+          (subblocos_elegiveis >= 2u && k + 1u == corte);
+      return borda_onda ? uint32_t(N_SAIDA_METADE_E3) : uint32_t(N_SAIDA_LOGICO_E3);
     }
     case ModoSaidaDensaE3::MISTO:
-      return (k + 1u < subblocos_elegiveis) ? uint32_t(N_SAIDA_TOTAL_E3) : uint32_t(N_SAIDA_METADE_E3);
+      return (k + 1u < subblocos_elegiveis) ? uint32_t(N_SAIDA_LOGICO_E3) : uint32_t(N_SAIDA_METADE_E3);
     case ModoSaidaDensaE3::ANTECIPADO:
-      return (k + 1u < subblocos_elegiveis) ? uint32_t(N_SAIDA_TOTAL_E3) : 0u;
+      return (k + 1u < subblocos_elegiveis) ? uint32_t(N_SAIDA_LOGICO_E3) : 0u;
     case ModoSaidaDensaE3::TOTAL:
-      return uint32_t(N_SAIDA_TOTAL_E3);
+      return uint32_t(N_SAIDA_LOGICO_E3);
     case ModoSaidaDensaE3::ADAPTATIVO:
-      if constexpr (int(dimensoes_modelo::OCULTO) > N_SAIDA_TOTAL_E3) {
-        return uint32_t(N_SAIDA_TOTAL_E3);
+      if constexpr (N_SAIDA_LOGICO_E3 == 2048) {
+        if (subblocos_elegiveis <= 2u) {
+          return (k + 1u < subblocos_elegiveis) ? uint32_t(N_SAIDA_LOGICO_E3) : uint32_t(N_SAIDA_METADE_E3);
+        }
       }
-      if (subblocos_elegiveis <= 2u) {
-        return (k + 1u < subblocos_elegiveis) ? uint32_t(N_SAIDA_TOTAL_E3) : uint32_t(N_SAIDA_METADE_E3);
-      }
-      return uint32_t(N_SAIDA_TOTAL_E3);
+      return uint32_t(N_SAIDA_LOGICO_E3);
     default:
       return 0u;
   }
@@ -190,6 +189,13 @@ __global__ __launch_bounds__(256) inline void preparar_B_saida_W8_metadeK_E3(
        item += static_cast<size_t>(gridDim.x) * blockDim.x) {
     const uint32_t col = static_cast<uint32_t>(item / grupos_k8);
     const uint32_t gk8 = static_cast<uint32_t>(item % grupos_k8);
+    uint8_t *destino = B_out + indice_B(static_cast<int>(col), static_cast<int>(gk8),
+                                        forma.reducao, forma.colunas_unidade) * 9u;
+    if (col >= uint32_t(dimensoes_modelo::OCULTO)) {
+      #pragma unroll
+      for (int i = 0; i < 9; ++i) destino[i] = 0u;
+      continue;
+    }
     const int8_t *linha = pesos + static_cast<size_t>(col) * passo_peso + static_cast<size_t>(desl_k) +
                           static_cast<size_t>(gk8) * 8u;
     uint16_t valores[8];
@@ -202,8 +208,6 @@ __global__ __launch_bounds__(256) inline void preparar_B_saida_W8_metadeK_E3(
       const unsigned exp_e = (bits >> 7) & 255u;
       if (exp_e > expoente) expoente = exp_e;
     }
-    uint8_t *destino = B_out + indice_B(static_cast<int>(col), static_cast<int>(gk8),
-                                        forma.reducao, forma.colunas_unidade) * 9u;
     destino[0] = static_cast<uint8_t>(expoente);
     #pragma unroll
     for (int e = 0; e < 8; ++e) {
@@ -238,6 +242,13 @@ __global__ __launch_bounds__(256) inline void preparar_B_saida_MXFP4_metadeK_E3(
        item += static_cast<size_t>(gridDim.x) * blockDim.x) {
     const uint32_t col = static_cast<uint32_t>(item / grupos_k8);
     const uint32_t gk8 = static_cast<uint32_t>(item % grupos_k8);
+    uint8_t *destino = B_out + indice_B(static_cast<int>(col), static_cast<int>(gk8),
+                                        forma.reducao, forma.colunas_unidade) * 9u;
+    if (col >= uint32_t(dimensoes_modelo::OCULTO)) {
+      #pragma unroll
+      for (int i = 0; i < 9; ++i) destino[i] = 0u;
+      continue;
+    }
     const size_t tile_abs = static_cast<size_t>(col >> 4);
     const size_t l16_abs = static_cast<size_t>(col & 15u);
     const size_t g32_fonte = desl_g32 + static_cast<size_t>(gk8 >> 2);
@@ -260,8 +271,6 @@ __global__ __launch_bounds__(256) inline void preparar_B_saida_MXFP4_metadeK_E3(
       const unsigned exp_e = (bits >> 7) & 255u;
       if (exp_e > expoente) expoente = exp_e;
     }
-    uint8_t *destino = B_out + indice_B(static_cast<int>(col), static_cast<int>(gk8),
-                                        forma.reducao, forma.colunas_unidade) * 9u;
     destino[0] = static_cast<uint8_t>(expoente);
     #pragma unroll
     for (int e = 0; e < 8; ++e) {
@@ -293,8 +302,7 @@ __global__ __launch_bounds__(256) inline void preparar_X_saida_dupla_sinalizado_
     uint8_t *A_dst0, uint8_t *A_dst1, uint8_t *A_dst2,
     CaixaSinalLookaheadDensoE3 *caixa, uint64_t seq, Forma forma,
     uint32_t b_ini = 0u, uint32_t b_fim = 0u, uint32_t ctas_esperados = 0u) {
-  constexpr uint32_t GRUPOS_CTA = 16u;
-  __shared__ alignas(16) uint8_t lds_a[GRUPOS_CTA][144];
+  __shared__ alignas(16) uint8_t lds_a[8][576];
   __shared__ uint32_t lds_erro;
   if (threadIdx.x == 0u) lds_erro = 0u;
   __syncthreads();
@@ -302,81 +310,9 @@ __global__ __launch_bounds__(256) inline void preparar_X_saida_dupla_sinalizado_
   const uint32_t metade_k = blockIdx.y;
   const uint16_t *const X_metade = X + static_cast<size_t>(metade_k) * static_cast<size_t>(K_METADE_SAIDA_DENSA_E3);
   uint8_t *const A_dst = (metade_k == 0u) ? A_dst0 : ((metade_k == 1u) ? A_dst1 : A_dst2);
-  const size_t grupos_k = static_cast<size_t>(forma.reducao / 8);
   const uint32_t b_lim = (b_fim == 0u) ? static_cast<uint32_t>(forma.linhas / 16) : b_fim;
-  const size_t blocos_m16 = static_cast<size_t>(b_lim - b_ini);
-  const size_t total_tiles = blocos_m16 * grupos_k;
-  const uint32_t g = threadIdx.x >> 4;
-  const uint32_t tl = threadIdx.x & 15u;
-  uint32_t erro_local = 0u;
-
-  for (size_t tile_base = static_cast<size_t>(blockIdx.x) * GRUPOS_CTA;
-       tile_base < total_tiles;
-       tile_base += static_cast<size_t>(gridDim.x) * GRUPOS_CTA) {
-    const size_t tile = tile_base + g;
-    int b = 0;
-    int grupo_K = 0;
-    if (tile < total_tiles) {
-      b = static_cast<int>(b_ini) + static_cast<int>(tile / grupos_k);
-      grupo_K = static_cast<int>(tile % grupos_k);
-      const uint32_t linha = static_cast<uint32_t>(16 * b) + tl;
-      uint8_t *slot_lds = &lds_a[g][tl * 9u];
-      if (linha >= m_real) {
-        #pragma unroll
-        for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
-      } else {
-        const uint4 pacote = *reinterpret_cast<const uint4 *>(
-            X_metade + static_cast<size_t>(linha) * static_cast<size_t>(passo_x) + static_cast<size_t>(grupo_K) * 8u);
-        const uint16_t valores[8] = {
-            static_cast<uint16_t>(pacote.x), static_cast<uint16_t>(pacote.x >> 16),
-            static_cast<uint16_t>(pacote.y), static_cast<uint16_t>(pacote.y >> 16),
-            static_cast<uint16_t>(pacote.z), static_cast<uint16_t>(pacote.z >> 16),
-            static_cast<uint16_t>(pacote.w), static_cast<uint16_t>(pacote.w >> 16),
-        };
-        unsigned expoente = 0u;
-        bool invalido = false;
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-          const unsigned atual = (valores[e] >> 7) & 255u;
-          invalido = invalido || (atual == 255u);
-          expoente = expoente > atual ? expoente : atual;
-        }
-        if (invalido) {
-          erro_local |= 1u;
-          #pragma unroll
-          for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
-        } else {
-          bool transporte = false;
-          #pragma unroll
-          for (int e = 0; e < 8; ++e) {
-            transporte = transporte || (mantissa_BF16(valores[e], expoente) > 127);
-          }
-          if (transporte && ++expoente == 255u) {
-            erro_local |= 2u;
-            #pragma unroll
-            for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
-          } else {
-            slot_lds[0] = static_cast<uint8_t>(expoente);
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-              const int m = mantissa_BF16(valores[e], expoente);
-              const int lim = m < -128 ? -128 : (m > 127 ? 127 : m);
-              slot_lds[e + 1] = static_cast<uint8_t>(static_cast<int8_t>(lim));
-            }
-          }
-        }
-      }
-    }
-    __syncthreads();
-    if (threadIdx.x < 144u) {
-      const int b0 = static_cast<int>(b_ini) + static_cast<int>(tile_base / grupos_k);
-      const int gk0 = static_cast<int>(tile_base % grupos_k);
-      auto *dst_u4 = reinterpret_cast<uint4 *>(A_dst + indice_A(16 * b0, gk0, forma) * 9u);
-      const auto *src_u4 = reinterpret_cast<const uint4 *>(&lds_a[0][0]);
-      dst_u4[threadIdx.x] = src_u4[threadIdx.x];
-    }
-    __syncthreads();
-  }
+  const uint32_t erro_local = codificar_faixa_X_onda576_E3(
+      X_metade, passo_x, m_real, A_dst, forma, b_ini, b_lim, &lds_a[threadIdx.x >> 5][0]);
 
   if (erro_local) atomicOr(&lds_erro, erro_local);
   __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
@@ -448,8 +384,9 @@ __global__ __launch_bounds__(256) inline void consumir_saida_densa_E3(
 
   if (lds_ok) {
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-    const uint32_t grupos_canais = canais_npu >> 3; // 128 ou 256
-    const uint32_t quad_grupos = grupos_canais >> 2; // 32 ou 64
+    const uint32_t n_fisico = (canais_npu + 1023u) & ~1023u;
+    const uint32_t grupos_canais_c = n_fisico >> 3; // 128, 256 ou 384 (stride físico de ladrilhos 8x8 em C)
+    const uint32_t quad_grupos = canais_npu >> 5;   // 32, 64 ou 80 (quads válidos publicados em saida_f32)
     const uint32_t blocos_m8 = (m_real + 7u) >> 3;
     const size_t total_quads = static_cast<size_t>(blocos_m8) * static_cast<size_t>(quad_grupos);
     const uint32_t onda = threadIdx.x >> 5;
@@ -461,15 +398,19 @@ __global__ __launch_bounds__(256) inline void consumir_saida_densa_E3(
 
     const size_t passo_q = static_cast<size_t>(gridDim.x) * ONDAS_CTA;
     auto carregar_fatias_c = [&](size_t q, uint4 &u0, uint4 &u1, uint4 &u2) __attribute__((always_inline)) {
+      using VecU4C = uint32_t __attribute__((ext_vector_type(4)));
       const uint32_t b8_c = static_cast<uint32_t>(q / quad_grupos);
       const uint32_t qg_c = static_cast<uint32_t>(q % quad_grupos);
       const size_t off_c =
-          (static_cast<size_t>(b8_c) * grupos_canais + static_cast<size_t>(qg_c) * 4u) * 64u +
+          (static_cast<size_t>(b8_c) * grupos_canais_c + static_cast<size_t>(qg_c) * 4u) * 64u +
           static_cast<size_t>(lane) * 8u;
-      u0 = *reinterpret_cast<const uint4 *>(c_src0 + off_c);
-      u1 = *reinterpret_cast<const uint4 *>(c_src1 + off_c);
+      const VecU4C v0 = __builtin_nontemporal_load(reinterpret_cast<const VecU4C *>(c_src0 + off_c));
+      const VecU4C v1 = __builtin_nontemporal_load(reinterpret_cast<const VecU4C *>(c_src1 + off_c));
+      u0 = make_uint4(v0[0], v0[1], v0[2], v0[3]);
+      u1 = make_uint4(v1[0], v1[1], v1[2], v1[3]);
       if constexpr (METADES_K_SAIDA_DENSA_E3 >= 3u) {
-        u2 = *reinterpret_cast<const uint4 *>(c_src2 + off_c);
+        const VecU4C v2 = __builtin_nontemporal_load(reinterpret_cast<const VecU4C *>(c_src2 + off_c));
+        u2 = make_uint4(v2[0], v2[1], v2[2], v2[3]);
       } else {
         (void)u2;
       }
@@ -479,65 +420,299 @@ __global__ __launch_bounds__(256) inline void consumir_saida_densa_E3(
     const size_t q0_ini = static_cast<size_t>(blockIdx.x) * ONDAS_CTA + onda;
     if (q0_ini < total_quads) carregar_fatias_c(q0_ini, raw0_cur, raw1_cur, raw2_cur);
 
-    for (size_t base_q = static_cast<size_t>(blockIdx.x) * ONDAS_CTA;
-         base_q < total_quads;
-         base_q += passo_q) {
-      const size_t quad = base_q + onda;
+    for (size_t quad = q0_ini; quad < total_quads; quad += passo_q) {
+      #pragma clang fp contract(off)
       const size_t quad_prox = quad + passo_q;
       uint4 raw0_prox = make_uint4(0u, 0u, 0u, 0u), raw1_prox = make_uint4(0u, 0u, 0u, 0u),
             raw2_prox = make_uint4(0u, 0u, 0u, 0u);
       if (quad_prox < total_quads) carregar_fatias_c(quad_prox, raw0_prox, raw1_prox, raw2_prox);
-      uint32_t b8 = 0u;
-      uint32_t qg = 0u;
-      if (quad < total_quads) {
-        #pragma clang fp contract(off)
-        b8 = static_cast<uint32_t>(quad / quad_grupos);
-        qg = static_cast<uint32_t>(quad % quad_grupos);
-        float vals0[8], vals1[8];
-        desempacotar_C_u4_em_f32(raw0_cur, vals0);
-        desempacotar_C_u4_em_f32(raw1_cur, vals1);
-        float vals[8];
-        if constexpr (METADES_K_SAIDA_DENSA_E3 >= 3u) {
-          float vals2[8];
-          desempacotar_C_u4_em_f32(raw2_cur, vals2);
-          #pragma unroll
-          for (uint32_t i = 0u; i < 8u; ++i) {
-            vals[i] = (vals0[i] + vals1[i]) + vals2[i];
-          }
-        } else {
-          #pragma unroll
-          for (uint32_t i = 0u; i < 8u; ++i) {
-            vals[i] = vals0[i] + vals1[i];
-          }
-        }
-        const uint32_t col_base = g_sub * 8u;
-        if (escala_int8) {
-          const auto *e = reinterpret_cast<const float4 *>(escala_int8 + qg * 32u + col_base);
-          const float4 e0 = e[0], e1 = e[1];
-          vals[0] *= e0.x; vals[1] *= e0.y; vals[2] *= e0.z; vals[3] *= e0.w;
-          vals[4] *= e1.x; vals[5] *= e1.y; vals[6] *= e1.z; vals[7] *= e1.w;
-        }
+      const uint32_t b8 = static_cast<uint32_t>(quad / quad_grupos);
+      const uint32_t qg = static_cast<uint32_t>(quad % quad_grupos);
+      float vals0[8], vals1[8];
+      desempacotar_C_u4_em_f32(raw0_cur, vals0);
+      desempacotar_C_u4_em_f32(raw1_cur, vals1);
+      float vals[8];
+      if constexpr (METADES_K_SAIDA_DENSA_E3 >= 3u) {
+        float vals2[8];
+        desempacotar_C_u4_em_f32(raw2_cur, vals2);
         #pragma unroll
         for (uint32_t i = 0u; i < 8u; ++i) {
-          lds[onda][r_in][col_base + i] = vals[i];
+          vals[i] = (vals0[i] + vals1[i]) + vals2[i];
         }
+      } else {
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+          vals[i] = vals0[i] + vals1[i];
+        }
+      }
+      const uint32_t col_base = g_sub * 8u;
+      if (escala_int8) {
+        const auto *e = reinterpret_cast<const float4 *>(escala_int8 + qg * 32u + col_base);
+        const float4 e0 = e[0], e1 = e[1];
+        vals[0] *= e0.x; vals[1] *= e0.y; vals[2] *= e0.z; vals[3] *= e0.w;
+        vals[4] *= e1.x; vals[5] *= e1.y; vals[6] *= e1.z; vals[7] *= e1.w;
+      }
+      #pragma unroll
+      for (uint32_t i = 0u; i < 8u; ++i) {
+        lds[onda][r_in][col_base + i] = vals[i];
       }
       raw0_cur = raw0_prox;
       raw1_cur = raw1_prox;
       raw2_cur = raw2_prox;
-      __syncthreads();
-      if (quad < total_quads) {
-        const uint32_t tok = b8 * 8u + r_out;
-        if (tok < m_real) {
+      sincronizar_onda_lds_E3();
+      const uint32_t tok = b8 * 8u + r_out;
+      if (tok < m_real) {
+        const float *src_lds = &lds[onda][r_out][c4_out];
+        auto *dst = reinterpret_cast<float4 *>(
+            saida_f32 + static_cast<size_t>(tok) * size_t(dimensoes_modelo::OCULTO) +
+            static_cast<size_t>(qg) * 32u + c4_out);
+        dst[0] = make_float4(src_lds[0], src_lds[1], src_lds[2], src_lds[3]);
+        dst[1] = make_float4(src_lds[4], src_lds[5], src_lds[6], src_lds[7]);
+      }
+      sincronizar_onda_lds_E3();
+    }
+  }
+
+  __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+  __syncthreads();
+  if (threadIdx.x == 0u) {
+    const uint32_t feitos =
+        __scoped_atomic_fetch_add(&caixa->ctas_consumo, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_SYSTEM) + 1u;
+    if (feitos == gridDim.x) {
+      caixa->ctas_consumo = 0u;
+      __scoped_atomic_store_n(&caixa->seq_slot_livre, seq, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    }
+  }
+}
+
+/** @llmdoc Anel coerente de `HC_baixo` (`8` slots cobrem com folga `2` ondas simultâneas sem reuso prematuro). */
+inline constexpr uint32_t SLOTS_ANEL_HC_BAIXO_E3 = 8u;
+/** @llmdoc Fatias de redução `K = 2048` de `hc_down` (`HC_LARGURA = 8192 = 4 × 2048` no `Qwen4-35B-A3B`). */
+inline constexpr uint32_t FATIAS_K_HC_BAIXO_E3 = 4u;
+/** @llmdoc Largura `K` de cada fatia de `hc_down` (`2048`). */
+inline constexpr int K_FATIA_HC_BAIXO_E3 = 2048;
+/** @llmdoc Colunas físicas `N = 1024` de `densa_M2048_K2048_N1024_lr_urtp.e3` para `HC_LINHAS_BAIXO = 260`. */
+inline constexpr int N_FISICO_HC_BAIXO_E3 = 1024;
+
+/** @llmdoc Verdadeiro nos modelos cuja geometria de Hyper-Connections cabe em `4 × K=2048, N<=1024` (`Qwen4-35B-A3B`). */
+inline constexpr bool MODELO_SUPORTA_HC_BAIXO_E3 =
+    propriedades_modelo::ENTRADAS_MXFP4_SELETIVO &&
+    (int(dimensoes_modelo::HC_LARGURA) == int(FATIAS_K_HC_BAIXO_E3) * K_FATIA_HC_BAIXO_E3) &&
+    (int(dimensoes_modelo::HC_LINHAS_BAIXO) <= N_FISICO_HC_BAIXO_E3) &&
+    ((int(dimensoes_modelo::HC_POSTO) % 32) == 0) &&
+    (int(dimensoes_modelo::HC_RAMOS) == 4);
+
+/** Ponteiros GPU imutáveis dos bancos INT8 de `hc_attn.hc_down.peso` e `hc_mlp.hc_down.peso` (`[260, 8192]`) por camada. */
+struct EntradaCamadaHCBaixoMontagemE3 {
+  uint32_t camada = 0;
+  const int8_t *peso_atn_int8 = nullptr; ///< `Lii.hc_attn.hc_down.peso`
+  const int8_t *peso_moe_int8 = nullptr; ///< `Lii.hc_mlp.hc_down.peso`
+};
+
+/** Item enfileirado em `fila_hc_urgente_` (`banco = 2 * camada + (eh_moe ? 1 : 0)`). */
+struct ItemFilaHCBaixoE3 {
+  uint32_t banco = 0;
+  uint32_t slot = 0;
+  uint64_t seq = 0;
+};
+
+/** Bytes totais dos BOs XRT do pipeline `HC_baixo` (`8` slots `A[4]`/`C[4]` e `80 × 4` bancos `B` `host_only`).
+ * @param forma_1024 forma validada de `densa_M2048_K2048_N1024_lr_urtp.e3`
+ * @return size_t bytes arredondados a 64 KiB */
+inline size_t bytes_BO_hc_baixo_E3(const Forma &forma_1024) {
+  const auto arredondar = [](size_t bytes) { return ((bytes + 65535u) / 65536u) * 65536u; };
+  const size_t cap_A = arredondar(static_cast<size_t>(forma_1024.linhas) * forma_1024.reducao / 8u * 9u);
+  const size_t cap_B = arredondar(static_cast<size_t>(forma_1024.colunas) * forma_1024.reducao / 8u * 9u);
+  const size_t cap_C = arredondar(static_cast<size_t>(forma_1024.linhas) * forma_1024.colunas * 2u);
+  return size_t(FATIAS_K_HC_BAIXO_E3) * size_t(SLOTS_ANEL_HC_BAIXO_E3) * (cap_A + cap_C) +
+         2u * size_t(dimensoes_modelo::CAMADAS) * size_t(FATIAS_K_HC_BAIXO_E3) * cap_B;
+}
+
+/** Converte FP32 em BF16 RNE com NaN canônico (mesmo contrato de `arredondar_denso`). */
+__device__ __forceinline__ uint16_t arredondar_bf16_hc_E3(float valor) {
+  const uint32_t bits = __float_as_uint(valor);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) return 0x7fc0u;
+  return static_cast<uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+/**
+ * Formata sem perda (`δ_W = 0`) uma fatia `K = 2048` (`[desl_k, desl_k + 2048)`) de `hc_down.peso` (`[260, 8192]` INT8)
+ * em `bfp16ebs8` (`N = 1024`, zerando `[260, 1024)`).
+ */
+__global__ __launch_bounds__(256) inline void preparar_B_hc_baixo_W8_fatiaK_E3(
+    const int8_t *pesos, uint8_t *B_out, uint32_t desl_k, uint32_t k_fonte, Forma forma) {
+  const size_t grupos_k8 = static_cast<size_t>(forma.reducao / 8);
+  const size_t total = static_cast<size_t>(forma.colunas) * grupos_k8;
+  const size_t passo_peso = leiaute_densas::passo_linha_int8(static_cast<uint64_t>(k_fonte));
+  for (size_t item = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       item < total;
+       item += static_cast<size_t>(gridDim.x) * blockDim.x) {
+    const uint32_t col = static_cast<uint32_t>(item / grupos_k8);
+    const uint32_t gk8 = static_cast<uint32_t>(item % grupos_k8);
+    uint8_t *destino = B_out + indice_B(static_cast<int>(col), static_cast<int>(gk8),
+                                        forma.reducao, forma.colunas_unidade) * 9u;
+    if (col >= uint32_t(dimensoes_modelo::HC_LINHAS_BAIXO)) {
+      #pragma unroll
+      for (int i = 0; i < 9; ++i) destino[i] = 0u;
+      continue;
+    }
+    const int8_t *linha = pesos + static_cast<size_t>(col) * passo_peso + static_cast<size_t>(desl_k) +
+                          static_cast<size_t>(gk8) * 8u;
+    uint16_t valores[8];
+    unsigned expoente = 0u;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const float v = static_cast<float>(linha[e]);
+      const uint16_t bits = static_cast<uint16_t>(__float_as_uint(v) >> 16);
+      valores[e] = bits;
+      const unsigned exp_e = (bits >> 7) & 255u;
+      if (exp_e > expoente) expoente = exp_e;
+    }
+    destino[0] = static_cast<uint8_t>(expoente);
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      destino[e + 1] = static_cast<uint8_t>(static_cast<int8_t>(mantissa_BF16(valores[e], expoente)));
+    }
+  }
+}
+
+/**
+ * Codifica num único lançamento 2D (`gridDim.y = 4`) as 4 fatias `K = 2048` de `normado` (`passo_x = PASSO_NORMADO`)
+ * em `A_hc[0..3][slot]` e publica `seq_a_pronto` quando o último CTA termina.
+ */
+__global__ __launch_bounds__(256) inline void preparar_X_hc_baixo_quatro_sinalizado_E3(
+    const uint16_t *X, uint32_t passo_x, uint32_t m_real,
+    uint8_t *A_dst0, uint8_t *A_dst1, uint8_t *A_dst2, uint8_t *A_dst3,
+    CaixaSinalLookaheadDensoE3 *caixa, uint64_t seq, Forma forma) {
+  __shared__ alignas(16) uint8_t lds_a[8][576];
+  __shared__ uint32_t lds_erro;
+  if (threadIdx.x == 0u) lds_erro = 0u;
+  __syncthreads();
+
+  const uint32_t fk = blockIdx.y;
+  const uint16_t *const X_fatia = X + static_cast<size_t>(fk) * static_cast<size_t>(K_FATIA_HC_BAIXO_E3);
+  uint8_t *const A_dst = (fk == 0u) ? A_dst0 : ((fk == 1u) ? A_dst1 : ((fk == 2u) ? A_dst2 : A_dst3));
+  const uint32_t erro_local = codificar_faixa_X_onda576_E3(
+      X_fatia, passo_x, m_real, A_dst, forma, 0u, static_cast<uint32_t>(forma.linhas / 16),
+      &lds_a[threadIdx.x >> 5][0]);
+
+  if (erro_local) atomicOr(&lds_erro, erro_local);
+  __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+  __syncthreads();
+
+  if (threadIdx.x == 0u) {
+    if (lds_erro) {
+      __scoped_atomic_fetch_or(&caixa->erro_preparo, lds_erro, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    }
+    const uint32_t alvo_ctas = gridDim.x * gridDim.y;
+    const uint32_t feitos =
+        __scoped_atomic_fetch_add(&caixa->ctas_preparo, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_SYSTEM) + 1u;
+    if (feitos == alvo_ctas) {
+      caixa->ctas_preparo = 0u;
+      __scoped_atomic_store_n(&caixa->seq_a_pronto, seq, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    }
+  }
+}
+
+/**
+ * Soma os 9 quad-grupos ativos (`260` canais em `288` lidos) de `C_hc[0..3][slot]`, multiplica por `escala_baixo`
+ * e aplica o epílogo exato de `ModoSaidaDensa::HC_BAIXO` (`silu(v/4)` BF16 em `baixo_bf16` + `injecao_f32`).
+ */
+__global__ __launch_bounds__(256) inline void consumir_hc_baixo_E3(
+    const uint16_t *c_src0, const uint16_t *c_src1, const uint16_t *c_src2, const uint16_t *c_src3,
+    CaixaSinalLookaheadDensoE3 *caixa, uint64_t seq, uint32_t m_real,
+    const float *escala_baixo, uint16_t *baixo_bf16, float *injecao_f32,
+    uint32_t *erro_moe, uint64_t prazo_ciclos) {
+  constexpr uint32_t ONDAS_CTA = 8u;
+  constexpr uint32_t GRUPOS_CANAIS_C = uint32_t(N_FISICO_HC_BAIXO_E3 / 8);
+  constexpr uint32_t QUADS_POSTO = uint32_t(dimensoes_modelo::HC_POSTO / 32);
+  constexpr uint32_t QUADS_ATIVOS = uint32_t((dimensoes_modelo::HC_LINHAS_BAIXO + 31) / 32);
+  __shared__ float lds[ONDAS_CTA][8][33];
+  __shared__ uint32_t lds_ok;
+
+  if (threadIdx.x == 0u) {
+    uint32_t ok = (*erro_moe == 0u) ? 1u : 0u;
+    if (ok) {
+      const uint64_t t0 = __builtin_readsteadycounter();
+      uint64_t lido = __scoped_atomic_load_n(&caixa->seq_c_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+      while (lido < seq) {
+        if (__builtin_readsteadycounter() - t0 > prazo_ciclos) break;
+        __builtin_amdgcn_s_sleep(8);
+        lido = __scoped_atomic_load_n(&caixa->seq_c_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+      }
+      const uint32_t ep = __scoped_atomic_load_n(&caixa->erro_preparo, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+      const uint32_t en = __scoped_atomic_load_n(&caixa->erro_npu, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+      if (lido < seq || lido == ~uint64_t(0) || ep != 0u || en != 0u) {
+        atomicOr(erro_moe, uint32_t(moe_grande::HC_BAIXO_NPU_FALHOU));
+        ok = 0u;
+      }
+    }
+    lds_ok = ok;
+  }
+  __syncthreads();
+
+  if (lds_ok) {
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    const uint32_t blocos_m8 = (m_real + 7u) >> 3;
+    const size_t total_quads = static_cast<size_t>(blocos_m8) * QUADS_ATIVOS;
+    const uint32_t onda = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t g_sub = lane >> 3;
+    const uint32_t r_in = lane & 7u;
+    const uint32_t r_out = lane >> 2;
+    const uint32_t c4_out = (lane & 3u) << 3;
+    const size_t passo_q = static_cast<size_t>(gridDim.x) * ONDAS_CTA;
+
+    for (size_t quad = static_cast<size_t>(blockIdx.x) * ONDAS_CTA + onda;
+         quad < total_quads;
+         quad += passo_q) {
+      #pragma clang fp contract(off)
+      const uint32_t b8 = static_cast<uint32_t>(quad / QUADS_ATIVOS);
+      const uint32_t qg = static_cast<uint32_t>(quad % QUADS_ATIVOS);
+      const size_t off_c =
+          (static_cast<size_t>(b8) * GRUPOS_CANAIS_C + static_cast<size_t>(qg) * 4u) * 64u +
+          static_cast<size_t>(lane) * 8u;
+      using VecU4HC = uint32_t __attribute__((ext_vector_type(4)));
+      const VecU4HC r0 = __builtin_nontemporal_load(reinterpret_cast<const VecU4HC *>(c_src0 + off_c));
+      const VecU4HC r1 = __builtin_nontemporal_load(reinterpret_cast<const VecU4HC *>(c_src1 + off_c));
+      const VecU4HC r2 = __builtin_nontemporal_load(reinterpret_cast<const VecU4HC *>(c_src2 + off_c));
+      const VecU4HC r3 = __builtin_nontemporal_load(reinterpret_cast<const VecU4HC *>(c_src3 + off_c));
+      float v0[8], v1[8], v2[8], v3[8];
+      desempacotar_C_u4_em_f32(make_uint4(r0[0], r0[1], r0[2], r0[3]), v0);
+      desempacotar_C_u4_em_f32(make_uint4(r1[0], r1[1], r1[2], r1[3]), v1);
+      desempacotar_C_u4_em_f32(make_uint4(r2[0], r2[1], r2[2], r2[3]), v2);
+      desempacotar_C_u4_em_f32(make_uint4(r3[0], r3[1], r3[2], r3[3]), v3);
+      const uint32_t col_sub = g_sub * 8u;
+      const uint32_t col_abs = qg * 32u + col_sub;
+      #pragma unroll
+      for (uint32_t i = 0u; i < 8u; ++i) {
+        float acc = (v0[i] + v1[i]) + (v2[i] + v3[i]);
+        const uint32_t c = col_abs + i;
+        acc = (c < uint32_t(dimensoes_modelo::HC_LINHAS_BAIXO)) ? (acc * escala_baixo[c]) : 0.0f;
+        lds[onda][r_in][col_sub + i] = acc;
+      }
+      sincronizar_onda_lds_E3();
+      const uint32_t tok = b8 * 8u + r_out;
+      if (tok < m_real) {
+        if (qg < QUADS_POSTO) {
           const float *src_lds = &lds[onda][r_out][c4_out];
-          auto *dst = reinterpret_cast<float4 *>(
-              saida_f32 + static_cast<size_t>(tok) * size_t(dimensoes_modelo::OCULTO) +
-              static_cast<size_t>(qg) * 32u + c4_out);
-          dst[0] = make_float4(src_lds[0], src_lds[1], src_lds[2], src_lds[3]);
-          dst[1] = make_float4(src_lds[4], src_lds[5], src_lds[6], src_lds[7]);
+          uint16_t bf[8];
+          #pragma unroll
+          for (uint32_t i = 0u; i < 8u; ++i) {
+            const float ent = src_lds[i] * 0.25f;
+            bf[i] = arredondar_bf16_hc_E3(ent / (1.0f + __builtin_expf(-ent)));
+          }
+          *reinterpret_cast<uint4 *>(
+              baixo_bf16 + static_cast<size_t>(tok) * size_t(dimensoes_modelo::HC_POSTO) +
+              static_cast<size_t>(qg) * 32u + c4_out) = *reinterpret_cast<const uint4 *>(bf);
+        } else if (c4_out == 0u && injecao_f32 != nullptr) {
+          const float *src_lds = &lds[onda][r_out][0];
+          *reinterpret_cast<float4 *>(
+              injecao_f32 + static_cast<size_t>(tok) * size_t(dimensoes_modelo::HC_RAMOS)) =
+              make_float4(src_lds[0], src_lds[1], src_lds[2], src_lds[3]);
         }
       }
-      __syncthreads();
+      sincronizar_onda_lds_E3();
     }
   }
 

@@ -40,7 +40,7 @@ from napkin.server.motor import criar_motor
 from napkin.server.motor.condutor_lote import CondutorLote
 from napkin.server.motor.lote_simulado import (EOS_SIMULADO, MotorLoteSimulado, ResidenteLoteSimulado,
                                                 TokenizadorSimuladoLote, resposta_da_sequencia)
-from napkin.server.motor.protocolo_lote import (ROTA_LOTE_GPU, ROTA_LOTE_NPU, ErroProtocoloLote, RecusaLinha,
+from napkin.server.motor.protocolo_lote import (ROTA_LOTE_NPU, ErroProtocoloLote, RecusaLinha,
                                                  RecusaSequencia, argv_troca_lote, conferir_prontidao_lote,
                                                  ler_aceitos_lote, ler_argmax, ler_entrada, ler_fim, linha_mtp_lote)
 from napkin.server.motor.real import MotorReal, extrair_metricas_stderr
@@ -235,15 +235,16 @@ class TestesProtocolo(unittest.TestCase):
 
     def test_argv_e_prontidao(self):
         """O argv da troca ganha `serve_lote=N` e o prefixo por vaga; a prontidão tem de declarar os dois."""
-        argv = ["h.exe", "modo=serve", "prefill_grande=2048"]
+        argv = ["h.exe", "modo=serve", "prefill_grande=2048", "prefill_NPU=entrada",
+                "prefill_NPU_camadas=0", "prefill_NPU_diretorio=C:/npu"]
         for vagas in (1, 2):
-            self.assertEqual(argv_troca_lote(argv, vagas, ROTA_LOTE_GPU),
+            self.assertEqual(argv_troca_lote(argv, vagas, ROTA_LOTE_NPU),
                              argv + ["serve_lote=%d" % vagas, "lote_prefixo_reaproveitado=vaga"])
         for ruim in (argv + ["serve_lote=2"], argv + ["lote_prefixo_reaproveitado=vaga"]):
             with self.subTest(argv=ruim), self.assertRaises(ValueError):
-                argv_troca_lote(ruim, 2, ROTA_LOTE_GPU)
+                argv_troca_lote(ruim, 2, ROTA_LOTE_NPU)
         with self.assertRaises(ValueError):
-            argv_troca_lote(argv, 0, ROTA_LOTE_GPU)
+            argv_troca_lote(argv, 0, ROTA_LOTE_NPU)
         conferir_prontidao_lote("serve MTP pronto k=3 prefill_formas=0 cap=16 lote=2 prefixo=vaga", 2)
         for linha in ("serve MTP pronto k=3 prefill_formas=0 cap=16", "serve MTP pronto k=3 lote=4 prefixo=vaga",
                       "serve MTP pronto k=3 cap=16 lote=2", "serve MTP pronto k=3 cap=16 prefixo=vaga lote=2",
@@ -271,11 +272,12 @@ class TestesProtocolo(unittest.TestCase):
 
     def test_argv_lote_com_M8B(self):
         """Com `prefill_M8B=sim`, o lote exige `prefill_pedaco_M8B` válido."""
-        argv = ["h.exe", "modo=serve", "prefill_grande=2048", "prefill_M8B=sim"]
-        self.assertEqual(argv_troca_lote(argv + ["prefill_pedaco_M8B=8192"], 2, ROTA_LOTE_GPU)[-2], "serve_lote=2")
+        argv = ["h.exe", "modo=serve", "prefill_grande=2048", "prefill_NPU=entrada",
+                "prefill_NPU_camadas=0", "prefill_NPU_diretorio=C:/npu", "prefill_M8B=sim"]
+        self.assertEqual(argv_troca_lote(argv + ["prefill_pedaco_M8B=8192"], 2, ROTA_LOTE_NPU)[-2], "serve_lote=2")
         for ruim in (argv, argv + ["prefill_pedaco_M8B=3000"]):
             with self.subTest(argv=ruim[4:]), self.assertRaises(ValueError):
-                argv_troca_lote(ruim, 2, ROTA_LOTE_GPU)
+                argv_troca_lote(ruim, 2, ROTA_LOTE_NPU)
 
     def test_argv_lote_rota_NPU(self):
         """Rota NPU_entrada: as opções NPU ficam na ordem; sem uma das três chaves exigidas, ou com uma opção
@@ -285,8 +287,8 @@ class TestesProtocolo(unittest.TestCase):
         npu = argv_troca_lote(base, 4, ROTA_LOTE_NPU, 8192)
         finais = ["prefill_pedaco_M8B=8192", "serve_lote=4", "lote_prefixo_reaproveitado=vaga"]
         self.assertEqual(npu, base + finais)
-        gpu = argv_troca_lote(base, 4, ROTA_LOTE_GPU, 8192)
-        self.assertEqual(gpu, ["h.exe", "modo=serve", "prefill_grande=2048", "prefill_M8B=sim"] + finais)
+        with self.assertRaises(ValueError):
+            argv_troca_lote(base, 4, "GPU_declarada", 8192)
         for i in range(3, 6):
             with self.subTest(sem=base[i]), self.assertRaises(ValueError):
                 argv_troca_lote(base[:i] + base[i + 1:], 4, ROTA_LOTE_NPU, 8192)

@@ -946,21 +946,47 @@ __device__ __forceinline__ void executar_item_reducao(Agrupamento a, Bancos b, S
  *   amdgpu_waves_per_eu(12) pede ao alocador pelo menos 12 ondas por SIMD (no máximo 120 VGPR no gfx1151, arquivo de
  *   1536 VGPR com grânulo de 24): com blocos de TAMANHO_BLOCO_REDUCAO threads, cabem 6 CTAs por WGP, o mesmo limite da LDS.
  */
+template <bool ESPERAR_PORTA = false>
 static __global__ __launch_bounds__(TAMANHO_BLOCO_REDUCAO) __attribute__((amdgpu_waves_per_eu(12)))
 void calcular_reducao(Agrupamento a, Bancos b, Saidas s, uint32_t tokens) {
-    if(*a.erro) return;
     __shared__ uint4 memoria[UINT4_LDS_REDUCAO];
     __shared__ uint4 tabela_linhas[TOKENS_POR_FAIXA / 4];
-    const uint32_t itens = *a.numero_faixas * ITENS_POR_FAIXA_REDUCAO;
     __shared__ uint32_t bilhete_lido;
     __shared__ FaixaEspecialista faixa_lida;
+    if constexpr (ESPERAR_PORTA) {
+        if(threadIdx.x == 0) {
+            uint32_t abortar = 0u;
+            if(__hip_atomic_load(a.erro, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) {
+                abortar = 1u;
+            } else {
+                uint32_t* const porta_pronta = a.bilhete_porta + 2;
+                while(__hip_atomic_load(porta_pronta, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0u) {
+                    if(__hip_atomic_load(a.erro, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) {
+                        abortar = 1u;
+                        break;
+                    }
+                    __builtin_amdgcn_s_sleep(4);
+                }
+            }
+            bilhete_lido = abortar;
+        }
+        __syncthreads();
+        if(bilhete_lido) return;
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+    }
+    const uint32_t itens = *a.numero_faixas * ITENS_POR_FAIXA_REDUCAO;
     uint32_t* const bilhete = obter_controle_acumulador(tokens, s).bilhete;
     if(threadIdx.x == 0) {
-        const uint32_t primeiro = __hip_atomic_fetch_add(bilhete, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        bilhete_lido = primeiro;
-        if(primeiro < itens) faixa_lida = a.faixas[primeiro / ITENS_POR_FAIXA_REDUCAO];
+        if(!ESPERAR_PORTA && __hip_atomic_load(a.erro, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) {
+            bilhete_lido = ~0u;
+        } else {
+            const uint32_t primeiro = __hip_atomic_fetch_add(bilhete, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            bilhete_lido = primeiro;
+            if(primeiro < itens) faixa_lida = a.faixas[primeiro / ITENS_POR_FAIXA_REDUCAO];
+        }
     }
     __syncthreads();
+    if(!ESPERAR_PORTA && bilhete_lido == ~0u) return;
     for(;;) {
         const uint32_t item = bilhete_lido;
         if(item >= itens) break;

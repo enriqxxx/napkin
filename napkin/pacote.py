@@ -876,7 +876,7 @@ def kv_cache_padrao(molde: dict) -> str:
 
 def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas: int, contexto: int,
                         pasta_pacote: Path, pasta_motor: Path, gdn_mxfp4: int, modo: str,
-                        kv_cache: str = "bf16", usar_npu: bool = True,
+                        kv_cache: str = "bf16",
                         kv_pool_tokens: int | None = None, usar_yarn: bool = False) -> Path:
     """Monta o manifesto da combinação e a configuração do motor real para o residente vivo.
 
@@ -890,18 +890,16 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
     @param gdn_mxfp4 Modo do residente vivo.
     @param modo "fast" ou "normal" (só no nome dos arquivos).
     @param kv_cache Formato do KV cache QSA: `"bf16"` (padrão δ=0) ou `"fp8"` (opt-in OCP FP8 E4M3FN).
-    @param usar_npu Verdadeiro para manter a rota declarada no molde (`NPU_entrada`); falso para forçar
-           `ROTA_LOTE_GPU` (`"GPU_declarada"`), removendo todas as opções NPU no motor.
     @param kv_pool_tokens Capacidade total do pool KV compartilhado em tokens (`--kv-pool`, múltiplo de 16), ou None.
     @param usar_yarn Verdadeiro com `--yarn` para habilitar contextos com `yarn_fator > 1`.
     @return Path A configuração (`<id>-<modo>-<N>x<T>.json`), conferida por `conferir_perfis_vagas`.
     @throws SystemExit Combinação inexistente ou marcador desconhecido; ValueError perfil recusado pelo servidor.
     """
-    from .server.motor.protocolo_lote import ROTA_LOTE_GPU
+    from .server.motor.protocolo_lote import ROTA_LOTE_NPU
     from .server.motor.real import conferir_perfis_vagas
 
-    if os.name == "nt" and not usar_npu and (molde.get("lote") or {}).get("lote_rota") == "NPU_entrada":
-        raise SystemExit(f"{molde['modelo']}: GPU-only prefill (usar_npu=False) is forbidden on Windows; NPU is mandatory")
+    if (molde.get("lote") or {}).get("lote_rota") != ROTA_LOTE_NPU:
+        raise SystemExit(f"{molde['modelo']}: NPU_entrada is required for inference")
 
     suportados = kv_caches_suportados(molde)
     if kv_cache not in ("bf16", "fp8"):
@@ -953,16 +951,13 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
     sufixo_kv = "-kvfp8" if kv_cache == "fp8" else ""
     sufixo_pool = f"-pool{lote_kv_paginas * 16 // 1024}k" if lote_kv_paginas is not None else ""
     sufixo_yarn = "-yarn" if yarn_fator is not None else ""
-    sufixo_npu = "-nonpu" if not usar_npu else ""
-    base = f"{molde['modelo']}-{modo}-{chave_combinacao(vagas, contexto)}{sufixo_kv}{sufixo_pool}{sufixo_yarn}{sufixo_npu}"
+    base = f"{molde['modelo']}-{modo}-{chave_combinacao(vagas, contexto)}{sufixo_kv}{sufixo_pool}{sufixo_yarn}"
     manifesto = pasta_motor / f"{base}-manifest.json"
     gravar_json(manifesto, {"versao": "manifesto-napkin-v1", "modelo": molde["modelo"], "vagas": vagas,
                             "contexto": contexto, "argumentos_HOST": argv})
     entrada = {"motor_dll": motor_dll, "manifesto_referencia": str(manifesto), **molde["lote"]}
     if motor_nativo:
         entrada["motor_nativo"] = motor_nativo
-    if not usar_npu:
-        entrada["lote_rota"] = ROTA_LOTE_GPU
     if kv_cache == "fp8":
         entrada["kv_cache"] = "fp8"
     if lote_kv_paginas is not None:

@@ -236,8 +236,9 @@ public:
     }
 
     /** @copydoc PlugPrefillE3::plano_lotes_moe_roteado */
-    std::pair<uint32_t,uint32_t> plano_lotes_moe_roteado(uint32_t subblocosCheios) const noexcept override {
-        return sessao_.coordenador().plano_lotes_moe_roteado(subblocosCheios);
+    std::pair<uint32_t,uint32_t> plano_lotes_moe_roteado(uint32_t subblocosCheios,
+        bool ehQSA = false) const noexcept override {
+        return sessao_.coordenador().plano_lotes_moe_roteado(subblocosCheios,ehQSA);
     }
 
     /** @copydoc PlugPrefillE3::mascara_cache_moe_roteado */
@@ -247,24 +248,41 @@ public:
 
     /** @copydoc PlugPrefillE3::enfileirar_preparo_shared_M2048 */
     void enfileirar_preparo_shared_M2048(uint32_t camada,uint32_t k,uint32_t subblocosShared,uint32_t mReal,
-        const uint16_t* entradaMoE,hipStream_t fluxo) override {
+        const uint16_t* entradaMoE,hipStream_t fluxo,uint32_t ctasEsperadosMacro = 0u) override {
         sessao_.exigir_dono(vaga_,"enfileirar_preparo_shared_M2048");
-        sessao_.coordenador().enfileirar_preparo_shared_M2048(camada,k,subblocosShared,mReal,entradaMoE,fluxo);
+        sessao_.coordenador().enfileirar_preparo_shared_M2048(
+            camada,k,subblocosShared,mReal,entradaMoE,fluxo,ctasEsperadosMacro);
     }
 
     /** @copydoc PlugPrefillE3::enfileirar_preparo_moe_camada */
     void enfileirar_preparo_moe_camada(uint32_t camada,uint32_t subblocosCheios,
         const moe_grande::AreasVRAMMoENPU& areas,const uint16_t* entradaMoE,
-        const moe_grande::Agrupamento& agrup,hipStream_t fluxo) override {
+        const moe_grande::Agrupamento& agrup,hipStream_t fluxo,
+        bool ponteEntrePortaEReducao = false,bool urgenteAntesLookahead = true) override {
         sessao_.exigir_dono(vaga_,"enfileirar_preparo_moe_camada");
-        sessao_.coordenador().enfileirar_preparo_moe_camada(camada,subblocosCheios,areas,entradaMoE,agrup,fluxo);
+        sessao_.coordenador().enfileirar_preparo_moe_camada(
+            camada,subblocosCheios,areas,entradaMoE,agrup,fluxo,ponteEntrePortaEReducao,urgenteAntesLookahead);
     }
 
-    /** @copydoc PlugPrefillE3::enfileirar_ponte_swiglu_moe_camada */
-    void enfileirar_ponte_swiglu_moe_camada(uint32_t camada,uint32_t* erroMoE,hipStream_t fluxo,
-                                            uint8_t mascaraAlvo = 3u) override {
-        sessao_.exigir_dono(vaga_,"enfileirar_ponte_swiglu_moe_camada");
-        sessao_.coordenador().enfileirar_ponte_swiglu_moe_camada(camada,erroMoE,fluxo,mascaraAlvo);
+    /** @copydoc PlugPrefillE3::enfileirar_ponte_moe_entre_porta_e_reducao */
+    void enfileirar_ponte_moe_entre_porta_e_reducao(uint32_t camada,hipStream_t fluxo) override {
+        sessao_.exigir_dono(vaga_,"enfileirar_ponte_moe_entre_porta_e_reducao");
+        sessao_.coordenador().enfileirar_ponte_moe_entre_porta_e_reducao(camada,fluxo);
+    }
+
+    /** @copydoc PlugPrefillE3::vincular_combinacao_direta_shared_onda */
+    void vincular_combinacao_direta_shared_onda(uint32_t camada,uint32_t subsSharedOnda,const float* compartilhado,
+        const uint32_t* deslFatiaPorSub,const uint32_t* linhasPorSub,uint32_t ctasMaxPorSub,
+        prefill_grande::npu::DescritorCombinacaoDiretaSharedE3* saidaPorSub) override {
+        sessao_.exigir_dono(vaga_,"vincular_combinacao_direta_shared_onda");
+        sessao_.coordenador().vincular_combinacao_direta_shared_onda(
+            camada,subsSharedOnda,compartilhado,deslFatiaPorSub,linhasPorSub,ctasMaxPorSub,saidaPorSub);
+    }
+
+    /** @copydoc PlugPrefillE3::registrar_quiescencia_moe_direto */
+    void registrar_quiescencia_moe_direto(hipStream_t fluxo) override {
+        sessao_.exigir_dono(vaga_,"registrar_quiescencia_moe_direto");
+        sessao_.coordenador().registrar_quiescencia_moe_direto(fluxo);
     }
 
     /** @copydoc PlugPrefillE3::enfileirar_acumulo_moe_camada */
@@ -304,10 +322,13 @@ public:
 
     /** @copydoc PlugPrefillE3::enfileirar_consumo_lookahead_denso_M2048 */
     void enfileirar_consumo_lookahead_denso_M2048(uint32_t camada,bool ehQSA,uint32_t k,uint32_t subblocosElegiveis,
-        uint32_t mReal,const float* escalaInt8,float* saidaProjecao,uint32_t* erroMoE,hipStream_t fluxo) override {
+        uint32_t mReal,const float* escalaInt8,float* saidaProjecao,uint32_t* erroMoE,hipStream_t fluxo,
+        const float* escalaAB = nullptr,bool semBarreira = true,
+        uint32_t metadeLinhas = 0u,uint8_t etapaMetade = 0u) override {
         sessao_.exigir_dono(vaga_,"enfileirar_consumo_lookahead_denso_M2048");
         sessao_.coordenador().enfileirar_consumo_lookahead_denso_M2048(
-            camada,ehQSA,k,subblocosElegiveis,mReal,escalaInt8,saidaProjecao,erroMoE,fluxo);
+            camada,ehQSA,k,subblocosElegiveis,mReal,escalaInt8,saidaProjecao,erroMoE,fluxo,
+            escalaAB,semBarreira,metadeLinhas,etapaMetade);
     }
 
     /** @copydoc PlugPrefillE3::concluir_lote_lookahead_denso_M2048 */
@@ -319,6 +340,38 @@ public:
     /** @copydoc PlugPrefillE3::usa_saida_densa_NPU */
     bool usa_saida_densa_NPU() const noexcept override {
         return sessao_.dono() == std::optional<uint32_t>(vaga_) && sessao_.coordenador().usa_saida_densa_NPU();
+    }
+
+    /** @copydoc PlugPrefillE3::usa_hc_baixo_NPU */
+    bool usa_hc_baixo_NPU() const noexcept override {
+        return sessao_.dono() == std::optional<uint32_t>(vaga_) && sessao_.coordenador().usa_hc_baixo_NPU();
+    }
+
+    /** @copydoc PlugPrefillE3::usa_hc_baixo_subblocos_NPU */
+    bool usa_hc_baixo_subblocos_NPU(uint32_t subblocos,bool ehOndaQSA = false) const noexcept override {
+        return sessao_.dono() == std::optional<uint32_t>(vaga_) &&
+               sessao_.coordenador().usa_hc_baixo_subblocos_NPU(subblocos,ehOndaQSA);
+    }
+
+    /** @copydoc PlugPrefillE3::max_subblocos_hc_baixo_onda */
+    uint32_t max_subblocos_hc_baixo_onda(bool ehOndaQSA) const noexcept override {
+        return sessao_.coordenador().max_subblocos_hc_baixo_onda(ehOndaQSA);
+    }
+
+    /** @copydoc PlugPrefillE3::enfileirar_preparo_hc_baixo_M2048 */
+    uint64_t enfileirar_preparo_hc_baixo_M2048(uint32_t camada,bool ehMoE,uint32_t mReal,
+        const uint16_t* normadoX,uint32_t passoX,hipStream_t fluxo) override {
+        sessao_.exigir_dono(vaga_,"enfileirar_preparo_hc_baixo_M2048");
+        return sessao_.coordenador().enfileirar_preparo_hc_baixo_M2048(camada,ehMoE,mReal,normadoX,passoX,fluxo);
+    }
+
+    /** @copydoc PlugPrefillE3::enfileirar_consumo_hc_baixo_M2048 */
+    void enfileirar_consumo_hc_baixo_M2048(uint32_t camada,uint32_t mReal,uint64_t seq,const float* escalaBaixo,
+        uint16_t* baixoBF16,float* injecaoF32,uint32_t* erroMoE,hipStream_t fluxo,
+        bool gravarEvento,bool semBarreira = true) override {
+        sessao_.exigir_dono(vaga_,"enfileirar_consumo_hc_baixo_M2048");
+        sessao_.coordenador().enfileirar_consumo_hc_baixo_M2048(
+            camada,mReal,seq,escalaBaixo,baixoBF16,injecaoF32,erroMoE,fluxo,gravarEvento,semBarreira);
     }
 
     /** @copydoc PlugPrefillE3::ondas_maximas_cruzamento_M8B */
@@ -347,6 +400,20 @@ public:
         sessao_.exigir_dono(vaga_,"enfileirar_consumo_saida_densa_M2048");
         sessao_.coordenador().enfileirar_consumo_saida_densa_M2048(
             camada,ehQSA,k,subblocosElegiveis,mReal,escalaInt8,saidaF32,erroMoE,fluxo);
+    }
+
+    /** @copydoc PlugPrefillE3::vincular_consumo_fundido_saida_densa_M2048 */
+    prefill_grande::npu::DescritorConsumoFundidoSaidaDensaE3 vincular_consumo_fundido_saida_densa_M2048(
+        uint32_t camada,bool ehQSA,uint32_t k,uint32_t subblocosElegiveis,const float* escalaInt8) override {
+        sessao_.exigir_dono(vaga_,"vincular_consumo_fundido_saida_densa_M2048");
+        return sessao_.coordenador().vincular_consumo_fundido_saida_densa_M2048(
+            camada,ehQSA,k,subblocosElegiveis,escalaInt8);
+    }
+
+    /** @copydoc PlugPrefillE3::registrar_quiescencia_saida_densa_fundida */
+    void registrar_quiescencia_saida_densa_fundida(hipStream_t fluxo) override {
+        sessao_.exigir_dono(vaga_,"registrar_quiescencia_saida_densa_fundida");
+        sessao_.coordenador().registrar_quiescencia_saida_densa_fundida(fluxo);
     }
 
 private:

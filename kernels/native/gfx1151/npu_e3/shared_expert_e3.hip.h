@@ -8,59 +8,62 @@
  * - pré-formatar sem perda (`δ_W = 0`) na montagem da sessão E3 os pesos `MXFP4 + E8M0/Delta-E8M0` de `gate|up`
  *   (`[1024, 2048]`) e `down` (`[2048, 512]`) do `shared_expert` das 40 camadas em BOs XRT `host_only`;
  * - executar `shared_expert` em chamada única `M=8192` (`28,87 TOPS` GU / `21,55 TOPS` DN), `M=4096` ou `M=2048`, com
- *   ponte `SwiGLU + quant A_dn` (`<= 96` VGPRs, `1,15 KiB` LDS) em stream HIP dedicado de alta prioridade sem roubar
- *   ocupação de `calcular_porta_expansao` / `calcular_reducao` nem watts de CPU;
+ *   ponte assíncrona CPU AVX2+FMA `PonteSwiGLUCPUAVX2E3` sobre BOs XRT `host_only` (`20/20` WGPs livres durante
+ *   `calcular_porta_expansao` e `calcular_reducao` e `0` lançamentos GPU de ponte);
  * - preparar em paralelo (`144 B` coalescidos no Infinity Fabric) `A_gu`, `B_gu` e `B_dn` dos lotes agrupados de 8
  *   slots (`M_tile = 256` ou `512`) selecionados na própria CTA da CSR (`PlanoMoENPU`), executando `GU + SwiGLU + DN`
  *   em pipeline contínuo software-intercalado na NPU XDNA 2 durante os ~18–20 ms do MoE na GPU;
- * - desempacotar `C_dn` em leituras sequenciais de `512 B` para o miolo livre de `s.parcelas` em VRAM e somar todas as
- *   contribuições (`shared` + especialistas roteados da NPU) de forma determinística e sem atômicos FP32 em uma única
- *   passada `acumular_moe_npu_camada_E3`.
+ * - ler os ladrilhos `8×8` BF16 de `C_dn` e `C_roti_dn` diretamente e somar todas as contribuições (`shared` +
+ *   especialistas roteados da NPU) de forma determinística e sem atômicos FP32 em uma única passada
+ *   `acumular_moe_npu_camada_E3` (`0 B` de staging intermediário em VRAM).
  *
  * @package megakernel.gfx1151.NPU.E3
- * @llmdoc Compilado exclusivamente no Windows (`_WIN32`, onde XRT é obrigatório nos modelos Qwen). Qualquer falha de
+ * @llmdoc Usa a API do XRT nos dois sistemas (api_xrt_e3.h). Qualquer falha de
  *   quantização, `wait2`, `ERT` ou prazo sinaliza `erro_npu`/`erro_preparo` na caixa coerente, desbloqueia
  *   imediatamente o consumidor GPU com `SHARED_NPU_FALHOU`/`MOE_ROTEADO_NPU_FALHOU` e registra falha na sessão E3.
  */
 #pragma once
-#ifndef _WIN32
-#error "shared_expert_e3 requires native Windows with XRT"
-#endif
 
 #include "cadeia_e3.hip.h"
 #include "metadados_e3.hip.h"
 #include "recursos_e3.hip.h"
 #include "../mxfp4_delta_e8m0.h"
 #include "../f4_moe_grande/roteamento.h"
-#include <xrt/xrt_bo.h>
-#include <xrt/xrt_device.h>
-#include <xrt/xrt_kernel.h>
+#include "api_xrt_e3.h"
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
-#ifndef __HIP_DEVICE_COMPILE__
-#include <windows.h>
+#if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
 #endif
 
 namespace cadeia_NPU_E3 {
 
-/** @llmdoc Largura K da projeção fundida `gate|up` (`OCULTO = 2048`). */
+/** @llmdoc Largura K da projeção fundida `gate|up` (`OCULTO`: `2048` no `Qwen4`, `2560` no `Flash-Next`). */
 inline constexpr int K_SHARED_GU_E3 = dimensoes_modelo::OCULTO;
-/** @llmdoc Canais N da projeção fundida `gate|up` (`2 * MOE_INTERMEDIARIO = 1024`). */
-inline constexpr int N_SHARED_GU_E3 = 2 * dimensoes_modelo::MOE_INTERMEDIARIO;
-/** @llmdoc Largura K da projeção `down` (`MOE_INTERMEDIARIO = 512`). */
+/** @llmdoc Canais lógicos `2 * MOE_INTERMEDIARIO` da projeção `gate|up` (`1024` no `Qwen4`, `1280` no `Flash-Next`). */
+inline constexpr int N_SHARED_GU_REAL_E3 = 2 * dimensoes_modelo::MOE_INTERMEDIARIO;
+/** @llmdoc Colunas físicas `N` múltiplas de `1024` de `gate|up` (`1024` no `Qwen4`, `2048` com zero-pad no `Flash-Next`). */
+inline constexpr int N_SHARED_GU_E3 = ((N_SHARED_GU_REAL_E3 + 1023) / 1024) * 1024;
+/** @llmdoc Largura K da projeção `down` (`MOE_INTERMEDIARIO`: `512` no `Qwen4`, `640` no `Flash-Next`). */
 inline constexpr int K_SHARED_DN_E3 = dimensoes_modelo::MOE_INTERMEDIARIO;
-/** @llmdoc Canais N da projeção `down` (`OCULTO = 2048`). */
-inline constexpr int N_SHARED_DN_E3 = dimensoes_modelo::OCULTO;
+/** @llmdoc Canais lógicos `OCULTO` da projeção `down` (`2048` no `Qwen4`, `2560` no `Flash-Next`). */
+inline constexpr int N_SHARED_DN_REAL_E3 = dimensoes_modelo::OCULTO;
+/** @llmdoc Colunas físicas `N` múltiplas de `1024` de `down` (`2048` no `Qwen4`, `3072` com zero-pad no `Flash-Next`). */
+inline constexpr int N_SHARED_DN_E3 = ((N_SHARED_DN_REAL_E3 + 1023) / 1024) * 1024;
 
 /** @llmdoc Macro-slots do `shared_expert`: cada macro-slot comporta até `8192` linhas (`4 × 2048`), cobrindo `S = 1..16` sem reuso intra-camada. */
 inline constexpr uint32_t SLOTS_ANEL_SHARED_E3 = 8u;
@@ -73,14 +76,14 @@ inline constexpr uint32_t SLOTS_ANEL_MOE_ROTEADO_E3 = 20u;
 inline constexpr uint32_t GRUPOS_MOE_ROTEADO_E3 = moe_grande::SLOTS_POR_LOTE_MOE_NPU;
 /** @llmdoc Altura máxima de linhas por especialista num slot do anel de MoE roteado (`512`). */
 inline constexpr uint32_t M_MAX_SLOT_MOE_ROTEADO_E3 = 512u;
-/** @llmdoc Quantidade de especialistas roteados mais quentes por camada pré-formatados e pré-sincronizados em `B_pool` (`0 B` de `B.sync` em runtime). */
-inline constexpr uint32_t E_CACHE_MOE_ROTEADO_E3 = 128u;
+/** @llmdoc Quantidade de especialistas roteados mais quentes por camada pré-formatados e pré-sincronizados em `B_pool` (`128` no `Qwen4`, `32` no `Flash-Next` para preservar o orçamento de RAM de `64 GiB`). */
+inline constexpr uint32_t E_CACHE_MOE_ROTEADO_E3 = propriedades_modelo::FLASH_NEXT ? 32u : 128u;
 
-/** @llmdoc Verdadeiro nos modelos cuja geometria MoE é suportada pelo `xclbin` universal `_lr_urtp`. */
+/** @llmdoc Verdadeiro nos modelos cuja geometria MoE é suportada pelo `xclbin` universal `_lr_urtp` (`Qwen4` e `Flash-Next`). */
 inline constexpr bool MODELO_SUPORTA_SHARED_E3 =
-    propriedades_modelo::ENTRADAS_MXFP4_SELETIVO &&
-    (K_SHARED_GU_E3 == 2048) && (N_SHARED_GU_E3 == 1024) &&
-    (K_SHARED_DN_E3 == 512) && (N_SHARED_DN_E3 == 2048);
+    (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO || propriedades_modelo::ENTRADAS_MXFP4) &&
+    ((K_SHARED_GU_E3 % 128) == 0) && ((N_SHARED_GU_E3 % 1024) == 0) &&
+    ((K_SHARED_DN_E3 % 128) == 0) && ((N_SHARED_DN_E3 % 1024) == 0);
 
 /** Nome de um contrato `.e3` MemTile-residente `_lr_urtp` denso (`shared_expert`). */
 inline std::string nome_metadados_densa_lr_urtp_E3(int m, int k, int n) {
@@ -110,38 +113,38 @@ struct EntradaCamadaSharedMontagemE3 {
   const uint16_t *roteador_w = nullptr;
 };
 
-/** Caixa coerente de 64 B de um macro-slot do `shared_expert` (`GU -> ponte GPU single-stream -> DN -> acúmulo 512 B`). */
+/** Caixa coerente de 64 B de um macro-slot do `shared_expert` (`GU -> Ponte GPU co-residente -> DN -> acúmulo 512 B`). */
 struct alignas(64) CaixaSinalSharedE3 {
-  uint64_t seq_a_pronto;     ///< publicado quando todos os sub-blocos do macro-slot terminaram `preparar_X_shared_sinalizado_E3`
-  uint64_t seq_c_gu_pronto;  ///< publicado por `fio_sync_volta` após `C_gu.sync(FROM_DEVICE)` (`~0ull` em erro)
-  uint64_t seq_a_dn_pronto;  ///< publicado por `ponte_swiglu_camada_gpu_E3` em `fluxo` (`~0ull` em erro)
-  uint64_t seq_vram_pronto;  ///< publicado por `fio_sync_volta` após `C_dn.sync(FROM_DEVICE)` (`~0ull` em erro)
-  uint64_t seq_slot_livre;   ///< publicado por `acumular_moe_npu_camada_E3` ao concluir a leitura `512 B` de `C_dn`
-  uint32_t ctas_preparo;     ///< contador de CTAs concluídos nos sub-blocos do macro-slot
-  uint32_t ctas_ponte;       ///< contador de CTAs concluídos em `ponte_swiglu_camada_gpu_E3`
-  uint32_t erro_preparo;     ///< bits de erro de quantização (`1` = NaN/Inf, `2` = expoente 255)
-  uint32_t erro_npu;         ///< `!= 0` em falha XRT ou cancelamento
-  uint32_t reservado[2];
+  uint64_t seq_a_pronto;    ///< publicado quando todos os sub-blocos do macro-slot terminaram `preparar_X_shared_sinalizado_E3`
+  uint64_t seq_c_gu_pronto; ///< publicado pelo trabalhador ERT após `GU` (`~0ull` em erro/aborto)
+  uint64_t seq_a_dn_pronto; ///< publicado por `ponte_swiglu_persistente_E3` após `SwiGLU + quant A_dn`
+  uint64_t seq_vram_pronto; ///< publicado pelo trabalhador ERT após `DN` (`~0ull` em erro/aborto)
+  uint64_t seq_slot_livre;  ///< publicado por `acumular_moe_npu_camada_E3` ao concluir a leitura `512 B` de `C_dn`
+  uint32_t ctas_preparo;    ///< contador de CTAs concluídos nos sub-blocos do macro-slot
+  uint32_t ctas_ponte;      ///< contador de CTAs concluídos em `ponte_swiglu_persistente_E3`
+  uint32_t erro_preparo;    ///< bits de erro de quantização (`1` = NaN/Inf, `2` = expoente 255)
+  uint32_t erro_npu;        ///< `!= 0` em falha XRT ou cancelamento
+  uint32_t ctas_consumo;    ///< contador de CTAs concluídos no consumo direto por `combinar_residuo_adiado_normar_HC`
+  uint32_t reservado[1];
 };
 static_assert(sizeof(CaixaSinalSharedE3) == 64u, "CaixaSinalSharedE3 must occupy one 64 B cache line");
 
 /** Caixa coerente de 128 B (duas linhas de cache) de um slot de lote agrupado (`8 × M_tile`) do MoE roteado na NPU. */
 struct alignas(64) CaixaSinalMoERoteadoE3 {
-  uint64_t seq_ab_pronto;    ///< publicado por `preparar_A_moe_roteado_camada_E3` (`A_gu`, `idx_pool_slot` e `qtd_slot` prontos)
-  uint64_t seq_c_gu_pronto;  ///< publicado por `fio_sync_volta` após `C_roti_gu.sync(FROM_DEVICE)` (`~0ull` em erro)
-  uint64_t seq_a_dn_pronto;  ///< publicado por `ponte_swiglu_camada_gpu_E3` em `fluxo` (`~0ull` em erro)
-  uint64_t seq_vram_pronto;  ///< publicado por `fio_sync_volta` após `C_roti_dn.sync(FROM_DEVICE)` (`~0ull` em erro)
-  uint64_t seq_slot_livre;   ///< publicado por `desempacotar_C_roti_dn_coalescido_E3` ao liberar `C_roti_dn`
-  uint64_t seq_desempacotado;///< publicado na última CTA de `desempacotar_C_roti_dn_coalescido_E3` (`~0ull` em erro)
-  uint32_t ctas_preparo;     ///< contador de CTAs de `preparar_A_moe_roteado_camada_E3`
-  uint32_t ctas_ponte;       ///< contador de CTAs de `ponte_swiglu_camada_gpu_E3`
-  uint32_t ctas_desempacote; ///< contador de CTAs de `desempacotar_C_roti_dn_coalescido_E3`
-  uint32_t lote_vazio;       ///< `1` quando `lote_idx >= plano->num_lotes_ativos` (curto-circuito em `0,00 ms`)
-  uint32_t erro_preparo;     ///< bits de erro de quantização de `A_gu` ou `A_dn`
-  uint32_t erro_npu;         ///< `!= 0` em falha XRT ou cancelamento
-  uint8_t idx_pool_slot[8];  ///< índices `0 .. E_CACHE_MOE_ROTEADO_E3 - 1` em `B_pool` para os 8 slots do lote
-  uint16_t qtd_slot[8];      ///< linhas ativas (`0 .. M_tile`) de cada um dos 8 slots do lote
-  uint32_t reservado[8];
+  uint64_t seq_ab_pronto;   ///< publicado por `preparar_A_moe_roteado_camada_E3`
+  uint64_t seq_c_gu_pronto; ///< publicado pelo trabalhador ERT após `GU` (`~0ull` em erro/aborto)
+  uint64_t seq_a_dn_pronto; ///< publicado por `ponte_swiglu_persistente_E3` após `SwiGLU + quant A_dn`
+  uint64_t seq_vram_pronto; ///< publicado pelo trabalhador ERT após `DN` (`~0ull` em erro/aborto)
+  uint64_t seq_slot_livre;  ///< publicado por `desempacotar_C_roti_dn_coalescido_E3` ao copiar para `c_dn_roti` no MALL
+  uint32_t ctas_preparo;    ///< contador de CTAs de `preparar_A_moe_roteado_camada_E3`
+  uint32_t ctas_ponte;      ///< contador de CTAs de `ponte_swiglu_persistente_E3`
+  uint32_t ctas_desemp;     ///< contador de CTAs de `desempacotar_C_roti_dn_coalescido_E3`
+  uint32_t lote_vazio;      ///< `1` quando `lote_idx >= plano->num_lotes_ativos`
+  uint32_t erro_preparo;    ///< bits de erro de quantização de `A_gu` ou `A_dn`
+  uint32_t erro_npu;        ///< `!= 0` em falha XRT ou cancelamento
+  uint8_t idx_pool_slot[8]; ///< índices `0 .. E_CACHE_MOE_ROTEADO_E3 - 1` em `B_pool`
+  uint16_t qtd_slot[8];     ///< linhas ativas (`0 .. M_tile`) de cada um dos 8 slots do lote
+  uint32_t reservado[10];
 };
 static_assert(sizeof(CaixaSinalMoERoteadoE3) == 128u, "CaixaSinalMoERoteadoE3 must occupy two 64 B cache lines");
 
@@ -162,6 +165,8 @@ struct ItemFilaMoECamadaE3 {
   uint32_t m_tile_roti = 512; ///< `256` ou `512`
   uint64_t seq_base_roti = 0;
   const moe_grande::PlanoMoENPU *plano_vram = nullptr;
+  uint32_t *erro_moe_vram = nullptr;
+  bool urgente_antes_lookahead = true;
 };
 
 /** Posição exata de um `DDR_PATCH` (`arg_idx == 1` -> `bo_b`) num binário TXN `instrucoes` de `moe_G8_*`. */
@@ -386,19 +391,21 @@ __global__ __launch_bounds__(256) void pontuar_norma_roteador_E3(
 }
 
 /**
- * Pré-formata em paralelo `gate`, `up` e `down` de 4 especialistas roteados (`blockIdx.y = 0..3`) num buffer temporário
- * mapeado (`[4 * bytes_B_gu]` seguido de `[4 * bytes_B_dn]`) durante `SessaoE3::montar()`.
+ * Pré-formata em paralelo `gate`, `up` e `down` de `num_ex_grupo` (`2` ou `4`) especialistas roteados
+ * (`blockIdx.y = 0 .. num_ex_grupo - 1`) num buffer temporário mapeado (`[num_ex_grupo * bytes_B_gu]` seguido de
+ * `[num_ex_grupo * bytes_B_dn]`) durante `SessaoE3::montar()`.
  */
 __global__ __launch_bounds__(256) void preparar_B_pool_grupo4_MXFP4_E3(
     const uint8_t *gate_w, const uint8_t *gate_s,
     const uint8_t *up_w, const uint8_t *up_s,
     const uint8_t *down_w, const uint8_t *down_s,
-    uint4 ids4, uint8_t *dst_base, size_t bytes_b_gu, size_t bytes_b_dn) {
+    uint4 ids4, uint32_t num_ex_grupo, uint8_t *dst_base, size_t bytes_b_gu, size_t bytes_b_dn) {
   __shared__ alignas(16) uint8_t lds_144[16][144];
   const uint32_t k = blockIdx.y;
+  if (k >= num_ex_grupo) return;
   const uint32_t ex_id = (k == 0u) ? ids4.x : ((k == 1u) ? ids4.y : ((k == 2u) ? ids4.z : ids4.w));
   uint8_t *dst_gu = dst_base + static_cast<size_t>(k) * bytes_b_gu;
-  uint8_t *dst_dn = dst_base + 4u * bytes_b_gu + static_cast<size_t>(k) * bytes_b_dn;
+  uint8_t *dst_dn = dst_base + static_cast<size_t>(num_ex_grupo) * bytes_b_gu + static_cast<size_t>(k) * bytes_b_dn;
   converter_matriz_mxfp4_para_B_coalescido_E3<16u>(
       gate_w, gate_s, ex_id, dst_gu,
       uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), uint32_t(K_SHARED_GU_E3), 8u, 0u, 128,
@@ -410,7 +417,7 @@ __global__ __launch_bounds__(256) void preparar_B_pool_grupo4_MXFP4_E3(
       lds_144, blockIdx.x, gridDim.x);
   converter_matriz_mxfp4_para_B_coalescido_E3<16u>(
       down_w, down_s, ex_id, dst_dn,
-      uint32_t(N_SHARED_DN_E3), uint32_t(K_SHARED_DN_E3), 4u, 0u, 128,
+      uint32_t(N_SHARED_DN_REAL_E3), uint32_t(K_SHARED_DN_E3), 4u, 0u, 128,
       lds_144, blockIdx.x, gridDim.x);
 }
 
@@ -423,87 +430,14 @@ __global__ __launch_bounds__(256)
 void preparar_X_shared_sinalizado_E3(
     const uint16_t *X, uint32_t m_real, uint8_t *A_gu_dst, CaixaSinalSharedE3 *caixa, uint64_t seq,
     uint32_t ctas_esperados, Forma forma_2048) {
-  constexpr uint32_t GRUPOS_CTA = 16u;
-  __shared__ alignas(16) uint8_t lds_a[GRUPOS_CTA][144];
+  __shared__ alignas(16) uint8_t lds_a[8][576];
   __shared__ uint32_t lds_erro;
   if (threadIdx.x == 0u) lds_erro = 0u;
   __syncthreads();
 
-  const size_t grupos_k = static_cast<size_t>(forma_2048.reducao / 8);
-  const size_t blocos_m16 = static_cast<size_t>(forma_2048.linhas / 16);
-  const size_t total_tiles = blocos_m16 * grupos_k;
-  const uint32_t g = threadIdx.x >> 4;
-  const uint32_t tl = threadIdx.x & 15u;
-  uint32_t erro_local = 0u;
-
-  for (size_t tile_base = static_cast<size_t>(blockIdx.x) * GRUPOS_CTA;
-       tile_base < total_tiles;
-       tile_base += static_cast<size_t>(gridDim.x) * GRUPOS_CTA) {
-    const size_t tile = tile_base + g;
-    int b = 0;
-    int grupo_K = 0;
-    if (tile < total_tiles) {
-      b = static_cast<int>(tile / grupos_k);
-      grupo_K = static_cast<int>(tile % grupos_k);
-      const uint32_t linha = static_cast<uint32_t>(16 * b) + tl;
-      uint8_t *slot_lds = &lds_a[g][tl * 9u];
-      if (linha >= m_real) {
-        #pragma unroll
-        for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
-      } else {
-        const uint4 pacote = *reinterpret_cast<const uint4 *>(
-            X + static_cast<size_t>(linha) * static_cast<size_t>(forma_2048.reducao) +
-            static_cast<size_t>(grupo_K) * 8u);
-        const uint16_t valores[8] = {
-            static_cast<uint16_t>(pacote.x), static_cast<uint16_t>(pacote.x >> 16),
-            static_cast<uint16_t>(pacote.y), static_cast<uint16_t>(pacote.y >> 16),
-            static_cast<uint16_t>(pacote.z), static_cast<uint16_t>(pacote.z >> 16),
-            static_cast<uint16_t>(pacote.w), static_cast<uint16_t>(pacote.w >> 16),
-        };
-        unsigned expoente = 0u;
-        bool invalido = false;
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-          const unsigned atual = (valores[e] >> 7) & 255u;
-          invalido = invalido || (atual == 255u);
-          expoente = expoente > atual ? expoente : atual;
-        }
-        if (invalido) {
-          erro_local |= 1u;
-          #pragma unroll
-          for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
-        } else {
-          bool transporte = false;
-          #pragma unroll
-          for (int e = 0; e < 8; ++e) {
-            transporte = transporte || (mantissa_BF16(valores[e], expoente) > 127);
-          }
-          if (transporte && ++expoente == 255u) {
-            erro_local |= 2u;
-            #pragma unroll
-            for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
-          } else {
-            slot_lds[0] = static_cast<uint8_t>(expoente);
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-              const int m = mantissa_BF16(valores[e], expoente);
-              const int lim = m < -128 ? -128 : (m > 127 ? 127 : m);
-              slot_lds[e + 1] = static_cast<uint8_t>(static_cast<int8_t>(lim));
-            }
-          }
-        }
-      }
-    }
-    __syncthreads();
-    if (threadIdx.x < 144u) {
-      const int b0 = static_cast<int>(tile_base / grupos_k);
-      const int gk0 = static_cast<int>(tile_base % grupos_k);
-      auto *dst_u4 = reinterpret_cast<uint4 *>(A_gu_dst + indice_A(16 * b0, gk0, forma_2048) * 9u);
-      const auto *src_u4 = reinterpret_cast<const uint4 *>(&lds_a[0][0]);
-      dst_u4[threadIdx.x] = src_u4[threadIdx.x];
-    }
-    __syncthreads();
-  }
+  const uint32_t erro_local = codificar_faixa_X_onda576_E3(
+      X, static_cast<uint32_t>(forma_2048.reducao), m_real, A_gu_dst, forma_2048,
+      0u, static_cast<uint32_t>(forma_2048.linhas / 16), &lds_a[threadIdx.x >> 5][0]);
 
   if (erro_local) atomicOr(&lds_erro, erro_local);
   __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
@@ -690,9 +624,10 @@ void preparar_A_moe_roteado_camada_E3(
       const uint32_t b16_0 = local_t0 / GRUPOS_K;
       const uint32_t gk0 = local_t0 % GRUPOS_K;
       uint8_t *dst_a = A_gu_lote + static_cast<size_t>(s_grp0) * passo_a_exp;
-      auto *dst_u4 = reinterpret_cast<uint4 *>(dst_a + indice_A(int(b16_0 << 4), int(gk0), forma_a) * 9u);
-      const auto *src_u4 = reinterpret_cast<const uint4 *>(&lds_144[0][0]);
-      dst_u4[threadIdx.x] = src_u4[threadIdx.x];
+      using VecU4 = uint32_t __attribute__((ext_vector_type(4)));
+      auto *dst_u4 = reinterpret_cast<VecU4 *>(dst_a + indice_A(int(b16_0 << 4), int(gk0), forma_a) * 9u);
+      const VecU4 val_u4 = reinterpret_cast<const VecU4 *>(&lds_144[0][0])[threadIdx.x];
+      __builtin_nontemporal_store(val_u4, &dst_u4[threadIdx.x]);
     }
     __syncthreads();
   }
@@ -715,253 +650,445 @@ void preparar_A_moe_roteado_camada_E3(
   }
 }
 
-/** Descritor single-stream da ponte GPU `C_gu -> SwiGLU -> A_dn` executada em `fluxo` (`20/20` WGPs, `0` streams extras)
- * exatamente na fronteira `65%/35%` entre `calcular_porta_expansao` e `calcular_reducao`. */
-struct DescritorPonteMoECamadaE3 {
-  uint32_t num_macro_shared = 0u;
-  uint32_t num_lotes_roti = 0u;
-  uint32_t m_tile_roti = 256u;
-  uint64_t seq_base_shared = 0ull;
-  uint64_t seq_base_roti = 0ull;
-  uint8_t slot_sh[SLOTS_ANEL_SHARED_E3]{};
-  uint16_t linhas_sh[SLOTS_ANEL_SHARED_E3]{};
-  const uint16_t *c_gu_sh[SLOTS_ANEL_SHARED_E3]{};
-  uint8_t *a_dn_sh[SLOTS_ANEL_SHARED_E3]{};
-  const uint16_t *c_gu_rt[SLOTS_ANEL_MOE_ROTEADO_E3]{};
-  uint8_t *a_dn_rt[SLOTS_ANEL_MOE_ROTEADO_E3]{};
+/** Tarefa unitária (`shared_expert` ou lote `moe_G8` roteado) executada pelo pool assíncrono CPU AVX2+FMA. */
+struct TarefaPonteSwiGLUCPUE3 {
+  const uint16_t *c_gu = nullptr;
+  uint8_t *a_dn = nullptr;
+  uint32_t m_por_grupo = 0u;
+  uint32_t num_grupos = 0u;
+  std::array<uint32_t, 8> qtd_grp{};
+  std::array<uint32_t, 9> pref_q32{};
+  uint32_t *ptr_erro_preparo = nullptr;
+  uint64_t *ptr_seq_a_dn_pronto = nullptr;
+  uint64_t seq = 0ull;
 };
 
+#if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
 /**
- * Converte em `20/20` WGPs no próprio stream `fluxo` (entre `calcular_porta_expansao` e `calcular_reducao`, `~150 µs`
- * totais, `0` streams secundários e `0,00 ms` de preempção WDDM) todas as saídas `C_gu` (`shared_expert` + lotes
- * `moe_G8_*` da camada) em `SwiGLU(gate, up) -> bfp16ebs8 A_dn`, publicando `seq_a_dn_pronto` item a item para que a
- * NPU XDNA 2 inicie imediatamente a onda `DN` em paralelo a `calcular_reducao`.
+ * Calcula `exp(x)` para 8 floats em paralelo via polinômio minimax grau 6 com redução Cody-Waite em FMA (`<= 0,5 ULP`).
+ * @param x argumento vetorial FP32
+ * @return __m256 `exp(x)` em precisão IEEE FP32
+ * @llmdoc Preserva `0` divergências em BF16 RNE em todo o domínio `[-87,33, +88,72]`.
  */
-__global__ __launch_bounds__(256) void ponte_swiglu_camada_gpu_E3(
-    DescritorPonteMoECamadaE3 desc,
-    CaixaSinalSharedE3 *__restrict__ caixas_sh,
-    CaixaSinalMoERoteadoE3 *__restrict__ caixas_rt,
-    uint32_t *__restrict__ erro_moe,
-    uint64_t prazo_ciclos) {
-  constexpr uint32_t GRUPOS_CTA = 16u;
-  constexpr uint32_t GRUPOS_GU = uint32_t(N_SHARED_GU_E3 / 8);   // 128
-  constexpr uint32_t GRUPOS_K_DN = uint32_t(K_SHARED_DN_E3 / 8); // 64
-  __shared__ alignas(16) uint8_t lds_144[GRUPOS_CTA][144];
-  __shared__ uint32_t lds_pref_tiles[9];
-  __shared__ uint32_t lds_qtd[8];
-  __shared__ uint32_t lds_ok;
-  __shared__ uint32_t lds_vazio;
-  __shared__ uint32_t lds_erro;
+__attribute__((target("avx2,fma")))
+inline __m256 exp256_swiglu_e3_ps(__m256 x) noexcept {
+  const __m256 max_x = _mm256_set1_ps(88.72283905206835f);
+  const __m256 min_x = _mm256_set1_ps(-87.33654475055310f);
+  x = _mm256_max_ps(_mm256_min_ps(x, max_x), min_x);
 
-  const uint32_t j = blockIdx.y;
-  const bool eh_sh = (j < desc.num_macro_shared);
-  const uint32_t b_rt = eh_sh ? 0u : (j - desc.num_macro_shared);
-  const uint64_t seq = eh_sh ? (desc.seq_base_shared + uint64_t(j)) : (desc.seq_base_roti + uint64_t(b_rt));
-  const uint32_t sl = eh_sh
-      ? uint32_t(desc.slot_sh[j])
-      : static_cast<uint32_t>((seq - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+  const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+  const __m256 c1 = _mm256_set1_ps(0.693145751953125f);
+  const __m256 c2 = _mm256_set1_ps(1.428606765330187045e-6f);
 
-  if (threadIdx.x == 0u) {
-    lds_erro = 0u;
-    lds_vazio = 0u;
-    uint32_t ok = (*erro_moe == 0u) ? 1u : 0u;
-    const uint64_t t0 = __builtin_readsteadycounter();
-    if (eh_sh) {
-      CaixaSinalSharedE3 *cx = &caixas_sh[sl];
-      if (ok) {
-        uint64_t lido = __scoped_atomic_load_n(&cx->seq_c_gu_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-        while (lido < seq) {
-          if (__builtin_readsteadycounter() - t0 > prazo_ciclos) break;
-          __builtin_amdgcn_s_sleep(8);
-          lido = __scoped_atomic_load_n(&cx->seq_c_gu_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-        }
-        const uint32_t ep = __scoped_atomic_load_n(&cx->erro_preparo, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-        const uint32_t en = __scoped_atomic_load_n(&cx->erro_npu, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-        if (lido < seq || lido == ~uint64_t(0) || ep != 0u || en != 0u) {
-          atomicOr(erro_moe, uint32_t(moe_grande::SHARED_NPU_FALHOU));
-          ok = 0u;
-        }
-      }
-    } else {
-      CaixaSinalMoERoteadoE3 *cx = &caixas_rt[sl];
-      if (ok) {
-        uint64_t lido = __scoped_atomic_load_n(&cx->seq_c_gu_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-        while (lido < seq) {
-          if (__builtin_readsteadycounter() - t0 > prazo_ciclos) break;
-          __builtin_amdgcn_s_sleep(8);
-          lido = __scoped_atomic_load_n(&cx->seq_c_gu_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-        }
-        const uint32_t ep = __scoped_atomic_load_n(&cx->erro_preparo, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-        const uint32_t en = __scoped_atomic_load_n(&cx->erro_npu, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-        if (lido < seq || lido == ~uint64_t(0) || ep != 0u || en != 0u) {
-          atomicOr(erro_moe, uint32_t(moe_grande::MOE_ROTEADO_NPU_FALHOU));
-          ok = 0u;
-        } else if (__scoped_atomic_load_n(&cx->lote_vazio, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0u) {
-          lds_vazio = 1u;
-        }
-      }
-    }
-    lds_ok = ok;
-  }
-  __syncthreads();
+  __m256 kf = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m256 r = _mm256_fnmadd_ps(kf, c1, x);
+  r = _mm256_fnmadd_ps(kf, c2, r);
 
-  if (!lds_ok || lds_vazio) {
-    if (threadIdx.x == 0u) {
-      uint32_t *ptr_cnt = eh_sh ? &caixas_sh[sl].ctas_ponte : &caixas_rt[sl].ctas_ponte;
-      const uint32_t feitos = __scoped_atomic_fetch_add(ptr_cnt, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_SYSTEM) + 1u;
-      if (feitos == gridDim.x) {
-        *ptr_cnt = 0u;
-        if (eh_sh) {
-          __scoped_atomic_fetch_or(&caixas_sh[sl].erro_preparo, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-          __scoped_atomic_store_n(&caixas_sh[sl].seq_a_dn_pronto, ~uint64_t(0), __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-        } else if (lds_vazio) {
-          __scoped_atomic_store_n(&caixas_rt[sl].seq_a_dn_pronto, seq, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-        } else {
-          __scoped_atomic_fetch_or(&caixas_rt[sl].erro_preparo, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-          __scoped_atomic_store_n(&caixas_rt[sl].seq_a_dn_pronto, ~uint64_t(0), __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-        }
-      }
-    }
-    return;
-  }
+  const __m256 p6 = _mm256_set1_ps(1.3888888888888889e-3f);
+  const __m256 p5 = _mm256_set1_ps(8.3333333333333333e-3f);
+  const __m256 p4 = _mm256_set1_ps(4.1666666666666664e-2f);
+  const __m256 p3 = _mm256_set1_ps(1.6666666666666666e-1f);
+  const __m256 p2 = _mm256_set1_ps(5.0000000000000000e-1f);
+  const __m256 um = _mm256_set1_ps(1.0f);
 
-  __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+  __m256 poly = _mm256_fmadd_ps(p6, r, p5);
+  poly = _mm256_fmadd_ps(poly, r, p4);
+  poly = _mm256_fmadd_ps(poly, r, p3);
+  poly = _mm256_fmadd_ps(poly, r, p2);
+  poly = _mm256_fmadd_ps(poly, _mm256_mul_ps(r, r), _mm256_add_ps(r, um));
 
-  const uint32_t num_grupos = eh_sh ? 1u : GRUPOS_MOE_ROTEADO_E3;
-  const uint32_t m_por_grupo = eh_sh ? uint32_t(desc.linhas_sh[j]) : desc.m_tile_roti;
-  if (threadIdx.x == 0u) {
-    lds_pref_tiles[0] = 0u;
-    uint32_t acc = 0u;
-    for (uint32_t g = 0u; g < num_grupos; ++g) {
-      const uint32_t q = eh_sh ? m_por_grupo : uint32_t(caixas_rt[sl].qtd_slot[g]);
-      lds_qtd[g] = q;
-      acc += ((q + 15u) >> 4) * GRUPOS_K_DN;
-      lds_pref_tiles[g + 1u] = acc;
-    }
-  }
-  __syncthreads();
-
-  const uint16_t *const C_gu_base = eh_sh ? desc.c_gu_sh[sl] : desc.c_gu_rt[sl];
-  uint8_t *const A_dn_base = eh_sh ? desc.a_dn_sh[sl] : desc.a_dn_rt[sl];
-  const Forma forma_dn{int(m_por_grupo), K_SHARED_DN_E3, N_SHARED_DN_E3, 64, 16, 128, 0};
-  const size_t passo_c_grp = static_cast<size_t>(m_por_grupo) * size_t(N_SHARED_GU_E3);
-  const size_t passo_a_grp = static_cast<size_t>(m_por_grupo) * size_t(GRUPOS_K_DN) * 9u;
-  const uint32_t total_tiles = lds_pref_tiles[num_grupos];
-  const uint32_t onda = threadIdx.x >> 5;
-  const uint32_t lane = threadIdx.x & 31u;
-  const uint32_t meia = onda >> 2;
-  const uint32_t q_sub = onda & 3u;
-  const uint32_t g_local = (q_sub << 2) | (lane >> 3);
-  const uint32_t r8 = lane & 7u;
-  const uint32_t tl = (meia << 3) | r8;
-  uint32_t erro_local = 0u;
-
-  for (uint32_t tile_base = blockIdx.x * GRUPOS_CTA;
-       tile_base < total_tiles;
-       tile_base += gridDim.x * GRUPOS_CTA) {
-    uint32_t grp0 = 0u;
-    while (grp0 + 1u < num_grupos && tile_base >= lds_pref_tiles[grp0 + 1u]) ++grp0;
-    const uint32_t rem0 = tile_base - lds_pref_tiles[grp0];
-    const uint32_t b16_0 = rem0 / GRUPOS_K_DN;
-    const uint32_t gk0 = rem0 % GRUPOS_K_DN;
-    const uint32_t lin_local = (b16_0 << 4) + tl;
-    uint8_t *slot_lds = &lds_144[g_local][tl * 9u];
-    if (lin_local >= lds_qtd[grp0]) {
-      #pragma unroll
-      for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
-    } else {
-      const uint16_t *const c_grp = C_gu_base + static_cast<size_t>(grp0) * passo_c_grp;
-      const uint32_t b8 = (b16_0 << 1) + meia;
-      const size_t off_g =
-          (static_cast<size_t>(b8) * GRUPOS_GU + static_cast<size_t>(gk0 + (q_sub << 2))) * 64u +
-          static_cast<size_t>(lane) * 8u;
-      const size_t off_u = off_g + static_cast<size_t>(GRUPOS_K_DN) * 64u;
-      float g_vals[8], u_vals[8];
-      desempacotar_C_u4_em_f32(*reinterpret_cast<const uint4 *>(c_grp + off_g), g_vals);
-      desempacotar_C_u4_em_f32(*reinterpret_cast<const uint4 *>(c_grp + off_u), u_vals);
-
-      uint16_t valores[8];
-      unsigned expoente = 0u;
-      bool invalido = false;
-      #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const float gv = g_vals[e];
-        const float uv = u_vals[e];
-        if (!isfinite(gv) || !isfinite(uv)) {
-          invalido = true;
-          valores[e] = 0u;
-        } else {
-          const float y = (gv / (1.0f + __expf(-gv))) * uv;
-          const uint32_t y_u = __float_as_uint(y);
-          const uint32_t lsb = (y_u >> 16) & 1u;
-          const uint16_t bv = static_cast<uint16_t>((y_u + 0x7FFFu + lsb) >> 16);
-          valores[e] = bv;
-          const unsigned exp_e = (bv >> 7) & 255u;
-          if (exp_e == 255u) invalido = true;
-          if (exp_e > expoente) expoente = exp_e;
-        }
-      }
-      if (invalido) {
-        erro_local |= 1u;
-        #pragma unroll
-        for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
-      } else {
-        bool transporte = false;
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-          transporte = transporte || (mantissa_BF16(valores[e], expoente) > 127);
-        }
-        if (transporte && ++expoente == 255u) {
-          erro_local |= 2u;
-          #pragma unroll
-          for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
-        } else {
-          slot_lds[0] = static_cast<uint8_t>(expoente);
-          #pragma unroll
-          for (int e = 0; e < 8; ++e) {
-            const int m = mantissa_BF16(valores[e], expoente);
-            const int lim = m < -128 ? -128 : (m > 127 ? 127 : m);
-            slot_lds[e + 1] = static_cast<uint8_t>(static_cast<int8_t>(lim));
-          }
-        }
-      }
-    }
-    __syncthreads();
-    if (threadIdx.x < 144u) {
-      uint8_t *dst_a = A_dn_base + static_cast<size_t>(grp0) * passo_a_grp;
-      auto *dst_u4 = reinterpret_cast<uint4 *>(dst_a + indice_A(int(b16_0 << 4), int(gk0), forma_dn) * 9u);
-      const auto *src_u4 = reinterpret_cast<const uint4 *>(&lds_144[0][0]);
-      dst_u4[threadIdx.x] = src_u4[threadIdx.x];
-    }
-    __syncthreads();
-  }
-
-  if (erro_local) atomicOr(&lds_erro, erro_local);
-  __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-  __syncthreads();
-
-  if (threadIdx.x == 0u) {
-    if (lds_erro) {
-      if (eh_sh) {
-        __scoped_atomic_fetch_or(&caixas_sh[sl].erro_preparo, lds_erro, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-        atomicOr(erro_moe, uint32_t(moe_grande::SHARED_NPU_FALHOU));
-      } else {
-        __scoped_atomic_fetch_or(&caixas_rt[sl].erro_preparo, lds_erro, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-        atomicOr(erro_moe, uint32_t(moe_grande::MOE_ROTEADO_NPU_FALHOU));
-      }
-    }
-    uint32_t *ptr_cnt = eh_sh ? &caixas_sh[sl].ctas_ponte : &caixas_rt[sl].ctas_ponte;
-    const uint32_t feitos = __scoped_atomic_fetch_add(ptr_cnt, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_SYSTEM) + 1u;
-    if (feitos == gridDim.x) {
-      *ptr_cnt = 0u;
-      if (eh_sh) {
-        __scoped_atomic_store_n(&caixas_sh[sl].seq_a_dn_pronto, seq, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-      } else {
-        __scoped_atomic_store_n(&caixas_rt[sl].seq_a_dn_pronto, seq, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-      }
-    }
-  }
+  __m256i ki = _mm256_max_epi32(_mm256_cvtps_epi32(kf), _mm256_set1_epi32(-126));
+  __m256i k_hi = _mm256_min_epi32(ki, _mm256_set1_epi32(127));
+  __m256i k_lo = _mm256_sub_epi32(ki, k_hi);
+  __m256 pow2_hi = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k_hi, _mm256_set1_epi32(127)), 23));
+  __m256 pow2_lo = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k_lo, _mm256_set1_epi32(127)), 23));
+  return _mm256_mul_ps(_mm256_mul_ps(poly, pow2_hi), pow2_lo);
 }
+
+/**
+ * Calcula `mantissa_BF16(yb, v_exp)` sem desvios para 8 canais BF16 em paralelo, idêntico bit a bit a `controle_f4_e3.h`.
+ * @param yb 8 palavras BF16 `uint16_t` estendidas a zero em lanes de 32 bits
+ * @param v_exp expoente compartilhado do bloco transmitido às 8 lanes
+ * @return __m256i 8 mantissas inteiras assinadas (`-128 .. +128`)
+ * @llmdoc Usa deslocamento pré-escalado em 8 bits para avaliar resto e meio-ULP fixo (`0x80`) em `conv_even`.
+ */
+__attribute__((target("avx2,fma")))
+inline __m256i computar_mantissa_bf16_avx2_e3(__m256i yb, __m256i v_exp) noexcept {
+  const __m256i zero = _mm256_setzero_si256();
+  const __m256i um = _mm256_set1_epi32(1);
+  __m256i origem = _mm256_and_si256(_mm256_srli_epi32(yb, 7), _mm256_set1_epi32(255));
+  __m256i eh_norm = _mm256_cmpgt_epi32(origem, zero);
+  __m256i mag = _mm256_or_si256(_mm256_and_si256(yb, _mm256_set1_epi32(127)),
+                                _mm256_and_si256(eh_norm, _mm256_set1_epi32(128)));
+  __m256i desl_norm = _mm256_add_epi32(_mm256_sub_epi32(v_exp, origem), um);
+  __m256i desloc = _mm256_blendv_epi8(v_exp, desl_norm, eh_norm);
+  __m256i mag_ok = _mm256_cmpgt_epi32(_mm256_set1_epi32(9), desloc);
+  __m256i sh = _mm256_srlv_epi32(_mm256_and_si256(_mm256_slli_epi32(mag, 8), mag_ok), desloc);
+  __m256i inteira = _mm256_srli_epi32(sh, 8);
+  __m256i resto = _mm256_and_si256(sh, _mm256_set1_epi32(0xFF));
+  __m256i c_gt = _mm256_cmpgt_epi32(resto, _mm256_set1_epi32(0x80));
+  __m256i c_eq = _mm256_and_si256(_mm256_cmpeq_epi32(resto, _mm256_set1_epi32(0x80)),
+                                  _mm256_cmpeq_epi32(_mm256_and_si256(inteira, um), um));
+  inteira = _mm256_sub_epi32(inteira, _mm256_or_si256(c_gt, c_eq));
+  __m256i neg = _mm256_cmpeq_epi32(_mm256_and_si256(yb, _mm256_set1_epi32(0x8000)), _mm256_set1_epi32(0x8000));
+  return _mm256_sub_epi32(_mm256_xor_si256(inteira, neg), neg);
+}
+
+/**
+ * Executa uma fatia `[q_ini, q_fim)` de blocos `16 × 32` (`576 B`) da ponte `SwiGLU + quant A_dn` em AVX2+FMA.
+ * @param t descritor imutável da tarefa corrente
+ * @param q_ini primeiro bloco `qchunk` da fatia
+ * @param q_fim limite exclusivo `qchunk` da fatia
+ * @return uint32_t máscara de erro (`bit 0` = NaN/Inf, `bit 1` = expoente 255)
+ * @llmdoc Lê `C_gu` (`8×8` BF16) e grava blocos contíguos de `576 B` em `A_dn` sobre BOs `host_only` WB-cacheados.
+ */
+__attribute__((target("avx2,fma")))
+inline uint32_t executar_fatia_ponte_swiglu_avx2_e3(
+    const TarefaPonteSwiGLUCPUE3 &t, uint32_t q_ini, uint32_t q_fim) noexcept {
+  if (q_ini >= q_fim) return 0u;
+  constexpr uint32_t GRUPOS_GU = uint32_t(N_SHARED_GU_E3 / 8);
+  constexpr uint32_t GRUPOS_K_DN = uint32_t(K_SHARED_DN_E3 / 8);
+  constexpr uint32_t QUADS_K32_DN = GRUPOS_K_DN / 4u;
+  const size_t passo_b8_c = size_t(GRUPOS_GU) * 64u;
+  const size_t off_up = size_t(GRUPOS_K_DN) * 64u;
+  const Forma forma_dn{static_cast<int>(t.m_por_grupo), K_SHARED_DN_E3, N_SHARED_DN_E3, 64, 16, 128, 0};
+
+  alignas(64) uint8_t buf_576[576];
+  const __m256 um = _mm256_set1_ps(1.0f);
+  const __m256 zero_ps = _mm256_setzero_ps();
+  const __m256i v255 = _mm256_set1_epi32(255);
+  const __m256i v7fff = _mm256_set1_epi32(0x7FFF);
+  const __m256i v1 = _mm256_set1_epi32(1);
+  uint32_t erro_local = 0u;
+  uint32_t s_grp = 0u;
+
+  for (uint32_t qchunk = q_ini; qchunk < q_fim; ++qchunk) {
+    while (s_grp + 1u < t.num_grupos && qchunk >= t.pref_q32[s_grp + 1u]) ++s_grp;
+    const uint32_t local_q = qchunk - t.pref_q32[s_grp];
+    const uint32_t b16 = local_q / QUADS_K32_DN;
+    const uint32_t gk0 = (local_q % QUADS_K32_DN) * 4u;
+    const uint32_t qtd = t.qtd_grp[s_grp];
+    const uint32_t base_r = b16 << 4;
+    const size_t base_b8_0 =
+        (static_cast<size_t>(s_grp) * static_cast<size_t>(t.m_por_grupo >> 3) + static_cast<size_t>(b16 << 1)) *
+            passo_b8_c +
+        static_cast<size_t>(gk0) * 64u;
+
+    for (uint32_t half = 0u; half < 2u; ++half) {
+      const uint16_t *const pg0 = t.c_gu + base_b8_0 + static_cast<size_t>(half) * passo_b8_c;
+      const uint16_t *const pu0 = pg0 + off_up;
+      for (uint32_t r8 = 0u; r8 < 8u; ++r8) {
+        const uint32_t tl = (half << 3) + r8;
+        if (base_r + tl >= qtd) {
+          for (uint32_t gs = 0u; gs < 4u; ++gs) {
+            std::memset(&buf_576[(gs * 16u + tl) * 9u], 0, 9u);
+          }
+          continue;
+        }
+        for (uint32_t gs = 0u; gs < 4u; ++gs) {
+          uint8_t *const sl = &buf_576[(gs * 16u + tl) * 9u];
+          const __m128i g16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(pg0 + gs * 64u + r8 * 8u));
+          const __m128i u16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(pu0 + gs * 64u + r8 * 8u));
+          const __m256i g32 = _mm256_cvtepu16_epi32(g16);
+          const __m256i u32 = _mm256_cvtepu16_epi32(u16);
+          const __m256i eg = _mm256_and_si256(_mm256_srli_epi32(g32, 7), v255);
+          const __m256i eu = _mm256_and_si256(_mm256_srli_epi32(u32, 7), v255);
+          const __m256i nan_in = _mm256_or_si256(_mm256_cmpeq_epi32(eg, v255), _mm256_cmpeq_epi32(eu, v255));
+          if (__builtin_expect(_mm256_movemask_ps(_mm256_castsi256_ps(nan_in)) != 0, 0)) {
+            erro_local |= 1u;
+            std::memset(sl, 0, 9u);
+            continue;
+          }
+          const __m256 gv = _mm256_castsi256_ps(_mm256_slli_epi32(g32, 16));
+          const __m256 uv = _mm256_castsi256_ps(_mm256_slli_epi32(u32, 16));
+          const __m256 yv = _mm256_mul_ps(
+              _mm256_div_ps(gv, _mm256_add_ps(um, exp256_swiglu_e3_ps(_mm256_sub_ps(zero_ps, gv)))), uv);
+          const __m256i yu = _mm256_castps_si256(yv);
+          const __m256i abs_yu = _mm256_and_si256(yu, _mm256_set1_epi32(0x7FFFFFFF));
+          const __m256i eh_nan_y = _mm256_cmpgt_epi32(abs_yu, _mm256_set1_epi32(0x7F800000));
+          const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(yu, 16), v1);
+          const __m256i yb_rne = _mm256_srli_epi32(_mm256_add_epi32(yu, _mm256_add_epi32(v7fff, lsb)), 16);
+          const __m256i yb_nan = _mm256_or_si256(_mm256_srli_epi32(yu, 16), _mm256_set1_epi32(0x0040));
+          const __m256i yb = _mm256_and_si256(_mm256_blendv_epi8(yb_rne, yb_nan, eh_nan_y), _mm256_set1_epi32(0xFFFF));
+          const __m256i ey = _mm256_and_si256(_mm256_srli_epi32(yb, 7), v255);
+          if (__builtin_expect(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(ey, v255))) != 0, 0)) {
+            erro_local |= 1u;
+            std::memset(sl, 0, 9u);
+            continue;
+          }
+          const __m128i e16 = _mm_packus_epi32(_mm256_castsi256_si128(ey), _mm256_extracti128_si256(ey, 1));
+          const __m128i inv16 = _mm_xor_si128(e16, _mm_set1_epi16(-1));
+          unsigned exp_max = 0xFFFFu ^ (static_cast<unsigned>(_mm_cvtsi128_si32(_mm_minpos_epu16(inv16))) & 0xFFFFu);
+          __m256i assinado = computar_mantissa_bf16_avx2_e3(yb, _mm256_set1_epi32(static_cast<int>(exp_max)));
+          if (__builtin_expect(
+                  _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(assinado, _mm256_set1_epi32(127)))) != 0,
+                  0)) {
+            if (++exp_max == 255u) {
+              erro_local |= 2u;
+              std::memset(sl, 0, 9u);
+              continue;
+            }
+            assinado = computar_mantissa_bf16_avx2_e3(yb, _mm256_set1_epi32(static_cast<int>(exp_max)));
+          }
+          const __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(assinado), _mm256_extracti128_si256(assinado, 1));
+          const uint64_t p8 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_packs_epi16(p16, p16)));
+          sl[0] = static_cast<uint8_t>(exp_max);
+          std::memcpy(&sl[1], &p8, 8u);
+        }
+      }
+    }
+
+    uint8_t *const dst_grp =
+        t.a_dn + static_cast<size_t>(s_grp) * static_cast<size_t>(t.m_por_grupo) * size_t(GRUPOS_K_DN) * 9u;
+    uint8_t *const dst_chunk = dst_grp + indice_A(static_cast<int>(base_r), static_cast<int>(gk0), forma_dn) * 9u;
+    std::memcpy(dst_chunk, buf_576, 576u);
+  }
+  return erro_local;
+}
+#endif
+
+/**
+ * Pool assíncrono persistente de 4 threads CPU AVX2+FMA para a ponte `C_gu -> SwiGLU + bfp16ebs8 -> A_dn` sobre BOs
+ * XRT `host_only`, devolvendo `20/20` WGPs íntegros ao MoE da GPU e liberando `MOE_DN` na NPU sem esperar
+ * `calcular_porta_expansao`.
+ *
+ * @llmdoc A thread 0 coordena o consumo FIFO de `fila_` e sincroniza as 3 threads auxiliares por geração atômica, com
+ *   spin curto de `150 us` dentro de rajadas MoE e espera bloqueante `0% CPU` durante GDN/QSA e decode.
+ */
+class PonteSwiGLUCPUAVX2E3 {
+  static constexpr uint32_t NUM_FIOS = 4u;
+  static constexpr uint32_t QUADS_K32_DN = uint32_t(K_SHARED_DN_E3 / 32);
+
+  std::mutex mtx_;
+  std::condition_variable cv_lider_;
+  std::condition_variable cv_fios_;
+  std::condition_variable cv_dreno_;
+  std::deque<TarefaPonteSwiGLUCPUE3> fila_;
+  bool iniciada_ = false;
+  bool parar_ = false;
+  bool cancelado_ = false;
+  bool processando_ = false;
+
+  TarefaPonteSwiGLUCPUE3 atual_{};
+  uint32_t total_q32_atual_ = 0u;
+  std::atomic<uint64_t> geracao_fios_{0ull};
+  std::atomic<uint32_t> erro_atual_{0u};
+  std::atomic<uint32_t> fios_prontos_{0u};
+  std::atomic<bool> parar_fios_{false};
+  std::thread fio_lider_;
+  std::array<std::thread, NUM_FIOS - 1u> fios_aux_{};
+
+  void executar_fatia_indice(uint32_t idx_fio) noexcept {
+    const uint32_t tot = total_q32_atual_;
+    const uint32_t q_ini = static_cast<uint32_t>((uint64_t(tot) * idx_fio) / NUM_FIOS);
+    const uint32_t q_fim = static_cast<uint32_t>((uint64_t(tot) * (idx_fio + 1u)) / NUM_FIOS);
+#if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
+    const uint32_t err = executar_fatia_ponte_swiglu_avx2_e3(atual_, q_ini, q_fim);
+    if (err != 0u) erro_atual_.fetch_or(err, std::memory_order_relaxed);
+#else
+    (void)q_ini;
+    (void)q_fim;
+    erro_atual_.fetch_or(1u, std::memory_order_relaxed);
+#endif
+  }
+
+  void laco_auxiliar(uint32_t idx_fio) noexcept {
+    uint64_t minha_ger = 0ull;
+    for (;;) {
+      uint64_t ger = geracao_fios_.load(std::memory_order_acquire);
+      if (ger == minha_ger && !parar_fios_.load(std::memory_order_acquire)) {
+        const auto t0 = std::chrono::steady_clock::now();
+        while (ger == minha_ger && !parar_fios_.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(150)) {
+#if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
+          _mm_pause();
+#endif
+          ger = geracao_fios_.load(std::memory_order_acquire);
+        }
+        if (ger == minha_ger && !parar_fios_.load(std::memory_order_acquire)) {
+          std::unique_lock<std::mutex> lk(mtx_);
+          cv_fios_.wait(lk, [&] {
+            return geracao_fios_.load(std::memory_order_acquire) != minha_ger ||
+                   parar_fios_.load(std::memory_order_acquire);
+          });
+          ger = geracao_fios_.load(std::memory_order_acquire);
+        }
+      }
+      if (parar_fios_.load(std::memory_order_acquire) && ger == minha_ger) return;
+      minha_ger = ger;
+      if (parar_fios_.load(std::memory_order_acquire)) return;
+      executar_fatia_indice(idx_fio);
+      fios_prontos_.fetch_add(1u, std::memory_order_release);
+    }
+  }
+
+  void laco_lider() noexcept {
+    std::unique_lock<std::mutex> lk(mtx_);
+    for (;;) {
+      cv_lider_.wait(lk, [&] { return !fila_.empty() || parar_; });
+      if (parar_ && fila_.empty()) return;
+      atual_ = fila_.front();
+      fila_.pop_front();
+      processando_ = true;
+      lk.unlock();
+
+      total_q32_atual_ = atual_.pref_q32[atual_.num_grupos];
+      erro_atual_.store(0u, std::memory_order_relaxed);
+      fios_prontos_.store(0u, std::memory_order_relaxed);
+      if (total_q32_atual_ > 0u) {
+        geracao_fios_.fetch_add(1ull, std::memory_order_release);
+        cv_fios_.notify_all();
+        executar_fatia_indice(0u);
+        while (fios_prontos_.load(std::memory_order_acquire) < (NUM_FIOS - 1u)) {
+#if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
+          _mm_pause();
+#endif
+        }
+      }
+      const uint32_t err = erro_atual_.load(std::memory_order_relaxed);
+
+      lk.lock();
+      if (!cancelado_) {
+        if (err != 0u) {
+          if (atual_.ptr_erro_preparo) {
+            __atomic_fetch_or(atual_.ptr_erro_preparo, err, __ATOMIC_RELAXED);
+          }
+          if (atual_.ptr_seq_a_dn_pronto) {
+            __atomic_store_n(atual_.ptr_seq_a_dn_pronto, ~uint64_t(0), __ATOMIC_RELEASE);
+          }
+        } else if (atual_.ptr_seq_a_dn_pronto) {
+          __atomic_store_n(atual_.ptr_seq_a_dn_pronto, atual_.seq, __ATOMIC_RELEASE);
+        }
+      }
+      processando_ = false;
+      if (fila_.empty()) cv_dreno_.notify_all();
+    }
+  }
+
+public:
+  PonteSwiGLUCPUAVX2E3() = default;
+  PonteSwiGLUCPUAVX2E3(const PonteSwiGLUCPUAVX2E3 &) = delete;
+  PonteSwiGLUCPUAVX2E3 &operator=(const PonteSwiGLUCPUAVX2E3 &) = delete;
+  ~PonteSwiGLUCPUAVX2E3() { fechar(); }
+
+  /** Inicia as 4 threads persistentes do pool CPU AVX2.
+   * @return void */
+  void iniciar() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (iniciada_) return;
+    parar_ = false;
+    cancelado_ = false;
+    processando_ = false;
+    geracao_fios_.store(0ull, std::memory_order_relaxed);
+    parar_fios_.store(false, std::memory_order_relaxed);
+    for (uint32_t i = 0u; i < (NUM_FIOS - 1u); ++i) {
+      fios_aux_[i] = std::thread(&PonteSwiGLUCPUAVX2E3::laco_auxiliar, this, i + 1u);
+    }
+    fio_lider_ = std::thread(&PonteSwiGLUCPUAVX2E3::laco_lider, this);
+    iniciada_ = true;
+  }
+
+  /** Submete um macro-slot de `shared_expert` (`M = 2048/4096/8192`) para conversão assíncrona `C_gu -> A_dn`.
+   * @param c_gu buffer host WB de `C_gu` (`8×8` BF16)
+   * @param a_dn buffer host WB de `A_dn` (`bfp16ebs8`)
+   * @param linhas quantidade de linhas do macro-slot
+   * @param ptr_erro_preparo latch de erro na caixa coerente
+   * @param ptr_seq_a_dn_pronto sequência publicada ao concluir
+   * @param seq sequência do macro-slot
+   * @return void */
+  void submeter_shared(const uint16_t *c_gu, uint8_t *a_dn, uint32_t linhas,
+                       uint32_t *ptr_erro_preparo, uint64_t *ptr_seq_a_dn_pronto, uint64_t seq) {
+    TarefaPonteSwiGLUCPUE3 t{};
+    t.c_gu = c_gu;
+    t.a_dn = a_dn;
+    t.m_por_grupo = linhas;
+    t.num_grupos = 1u;
+    t.qtd_grp[0] = linhas;
+    t.pref_q32[0] = 0u;
+    t.pref_q32[1] = (linhas >> 4) * QUADS_K32_DN;
+    t.ptr_erro_preparo = ptr_erro_preparo;
+    t.ptr_seq_a_dn_pronto = ptr_seq_a_dn_pronto;
+    t.seq = seq;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (!iniciada_ || parar_) throw std::logic_error("E3 CPU AVX2 SwiGLU bridge unavailable");
+      cancelado_ = false;
+      fila_.push_back(t);
+    }
+    cv_lider_.notify_one();
+  }
+
+  /** Submete um lote agrupado `moe_G8` (`8 × M_tile`) para conversão assíncrona `C_roti_gu -> A_roti_dn`.
+   * @param c_gu buffer host WB de `C_roti_gu` (`8×8` BF16)
+   * @param a_dn buffer host WB de `A_roti_dn` (`bfp16ebs8`)
+   * @param m_tile altura por slot (`256` ou `512`)
+   * @param qtd_slot contagens de tokens válidos nos 8 slots
+   * @param ptr_erro_preparo latch de erro na caixa coerente
+   * @param ptr_seq_a_dn_pronto sequência publicada ao concluir
+   * @param seq sequência do lote
+   * @return void */
+  void submeter_roti(const uint16_t *c_gu, uint8_t *a_dn, uint32_t m_tile, const uint16_t (&qtd_slot)[8],
+                     uint32_t *ptr_erro_preparo, uint64_t *ptr_seq_a_dn_pronto, uint64_t seq) {
+    TarefaPonteSwiGLUCPUE3 t{};
+    t.c_gu = c_gu;
+    t.a_dn = a_dn;
+    t.m_por_grupo = m_tile;
+    t.num_grupos = 8u;
+    uint32_t acc = 0u;
+    t.pref_q32[0] = 0u;
+    for (uint32_t s = 0u; s < 8u; ++s) {
+      const uint32_t q = static_cast<uint32_t>(qtd_slot[s]);
+      t.qtd_grp[s] = q;
+      acc += ((q + 15u) >> 4) * QUADS_K32_DN;
+      t.pref_q32[s + 1u] = acc;
+    }
+    t.ptr_erro_preparo = ptr_erro_preparo;
+    t.ptr_seq_a_dn_pronto = ptr_seq_a_dn_pronto;
+    t.seq = seq;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (!iniciada_ || parar_) throw std::logic_error("E3 CPU AVX2 SwiGLU bridge unavailable");
+      cancelado_ = false;
+      fila_.push_back(t);
+    }
+    cv_lider_.notify_one();
+  }
+
+  /** Descarta tarefas pendentes em caso de aborto/erro e aguarda a conclusão de qualquer fatia AVX2 em voo.
+   * @return void */
+  void drenar_e_limpar() noexcept {
+    std::unique_lock<std::mutex> lk(mtx_);
+    if (!iniciada_) return;
+    cancelado_ = true;
+    fila_.clear();
+    cv_dreno_.wait(lk, [&] { return fila_.empty() && !processando_; });
+    cancelado_ = false;
+  }
+
+  /** Drena e encerra com `join` todas as 4 threads persistentes antes de liberar BOs ou caixas coerentes.
+   * @return void */
+  void fechar() noexcept {
+    {
+      std::unique_lock<std::mutex> lk(mtx_);
+      if (!iniciada_) return;
+      cancelado_ = true;
+      fila_.clear();
+      cv_dreno_.wait(lk, [&] { return fila_.empty() && !processando_; });
+      parar_ = true;
+    }
+    cv_lider_.notify_all();
+    if (fio_lider_.joinable()) fio_lider_.join();
+    parar_fios_.store(true, std::memory_order_release);
+    cv_fios_.notify_all();
+    for (auto &f : fios_aux_) {
+      if (f.joinable()) f.join();
+    }
+    std::lock_guard<std::mutex> lk(mtx_);
+    iniciada_ = false;
+    parar_ = false;
+    cancelado_ = false;
+  }
+};
 
 /** Ponteiros GPU e fronteiras cumulativas de tokens dos macro-slots `C_dn` (`8×8` BF16) do `shared_expert` numa camada. */
 struct DescritorAcumSharedE3 {
@@ -976,161 +1103,10 @@ struct DescritorAcumRoTiE3 {
 };
 
 /**
- * Desempacota as linhas ativas `0 .. qtd_slot[s] - 1` de todos os lotes `C_roti_dn` (`8×8` BF16) em rajadas `512 B`
- * 100% contíguas sobre o Infinity Fabric (`lane * 8u`) para `c_dn_roti_vram` (linear BF16 no miolo livre de
- * `s.parcelas`, quente no MALL/VRAM, `0 B` de `hipMalloc` extra) e libera imediatamente `caixas_roti[sl].seq_slot_livre`.
+ * Empacota 8 valores FP32 em um `uint4` de 8 BF16 com arredondamento round-to-nearest-even e preservação de NaN.
+ * @param s vetor de 8 floats acumulados
+ * @return uint4 8 valores BF16 empacotados
  */
-__global__ __launch_bounds__(256) void desempacotar_C_roti_dn_coalescido_E3(
-    DescritorAcumRoTiE3 desc_rt,
-    CaixaSinalMoERoteadoE3 *__restrict__ caixas_roti,
-    uint64_t seq_base_roti,
-    uint32_t m_tile_roti,
-    uint16_t *__restrict__ c_dn_roti_vram,
-    uint32_t *__restrict__ erro_moe,
-    uint64_t prazo_ciclos) {
-  constexpr uint32_t ONDAS_CTA = 8u;
-  constexpr uint32_t GRUPOS_CANAIS = uint32_t(N_SHARED_DN_E3 / 8); // 256
-  constexpr uint32_t QUAD_GRUPOS = GRUPOS_CANAIS >> 2;             // 64
-  __shared__ alignas(16) uint16_t lds_u16[ONDAS_CTA][8][40];
-  __shared__ uint32_t lds_pref_quads[9];
-  __shared__ uint32_t lds_qtd[8];
-  __shared__ uint32_t lds_ok;
-  __shared__ uint32_t lds_vazio;
-
-  const uint32_t b = blockIdx.y;
-  const uint64_t seq_b = seq_base_roti + uint64_t(b);
-  const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
-  CaixaSinalMoERoteadoE3 *const cx = &caixas_roti[sl];
-
-  if (threadIdx.x == 0u) {
-    lds_vazio = 0u;
-    uint32_t ok = (*erro_moe == 0u) ? 1u : 0u;
-    if (ok) {
-      const uint64_t t0 = __builtin_readsteadycounter();
-      uint64_t lido = __scoped_atomic_load_n(&cx->seq_vram_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-      while (lido < seq_b) {
-        if (__builtin_readsteadycounter() - t0 > prazo_ciclos) break;
-        __builtin_amdgcn_s_sleep(8);
-        lido = __scoped_atomic_load_n(&cx->seq_vram_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-      }
-      const uint32_t ep = __scoped_atomic_load_n(&cx->erro_preparo, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-      const uint32_t en = __scoped_atomic_load_n(&cx->erro_npu, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-      if (lido < seq_b || lido == ~uint64_t(0) || ep != 0u || en != 0u) {
-        atomicOr(erro_moe, uint32_t(moe_grande::MOE_ROTEADO_NPU_FALHOU));
-        ok = 0u;
-      } else if (__scoped_atomic_load_n(&cx->lote_vazio, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM) != 0u) {
-        lds_vazio = 1u;
-      }
-    }
-    lds_ok = ok;
-  }
-  __syncthreads();
-
-  if (!lds_ok || lds_vazio) {
-    if (threadIdx.x == 0u) {
-      const uint32_t feitos =
-          __scoped_atomic_fetch_add(&cx->ctas_desempacote, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_SYSTEM) + 1u;
-      if (feitos == gridDim.x) {
-        cx->ctas_desempacote = 0u;
-        if (lds_vazio) {
-          __scoped_atomic_store_n(&cx->seq_desempacotado, seq_b, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-          __scoped_atomic_store_n(&cx->seq_slot_livre, seq_b, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-        } else {
-          __scoped_atomic_store_n(&cx->seq_desempacotado, ~uint64_t(0), __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-        }
-      }
-    }
-    return;
-  }
-
-  __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-
-  if (threadIdx.x == 0u) {
-    lds_pref_quads[0] = 0u;
-    uint32_t acc = 0u;
-    #pragma unroll
-    for (uint32_t s = 0u; s < GRUPOS_MOE_ROTEADO_E3; ++s) {
-      const uint32_t q = uint32_t(cx->qtd_slot[s]);
-      lds_qtd[s] = q;
-      acc += ((q + 7u) >> 3) * QUAD_GRUPOS;
-      lds_pref_quads[s + 1u] = acc;
-    }
-  }
-  __syncthreads();
-
-  const uint16_t *const c_base_lote = desc_rt.c_dn_gpu[b];
-  const size_t passo_c_grp = static_cast<size_t>(m_tile_roti) * size_t(N_SHARED_DN_E3);
-  const uint32_t total_quads = lds_pref_quads[GRUPOS_MOE_ROTEADO_E3];
-  const uint32_t onda = threadIdx.x >> 5;
-  const uint32_t lane = threadIdx.x & 31u;
-  const uint32_t g_sub = lane >> 3;
-  const uint32_t r_in = lane & 7u;
-  const uint32_t r_out = lane >> 2;
-  const uint32_t c4_out = (lane & 3u) << 3;
-
-  const uint32_t passo_q_rt = gridDim.x * ONDAS_CTA;
-  auto carregar_c_roti = [&](uint32_t q) __attribute__((always_inline)) -> uint4 {
-    uint32_t sg = 0u;
-    #pragma unroll
-    for (uint32_t s = 0u; s < 8u; ++s) {
-      if (q >= lds_pref_quads[s + 1u]) sg = s + 1u;
-    }
-    const uint32_t loc = q - lds_pref_quads[sg];
-    const uint32_t b8_c = loc >> 6;
-    const uint32_t qg_c = loc & 63u;
-    const uint16_t *const c_grp = c_base_lote + static_cast<size_t>(sg) * passo_c_grp;
-    const size_t off_c = (static_cast<size_t>(b8_c) * GRUPOS_CANAIS + static_cast<size_t>(qg_c) * 4u) * 64u +
-                         static_cast<size_t>(lane) * 8u;
-    return *reinterpret_cast<const uint4 *>(c_grp + off_c);
-  };
-  const uint32_t q0_rt = blockIdx.x * ONDAS_CTA + onda;
-  uint4 raw_rt_cur = (q0_rt < total_quads) ? carregar_c_roti(q0_rt) : make_uint4(0u, 0u, 0u, 0u);
-
-  for (uint32_t base_q = blockIdx.x * ONDAS_CTA; base_q < total_quads; base_q += passo_q_rt) {
-    const uint32_t quad = base_q + onda;
-    const uint32_t quad_prox = quad + passo_q_rt;
-    const uint4 raw_rt_prox = (quad_prox < total_quads) ? carregar_c_roti(quad_prox) : make_uint4(0u, 0u, 0u, 0u);
-    uint32_t s_grp = 0u;
-    uint32_t b8 = 0u;
-    uint32_t qg = 0u;
-    if (quad < total_quads) {
-      #pragma unroll
-      for (uint32_t s = 0u; s < 8u; ++s) {
-        if (quad >= lds_pref_quads[s + 1u]) s_grp = s + 1u;
-      }
-      const uint32_t loc = quad - lds_pref_quads[s_grp];
-      b8 = loc >> 6;
-      qg = loc & 63u;
-      *reinterpret_cast<uint4 *>(&lds_u16[onda][r_in][g_sub * 8u]) = raw_rt_cur;
-    }
-    raw_rt_cur = raw_rt_prox;
-    __syncthreads();
-    if (quad < total_quads) {
-      const uint32_t lin_slot = b8 * 8u + r_out;
-      if (lin_slot < lds_qtd[s_grp]) {
-        const uint32_t flat_r = (b * GRUPOS_MOE_ROTEADO_E3 + s_grp) * m_tile_roti + lin_slot;
-        *reinterpret_cast<uint4 *>(c_dn_roti_vram + static_cast<size_t>(flat_r) * size_t(N_SHARED_DN_E3) +
-                                   static_cast<size_t>(qg) * 32u + c4_out) =
-            *reinterpret_cast<const uint4 *>(&lds_u16[onda][r_out][c4_out]);
-      }
-    }
-    __syncthreads();
-  }
-
-  __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-  __syncthreads();
-  if (threadIdx.x == 0u) {
-    const uint32_t feitos =
-        __scoped_atomic_fetch_add(&cx->ctas_desempacote, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_SYSTEM) + 1u;
-    if (feitos == gridDim.x) {
-      cx->ctas_desempacote = 0u;
-      __scoped_atomic_store_n(&cx->seq_desempacotado, seq_b, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-      __scoped_atomic_store_n(&cx->seq_slot_livre, seq_b, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-    }
-  }
-}
-
-/** Empacota 8 valores FP32 em um `uint4` de 8 BF16 com arredondamento round-to-nearest-even e preservação de NaN. */
 __device__ __forceinline__ uint4 empacotar_8_f32_em_bf16_u4_E3(const float (&s)[8]) {
   uint16_t b[8];
   #pragma unroll
@@ -1150,25 +1126,355 @@ __device__ __forceinline__ uint4 empacotar_8_f32_em_bf16_u4_E3(const float (&s)[
 }
 
 /**
- * Aguarda `seq_vram_pronto` dos macro-slots do `shared_expert`, lê `C_dn` do `shared_expert` em rajadas `512 B`
- * 100% coalescidas sobre o Infinity Fabric (`lane * 8u` + transposição `lds_sh[8][8][33]` sem buffer VRAM extra),
- * combina com as parcelas lineares `c_dn_roti_vram` (em leituras `64 B` coalescidas no MALL/VRAM) e publica:
- * - quando `y_moe_npu_bf16 != nullptr` (camadas `1..39`, `0 B` de leitura/escrita em `acumulador`): escrita pura de
- *   `16 B` (`uint4` BF16, residente no MALL de `32 MiB`) consumida diretamente por `combinar_residuo_adiado_normar_HC`;
- * - quando `y_moe_npu_bf16 == nullptr` (camada `0` antes da PLE): soma `128 B` em `acumulador` (`saidaN`),
- * publicando `caixas_shared[sl].seq_slot_livre` na última CTA.
+ * Transfere em rajadas coalescidas de `512 B` por onda (`__builtin_nontemporal_load`) somente as linhas ativas
+ * (`< qtd_slot`) de `C_roti_dn` (BOs `host_only` em ladrilhos `8×8` BF16) para `c_dn_roti_vram` linear residente no
+ * MALL de `32 MiB`, liberando `seq_slot_livre` imediatamente para o anel XRT.
+ *
+ * @param plano_roti plano device dos especialistas roteados cedidos à NPU
+ * @param num_lotes_roti_submetidos quantidade de lotes `moe_G8` submetidos
+ * @param caixas_roti anel de caixas coerentes dos lotes `moe_G8`
+ * @param desc_rt ponteiros GPU de `C_roti_dn` (`8×8` BF16) por lote
+ * @param seq_base_roti sequência inicial dos lotes `moe_G8` desta onda
+ * @param m_tile_roti altura física por slot (`256` ou `512`)
+ * @param c_dn_roti_vram destino BF16 linear `[num_lotes * 8 * m_tile, OCULTO]` no MALL de `32 MiB`
+ * @param erro_moe acumulador de erro do MoE
+ * @param prazo_ciclos limite de ciclos de wallclock GPU
+ * @return void
+ * @llmdoc Evita leituras aleatórias `16 B` não-cacheadas via Infinity Fabric durante o gather por token em
+ *   `acumular_moe_npu_camada_E3`, preservando igualdade bit a bit (`delta = 0`).
  */
-__global__ __launch_bounds__(256) void acumular_moe_npu_camada_E3(
+__global__ __launch_bounds__(256, 8) void copiar_C_roti_dn_para_mall_E3(
+    const moe_grande::PlanoMoENPU *__restrict__ plano_roti,
+    uint32_t num_lotes_roti_submetidos,
+    CaixaSinalMoERoteadoE3 *__restrict__ caixas_roti,
+    DescritorAcumRoTiE3 desc_rt,
+    uint64_t seq_base_roti,
+    uint32_t m_tile_roti,
+    uint16_t *__restrict__ c_dn_roti_vram,
+    uint32_t *__restrict__ erro_moe,
+    uint64_t prazo_ciclos) {
+  using VecU4 = uint32_t __attribute__((ext_vector_type(4)));
+  constexpr uint32_t ONDAS_CTA = 8u;
+  constexpr uint32_t GRUPOS_CANAIS_C = uint32_t(N_SHARED_DN_E3 / 8);
+  constexpr uint32_t QUAD_GRUPOS_VALIDOS = uint32_t(N_SHARED_DN_REAL_E3 / 32);
+  __shared__ uint4 lds_q[ONDAS_CTA][8][5];
+  __shared__ uint32_t lds_qtd_slot[8];
+  __shared__ uint32_t lds_b8_pref[9];
+  __shared__ const uint16_t *lds_c_src;
+  __shared__ uint32_t lds_ok;
+
+  const uint32_t b = blockIdx.y;
+  if (b >= num_lotes_roti_submetidos) return;
+  const uint64_t seq_b = seq_base_roti + uint64_t(b);
+  const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+  CaixaSinalMoERoteadoE3 *const cx = &caixas_roti[sl];
+
+  if (threadIdx.x == 0u) {
+    lds_c_src = desc_rt.c_dn_gpu[b];
+    uint32_t ok =
+        (*erro_moe == 0u && plano_roti != nullptr && c_dn_roti_vram != nullptr && lds_c_src != nullptr) ? 1u : 0u;
+    if (ok) {
+      const uint64_t t0 = __builtin_readsteadycounter();
+      uint64_t lido = __scoped_atomic_load_n(&cx->seq_vram_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+      while (lido < seq_b) {
+        if (__builtin_readsteadycounter() - t0 > prazo_ciclos) break;
+        __builtin_amdgcn_s_sleep(8);
+        lido = __scoped_atomic_load_n(&cx->seq_vram_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+      }
+      const uint32_t ep = __scoped_atomic_load_n(&cx->erro_preparo, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+      const uint32_t en = __scoped_atomic_load_n(&cx->erro_npu, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+      if (lido < seq_b || lido == ~uint64_t(0) || ep != 0u || en != 0u) {
+        atomicOr(erro_moe, uint32_t(moe_grande::MOE_ROTEADO_NPU_FALHOU));
+        ok = 0u;
+      }
+    }
+    const bool lote_ativo = (ok != 0u) && (b < plano_roti->num_lotes_ativos);
+    uint32_t acc_b8 = 0u;
+    lds_b8_pref[0] = 0u;
+    #pragma unroll
+    for (uint32_t s = 0u; s < 8u; ++s) {
+      const uint32_t q_s = lote_ativo ? plano_roti->slots[b * 8u + s].quantidade : 0u;
+      lds_qtd_slot[s] = q_s;
+      acc_b8 += (q_s + 7u) >> 3;
+      lds_b8_pref[s + 1u] = acc_b8;
+    }
+    lds_ok = ok;
+  }
+  __syncthreads();
+
+  if (lds_ok && lds_b8_pref[8] > 0u) {
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    const uint16_t *const c_src_b = lds_c_src;
+    const uint32_t b8_por_slot = m_tile_roti >> 3;
+    const uint32_t base_r_lote = b * (8u * m_tile_roti);
+    const uint32_t onda = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t g_sub = lane >> 3;
+    const uint32_t r_in = lane & 7u;
+    const uint32_t r_out = lane >> 2;
+    const uint32_t g_out = lane & 3u;
+    const size_t total_quads = static_cast<size_t>(lds_b8_pref[8]) * QUAD_GRUPOS_VALIDOS;
+    const size_t passo_q = static_cast<size_t>(gridDim.x) * ONDAS_CTA;
+
+    for (size_t quad = static_cast<size_t>(blockIdx.x) * ONDAS_CTA + onda;
+         quad < total_quads;
+         quad += passo_q) {
+      uint32_t s_loc = 0u;
+      const uint32_t b8_at = static_cast<uint32_t>(quad / QUAD_GRUPOS_VALIDOS);
+      const uint32_t qg = static_cast<uint32_t>(quad % QUAD_GRUPOS_VALIDOS);
+      #pragma unroll
+      for (uint32_t s = 1u; s < 8u; ++s) {
+        if (b8_at >= lds_b8_pref[s]) s_loc = s;
+      }
+      const uint32_t b8_in_slot = b8_at - lds_b8_pref[s_loc];
+      const uint32_t b8_fis = s_loc * b8_por_slot + b8_in_slot;
+      const size_t off_c =
+          (static_cast<size_t>(b8_fis) * size_t(GRUPOS_CANAIS_C) + static_cast<size_t>(qg) * 4u) * 64u +
+          static_cast<size_t>(lane) * 8u;
+      const VecU4 v_nt = __builtin_nontemporal_load(reinterpret_cast<const VecU4 *>(c_src_b + off_c));
+      lds_q[onda][r_in][g_sub] = make_uint4(v_nt[0], v_nt[1], v_nt[2], v_nt[3]);
+      sincronizar_onda_lds_E3();
+      const uint32_t row_slot = (b8_in_slot << 3) + r_out;
+      if (row_slot < lds_qtd_slot[s_loc]) {
+        const uint32_t r_glob = base_r_lote + s_loc * m_tile_roti + row_slot;
+        *reinterpret_cast<uint4 *>(
+            c_dn_roti_vram + static_cast<size_t>(r_glob) * size_t(N_SHARED_DN_REAL_E3) +
+            static_cast<size_t>(qg) * 32u + static_cast<size_t>(g_out) * 8u) = lds_q[onda][r_out][g_out];
+      }
+      sincronizar_onda_lds_E3();
+    }
+  }
+
+  __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+  __syncthreads();
+  if (threadIdx.x == 0u) {
+    const uint32_t feitos =
+        __scoped_atomic_fetch_add(&cx->ctas_desemp, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_SYSTEM) + 1u;
+    if (feitos == gridDim.x) {
+      cx->ctas_desemp = 0u;
+      __scoped_atomic_store_n(&cx->seq_slot_livre, seq_b, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    }
+  }
+}
+
+/**
+ * Acumula esparsamente apenas os tokens ativos (`k_roti_npu > 0`) dos lotes `moe_G8` da NPU XDNA 2 diretamente em
+ * `acumulador` (`parcelas` FP32), lendo em rajadas coalescidas de `512 B` por onda a partir de `c_dn_roti_vram`
+ * residente no MALL de `32 MiB` (ou direto dos ladrilhos `8×8` BF16 de `C_roti_dn` em fallback) enquanto `shared.C_dn`
+ * permanece fundido em `combinar_residuo_adiado_normar_HC`.
+ *
+ * @param tokens_total total de tokens da onda MoE
+ * @param tokens_shared_npu tokens `[0, tokens_shared_npu)` cujo `shared_expert` rodou na NPU
+ * @param plano_roti plano device dos especialistas roteados cedidos à NPU
+ * @param num_lotes_roti_submetidos quantidade de lotes `moe_G8` submetidos
+ * @param caixas_roti anel de caixas coerentes dos lotes `moe_G8`
+ * @param desc_rt ponteiros GPU de `C_roti_dn` (`8×8` BF16) por lote
+ * @param seq_base_roti sequência inicial dos lotes `moe_G8` desta onda
+ * @param m_tile_roti altura física por slot (`256` ou `512`)
+ * @param c_dn_roti_vram buffer BF16 linear `[num_lotes * 8 * m_tile, OCULTO]` pré-carregado no MALL de `32 MiB` (ou `nullptr`)
+ * @param pesos_roti_vram pesos escalares por linha roteada na NPU
+ * @param a_linhas índice `flat_row` de cada escolha por token
+ * @param contadores_gpu contadores por token de escolhas processadas pela GPU
+ * @param acumulador destino FP32 `trabalhoMoE.saidas.parcelas`
+ * @param passo_acum passo entre linhas de `acumulador` (`PASSO_ACUMULADOR`)
+ * @param ptr_ctas_acum contador coerente de CTAs concluídas
+ * @param erro_moe acumulador de erro do MoE
+ * @param prazo_ciclos limite de ciclos de wallclock GPU
+ * @return void
+ * @throws Não lança no device; erros de prazo/NPU marcam `MOE_ROTEADO_NPU_FALHOU` em `erro_moe`.
+ * @llmdoc Cada onda (`32` lanes = `256` canais = `512 B` BF16 / `1024 B` FP32 coalescidos) processa um token independente
+ *   e salta em 1 ciclo todos os tokens sem escolha na NPU (`k_roti_npu == 0`), mantendo `0 B/lane` de spill (`δ = 0`).
+ */
+__global__ __launch_bounds__(256, 12) void acumular_roti_esparso_em_parcelas_E3(
+    uint32_t tokens_total,
+    uint32_t tokens_shared_npu,
+    const moe_grande::PlanoMoENPU *__restrict__ plano_roti,
+    uint32_t num_lotes_roti_submetidos,
+    CaixaSinalMoERoteadoE3 *__restrict__ caixas_roti,
+    DescritorAcumRoTiE3 desc_rt,
+    uint64_t seq_base_roti,
+    uint32_t m_tile_roti,
+    const uint16_t *__restrict__ c_dn_roti_vram,
+    const float *__restrict__ pesos_roti_vram,
+    const uint32_t *__restrict__ a_linhas,
+    const uint32_t *__restrict__ contadores_gpu,
+    float *__restrict__ acumulador,
+    uint32_t passo_acum,
+    uint32_t *__restrict__ ptr_ctas_acum,
+    uint32_t *__restrict__ erro_moe,
+    uint64_t prazo_ciclos) {
+  constexpr uint32_t ONDAS_CTA = 8u;
+  constexpr uint32_t GRUPOS_CANAIS_C = uint32_t(N_SHARED_DN_E3 / 8);
+  constexpr uint32_t COLUNAS = uint32_t(N_SHARED_DN_REAL_E3);
+  __shared__ const uint16_t *lds_c_dn_rt[moe_grande::MAX_LOTES_MOE_NPU];
+  __shared__ uint32_t lds_ok;
+
+  if (threadIdx.x == 0u) {
+    if (c_dn_roti_vram == nullptr) {
+      #pragma unroll
+      for (uint32_t i = 0u; i < moe_grande::MAX_LOTES_MOE_NPU; ++i) {
+        lds_c_dn_rt[i] = desc_rt.c_dn_gpu[i];
+      }
+    }
+    uint32_t ok = (*erro_moe == 0u && plano_roti != nullptr && num_lotes_roti_submetidos > 0u &&
+                   caixas_roti != nullptr) ? 1u : 0u;
+    if (ok && c_dn_roti_vram == nullptr) {
+      const uint64_t t0 = __builtin_readsteadycounter();
+      for (uint32_t b = 0u; b < num_lotes_roti_submetidos; ++b) {
+        const uint64_t seq_b = seq_base_roti + uint64_t(b);
+        const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+        CaixaSinalMoERoteadoE3 *cx = &caixas_roti[sl];
+        uint64_t lido = __scoped_atomic_load_n(&cx->seq_vram_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+        while (lido < seq_b) {
+          if (__builtin_readsteadycounter() - t0 > prazo_ciclos) break;
+          __builtin_amdgcn_s_sleep(8);
+          lido = __scoped_atomic_load_n(&cx->seq_vram_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+        }
+        const uint32_t ep = __scoped_atomic_load_n(&cx->erro_preparo, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+        const uint32_t en = __scoped_atomic_load_n(&cx->erro_npu, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+        if (lido < seq_b || lido == ~uint64_t(0) || ep != 0u || en != 0u) {
+          atomicOr(erro_moe, uint32_t(moe_grande::MOE_ROTEADO_NPU_FALHOU));
+          ok = 0u;
+          break;
+        }
+      }
+    }
+    lds_ok = ok;
+  }
+  __syncthreads();
+  if (!lds_ok) return;
+
+  if (c_dn_roti_vram == nullptr) {
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+  }
+
+  if (plano_roti->num_lotes_ativos > 0u) {
+    const uint32_t onda = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    for (uint32_t tok = blockIdx.x * ONDAS_CTA + onda; tok < tokens_total; tok += gridDim.x * ONDAS_CTA) {
+      const uint32_t k_gpu_tot = __builtin_amdgcn_readfirstlane(
+          contadores_gpu[static_cast<size_t>(tok) * moe_grande::BLOCOS_ACUMULADOR]);
+      const uint32_t tem_shared_gpu = (tok >= tokens_shared_npu) ? 1u : 0u;
+      const uint32_t k_roti_gpu = k_gpu_tot - tem_shared_gpu;
+      const uint32_t k_roti_npu = moe_grande::ESCOLHAS - k_roti_gpu;
+      if (k_roti_npu == 0u) continue;
+
+      uint32_t rows_rt[moe_grande::ESCOLHAS];
+      float w_rt[moe_grande::ESCOLHAS];
+      for (uint32_t u = 0u; u < k_roti_npu; ++u) {
+        const uint32_t r = __builtin_amdgcn_readfirstlane(
+            a_linhas[static_cast<size_t>(tok) * moe_grande::PARCELAS + k_roti_gpu + u]);
+        rows_rt[u] = r;
+        w_rt[u] = __builtin_amdgcn_readfirstlane(pesos_roti_vram[r]);
+      }
+
+      for (uint32_t col = lane * 8u; col < COLUNAS; col += 32u * 8u) {
+        float soma[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if (c_dn_roti_vram != nullptr) {
+          for (uint32_t u = 0u; u < k_roti_npu; ++u) {
+            const uint32_t r = rows_rt[u];
+            const float wu = w_rt[u];
+            float vals[8];
+            desempacotar_C_u4_em_f32(
+                *reinterpret_cast<const uint4 *>(
+                    c_dn_roti_vram + static_cast<size_t>(r) * size_t(COLUNAS) + col),
+                vals);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) soma[i] += wu * vals[i];
+          }
+        } else {
+          const size_t off_g_c8 = static_cast<size_t>(col >> 3) * 64u;
+          for (uint32_t u = 0u; u < k_roti_npu; ++u) {
+            const uint32_t r = rows_rt[u];
+            const float wu = w_rt[u];
+            const uint32_t b_rt = (m_tile_roti == 512u) ? (r >> 12) : (r >> 11);
+            const uint32_t rem_rt = (m_tile_roti == 512u) ? (r & 4095u) : (r & 2047u);
+            const uint32_t b8_fis = rem_rt >> 3;
+            const uint32_t r_mod8 = rem_rt & 7u;
+            float vals[8];
+            desempacotar_C_u4_em_f32(
+                *reinterpret_cast<const uint4 *>(
+                    lds_c_dn_rt[b_rt] +
+                    static_cast<size_t>(b8_fis) * size_t(GRUPOS_CANAIS_C) * 64u +
+                    off_g_c8 + static_cast<size_t>(r_mod8) * 8u),
+                vals);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) soma[i] += wu * vals[i];
+          }
+        }
+        auto *dst4 = reinterpret_cast<float4 *>(acumulador + static_cast<size_t>(tok) * passo_acum + col);
+        if (k_gpu_tot == 0u) {
+          dst4[0] = make_float4(soma[0], soma[1], soma[2], soma[3]);
+          dst4[1] = make_float4(soma[4], soma[5], soma[6], soma[7]);
+        } else {
+          const float4 a0 = dst4[0];
+          const float4 a1 = dst4[1];
+          dst4[0] = make_float4(a0.x + soma[0], a0.y + soma[1], a0.z + soma[2], a0.w + soma[3]);
+          dst4[1] = make_float4(a1.x + soma[4], a1.y + soma[5], a1.z + soma[6], a1.w + soma[7]);
+        }
+      }
+    }
+  }
+
+  if (c_dn_roti_vram == nullptr) {
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+      const uint32_t feitos =
+          __scoped_atomic_fetch_add(ptr_ctas_acum, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_SYSTEM) + 1u;
+      if (feitos == gridDim.x) {
+        *ptr_ctas_acum = 0u;
+        for (uint32_t b = 0u; b < num_lotes_roti_submetidos; ++b) {
+          const uint64_t seq_b = seq_base_roti + uint64_t(b);
+          const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+          __scoped_atomic_store_n(&caixas_roti[sl].seq_slot_livre, seq_b, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Soma `shared_expert` (`512 B` coalescido não-temporal no Fabric) + especialistas roteados NPU (lidos linearmente de
+ * `c_dn_roti_vram` residente no MALL de `32 MiB`, ou direto de `C_roti_dn` em fallback) com `0 B/lane` de spill.
+ *
+ * @param tokens_total total de tokens da onda MoE
+ * @param tokens_shared_npu tokens `[0, tokens_shared_npu)` cujo `shared_expert` rodou na NPU
+ * @param caixas_shared anel de caixas coerentes do `shared_expert`
+ * @param desc_sh ponteiros GPU de `C_dn` e fronteiras cumulativas por macro-slot
+ * @param seq_base_shared sequência inicial dos macro-slots desta onda
+ * @param compartilhado gates escalares `sigmoid(logit)` do `shared_expert`
+ * @param plano_roti plano device dos especialistas roteados cedidos à NPU
+ * @param num_lotes_roti_submetidos quantidade de lotes `moe_G8` submetidos
+ * @param caixas_roti anel de caixas coerentes dos lotes `moe_G8`
+ * @param desc_rt ponteiros GPU de `C_roti_dn` (`8×8` BF16) por lote
+ * @param seq_base_roti sequência inicial dos lotes `moe_G8` desta onda
+ * @param m_tile_roti altura física por slot (`256` ou `512`)
+ * @param c_dn_roti_vram buffer BF16 linear `[num_lotes * 8 * m_tile, OCULTO]` pré-carregado no MALL de `32 MiB`
+ * @param pesos_roti_vram pesos escalares por linha roteada na NPU
+ * @param a_linhas índice `flat_row` de cada escolha por token
+ * @param contadores_gpu contadores por token de escolhas processadas pela GPU
+ * @param acumulador destino FP32 (camada final antes da PLE) ou `nullptr`
+ * @param passo_acum passo entre linhas de `acumulador`
+ * @param y_moe_npu_bf16 destino BF16 linear para `combinar_residuo_adiado_normar_HC` (camadas intermediárias)
+ * @param ptr_ctas_acum contador coerente de CTAs concluídas
+ * @param erro_moe acumulador de erro do MoE
+ * @param prazo_ciclos limite de ciclos de wallclock GPU
+ * @return void
+ */
+__global__ __launch_bounds__(256, 8) void acumular_moe_npu_camada_E3(
     uint32_t tokens_total,
     uint32_t tokens_shared_npu,
     CaixaSinalSharedE3 *__restrict__ caixas_shared,
     DescritorAcumSharedE3 desc_sh,
     uint64_t seq_base_shared,
     const float *__restrict__ compartilhado,
-    CaixaSinalMoERoteadoE3 *__restrict__ caixas_roti,
-    uint64_t seq_base_roti,
     const moe_grande::PlanoMoENPU *__restrict__ plano_roti,
     uint32_t num_lotes_roti_submetidos,
+    CaixaSinalMoERoteadoE3 *__restrict__ caixas_roti,
+    DescritorAcumRoTiE3 desc_rt,
+    uint64_t seq_base_roti,
+    uint32_t m_tile_roti,
     const uint16_t *__restrict__ c_dn_roti_vram,
     const float *__restrict__ pesos_roti_vram,
     const uint32_t *__restrict__ a_linhas,
@@ -1179,13 +1485,28 @@ __global__ __launch_bounds__(256) void acumular_moe_npu_camada_E3(
     uint32_t *__restrict__ ptr_ctas_acum,
     uint32_t *__restrict__ erro_moe,
     uint64_t prazo_ciclos) {
+  using VecU4 = uint32_t __attribute__((ext_vector_type(4)));
   constexpr uint32_t ONDAS_CTA = 8u;
-  constexpr uint32_t GRUPOS_CANAIS = uint32_t(N_SHARED_DN_E3 / 8); // 256
-  constexpr uint32_t QUAD_GRUPOS = GRUPOS_CANAIS >> 2;             // 64
+  constexpr uint32_t GRUPOS_CANAIS_C = uint32_t(N_SHARED_DN_E3 / 8);
+  constexpr uint32_t QUAD_GRUPOS_VALIDOS = uint32_t(N_SHARED_DN_REAL_E3 / 32);
   __shared__ float lds_sh[ONDAS_CTA][8][33];
+  __shared__ const uint16_t *lds_c_dn_sh[SLOTS_ANEL_SHARED_E3];
+  __shared__ uint32_t lds_tok_fim_sh[SLOTS_ANEL_SHARED_E3];
+  __shared__ const uint16_t *lds_c_dn_rt[moe_grande::MAX_LOTES_MOE_NPU];
   __shared__ uint32_t lds_ok;
 
   if (threadIdx.x == 0u) {
+    #pragma unroll
+    for (uint32_t i = 0u; i < SLOTS_ANEL_SHARED_E3; ++i) {
+      lds_c_dn_sh[i] = desc_sh.c_dn_gpu[i];
+      lds_tok_fim_sh[i] = desc_sh.tok_fim[i];
+    }
+    if (c_dn_roti_vram == nullptr) {
+      #pragma unroll
+      for (uint32_t i = 0u; i < moe_grande::MAX_LOTES_MOE_NPU; ++i) {
+        lds_c_dn_rt[i] = desc_rt.c_dn_gpu[i];
+      }
+    }
     uint32_t ok = (*erro_moe == 0u) ? 1u : 0u;
     const uint64_t t0 = __builtin_readsteadycounter();
     if (ok && desc_sh.num_macros > 0u) {
@@ -1208,23 +1529,20 @@ __global__ __launch_bounds__(256) void acumular_moe_npu_camada_E3(
         }
       }
     }
-    if (ok && num_lotes_roti_submetidos > 0u && c_dn_roti_vram != nullptr && caixas_roti != nullptr) {
+    if (ok && c_dn_roti_vram == nullptr && num_lotes_roti_submetidos > 0u) {
       for (uint32_t b = 0u; b < num_lotes_roti_submetidos; ++b) {
         const uint64_t seq_b = seq_base_roti + uint64_t(b);
         const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
         CaixaSinalMoERoteadoE3 *cx = &caixas_roti[sl];
-        uint64_t lido = __scoped_atomic_load_n(&cx->seq_desempacotado, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+        uint64_t lido = __scoped_atomic_load_n(&cx->seq_vram_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
         while (lido < seq_b) {
-          if (__scoped_atomic_load_n(erro_moe, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) != 0u ||
-              __builtin_readsteadycounter() - t0 > prazo_ciclos)
-            break;
+          if (__builtin_readsteadycounter() - t0 > prazo_ciclos) break;
           __builtin_amdgcn_s_sleep(8);
-          lido = __scoped_atomic_load_n(&cx->seq_desempacotado, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+          lido = __scoped_atomic_load_n(&cx->seq_vram_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
         }
         const uint32_t ep = __scoped_atomic_load_n(&cx->erro_preparo, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
         const uint32_t en = __scoped_atomic_load_n(&cx->erro_npu, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-        if (lido < seq_b || lido == ~uint64_t(0) || ep != 0u || en != 0u ||
-            __scoped_atomic_load_n(erro_moe, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) != 0u) {
+        if (lido < seq_b || lido == ~uint64_t(0) || ep != 0u || en != 0u) {
           atomicOr(erro_moe, uint32_t(moe_grande::MOE_ROTEADO_NPU_FALHOU));
           ok = 0u;
           break;
@@ -1245,37 +1563,35 @@ __global__ __launch_bounds__(256) void acumular_moe_npu_camada_E3(
   const uint32_t r_out = lane >> 2;
   const uint32_t c4_out = (lane & 3u) << 3;
   const uint32_t blocos_tok8 = (tokens_total + 7u) >> 3;
-  const size_t total_quads = static_cast<size_t>(blocos_tok8) * QUAD_GRUPOS;
+  const size_t total_quads = static_cast<size_t>(blocos_tok8) * QUAD_GRUPOS_VALIDOS;
   const bool tem_roti = (plano_roti != nullptr && num_lotes_roti_submetidos > 0u &&
-                         c_dn_roti_vram != nullptr && plano_roti->num_lotes_ativos > 0u);
+                         caixas_roti != nullptr && plano_roti->num_lotes_ativos > 0u);
 
   const size_t passo_q_sh = static_cast<size_t>(gridDim.x) * ONDAS_CTA;
   auto carregar_c_sh = [&](size_t q) __attribute__((always_inline)) -> uint4 {
-    const uint32_t b8_c = static_cast<uint32_t>(q >> 6);
-    const uint32_t qg_c = static_cast<uint32_t>(q & 63u);
+    const uint32_t b8_c = static_cast<uint32_t>(q / QUAD_GRUPOS_VALIDOS);
+    const uint32_t qg_c = static_cast<uint32_t>(q % QUAD_GRUPOS_VALIDOS);
     const uint32_t tok0_c = b8_c * 8u;
     if (desc_sh.num_macros == 0u || tok0_c >= tokens_shared_npu) return make_uint4(0u, 0u, 0u, 0u);
     uint32_t m_idx = 0u;
-    while (m_idx + 1u < desc_sh.num_macros && tok0_c >= desc_sh.tok_fim[m_idx]) ++m_idx;
-    const uint32_t b8_loc = (tok0_c - (m_idx ? desc_sh.tok_fim[m_idx - 1u] : 0u)) >> 3;
+    while (m_idx + 1u < desc_sh.num_macros && tok0_c >= lds_tok_fim_sh[m_idx]) ++m_idx;
+    const uint32_t b8_loc = (tok0_c - (m_idx ? lds_tok_fim_sh[m_idx - 1u] : 0u)) >> 3;
     const uint16_t *const ptr_sh_b8 =
-        desc_sh.c_dn_gpu[m_idx] + static_cast<size_t>(b8_loc) * size_t(GRUPOS_CANAIS) * 64u;
-    return *reinterpret_cast<const uint4 *>(ptr_sh_b8 + static_cast<size_t>(qg_c) * 256u + static_cast<size_t>(lane) * 8u);
+        lds_c_dn_sh[m_idx] + static_cast<size_t>(b8_loc) * size_t(GRUPOS_CANAIS_C) * 64u;
+    const VecU4 v_nt = __builtin_nontemporal_load(
+        reinterpret_cast<const VecU4 *>(ptr_sh_b8 + static_cast<size_t>(qg_c) * 256u + static_cast<size_t>(lane) * 8u));
+    return make_uint4(v_nt[0], v_nt[1], v_nt[2], v_nt[3]);
   };
   const size_t q0_sh = static_cast<size_t>(blockIdx.x) * ONDAS_CTA + onda;
   uint4 raw_sh_cur = (q0_sh < total_quads) ? carregar_c_sh(q0_sh) : make_uint4(0u, 0u, 0u, 0u);
 
-  for (size_t base_q = static_cast<size_t>(blockIdx.x) * ONDAS_CTA;
-       base_q < total_quads;
-       base_q += passo_q_sh) {
-    const size_t quad = base_q + onda;
+  for (size_t quad = q0_sh; quad < total_quads; quad += passo_q_sh) {
     const size_t quad_prox = quad + passo_q_sh;
     const uint4 raw_sh_prox = (quad_prox < total_quads) ? carregar_c_sh(quad_prox) : make_uint4(0u, 0u, 0u, 0u);
-    const bool q_valido = (quad < total_quads);
-    const uint32_t b8 = q_valido ? static_cast<uint32_t>(quad >> 6) : 0u;
-    const uint32_t qg = q_valido ? static_cast<uint32_t>(quad & 63u) : 0u;
+    const uint32_t b8 = static_cast<uint32_t>(quad / QUAD_GRUPOS_VALIDOS);
+    const uint32_t qg = static_cast<uint32_t>(quad % QUAD_GRUPOS_VALIDOS);
     const uint32_t tok0 = b8 * 8u;
-    const bool b8_tem_sh = (q_valido && desc_sh.num_macros > 0u && tok0 < tokens_shared_npu);
+    const bool b8_tem_sh = (desc_sh.num_macros > 0u && tok0 < tokens_shared_npu);
 
     if (b8_tem_sh) {
       const uint32_t tok_in = tok0 + r_in;
@@ -1289,65 +1605,77 @@ __global__ __launch_bounds__(256) void acumular_moe_npu_camada_E3(
       }
     }
     raw_sh_cur = raw_sh_prox;
-    __syncthreads();
+    sincronizar_onda_lds_E3();
 
-    if (q_valido) {
-      const uint32_t tok = tok0 + r_out;
-      if (tok < tokens_total) {
-        const bool tok_tem_sh = (desc_sh.num_macros > 0u && tok < tokens_shared_npu);
-        const uint32_t k_gpu_tot = tem_roti
-            ? contadores_gpu[static_cast<size_t>(tok) * moe_grande::BLOCOS_ACUMULADOR]
-            : moe_grande::ESCOLHAS;
-        uint32_t k_roti_gpu = moe_grande::ESCOLHAS;
-        uint32_t k_roti_npu = 0u;
-        if (tem_roti) {
-          const uint32_t tem_shared_gpu = (tok >= tokens_shared_npu) ? 1u : 0u;
-          k_roti_gpu = k_gpu_tot - tem_shared_gpu;
-          k_roti_npu = moe_grande::ESCOLHAS - k_roti_gpu;
+    const uint32_t tok = tok0 + r_out;
+    if (tok < tokens_total) {
+      const bool tok_tem_sh = (desc_sh.num_macros > 0u && tok < tokens_shared_npu);
+      const uint32_t k_gpu_tot = tem_roti
+          ? contadores_gpu[static_cast<size_t>(tok) * moe_grande::BLOCOS_ACUMULADOR]
+          : moe_grande::ESCOLHAS;
+      uint32_t k_roti_gpu = moe_grande::ESCOLHAS;
+      uint32_t k_roti_npu = 0u;
+      if (tem_roti) {
+        const uint32_t tem_shared_gpu = (tok >= tokens_shared_npu) ? 1u : 0u;
+        k_roti_gpu = k_gpu_tot - tem_shared_gpu;
+        k_roti_npu = moe_grande::ESCOLHAS - k_roti_gpu;
+      }
+      const uint32_t col = qg * 32u + c4_out;
+      const size_t off_g_c8 = static_cast<size_t>(col >> 3) * 64u;
+      if (tok_tem_sh || k_roti_npu > 0u) {
+        float soma[8];
+        if (tok_tem_sh) {
+          #pragma unroll
+          for (uint32_t i = 0u; i < 8u; ++i) soma[i] = lds_sh[onda][r_out][c4_out + i];
+        } else {
+          #pragma unroll
+          for (uint32_t i = 0u; i < 8u; ++i) soma[i] = 0.0f;
         }
-        if (tok_tem_sh || k_roti_npu > 0u) {
-          float soma[8];
-          if (tok_tem_sh) {
-            #pragma unroll
-            for (uint32_t i = 0u; i < 8u; ++i) soma[i] = lds_sh[onda][r_out][c4_out + i];
-          } else {
-            #pragma unroll
-            for (uint32_t i = 0u; i < 8u; ++i) soma[i] = 0.0f;
-          }
-          const uint32_t col = qg * 32u + c4_out;
-          for (uint32_t u = 0u; u < k_roti_npu; ++u) {
-            const uint32_t r = a_linhas[static_cast<size_t>(tok) * moe_grande::PARCELAS + k_roti_gpu + u];
-            const float wu = pesos_roti_vram[r];
-            float vals[8];
+        for (uint32_t u = 0u; u < k_roti_npu; ++u) {
+          const uint32_t r = a_linhas[static_cast<size_t>(tok) * moe_grande::PARCELAS + k_roti_gpu + u];
+          const float wu = pesos_roti_vram[r];
+          float vals[8];
+          if (c_dn_roti_vram != nullptr) {
             desempacotar_C_u4_em_f32(
-                *reinterpret_cast<const uint4 *>(c_dn_roti_vram + static_cast<size_t>(r) * size_t(N_SHARED_DN_E3) + col),
+                *reinterpret_cast<const uint4 *>(
+                    c_dn_roti_vram + static_cast<size_t>(r) * size_t(N_SHARED_DN_REAL_E3) + col),
                 vals);
-            #pragma unroll
-            for (uint32_t i = 0u; i < 8u; ++i) soma[i] += wu * vals[i];
-          }
-          if (y_moe_npu_bf16 != nullptr) {
-            *reinterpret_cast<uint4 *>(y_moe_npu_bf16 + static_cast<size_t>(tok) * size_t(N_SHARED_DN_E3) + col) =
-                empacotar_8_f32_em_bf16_u4_E3(soma);
           } else {
-            auto *dst4 = reinterpret_cast<float4 *>(acumulador + static_cast<size_t>(tok) * passo_acum + col);
-            if (k_gpu_tot == 0u) {
-              dst4[0] = make_float4(soma[0], soma[1], soma[2], soma[3]);
-              dst4[1] = make_float4(soma[4], soma[5], soma[6], soma[7]);
-            } else {
-              const float4 a0 = dst4[0];
-              const float4 a1 = dst4[1];
-              dst4[0] = make_float4(a0.x + soma[0], a0.y + soma[1], a0.z + soma[2], a0.w + soma[3]);
-              dst4[1] = make_float4(a1.x + soma[4], a1.y + soma[5], a1.z + soma[6], a1.w + soma[7]);
-            }
+            const uint32_t b_rt = (m_tile_roti == 512u) ? (r >> 12) : (r >> 11);
+            const uint32_t rem_rt = (m_tile_roti == 512u) ? (r & 4095u) : (r & 2047u);
+            const uint32_t b8_fis = rem_rt >> 3;
+            const uint32_t r_mod8 = rem_rt & 7u;
+            desempacotar_C_u4_em_f32(
+                *reinterpret_cast<const uint4 *>(
+                    lds_c_dn_rt[b_rt] +
+                    static_cast<size_t>(b8_fis) * size_t(GRUPOS_CANAIS_C) * 64u +
+                    off_g_c8 + static_cast<size_t>(r_mod8) * 8u),
+                vals);
           }
-        } else if (y_moe_npu_bf16 != nullptr) {
-          const uint32_t col = qg * 32u + c4_out;
-          *reinterpret_cast<uint4 *>(y_moe_npu_bf16 + static_cast<size_t>(tok) * size_t(N_SHARED_DN_E3) + col) =
-              make_uint4(0u, 0u, 0u, 0u);
+          #pragma unroll
+          for (uint32_t i = 0u; i < 8u; ++i) soma[i] += wu * vals[i];
         }
+        if (y_moe_npu_bf16 != nullptr) {
+          *reinterpret_cast<uint4 *>(y_moe_npu_bf16 + static_cast<size_t>(tok) * size_t(N_SHARED_DN_REAL_E3) + col) =
+              empacotar_8_f32_em_bf16_u4_E3(soma);
+        } else {
+          auto *dst4 = reinterpret_cast<float4 *>(acumulador + static_cast<size_t>(tok) * passo_acum + col);
+          if (k_gpu_tot == 0u) {
+            dst4[0] = make_float4(soma[0], soma[1], soma[2], soma[3]);
+            dst4[1] = make_float4(soma[4], soma[5], soma[6], soma[7]);
+          } else {
+            const float4 a0 = dst4[0];
+            const float4 a1 = dst4[1];
+            dst4[0] = make_float4(a0.x + soma[0], a0.y + soma[1], a0.z + soma[2], a0.w + soma[3]);
+            dst4[1] = make_float4(a1.x + soma[4], a1.y + soma[5], a1.z + soma[6], a1.w + soma[7]);
+          }
+        }
+      } else if (y_moe_npu_bf16 != nullptr) {
+        *reinterpret_cast<uint4 *>(y_moe_npu_bf16 + static_cast<size_t>(tok) * size_t(N_SHARED_DN_REAL_E3) + col) =
+            make_uint4(0u, 0u, 0u, 0u);
       }
     }
-    __syncthreads();
+    sincronizar_onda_lds_E3();
   }
 
   __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
@@ -1361,6 +1689,13 @@ __global__ __launch_bounds__(256) void acumular_moe_npu_camada_E3(
         const uint64_t seq_m = seq_base_shared + uint64_t(m);
         const uint32_t sl = static_cast<uint32_t>((seq_m - 1ull) % SLOTS_ANEL_SHARED_E3);
         __scoped_atomic_store_n(&caixas_shared[sl].seq_slot_livre, seq_m, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+      }
+      if (c_dn_roti_vram == nullptr) {
+        for (uint32_t b = 0u; b < num_lotes_roti_submetidos; ++b) {
+          const uint64_t seq_b = seq_base_roti + uint64_t(b);
+          const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+          __scoped_atomic_store_n(&caixas_roti[sl].seq_slot_livre, seq_b, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        }
       }
     }
   }

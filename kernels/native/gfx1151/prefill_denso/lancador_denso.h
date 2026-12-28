@@ -277,6 +277,32 @@ static __global__ void __launch_bounds__(256, 12) sobrescrever_portas_ab_denso_w
 inline void lancar_sobrescrever_portas_ab(const ParametrosDensos& dados, bool blocada, hipStream_t fluxo,
                                           bool semBarreira = true) {
     if (!dados.pesoAB) return;
+    if (dados.m >= 1 && (dados.k % 32 == 0) && dados.linhasAB == 64 && (dados.inicioAB >= 0)) {
+        ParametrosDensos wmma{};
+        wmma.peso = dados.pesoAB;
+        wmma.escala = dados.escalaAB;
+        wmma.x = dados.x;
+        wmma.passoX = dados.passoX;
+        wmma.m = dados.m;
+        wmma.n = dados.linhasAB;
+        wmma.k = dados.k;
+        wmma.saidaF32 = dados.saidaF32;
+        wmma.passoSaidaF32 = dados.passoSaidaF32 > 0 ? dados.passoSaidaF32 : dados.n;
+        wmma.deslocamentoColunaSaida = dados.inicioAB;
+        wmma.mapaColunaSaida = 0u;
+        wmma.grupoM = 1;
+        wmma = completar_passos_densa(wmma);
+        void* argumentosW[] = {&wmma};
+        const dim3 gradeW(uint32_t((dados.m + 63) / 64));
+        const void* fnW = blocada
+            ? reinterpret_cast<const void*>(gemm_denso_blocos<64, 64, 32, 2, 1, ModoSaidaDensa::F32_GDN_BLOCADA>)
+            : reinterpret_cast<const void*>(gemm_denso_blocos<64, 64, 32, 2, 1, ModoSaidaDensa::F32>);
+        exigir_densa_hip(hipExtLaunchKernel(fnW, gradeW, dim3(128), argumentosW, 0, fluxo,
+                                            nullptr, nullptr, semBarreira ? hipExtAnyOrderLaunch : 0),
+                         "launch GDN INT8 b/a gates WMMA");
+        exigir_densa_hip(hipGetLastError(), "launch GDN INT8 b/a gates WMMA");
+        return;
+    }
     ParametrosDensos copia = dados;
     void* argumentos[] = {&copia};
     const dim3 grade(uint32_t((dados.m + 15) / 16), uint32_t((dados.linhasAB + 15) / 16));
@@ -1328,35 +1354,38 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa_complemento_GDN_linhas_lookahead_E3(
     } else {
         const int nTotal = int(dimensoes_modelo::GDN_LINHAS_ENTRADA);
         const int nFatia = int(dimensoes_modelo::GDN_DIM_V);
+        const int alinhamentoM = (fatiasNPU == 3u) ? 16 : 128;
         if (!entrada.peso || !entrada.escala || !entrada.pesoMXFP4 || !entrada.escalaE8M0 ||
             !entrada.pesoAB || !entrada.escalaAB || entrada.m < 768 || entrada.m > 2048 ||
             entrada.n != nTotal || entrada.k != int(dimensoes_modelo::OCULTO) ||
-            fatiasNPU < 1u || fatiasNPU > 2u || inicioM < 0 || quantidadeM < 128 ||
-            (inicioM % 128) != 0 || inicioM > entrada.m - quantidadeM)
+            fatiasNPU < 1u || fatiasNPU > 3u || inicioM < 0 || quantidadeM < 128 ||
+            (inicioM % alinhamentoM) != 0 || inicioM > entrada.m - quantidadeM)
             throw std::invalid_argument("lookahead E3 row-wise GDN complementary range outside contract");
-        const size_t passoMX = leiaute_densas::passo_ladrilho_mxfp4(uint64_t(entrada.k));
-        const int pularMX = (fatiasNPU == 2u) ? nFatia : 0;
-        ParametrosDensos sMX = entrada;
-        sMX.peso = nullptr;
-        sMX.escala = nullptr;
-        sMX.pesoAB = nullptr;
-        sMX.escalaAB = nullptr;
-        sMX.inicioAB = 0;
-        sMX.linhasAB = 0;
-        sMX.pesoMXFP4 = entrada.pesoMXFP4 + (size_t(pularMX) / 16u) * passoMX;
-        sMX.escalaE8M0 = entrada.escalaE8M0 + size_t(pularMX) * size_t(entrada.k / 32);
-        sMX.n = propriedades_modelo::GDN_LINHAS_VZ_MXFP4 - pularMX;
-        sMX.passoSaidaF32 = nTotal;
-        sMX.deslocamentoColunaSaida = propriedades_modelo::GDN_LINHAS_QK_INT8 + pularMX;
-        sMX.mapaColunaSaida = 0u;
-        lancar_densa_entrada_GDN_linhas(sMX, inicioM, quantidadeM, semBarreira, fluxo);
+        if (fatiasNPU < 3u) {
+            const size_t passoMX = leiaute_densas::passo_ladrilho_mxfp4(uint64_t(entrada.k));
+            const int pularMX = (fatiasNPU == 2u) ? nFatia : 0;
+            ParametrosDensos sMX = entrada;
+            sMX.peso = nullptr;
+            sMX.escala = nullptr;
+            sMX.pesoAB = nullptr;
+            sMX.escalaAB = nullptr;
+            sMX.inicioAB = 0;
+            sMX.linhasAB = 0;
+            sMX.pesoMXFP4 = entrada.pesoMXFP4 + (size_t(pularMX) / 16u) * passoMX;
+            sMX.escalaE8M0 = entrada.escalaE8M0 + size_t(pularMX) * size_t(entrada.k / 32);
+            sMX.n = propriedades_modelo::GDN_LINHAS_VZ_MXFP4 - pularMX;
+            sMX.passoSaidaF32 = nTotal;
+            sMX.deslocamentoColunaSaida = propriedades_modelo::GDN_LINHAS_QK_INT8 + pularMX;
+            sMX.mapaColunaSaida = 0u;
+            lancar_densa_entrada_GDN_linhas(sMX, inicioM, quantidadeM, semBarreira, fluxo);
+        }
 
         ParametrosDensos dadosAB = completar_passos_densa(entrada);
         dadosAB.x += size_t(inicioM) * size_t(dadosAB.passoX);
         dadosAB.saidaF32 += size_t(inicioM) * size_t(nTotal);
         dadosAB.m = quantidadeM;
         dadosAB.passoSaidaF32 = nTotal;
-        lancar_sobrescrever_portas_ab(dadosAB, true, fluxo, true);
+        lancar_sobrescrever_portas_ab(dadosAB, true, fluxo, (fatiasNPU < 3u) ? true : semBarreira);
     }
 }
 
@@ -1456,6 +1485,9 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa_complemento_lookahead_E3(
             if (entrada.n != nTotal || fatiasNPU < 1u || fatiasNPU > 3u || (temMX == temI8) ||
                 (temMX && (!entrada.pesoAB || !entrada.escalaAB)))
                 throw std::invalid_argument("lookahead E3 GDN complementary range received invalid ENTRADAS_MXFP4 descriptors");
+            if (fatiasNPU == 3u) {
+                return;
+            }
             ParametrosDensos dadosAB = completar_passos_densa(entrada);
             if (!dadosAB.pesoAB) {
                 const size_t passoI8 = leiaute_densas::passo_linha_int8(uint64_t(entrada.k));
@@ -1465,48 +1497,47 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa_complemento_lookahead_E3(
                 dadosAB.linhasAB = 2 * int(dimensoes_modelo::GDN_CABECAS_V);
             }
             dadosAB.passoSaidaF32 = nTotal;
-            if (fatiasNPU <= 2u) {
-                ParametrosDensos sPrefixo = entrada;
-                sPrefixo.pesoAB = nullptr;
-                sPrefixo.escalaAB = nullptr;
-                sPrefixo.inicioAB = 0;
-                sPrefixo.linhasAB = 0;
-                sPrefixo.n = int(dimensoes_modelo::GDN_LINHA_PORTAS) - int(fatiasNPU) * nFatia;
-                sPrefixo.passoSaidaF32 = nTotal;
-                sPrefixo.deslocamentoColunaSaida = 0;
-                sPrefixo.mapaColunaSaida = 0u;
-                ParametrosDensos dPref = completar_passos_densa(sPrefixo);
-                const PlanoDenso pPref = validar_densa(dPref, ModoSaidaDensa::F32, 0, 0);
-                if (semBarreiraPrimeiro && pPref.partesK == 1 && !pPref.bytesContadores && (dPref.k % 64 == 0) &&
-                    linhas_principais_cauda_densa(ModoSaidaDensa::F32_GDN_BLOCADA, dPref.m) == dPref.m) {
-                    dPref.grupoM = pPref.grupoM;
-                    const int blocosPref = ((dPref.m + LINHAS - 1) / LINHAS) * ((dPref.n + COLUNAS - 1) / COLUNAS);
-                    void* argumentosPref[] = {&dPref};
-                    const void* fnPref = temMX
-                        ? reinterpret_cast<const void*>(
-                              gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32_GDN_BLOCADA, false, true>)
-                        : reinterpret_cast<const void*>(
-                              gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32_GDN_BLOCADA>);
-                    exigir_densa_hip(hipExtLaunchKernel(fnPref, dim3(blocosPref), dim3(FIOS), argumentosPref, 0, fluxo,
-                                                        nullptr, nullptr, hipExtAnyOrderLaunch),
-                                     "launch lookahead ENTRADAS_MXFP4 GDN prefix without barrier");
-                    exigir_densa_hip(hipGetLastError(), "launch lookahead ENTRADAS_MXFP4 GDN prefix without barrier");
-                } else {
-                    lancar_densa(sPrefixo, ModoSaidaDensa::F32_GDN_BLOCADA, 0, 0, fluxo);
-                }
-                lancar_sobrescrever_portas_ab(dadosAB, true, fluxo, true);
+            ParametrosDensos sPrefixo = entrada;
+            sPrefixo.pesoAB = nullptr;
+            sPrefixo.escalaAB = nullptr;
+            sPrefixo.inicioAB = 0;
+            sPrefixo.linhasAB = 0;
+            sPrefixo.n = int(dimensoes_modelo::GDN_LINHA_PORTAS) - int(fatiasNPU) * nFatia;
+            sPrefixo.passoSaidaF32 = nTotal;
+            sPrefixo.deslocamentoColunaSaida = 0;
+            sPrefixo.mapaColunaSaida = 0u;
+            ParametrosDensos dPref = completar_passos_densa(sPrefixo);
+            const PlanoDenso pPref = validar_densa(dPref, ModoSaidaDensa::F32, 0, 0);
+            if (semBarreiraPrimeiro && pPref.partesK == 1 && !pPref.bytesContadores && (dPref.k % 64 == 0) &&
+                linhas_principais_cauda_densa(ModoSaidaDensa::F32_GDN_BLOCADA, dPref.m) == dPref.m) {
+                dPref.grupoM = pPref.grupoM;
+                const int blocosPref = ((dPref.m + LINHAS - 1) / LINHAS) * ((dPref.n + COLUNAS - 1) / COLUNAS);
+                void* argumentosPref[] = {&dPref};
+                const void* fnPref = temMX
+                    ? reinterpret_cast<const void*>(
+                          gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32_GDN_BLOCADA, false, true>)
+                    : reinterpret_cast<const void*>(
+                          gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32_GDN_BLOCADA>);
+                exigir_densa_hip(hipExtLaunchKernel(fnPref, dim3(blocosPref), dim3(FIOS), argumentosPref, 0, fluxo,
+                                                    nullptr, nullptr, hipExtAnyOrderLaunch),
+                                 "launch lookahead ENTRADAS_MXFP4 GDN prefix without barrier");
+                exigir_densa_hip(hipGetLastError(), "launch lookahead ENTRADAS_MXFP4 GDN prefix without barrier");
             } else {
-                lancar_sobrescrever_portas_ab(dadosAB, true, fluxo, semBarreiraPrimeiro);
+                lancar_densa(sPrefixo, ModoSaidaDensa::F32_GDN_BLOCADA, 0, 0, fluxo);
             }
+            lancar_sobrescrever_portas_ab(dadosAB, true, fluxo, true);
             return;
         }
 
         const int nTotalQSA = int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA);
         const int nFatiaQSA = int(dimensoes_modelo::GDN_DIM_V);
-        const int pularQSA = (fatiasNPU <= 2u) ? (int(fatiasNPU) * nFatiaQSA) : (2 * nFatiaQSA + 1024);
         if (entrada.n != nTotalQSA || fatiasNPU < 1u || fatiasNPU > 3u || !entrada.pesoMXFP4 || !entrada.escalaE8M0 ||
-            entrada.peso || entrada.pesoAB || entrada.escalaAB || pularQSA >= nTotalQSA)
+            entrada.peso || entrada.pesoAB || entrada.escalaAB)
             throw std::invalid_argument("lookahead E3 QSA complementary range received invalid ENTRADAS_MXFP4 descriptors");
+        if (fatiasNPU == 3u) {
+            return;
+        }
+        const int pularQSA = int(fatiasNPU) * nFatiaQSA;
         ParametrosDensos sMX = entrada;
         sMX.pesoMXFP4 = entrada.pesoMXFP4 + (size_t(pularQSA) / 16u) * passoMX;
         sMX.escalaE8M0 = entrada.escalaE8M0 + size_t(pularQSA) * size_t(entrada.k / 32);
@@ -1589,8 +1620,11 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa_complemento_lookahead_E3(
 
         const int nTotalQSA = int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA);
         const int nFatiaQ = int(dimensoes_modelo::ATENCAO_DIM);
-        if (entrada.n != nTotalQSA || fatiasNPU < 1u || fatiasNPU > 3u || entrada.pesoAB || entrada.escalaAB)
+        if (entrada.n != nTotalQSA || fatiasNPU < 1u || fatiasNPU > 4u || entrada.pesoAB || entrada.escalaAB)
             throw std::invalid_argument("lookahead E3 QSA complementary range received invalid slice count or descriptors");
+        if (fatiasNPU == 4u) {
+            return;
+        }
 
         const int deslI8 = (fatiasNPU == 3u)
             ? (nFatiaQ + int(dimensoes_modelo::ATENCAO_DIM_KV))

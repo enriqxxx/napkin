@@ -12,8 +12,7 @@
 #include "cadeia_e3.hip.h"
 #include "../dimensoes_modelo.h"
 #include "../prefill_denso/lancador_denso.h"
-#include <xrt/xrt_bo.h>
-#include <xrt/xrt_kernel.h>
+#include "api_xrt_e3.h"
 #include <algorithm>
 #include <array>
 #include <atomic>

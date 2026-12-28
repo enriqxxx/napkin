@@ -858,30 +858,44 @@ def resident(argumentos: argparse.Namespace) -> int:
     if argumentos.dry_run:
         print(_formatar_comando(argv))
         return 0
+    from . import pacote
+    validar_politica_npu_modelo(modelo, pacote.molde_do_modelo(modelo))
     motor_dll = os.path.join(os.path.dirname(argv[0]), NOME_DLL_MOTOR)
     return modulo_residente.rodar_residente(argv, modelo=modelo, pasta_dados=PASTA_DADOS_RESIDENTE,
                                             motor_dll=motor_dll, gdn_mxfp4=modo_gdn,
                                             primeiro_plano=argumentos.foreground)
 
 
+DISPOSITIVO_NPU_LINUX = Path("/dev/accel/accel0")
+"""Dispositivo que o driver `amdxdna` do kernel cria para a NPU."""
+
+
 def npu_disponivel(estado_residente: dict | None = None) -> tuple[bool, str]:
-    """Verifica se a NPU e o runtime XRT estão disponíveis para a rota `NPU_entrada`.
+    """Verifica se a NPU está disponível para a rota `NPU_entrada`.
 
     @param estado_residente Bloco `estado` do registro do residente vivo, ou None.
-    @return tuple[bool, str] `(True, "")` quando NPU e XRT estão presentes; `(False, motivo)` quando comprovadamente
-            ausentes (sem driver/dispositivo NPU, sem `xrt-smi.exe` ou sem `xrt_coreutil.dll`).
+    @return tuple[bool, str] `(True, "")` quando a NPU pode ser usada; `(False, motivo)` quando comprovadamente não: no
+            Windows, sem driver/dispositivo NPU, sem `xrt-smi.exe` ou sem `xrt_coreutil.dll`; no Linux, sem
+            `/dev/accel/accel0` ou sem permissão de leitura e escrita nele.
     @throws SystemExit Se `xrt-smi.exe` e `xrt_coreutil.dll` estiverem presentes mas a consulta WMI/PowerShell falhar
-            (erro transitório), recusando degradar silenciosamente para `GPU_declarada`.
-    @llmdoc Primeiro checa sinais locais baratos e determinísticos: `npu_xrt_disponivel` do residente, plataforma
-            Windows, existência de `System32\\AMD\\xrt-smi.exe` e carga de `xrt_coreutil.dll` (quando o registro veio
+            (erro transitório), pois a NPU é obrigatória.
+    @llmdoc No Linux o motor fala direto com o driver `amdxdna` do kernel, sem XRT: basta o acesso ao dispositivo. No
+            Windows, primeiro checa sinais locais baratos e determinísticos: `npu_xrt_disponivel` do residente,
+            existência de `System32\\AMD\\xrt-smi.exe` e carga de `xrt_coreutil.dll` (quando o registro veio
             de um residente antigo sem o campo `npu_xrt_disponivel`). Só com ambos presentes consulta `conferir_npu()`
             via WMI: ausência do dispositivo NPU devolve `(False, motivo)`, enquanto erro transitório do PowerShell/WMI
             falha alto (`SystemExit`), pois a NPU é obrigatória no Windows.
     """
+    if os.name != "nt":
+        if not DISPOSITIVO_NPU_LINUX.exists():
+            return False, f"no {DISPOSITIVO_NPU_LINUX}"
+        if not os.access(DISPOSITIVO_NPU_LINUX, os.R_OK | os.W_OK):
+            return False, f"no permission to use {DISPOSITIVO_NPU_LINUX}"
+        if isinstance(estado_residente, dict) and estado_residente.get("npu_xrt_disponivel") is False:
+            return False, "the resident was loaded without the NPU; load the weights again"
+        return True, ""
     if isinstance(estado_residente, dict) and estado_residente.get("npu_xrt_disponivel") is False:
         return False, "xrt_coreutil.dll was not loaded by the resident"
-    if os.name != "nt":
-        return False, "AMD NPU XRT runtime is only available on Windows"
     xrt = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "AMD" / "xrt-smi.exe"
     if not xrt.exists():
         return False, f"{xrt} is missing"
@@ -901,32 +915,19 @@ def npu_disponivel(estado_residente: dict | None = None) -> tuple[bool, str]:
     return True, ""
 
 
-def validar_politica_npu_modelo(modelo: dict, molde: dict, *, no_npu: bool = False,
-                                estado_residente: dict | None = None, avisar_posix: bool = True) -> bool:
-    """Valida a política de uso da NPU para um modelo antes ou depois da carga do residente.
+def validar_politica_npu_modelo(modelo: dict, molde: dict, *, estado_residente: dict | None = None) -> None:
+    """Exige a NPU antes da carga, da troca de modelo e da geração de um perfil.
 
-    @param modelo Entrada do catálogo (`models/catalog.json` ou variante).
-    @param molde Molde do motor (`models/engines/<id>.json`).
-    @param no_npu Verdadeiro quando `--no-npu` foi solicitado na linha de comando.
-    @param estado_residente Bloco `estado` do residente vivo, ou None antes da carga.
-    @param avisar_posix Verdadeiro para imprimir aviso em `stderr` quando cair para `GPU_declarada` no POSIX.
-    @return bool Verdadeiro quando a rota `NPU_entrada` fica ativa; falso quando opera em `GPU_declarada`.
-    @throws SystemExit No Windows, se `molde` usa `NPU_entrada` e `no_npu` é verdadeiro ou a NPU/XRT está indisponível.
+    @param modelo Entrada do catálogo ou variante importada.
+    @param molde Molde do motor base.
+    @param estado_residente Estado da carga viva, se houver.
+    @throws SystemExit Se o molde não usa a NPU ou o dispositivo não está disponível.
     """
-    molde_usa_npu = (molde.get("lote") or {}).get("lote_rota") == "NPU_entrada"
-    if os.name == "nt" and no_npu and molde_usa_npu:
-        raise SystemExit("--no-npu is forbidden on Windows: NPU acceleration is mandatory on Windows")
-    if not molde_usa_npu or no_npu:
-        return False
+    if (molde.get("lote") or {}).get("lote_rota") != "NPU_entrada":
+        raise SystemExit(f"{modelo['id']}: the engine template must use NPU_entrada")
     disponivel, motivo = npu_disponivel(estado_residente)
     if not disponivel:
-        if os.name == "nt":
-            raise SystemExit(f"NPU is mandatory on Windows for {modelo['id']}, but unavailable ({motivo})")
-        if avisar_posix:
-            print(f"napkin: warning: NPU unavailable ({motivo}); using GPU-only prefill (GPU_declarada) on POSIX.",
-                  file=sys.stderr, flush=True)
-        return False
-    return True
+        raise SystemExit(f"{modelo['id']}: NPU required but unavailable ({motivo})")
 
 
 def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_pedido: int | None,
@@ -940,20 +941,17 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
     @param contexto_pedido `--context`, ou None para o maior contexto que cabe com essas vagas.
     @param conferir_memoria Falso com `--no-memory-check` (quem mede uma combinação nova).
     @param kv_cache Formato do KV cache QSA (`"bf16"` padrão δ=0 ou `"fp8"` opt-in OCP FP8 E4M3FN).
-    @param no_npu Verdadeiro com `--no-npu` (permitido no POSIX para forçar `GPU_declarada`; proibido no Windows em
-           modelos com `NPU_entrada`, onde a NPU é obrigatória).
+    @param no_npu Compatibilidade com chamadores antigos: somente False é aceito.
     @return tuple[Path, int] A configuração gerada em `dados/motor` e as vagas.
     @throws SystemExit Modelo sem molde ou com o pacote incompleto, sem residente vivo, residente de outro modelo, sem
             `manter_vivo` ou Delta-E8M0, com um modo `gdn_mxfp4` que não é o normal nem o `fast_mode` do catálogo,
-            `--no-npu` ou NPU ausente no Windows para modelo `NPU_entrada`, ou combinação (vagas, contexto) fora do
+            NPU desativada ou ausente, ou combinação (vagas, contexto) fora do
             molde ou que não cabe na memória (`pacote.escolher_combinacao`).
     @llmdoc O modo sai do `estado` gravado no registro pelo `resident` (`gdn_mxfp4_modo`): 0 = normal, o `fast_mode`
             do catálogo = fast. O residente vivo é conferido pelo PID e pela criação (`residente_registrado_vivo`). A
             memória livre da GPU é a do `estado.pronto.livre_GPU` do registro (o residente logo depois da carga). Sem
             a conferência, a combinação ainda precisa existir no molde, e o contexto padrão é o maior delas.
-            No Windows, modelos com `NPU_entrada` exigem a NPU ativa (`SystemExit` sem fallback); no POSIX, a rota
-            `GPU_declarada` (`no_npu=True` ou fallback sem XRT) não reserva `extrasE3` nem BOs XRT na GPU, sendo a
-            memória medida para `NPU_entrada` um teto conservador válido.
+            A NPU é obrigatória em todos os sistemas.
     """
     from . import pacote
     from . import residente as modulo_residente
@@ -1011,16 +1009,16 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
             raise SystemExit(f"{modelo['id']} has no engine profile for {vagas} slot(s)"
                              f"{f' of {contexto_pedido} tokens' if contexto_pedido else ''}")
         contexto = candidatas[0]
-    molde_usa_npu = (molde.get("lote") or {}).get("lote_rota") == "NPU_entrada"
-    efetivo_npu = validar_politica_npu_modelo(modelo, molde, no_npu=no_npu, estado_residente=estado)
+    if no_npu:
+        raise SystemExit("NPU acceleration is mandatory for all models")
+    validar_politica_npu_modelo(modelo, molde, estado_residente=estado)
     configuracao = pacote.montar_configuracao(molde, registro, dados, vagas, contexto, pasta_pacote,
-                                              PASTA_DADOS_MOTOR, gdn, modo, kv_cache=kv_efetivo, usar_npu=efetivo_npu,
+                                              PASTA_DADOS_MOTOR, gdn, modo, kv_cache=kv_efetivo,
                                               kv_pool_tokens=kv_pool, usar_yarn=usar_yarn)
     etiqueta_kv = ", FP8 KV cache" if kv_efetivo == "fp8" else ""
     etiqueta_pool = f", KV pool {kv_pool:,}" if kv_pool is not None else ""
     etiqueta_yarn = ", YaRN" if usar_yarn else ""
-    etiqueta_npu = ", no NPU" if (molde_usa_npu and not efetivo_npu) else ""
-    print(f"Serving {modelo['name']} ({modo} mode{etiqueta_kv}{etiqueta_pool}{etiqueta_yarn}{etiqueta_npu}, "
+    print(f"Serving {modelo['name']} ({modo} mode{etiqueta_kv}{etiqueta_pool}{etiqueta_yarn}, NPU, "
           f"{vagas} slot{'s' if vagas > 1 else ''} of {contexto:,} tokens) with {configuracao}", flush=True)
     return configuracao, vagas
 
@@ -1117,11 +1115,10 @@ def package(argumentos: argparse.Namespace) -> int:
                                   pasta_pesos, modelo=modelo)
 
 
-def escolher_modelo_servido(ensaio: bool, *, no_npu: bool = False) -> str:
+def escolher_modelo_servido(ensaio: bool) -> str:
     """Escolhe o modelo do `serve` sem `--model`: o do residente vivo ou, sem residente, o do menu, já carregado.
 
     @param ensaio Verdadeiro com `--dry-run`: não sobe o residente.
-    @param no_npu Verdadeiro quando `--no-npu` foi informado (validado antes de subir o residente).
     @return str Id do modelo a servir.
     @throws SystemExit Os de `escolher_modelo_baixado` e `validar_politica_npu_modelo`; sem residente vivo no
             `--dry-run`; sem terminal interativo para perguntar o modo; resposta de modo fora da lista; falha ao subir
@@ -1138,15 +1135,15 @@ def escolher_modelo_servido(ensaio: bool, *, no_npu: bool = False) -> str:
         dados_reg = json.loads(registro.read_text(encoding="utf-8"))
         modelo_id = dados_reg["modelo"]
         modelo_vivo = modelo_por_id(modelo_id)
-        validar_politica_npu_modelo(modelo_vivo, pacote.molde_do_modelo(modelo_vivo), no_npu=no_npu,
-                                    estado_residente=dados_reg.get("estado"), avisar_posix=False)
+        validar_politica_npu_modelo(modelo_vivo, pacote.molde_do_modelo(modelo_vivo),
+                                    estado_residente=dados_reg.get("estado"))
         print(f"Serving {modelo_id}, the model loaded in the running resident", flush=True)
         return modelo_id
     if ensaio:
         raise SystemExit("no resident is running: start one with 'napkin resident' (or run 'napkin serve' without "
                          "--dry-run to choose a model and load it)")
     modelo = escolher_modelo_baixado()
-    validar_politica_npu_modelo(modelo, pacote.molde_do_modelo(modelo), no_npu=no_npu, avisar_posix=False)
+    validar_politica_npu_modelo(modelo, pacote.molde_do_modelo(modelo))
     opcoes = ["resident", "--model", modelo["id"]]
     if modelo.get("fast_mode") is not None:
         if not sys.stdin.isatty():
@@ -1274,11 +1271,11 @@ def serve(argumentos: argparse.Namespace) -> int:
     if not argumentos.dry_run:
         exigir_pacote_servidor()
     if argumentos.modelo_servido is None and (argumentos.contexto is not None or argumentos.no_memory_check
-                                              or argumentos.kv_cache is not None or argumentos.no_npu
+                                              or argumentos.kv_cache is not None
                                               or argumentos.kv_pool is not None or argumentos.yarn):
-        raise SystemExit("--context, --kv-cache, --kv-pool, --yarn, --no-memory-check and --no-npu need --model")
+        raise SystemExit("--context, --kv-cache, --kv-pool, --yarn and --no-memory-check need --model")
     if argumentos.modelo_servido is None and argumentos.motor_configuracao is None and not argumentos.motor_simulado:
-        argumentos.modelo_servido = escolher_modelo_servido(argumentos.dry_run, no_npu=bool(argumentos.no_npu))
+        argumentos.modelo_servido = escolher_modelo_servido(argumentos.dry_run)
         if sys.stdin.isatty() and not argumentos.dry_run:
             if argumentos.vagas is None and argumentos.contexto is None:
                 argumentos.vagas = perguntar_vagas(argumentos.modelo_servido)
@@ -1287,7 +1284,7 @@ def serve(argumentos: argparse.Namespace) -> int:
     if argumentos.modelo_servido is not None:
         argumentos.motor_configuracao, argumentos.vagas = configuracao_do_modelo(
             argumentos.modelo_servido, argumentos.vagas, argumentos.contexto, not argumentos.no_memory_check,
-            kv_cache=argumentos.kv_cache, no_npu=bool(argumentos.no_npu),
+            kv_cache=argumentos.kv_cache,
             kv_pool=argumentos.kv_pool, usar_yarn=bool(argumentos.yarn))
     principal_servidor = PASTA_SERVIDOR.joinpath(*MODULO_SERVIDOR.split("."), "__main__.py")
     ausente = "the HTTP server is not in this package yet"
@@ -1299,8 +1296,7 @@ def serve(argumentos: argparse.Namespace) -> int:
                                    modulo_troca.VARIAVEL_LANCADOR: "1"})
     while True:
         modulo_troca.escrever_catalogo(argumentos.vagas, kv_cache=argumentos.kv_cache,
-                                       kv_pool=argumentos.kv_pool, usar_yarn=bool(argumentos.yarn),
-                                       no_npu=bool(argumentos.no_npu))
+                                       kv_pool=argumentos.kv_pool, usar_yarn=bool(argumentos.yarn))
         codigo = executar_ou_mostrar(argv_servidor(argumentos), principal_servidor, ausente, PASTA_SERVIDOR, False,
                                      ambiente=ambiente)
         if codigo != modulo_troca.CODIGO_SAIDA_TROCA:
@@ -1468,18 +1464,26 @@ def conferir_gpu() -> Resultado:
 
 
 def conferir_npu() -> Resultado:
-    """Confere a NPU, o driver dela e o XRT.
+    """Confere a NPU e o driver dela.
 
     @return Resultado No Windows, falha sem a NPU ou sem `xrt-smi`, aviso com driver mais antigo que o testado;
-            no Linux, aviso (a Fase 1 opera em GPU pura via `GPU_declarada` sem exigir NPU).
-    @llmdoc Windows lê Win32_PnPSignedDriver + `System32\\AMD\\xrt-smi.exe`; Linux verifica `/dev/accel/accel0`.
+            no Linux, falha sem acesso ao dispositivo XDNA.
+    @llmdoc Windows lê Win32_PnPSignedDriver + `System32\\AMD\\xrt-smi.exe`; Linux verifica `/dev/accel/accel0`, que o
+            driver `amdxdna` do kernel cria, e lê a versão do firmware no sysfs. O WSL2 não expõe a NPU.
     """
     if not eh_windows():
-        if Path("/dev/accel/accel0").exists():
-            return Resultado("NPU", "warn", "/dev/accel/accel0 present (Linux NPU offload is planned for Phase 2; using GPU_declarada)",
-                             "NAPKIN runs GPU-only on Linux (GPU_declarada) with full bit-exact parity.")
-        return Resultado("NPU", "warn", "no /dev/accel/accel0 (running GPU-only via GPU_declarada)",
-                         "No action needed for Linux GPU-only mode.")
+        if gpu_do_windows() and not DISPOSITIVO_NPU_LINUX.exists():
+            return Resultado("NPU", "fail", "WSL2 does not expose the required NPU",
+                             "Run NAPKIN on Windows or native Linux with the NPU driver.")
+        disponivel, motivo = npu_disponivel()
+        if disponivel:
+            firmware = Path("/sys/class/accel/accel0/device/fw_version")
+            versao_fw = f", firmware {firmware.read_text(encoding='ascii').strip()}" if firmware.is_file() else ""
+            return Resultado("NPU", "ok", f"{DISPOSITIVO_NPU_LINUX}{versao_fw}")
+        sem_permissao = DISPOSITIVO_NPU_LINUX.exists()
+        return Resultado("NPU", "fail", f"NPU required: {motivo}",
+                         "Add your user to the group of the device and log in again: sudo usermod -aG render $USER"
+                         if sem_permissao else "To use the NPU, run a kernel with the amdxdna driver (6.14 or later).")
     drivers = como_lista(powershell_json(
         "Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -eq 'NPU Compute Accelerator Device' }"
         " | Select-Object DeviceName, DriverVersion"))
@@ -1555,15 +1559,21 @@ def memoria_gpu_gb() -> float:
 def memoria_fisica_gb() -> float:
     """Lê a RAM física instalada.
 
-    @return float Gigabytes (Win32_PhysicalMemory no Windows e no WSL2; `/proc/meminfo` `MemTotal` + carveout UMA VRAM
+    @return float Gigabytes (Win32_PhysicalMemory no Windows e no WSL2; blocos de memória do kernel + carveout UMA VRAM
             no Linux).
     @throws RuntimeError Se a consulta falhar, ou se o Windows não responder ao WSL2.
     @llmdoc Inclui a parte reservada para a GPU: é o total da memória unificada. No Linux bare-metal em APUs AMD
-            (Strix Halo), o carveout UMA da BIOS (`mem_info_vram_total`) sai de `/proc/meminfo` `MemTotal`, então
-            somar `mem_info_vram_total` recupera a RAM física real instalada (ex.: 64 GiB + 64 GiB = 128 GiB).
+            (Strix Halo), o carveout UMA da BIOS (`mem_info_vram_total`) fica fora dos blocos do kernel, então somar os
+            dois recupera a RAM física instalada (ex.: 64 GiB + 64 GiB = 128 GiB). `MemTotal` não serve: já vem sem o
+            que o kernel reserva, e a mesma máquina daria 126 GiB.
     """
     if not eh_windows() and not gpu_do_windows():
-        ram = memoria_host_total_gb()
+        blocos = Path("/sys/devices/system/memory")
+        try:
+            tamanho = int((blocos / "block_size_bytes").read_text(encoding="ascii"), 16)
+        except OSError as erro:
+            raise RuntimeError(f"cannot read the installed RAM from {blocos}: {erro}") from erro
+        ram = len(list(blocos.glob("memory[0-9]*"))) * tamanho / 2**30
         for dev in sorted(Path("/sys/class/drm").glob("card*/device")):
             vendor = dev / "vendor"
             vram = dev / "mem_info_vram_total"
@@ -2322,10 +2332,6 @@ def montar_argumentos() -> argparse.ArgumentParser:
     servir.add_argument("--no-memory-check", dest="no_memory_check", action="store_true",
                         help="with --model, package authors: serve a slots x context the template has not measured "
                         "yet (the engine fails at start if it does not fit)")
-    servir.add_argument("--no-npu", dest="no_npu", action="store_true", default=False,
-                        help="with --model (POSIX/Linux only; forbidden on Windows for NPU-enabled models): "
-                        "disable NPU prefill offloading and run 100%% on GPU (GPU_declarada route; also selected "
-                        "automatically with a warning on POSIX when NPU/XRT is unavailable)")
     servir.add_argument("--dry-run", action="store_true", help="print the server command line and stop")
     servir.set_defaults(funcao=serve)
     return parser

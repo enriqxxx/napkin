@@ -281,10 +281,18 @@ inline PlanoMemoriaM8B planejar_memoria_M8B(const ParticaoPrefillM8B& particao, 
     registrar(BancoM8B::ENGRAM_SLOTS, "ENGRAM_SLOTS_N", multiplicar_bytes(n, 16 * 4), todas);
     registrar(BancoM8B::ERRO_MOE, "ERRO_MOE", 4, todas);
     // A segunda faixa da combinação e o HC dela rodam depois do começo da entrada densa: NORMADO, HC_BAIXO e TEMP_HC
-    // vivem também em DENSA_ENTRADA.
-    registrar(BancoM8B::NORMADO, "NORMADO", multiplicar_bytes(m, dimensoes_modelo::PASSO_NORMADO * 2),
-        fases({F::NORMA_ATENCAO, F::MISTURADOR_ATENCAO, F::DENSA_ENTRADA, F::ATUALIZAR_ATENCAO, F::MISTURADOR_MOE, F::COMBINAR_MOE,
-               F::NORMA_FINAL, F::MISTURADOR_FINAL}));
+    // vivem também em DENSA_ENTRADA. No Qwen4 (`ENTRADAS_MXFP4_SELETIVO`), `HC_baixo` zero-drain antecipa a norma da
+    // onda oposta antes da recorrência, mantendo `NORMADO` disjunto de `ATENCAO` e `TEMP_RECORRENCIAS` (+0 B no Flash-Next).
+    const uint32_t fasesNormado = propriedades_modelo::ENTRADAS_MXFP4_SELETIVO
+        ? fases({F::NORMA_ATENCAO, F::MISTURADOR_ATENCAO, F::DENSA_ENTRADA, F::RECORRENCIA, F::DENSA_SAIDA,
+                 F::ATUALIZAR_ATENCAO, F::MISTURADOR_MOE, F::COMBINAR_MOE, F::NORMA_FINAL, F::MISTURADOR_FINAL})
+        : fases({F::NORMA_ATENCAO, F::MISTURADOR_ATENCAO, F::DENSA_ENTRADA, F::ATUALIZAR_ATENCAO, F::MISTURADOR_MOE,
+                 F::COMBINAR_MOE, F::NORMA_FINAL, F::MISTURADOR_FINAL});
+    const uint64_t multNormado = (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && particao.subblocos >= 2u)
+        ? 2ull
+        : 1ull;
+    registrar(BancoM8B::NORMADO, "NORMADO",
+        multiplicar_bytes(multNormado * m, dimensoes_modelo::PASSO_NORMADO * 2), fasesNormado);
     // A segunda metade da entrada GDN lê ENTRADA_DENSA na recorrência.
     registrar(BancoM8B::ENTRADA_DENSA, "ENTRADA_DENSA", multiplicar_bytes(m, dimensoes_modelo::PASSO_ENTRADA_DENSA * 2),
         fases({F::MISTURADOR_ATENCAO, F::DENSA_ENTRADA, F::RECORRENCIA, F::MISTURADOR_FINAL, F::CABECA}));

@@ -1731,21 +1731,25 @@ __device__ __forceinline__ void zerar_controle_acumulador(uint32_t tokens, float
  */
 static __global__ __launch_bounds__(TAMANHO_BLOCO_PORTA) __attribute__((amdgpu_waves_per_eu(6)))
 void calcular_porta_expansao(Entrada e, Agrupamento a, Bancos b, Saidas s) {
-    if(*a.erro) return;
-    const uint32_t onda = __builtin_amdgcn_readfirstlane(threadIdx.x / 32u);
-    zerar_controle_acumulador(e.tokens, s.parcelas, onda);
     __shared__ uint4 memoria[UINT4_LDS_PORTA];
-    const uint32_t itens = __builtin_amdgcn_readfirstlane(*a.numero_faixas * ITENS_PORTA_POR_FAIXA);
     __shared__ uint32_t bilhete_lido;
     __shared__ FaixaEspecialista faixa_lida;
+    const uint32_t onda = __builtin_amdgcn_readfirstlane(threadIdx.x / 32u);
+    const uint32_t itens = __builtin_amdgcn_readfirstlane(*a.numero_faixas * ITENS_PORTA_POR_FAIXA);
     uint32_t* const bilhete_porta = reinterpret_cast<uint32_t*>(
         s.parcelas + deslocamento_contadores_acumulador(e.tokens)) + size_t(e.tokens) * BLOCOS_ACUMULADOR + 1u;
     if(threadIdx.x == 0) {
-        const uint32_t primeiro = __hip_atomic_fetch_add(bilhete_porta, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        bilhete_lido = primeiro;
-        if(primeiro < itens) faixa_lida = a.faixas[primeiro / ITENS_PORTA_POR_FAIXA];
+        if(__hip_atomic_load(a.erro, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) {
+            bilhete_lido = ~0u;
+        } else {
+            const uint32_t primeiro = __hip_atomic_fetch_add(bilhete_porta, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            bilhete_lido = primeiro;
+            if(primeiro < itens) faixa_lida = a.faixas[primeiro / ITENS_PORTA_POR_FAIXA];
+        }
     }
     __syncthreads();
+    if(bilhete_lido == ~0u) return;
+    zerar_controle_acumulador(e.tokens, s.parcelas, onda);
     for(;;) {
         const uint32_t item = bilhete_lido;
         if(item >= itens) break;
@@ -1771,6 +1775,15 @@ void calcular_porta_expansao(Entrada e, Agrupamento a, Bancos b, Saidas s) {
             if(seguinte < itens) faixa_lida = a.faixas[seguinte / ITENS_PORTA_POR_FAIXA];
         }
         barreira_lds();
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    __syncthreads();
+    if(threadIdx.x == 0) {
+        const uint32_t feitas = __hip_atomic_fetch_add(bilhete_porta + 1, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if(feitas == gridDim.x) {
+            __hip_atomic_store(bilhete_porta + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(bilhete_porta + 2, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
     }
 }
 } // namespace moe_grande

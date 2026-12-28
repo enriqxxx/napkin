@@ -14,9 +14,8 @@ Responsabilidades:
 Contrato proposto à frente D15 (lote 2 justaposto, dona do protocolo do residente). `<s>` é a vaga da sequência no
 lote, de 0 a N-1; cada vaga corresponde ao prefixo `lote<s>.` dos programas justapostos:
 
-- Troca: argv de serve da rota 2048 com MTP, mais `serve_lote=<N>` e `lote_prefixo_reaproveitado=vaga`. Com a rota GPU
-  declarada (`lote_rota=GPU_declarada` na configuração), as opções da rota NPU saem do argv (`OPCOES_ROTA_NPU`); com a
-  rota NPU (`lote_rota=NPU_entrada`, NPU-LOTE-B4) elas ficam, e o HOST abre uma requisição da sessão E3 única por prompt
+- Troca: argv de serve da rota 2048 com MTP, mais `serve_lote=<N>` e `lote_prefixo_reaproveitado=vaga`. A rota `NPU_entrada`
+  é obrigatória. O HOST abre uma requisição da sessão E3 única por prompt
   de vaga, uma por vez. O pedaço do M8B
   pode vir do argv ou da configuração (`lote_pedaco_M8B`), na faixa que o HOST aceita (4096 a 32768). O motor escreve
   no stderr a linha de prontidão de hoje com `lote=<N>` acrescentado (`serve MTP pronto k=3 ... lote=<N>`). A troca
@@ -100,22 +99,26 @@ from typing import Iterable
 
 OPCAO_LOTE = "serve_lote"
 """Opção do argv que liga o lote justaposto no motor (`serve_lote=<N>`)."""
-ROTA_LOTE_GPU = "GPU_declarada"
-"""Rota declarada da troca em lote sem a NPU: as opções da rota NPU saem do argv (divergência 1 da RESPOSTA-D15)."""
 ROTA_LOTE_NPU = "NPU_entrada"
 """Rota da troca em lote com a NPU no prefill de todas as vagas (NPU-LOTE-B4): a sessão E3 única do HOST, com a projeção
 de entrada da GDN da camada 0 na NPU; as opções da rota NPU ficam no argv e são obrigatórias."""
-ROTAS_LOTE = (ROTA_LOTE_GPU, ROTA_LOTE_NPU)
+ROTAS_LOTE = (ROTA_LOTE_NPU,)
 """Rotas aceitas na configuração do lote (`lote_rota`)."""
 OPCOES_ROTA_NPU = ("prefill_NPU", "prefill_NPU_camadas", "prefill_NPU_diretorio")
-"""Opções obrigatórias da rota NPU do prefill: a rota GPU declarada (apenas POSIX) as retira do argv, e a rota
-NPU_entrada exige as três. Os valores são conferidos pelo HOST (`prefill_NPU=entrada` e lista CSV de camadas GDN em
+"""Opções obrigatórias da rota NPU do prefill. Os valores são conferidos pelo HOST (`prefill_NPU=entrada` e lista CSV de camadas GDN em
 `prefill_NPU_camadas`)."""
-OPCOES_ROTA_NPU_OPCIONAIS = ("prefill_NPU_shared", "prefill_NPU_moe_lotes", "prefill_NPU_lookahead", "prefill_NPU_saida")
+OPCOES_ROTA_NPU_OPCIONAIS = (
+    "prefill_NPU_shared",
+    "prefill_NPU_moe_lotes",
+    "prefill_NPU_lookahead",
+    "prefill_NPU_saida",
+    "prefill_NPU_hc_baixo",
+)
 """Opções opt-in/auto da rota NPU do prefill (`prefill_NPU_shared=auto|sim|nao`,
 `prefill_NPU_moe_lotes=auto|0..16[x256|x512]`,
 `prefill_NPU_lookahead=auto|nao|sim|conservador|agressivo|equilibrado|maximo|cruzado|total`,
-`prefill_NPU_saida=auto|nao|parcial|hibrido|misto|antecipado|total|adaptativo`), removidas na rota GPU declarada."""
+`prefill_NPU_saida=auto|nao|parcial|hibrido|misto|antecipado|total|adaptativo`,
+`prefill_NPU_hc_baixo=auto|sim|nao`)."""
 MAX_LOTES_MOE_NPU_HOST = 16
 """Teto `MAX_LOTES_MOE_NPU` de lotes agrupados `moe_G8_*` aceito pelo HOST (`f4_moe_grande/interface.h`)."""
 PEDACO_M8B_MINIMO = 4096
@@ -185,13 +188,11 @@ def argv_troca_lote(argv: list[str], capacidade: int, rota: str, pedaco: int | N
                     lote_kv_paginas: int | None = None,
                     kv_cache: str | None = None,
                     yarn_fator: float | None = None) -> list[str]:
-    """Argv da troca em lote: o argv base, sem as opções da rota NPU quando a rota GPU é declarada (com elas na rota
-    NPU), mais o pedaço do M8B (se vier da configuração), `serve_lote=<N>` e `lote_prefixo_reaproveitado=vaga`.
+    """Argv da troca em lote: o argv base com a rota NPU, mais o pedaço do M8B (se vier da configuração), `serve_lote=<N>` e `lote_prefixo_reaproveitado=vaga`.
 
     @param argv argv base de serve (lido por `opcoes_argv_serve`, sem comparação com a carga).
     @param capacidade número de vagas do lote (1 ou mais).
-    @param rota `ROTA_LOTE_GPU` (as `OPCOES_ROTA_NPU` presentes saem do argv, na ordem em que estavam; as demais ficam na
-           ordem original) ou `ROTA_LOTE_NPU` (as `OPCOES_ROTA_NPU` ficam onde estavam e são obrigatórias).
+    @param rota `ROTA_LOTE_NPU`, a única rota aceita.
     @param pedaco `prefill_pedaco_M8B` vindo da configuração quando o argv base não o traz (o manifesto de produção
            de lote 1 não traz), ou None.
     @param dflash2_pesos pasta opcional do checkpoint DFlash2 (`dflash2_pesos=<dir>`).
@@ -213,7 +214,7 @@ def argv_troca_lote(argv: list[str], capacidade: int, rota: str, pedaco: int | N
         raise ValueError("unknown batch session route: %r (only %s)" % (rota, ", ".join(ROTAS_LOTE)))
     if not isinstance(argv, list) or len(argv) < 2 or not all(isinstance(a, str) and a for a in argv):
         raise ValueError("batch session argv requires an executable and key=value options")
-    opcoes, mantidas = {}, []
+    opcoes = {}
     for argumento in argv[1:]:
         chave, separador, valor = argumento.partition("=")
         if not separador or not chave:
@@ -223,15 +224,13 @@ def argv_troca_lote(argv: list[str], capacidade: int, rota: str, pedaco: int | N
         if chave.startswith("prefill_NPU"):
             if chave not in OPCOES_ROTA_NPU and chave not in OPCOES_ROTA_NPU_OPCIONAIS:
                 raise ValueError("NPU route option outside the known list: %s" % chave)
-            if rota == ROTA_LOTE_GPU:
-                continue
         opcoes[chave] = valor
-        mantidas.append(argumento)
-    if rota == ROTA_LOTE_NPU:
-        faltantes = [chave for chave in OPCOES_ROTA_NPU if chave not in opcoes]
-        if faltantes:
-            raise ValueError("route %s requires %s in the base argv" % (ROTA_LOTE_NPU, ", ".join(faltantes)))
-        _validar_opcoes_opcionais_npu(opcoes)
+    faltantes = [chave for chave in OPCOES_ROTA_NPU if not opcoes.get(chave)]
+    if faltantes:
+        raise ValueError("route %s requires %s in the base argv" % (ROTA_LOTE_NPU, ", ".join(faltantes)))
+    if opcoes["prefill_NPU"] != "entrada":
+        raise ValueError("all models require prefill_NPU=entrada")
+    _validar_opcoes_opcionais_npu(opcoes)
     extras = []
     if pedaco is not None:
         if "prefill_pedaco_M8B" in opcoes:
@@ -267,7 +266,7 @@ def argv_troca_lote(argv: list[str], capacidade: int, rota: str, pedaco: int | N
         fator_f = float(yarn_fator)
         if fator_f > 1.0:
             extras.append("yarn_fator=%s" % repr(fator_f))
-    return list(argv[:1]) + mantidas + extras
+    return argv + extras
 
 
 def _validar_opcoes_opcionais_npu(opcoes: dict[str, str]) -> None:
@@ -296,6 +295,9 @@ def _validar_opcoes_opcionais_npu(opcoes: dict[str, str]) -> None:
             "prefill_NPU_saida accepts only auto, nao, parcial, hibrido, misto, antecipado, total or adaptativo: %r"
             % (v_sa,)
         )
+    v_hc = opcoes.get("prefill_NPU_hc_baixo")
+    if v_hc is not None and v_hc not in ("auto", "sim", "nao"):
+        raise ValueError("prefill_NPU_hc_baixo accepts only auto, sim or nao: %r" % (v_hc,))
     v_ml = opcoes.get("prefill_NPU_moe_lotes")
     if v_ml is not None and v_ml != "auto":
         if "x" in v_ml:

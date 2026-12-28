@@ -91,6 +91,7 @@ def montar_projecoes():
     saida_k = d("SAIDA_MISTURADOR")
     fatia_k_saida = 2048 if (saida_k % 2048 == 0) else (saida_k // 2)
     fatias_saida = saida_k // fatia_k_saida
+    canais_qsa_cauda = 2048 if oculto > 2048 else 1024
     return {
         "entrada_GDN": {"reducao": oculto, "canais": d("GDN_LINHAS_ENTRADA"),
                         "origem": f"linear_attn.in_proj_qkvzba: 2*{qk}*{cabeca} + 2*{v}*{cabeca} + 2*{v} "
@@ -99,13 +100,15 @@ def montar_projecoes():
                         "origem": f"q+porta 2*{q}*{cabeca_QSA}, k e v {kv}*{cabeca_QSA} cada, indexer "
                                   f"{indexador}*{cabeca_indexador}+1*{cabeca_indexador} "
                                   "(config.json:18,24-26,102,106); contratos_w8a16_host.h:56 QH_LINHAS_ENTRADA"},
+        "entrada_QSA_cauda": {"reducao": oculto, "canais": canais_qsa_cauda, "integral_npu": True,
+                              "origem": f"fatia residual N={canais_qsa_cauda} de entrada_QSA no lookahead denso (K={oculto}); denso_lookahead_e3.hip.h"},
         "saida": {"reducao": saida_k, "canais": oculto,
                   "origem": f"out_proj GDN {v}*{cabeca} e o_proj QSA {q}*{cabeca_QSA} → hidden {oculto} "
                             "(config.json:18,21,81-82,102); contratos_w8a16_host.h:56 QH_DIM_ATENCAO, "
                             "gdn_densa_w8a16.h:1"},
-        "saida_metade_K": {"reducao": fatia_k_saida, "canais": (oculto // 1024) * 1024, "integral_npu": True,
+        "saida_metade_K": {"reducao": fatia_k_saida, "canais": oculto, "integral_npu": True,
                            "origem": f"fatia K={fatia_k_saida} de out_proj/o_proj "
-                                     f"({fatias_saida} fatias MemTile-residentes → {(oculto // 1024) * 1024} canais NPU); saida_densa_e3.hip.h"},
+                                     f"({fatias_saida} fatias MemTile-residentes → {oculto} canais lógicos / {((oculto + 1023) // 1024) * 1024} físicos NPU); saida_densa_e3.hip.h"},
         "saida_metade_K_parcial": {"reducao": fatia_k_saida,
                                    "canais": max(1024, ((oculto // 2) // 1024) * 1024), "integral_npu": True,
                                    "origem": f"fatia K={fatia_k_saida} de out_proj/o_proj parcial "

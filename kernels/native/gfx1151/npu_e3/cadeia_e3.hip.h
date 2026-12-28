@@ -17,6 +17,17 @@
 
 namespace cadeia_NPU_E3 {
 
+/**
+ * Ordena escritas e leituras de LDS entre as 32 lanes da própria onda sem barreira de CTA.
+ *
+ * @return void
+ * @llmdoc Impede reordenação do compilador em escopo `wavefront` (`__builtin_amdgcn_wave_barrier`).
+ */
+__device__ __forceinline__ void sincronizar_onda_lds_E3() {
+  __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront");
+  __builtin_amdgcn_wave_barrier();
+}
+
 /** Forma física do programa E3; dimensões incluem preenchimento.
  * @llmdoc K128 é a fatia aritmética, não o K total da projeção. passos_L2=0 é
  *   B residente na memtile ("r" no .e3); >=1 é B sem residência com esse
@@ -71,6 +82,141 @@ __host__ __device__ inline size_t indice_A(int linha, int grupo_K, const Forma &
   indice = indice * 16 + grupo_K % 16;
   indice = indice * 2 + (dentro_A % 16) / 8;
   return indice * 8 + dentro_A % 8;
+}
+
+/**
+ * Quantiza sem perda estrutural uma submatriz BF16 `[16, 32]` (`2` pacotes `uint4` por lane) em `lds_onda` (`576 B`
+ * exclusivos da onda) e transmite `9` linhas de cache completas de `64 B` (`36 × 16 B`) em `A_dst`.
+ *
+ * @param X base da matriz BF16 de entrada
+ * @param passo_x passo em elementos BF16 entre linhas consecutivas de `X`
+ * @param m_real quantidade de linhas válidas em `X` (`linhas >= m_real` são zeradas)
+ * @param A_dst base do BO `bfp16ebs8` mapeado na GPU
+ * @param forma forma física validada do artefato E3 (`forma.reducao % 128 == 0`, `forma.linhas % 16 == 0`)
+ * @param b_ini primeiro bloco de `16` linhas (`0` no bloco inteiro)
+ * @param b_lim limite exclusivo de blocos de `16` linhas (`forma.linhas / 16` no bloco inteiro)
+ * @param lds_onda fatia exclusiva `[576]` bytes de LDS pertencente à onda corrente (`threadIdx.x >> 5`)
+ * @return uint32_t máscara de erro local da lane (`bit 0` = NaN/Inf, `bit 1` = expoente 255)
+ * @llmdoc Cada onda de `32` lanes opera de forma 100% independente (`0` `__syncthreads()` no laço, `0 B` de `lds_x`),
+ *   pré-carregando os `2 × uint4` do próximo bloco `(b0, qk32)` em registradores enquanto emite `36` escritas
+ *   não-temporais `VecU4` alinhadas a `64 B` (`576 = 9 × 64 B`) sobre o Infinity Fabric.
+ */
+__device__ __forceinline__ uint32_t codificar_faixa_X_onda576_E3(
+    const uint16_t *X, uint32_t passo_x, uint32_t m_real, uint8_t *A_dst, const Forma &forma,
+    uint32_t b_ini, uint32_t b_lim, uint8_t *lds_onda) {
+  typedef uint32_t VecU4 __attribute__((ext_vector_type(4)));
+  constexpr uint32_t ONDAS_CTA = 8u;
+  const uint32_t onda = threadIdx.x >> 5;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t tl0 = lane >> 2;
+  const uint32_t tl1 = 8u + tl0;
+  const uint32_t g_sub = lane & 3u;
+
+  const size_t quads_k32 = static_cast<size_t>(forma.reducao / 32);
+  const size_t blocos_m16 = (b_lim > b_ini) ? static_cast<size_t>(b_lim - b_ini) : 0u;
+  const size_t total_chunks = blocos_m16 * quads_k32;
+  const size_t passo_chunks = static_cast<size_t>(gridDim.x) * ONDAS_CTA;
+  const size_t chunk_ini = static_cast<size_t>(blockIdx.x) * ONDAS_CTA + onda;
+
+  auto carregar_par_x = [&](size_t chunk, uint4 &p0, uint4 &p1, uint32_t &b0_out, uint32_t &gk0_out)
+      __attribute__((always_inline)) {
+    const uint32_t b0 = b_ini + static_cast<uint32_t>(chunk / quads_k32);
+    const uint32_t gk0 = static_cast<uint32_t>(chunk % quads_k32) * 4u;
+    b0_out = b0;
+    gk0_out = gk0;
+    const uint32_t r0 = (b0 << 4) + tl0;
+    const uint32_t r1 = (b0 << 4) + tl1;
+    const size_t col = static_cast<size_t>(gk0 + g_sub) * 8u;
+    p0 = (r0 < m_real)
+        ? *reinterpret_cast<const uint4 *>(X + static_cast<size_t>(r0) * static_cast<size_t>(passo_x) + col)
+        : make_uint4(0u, 0u, 0u, 0u);
+    p1 = (r1 < m_real)
+        ? *reinterpret_cast<const uint4 *>(X + static_cast<size_t>(r1) * static_cast<size_t>(passo_x) + col)
+        : make_uint4(0u, 0u, 0u, 0u);
+  };
+
+  auto quantizar_um = [&](const uint4 &pacote, bool linha_valida, uint8_t *slot_lds, uint32_t &erro_acc)
+      __attribute__((always_inline)) {
+    if (!linha_valida) {
+      #pragma unroll
+      for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
+      return;
+    }
+    const uint16_t valores[8] = {
+        static_cast<uint16_t>(pacote.x), static_cast<uint16_t>(pacote.x >> 16),
+        static_cast<uint16_t>(pacote.y), static_cast<uint16_t>(pacote.y >> 16),
+        static_cast<uint16_t>(pacote.z), static_cast<uint16_t>(pacote.z >> 16),
+        static_cast<uint16_t>(pacote.w), static_cast<uint16_t>(pacote.w >> 16),
+    };
+    unsigned expoente = 0u;
+    bool invalido = false;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const unsigned atual = (valores[e] >> 7) & 255u;
+      invalido = invalido || (atual == 255u);
+      expoente = expoente > atual ? expoente : atual;
+    }
+    if (invalido) {
+      erro_acc |= 1u;
+      #pragma unroll
+      for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
+      return;
+    }
+    bool transporte = false;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      transporte = transporte || (mantissa_BF16(valores[e], expoente) > 127);
+    }
+    if (transporte && ++expoente == 255u) {
+      erro_acc |= 2u;
+      #pragma unroll
+      for (int i = 0; i < 9; ++i) slot_lds[i] = 0u;
+      return;
+    }
+    slot_lds[0] = static_cast<uint8_t>(expoente);
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int m = mantissa_BF16(valores[e], expoente);
+      const int lim = m < -128 ? -128 : (m > 127 ? 127 : m);
+      slot_lds[e + 1] = static_cast<uint8_t>(static_cast<int8_t>(lim));
+    }
+  };
+
+  uint32_t erro_local = 0u;
+  uint4 p0_cur = make_uint4(0u, 0u, 0u, 0u), p1_cur = make_uint4(0u, 0u, 0u, 0u);
+  uint32_t b0_cur = 0u, gk0_cur = 0u;
+  if (chunk_ini < total_chunks) {
+    carregar_par_x(chunk_ini, p0_cur, p1_cur, b0_cur, gk0_cur);
+  }
+
+  for (size_t chunk = chunk_ini; chunk < total_chunks; chunk += passo_chunks) {
+    const size_t chunk_prox = chunk + passo_chunks;
+    uint4 p0_prox = make_uint4(0u, 0u, 0u, 0u), p1_prox = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t b0_prox = 0u, gk0_prox = 0u;
+    if (chunk_prox < total_chunks) {
+      carregar_par_x(chunk_prox, p0_prox, p1_prox, b0_prox, gk0_prox);
+    }
+
+    const uint32_t base_r = b0_cur << 4;
+    quantizar_um(p0_cur, (base_r + tl0) < m_real, &lds_onda[(g_sub * 16u + tl0) * 9u], erro_local);
+    quantizar_um(p1_cur, (base_r + tl1) < m_real, &lds_onda[(g_sub * 16u + tl1) * 9u], erro_local);
+    sincronizar_onda_lds_E3();
+
+    auto *dst_u4 = reinterpret_cast<VecU4 *>(
+        A_dst + indice_A(static_cast<int>(base_r), static_cast<int>(gk0_cur), forma) * 9u);
+    const auto *src_u4 = reinterpret_cast<const VecU4 *>(lds_onda);
+    __builtin_nontemporal_store(src_u4[lane], &dst_u4[lane]);
+    if (lane < 4u) {
+      __builtin_nontemporal_store(src_u4[32u + lane], &dst_u4[32u + lane]);
+    }
+    sincronizar_onda_lds_E3();
+
+    p0_cur = p0_prox;
+    p1_cur = p1_prox;
+    b0_cur = b0_prox;
+    gk0_cur = gk0_prox;
+  }
+  return erro_local;
 }
 
 /** Prepara pesos INT8 reais de uma faixa de canais em B do E3.

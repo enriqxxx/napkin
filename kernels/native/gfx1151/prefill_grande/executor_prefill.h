@@ -433,6 +433,31 @@ inline uint32_t* enfileirar_norma_adiando_residuo_antes_misturador(const f3_qsah
 }
 
 /**
+ * Enfileira o consumo fundido de `saida_densa` da NPU XDNA 2 com a norma HC adiada de 4 ramos, zerando os contadores
+ * do `HCMoE.baixo` seguinte.
+ * @param norma `x` (resíduo antes da atenção), `y_bloco` (destino F32 da saída da atenção), `inject`, `w_norma` e `normado`
+ * @param fatoresAtencao destino F32 `[M][4]` dos fatores da injeção da atenção
+ * @param m tokens válidos do sub-bloco
+ * @param capacidades capacidades reais dos spans HC
+ * @param temporariosHC arena `TEMP_HC` (`base, bytes`) do mixer seguinte
+ * @param saidaNPU descritor do slot preparado de `saida_densa`
+ * @param fluxo stream ordenado do executor
+ * @return uint32_t* contadores zerados a repassar a `enfileirar_misturador` de `HCMoE`
+ * @throws std::runtime_error contrato, arena ou disjunção inválidos
+ * @throws std::invalid_argument forma densa inválida
+ * @llmdoc Elimina a escrita/releitura intermediária de `y_bloco` entre `consumir_saida_densa_E3` e a norma HC adiada.
+ */
+inline uint32_t* enfileirar_norma_adiando_residuo_com_saida_npu_antes_misturador(
+    const f3_qsahc::ParamHCNorma& norma, float* fatoresAtencao, uint32_t m, const CapacidadesHC& capacidades,
+    std::pair<uint64_t, uint64_t> temporariosHC, const SaidaDensaNPUAdiada& saidaNPU, hipStream_t fluxo) {
+    const auto reserva = reservar_contadores_HC_baixo(m, false, temporariosHC);
+    enfileirar_norma_adiando_residuo_com_saida_npu(norma, fatoresAtencao, m, capacidades, reserva.contadores,
+                                                   uint32_t(reserva.plano.bytesContadores / sizeof(uint32_t)),
+                                                   saidaNPU, fluxo);
+    return reserva.contadores;
+}
+
+/**
  * Enfileira a combinação fundida com o resíduo da atenção adiado, zerando os contadores do HC baixo seguinte.
  * @param norma x (= x_saida, resíduo antes da atenção), y_bloco (saída da atenção), inject do MoE, w_norma da norma
  *   seguinte e normado
@@ -455,12 +480,12 @@ inline uint32_t* enfileirar_combinacao_adiada_antes_misturador(const f3_qsahc::P
     const float* fatoresAtencao, uint32_t m, const CapacidadesHC& capacidades,
     const moe_grande::Agrupamento& agrupamento, const moe_grande::Saidas& saidas, bool final,
     std::pair<uint64_t, uint64_t> temporariosHC, hipStream_t fluxo, std::optional<uint32_t> linhasMisturador,
-    ParcelaMoENPUCombinacao moeNPU = {}) {
+    ParcelaMoENPUCombinacao moeNPU = {}, uint32_t maxCTAs = CTAS_COMBINACAO_FUNDIDA) {
     const auto reserva = reservar_contadores_HC_baixo(linhas_do_misturador_seguinte(m, linhasMisturador), final,
                                                       temporariosHC);
     enfileirar_combinacao_residuo_adiado_normar_HC(norma, fatoresAtencao, m, capacidades, saidas.parcelas,
         agrupamento.erro, reserva.contadores, uint32_t(reserva.plano.bytesContadores / sizeof(uint32_t)), fluxo,
-        moeNPU);
+        moeNPU, maxCTAs);
     return reserva.contadores;
 }
 
@@ -504,6 +529,30 @@ inline void enfileirar_misturador(const PesosHC& pesos, uint32_t m, uint16_t* no
     baixoDenso.linhasInvertidas = linhasInvertidas;
     prefill_denso::lancar_densa(baixoDenso, prefill_denso::ModoSaidaDensa::HC_BAIXO,
                                plano.bytesParciais, plano.bytesContadores, fluxo);
+    prefill_denso::ParametrosDensos cimaDenso{};
+    cimaDenso.peso = pesos.cima; cimaDenso.escala = pesos.escalaCima; cimaDenso.x = baixo;
+    cimaDenso.m = int(m); cimaDenso.n = dimensoes_modelo::HC_LARGURA; cimaDenso.k = dimensoes_modelo::HC_POSTO;
+    cimaDenso.saidaBF16 = entrada; cimaDenso.passoSaidaBF16 = passoEntrada; cimaDenso.normado = normado;
+    prefill_denso::lancar_densa(cimaDenso, prefill_denso::ModoSaidaDensa::HC_CIMA, 0, 0, fluxo);
+}
+
+/**
+ * Enfileira exclusivamente `cimaDenso` (`HC_CIMA`) quando `baixo` e `injecao` já foram produzidos pelo pipeline
+ * zero-drain `HC_baixo` da NPU XDNA 2.
+ * @param pesos pesos readonly do mixer
+ * @param m tokens externos
+ * @param normado BF16 `[M, PASSO_NORMADO]` preservado desde a norma que disparou `HC_baixo`
+ * @param baixo BF16 `[M, HC_POSTO]` já preenchido por `consumir_hc_baixo_E3`
+ * @param entrada saída BF16 `[M, passoEntrada]` da mistura
+ * @param fluxo stream ordenado
+ * @param passoEntrada elementos BF16 entre linhas de entrada
+ * @return void
+ * @throws std::invalid_argument contrato denso inválido
+ * @throws std::runtime_error falha de lançamento HIP
+ * @llmdoc Preserva bit a bit o contrato de `HC_CIMA` de `enfileirar_misturador`, omitindo o GEMM split-K `HC_BAIXO` na GPU.
+ */
+inline void enfileirar_misturador_cima(const PesosHC& pesos, uint32_t m, uint16_t* normado, uint16_t* baixo,
+    uint16_t* entrada, hipStream_t fluxo, int passoEntrada = dimensoes_modelo::OCULTO) {
     prefill_denso::ParametrosDensos cimaDenso{};
     cimaDenso.peso = pesos.cima; cimaDenso.escala = pesos.escalaCima; cimaDenso.x = baixo;
     cimaDenso.m = int(m); cimaDenso.n = dimensoes_modelo::HC_LARGURA; cimaDenso.k = dimensoes_modelo::HC_POSTO;
@@ -1137,7 +1186,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
         const bool cedeMoECamada = cedeShared || (lotesRoTi > 0u);
         moe_grande::AreasVRAMMoENPU areasMoENPU{};
         std::function<void(const moe_grande::Agrupamento&)> aposAgrupMoE;
-        std::function<void()> entrePortaReducaoMoE;
+        std::function<void()> entrePortaEReducaoMoE;
         if (cedeMoECamada) {
             const auto mascCache = (lotesRoTi > 0u && configuracao.npu)
                 ? configuracao.npu->mascara_cache_moe_roteado(indice)
@@ -1146,22 +1195,23 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
                 m, trabalho.saidas, trabalho.agrupamento, cedeShared, lotesRoTi, mTileRoTi, 2048u,
                 (lotesRoTi > 0u) ? mascCache.data() : nullptr);
             aposAgrupMoE = [&](const moe_grande::Agrupamento& ag) {
-                configuracao.npu->enfileirar_preparo_moe_camada(indice, 1u, areasMoENPU, entrada, ag, fluxo);
+                configuracao.npu->enfileirar_preparo_moe_camada(
+                    indice, 1u, areasMoENPU, entrada, ag, fluxo, /*ponteEntrePortaEReducao=*/true);
             };
-            entrePortaReducaoMoE = [&]() {
-                configuracao.npu->enfileirar_ponte_swiglu_moe_camada(indice, trabalho.agrupamento.erro, fluxo);
+            entrePortaEReducaoMoE = [&]() {
+                configuracao.npu->enfileirar_ponte_moe_entre_porta_e_reducao(indice, fluxo);
             };
         }
         const auto* ptrAposAgrup = cedeMoECamada ? &aposAgrupMoE : nullptr;
-        const auto* ptrEntrePortaReducao = cedeMoECamada ? &entrePortaReducaoMoE : nullptr;
+        const auto* ptrEntrePortaEReducao = cedeMoECamada ? &entrePortaEReducaoMoE : nullptr;
         const moe_grande::Entrada entradaMoE{entrada, trabalho.roteador.indices, trabalho.roteador.pesos,
                                              trabalho.roteador.compartilhado, m, cedeShared ? m : 0u};
         if (fundirCombinacao)
             moe_grande::enfileirar_sem_combinacao(entradaMoE, trabalho.agrupamento, camada.especialistas,
-                                                  trabalho.saidas, fluxo, ptrAposAgrup, ptrEntrePortaReducao);
+                                                  trabalho.saidas, fluxo, ptrAposAgrup, ptrEntrePortaEReducao);
         else
             moe_grande::enfileirar(entradaMoE, trabalho.agrupamento, camada.especialistas,
-                                   trabalho.saidas, fluxo, ptrAposAgrup, ptrEntrePortaReducao);
+                                   trabalho.saidas, fluxo, ptrAposAgrup, ptrEntrePortaEReducao);
         if (cedeMoECamada) {
             float* const dstAcum = fundirCombinacao ? trabalho.saidas.parcelas : trabalho.saidas.saida;
             const uint32_t passoAcum = fundirCombinacao ? moe_grande::PASSO_ACUMULADOR : uint32_t(dimensoes_modelo::OCULTO);

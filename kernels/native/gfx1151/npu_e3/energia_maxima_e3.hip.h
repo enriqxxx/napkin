@@ -1,6 +1,6 @@
 /**
- * Exigência de modo Turbo da NPU no HOST Windows antes da montagem E3.
- * Responsabilidades: executar o xrt-smi oficial sem shell ou elevação; conferir
+ * Modo Turbo da NPU antes da montagem E3: exigido no Windows, pedido ao driver no Linux.
+ * Responsabilidades: no Windows, executar o xrt-smi oficial sem shell ou elevação; conferir
  * o modo informado pelo dispositivo; recolher o filho e seus canais antes de
  * retornar, inclusive nas falhas de comando e de leitura.
  * @package megakernel.gfx1151.NPU.E3
@@ -21,7 +21,7 @@
 #endif
 #include <windows.h>
 #pragma pop_macro("NOMINMAX")
-#include <xrt/xrt_device.h>
+#include "api_xrt_e3.h"
 #include <array>
 #include <cstdio>
 #include <stdexcept>
@@ -283,6 +283,25 @@ inline void exigir_energia_maxima_E3(xrt::device& dispositivo) {
       std::fprintf(stderr, "\nRESULTADO NPU E3 power modo_confirmado=turbo BDF=%s origem=xrt-smi escopo=dispositivo restauracao_automatica=nao clocks_maximos_nao_garantidos=sim anti_idle_nao_garantido=sim\n", BDF.c_str()) < 0 ||
       std::fflush(stderr))
     throw std::runtime_error("E3 NPU power: Turbo confirmation receipt not publishable");
+}
+
+} // namespace cadeia_NPU_E3
+#else
+#include <cstdio>
+#include <cstring>
+#include "api_xrt_e3.h"
+
+namespace cadeia_NPU_E3 {
+
+/** Pede o Turbo ao driver e registra no log o que ele respondeu.
+ * @param dispositivo a NPU já aberta
+ * @return void
+ * @llmdoc O driver só aceita a troca de modo de um processo com privilégio de administrador. A recusa não impede o
+ *   prefill, que segue no modo em que a NPU está: muda a velocidade, não o resultado. */
+inline void exigir_energia_maxima_E3(xrt::device& dispositivo) {
+  const int erro = dispositivo.pedir_turbo();
+  std::fprintf(stderr, "RESULTADO NPU E3 power modo_pedido=turbo resposta=%s\n", erro ? std::strerror(erro) : "ok");
+  std::fflush(stderr);
 }
 
 } // namespace cadeia_NPU_E3

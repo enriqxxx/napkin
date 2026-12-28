@@ -1625,8 +1625,9 @@ gemm_denso_blocos(const ParametrosDensos p) {
                             palavra_via_vizinha_HC_cima(propria), propria, (r & 1) ? seletorImpar : seletorPar));
                         soma = __builtin_fmaf(valor, sigmoide_exata(acc[f][r][v] * escalasQuarteto[r]), soma);
                     }
+                    const uint16_t bf16 = arredondar_denso(soma * 0.25f);
 #if defined(__HIP_DEVICE_COMPILE__)
-                    __builtin_amdgcn_raw_buffer_store_b16(arredondar_denso(soma * 0.25f), recursoSaida, porVia,
+                    __builtin_amdgcn_raw_buffer_store_b16(bf16, recursoSaida, porVia,
                         uint32_t((f * 16 + 2 * v) * p.passoSaidaBF16) * uint32_t(sizeof(uint16_t)), 0);
 #endif
                 }

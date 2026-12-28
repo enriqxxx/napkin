@@ -814,7 +814,9 @@ __device__ __forceinline__ int tokens_do_lote_gdn(uint32_t lote, uint32_t tokens
 /**
  * Prepara, lote a lote, tudo que não depende do estado nas cabeças de um grupo.
  * @tparam PROJECAO_BLOCADA lê a projeção pela bijeção do produtor
- * @tparam EXTREMOS_FUNDIDOS lê o histórico de produção na primeira faixa e escreve nele na segunda
+ * @tparam EXTREMOS_FUNDIDOS lê o histórico de produção na primeira faixa e escreve nele na segunda (ou no bloco único quando `BLOCO_INTEIRO == true`)
+ * @tparam VZ_BF16 verdadeiro quando `v` e `z` na projeção blocada estão compactados em `BF16` (`δ = 0`)
+ * @tparam BLOCO_INTEIRO verdadeiro quando o lançamento único percorre todo o bloco (`inicio == 0`) lendo e gravando diretamente nos bancos de produção
  * @param buffers bancos da camada; lê projecao e os pesos
  * @param tokens tokens do lançamento
  * @param grupo cabeça K do grupo, uniforme
@@ -830,7 +832,7 @@ __device__ __forceinline__ int tokens_do_lote_gdn(uint32_t lote, uint32_t tokens
  *   preparado durante o lote L das waves de colunas, com as cargas do L + 2 já pedidas. No começo de cada lote estas waves
  *   trazem ao cache escalar as linhas de q e k dele, com destino nulo. Num lote parcial os históricos voltam ao token n − 1.
  */
-template <bool PROJECAO_BLOCADA, bool EXTREMOS_FUNDIDOS, bool VZ_BF16 = false>
+template <bool PROJECAO_BLOCADA, bool EXTREMOS_FUNDIDOS, bool VZ_BF16 = false, bool BLOCO_INTEIRO = false>
 __device__ __forceinline__ void preparar_grupo_gdn(const BuffersGDN& buffers, uint32_t tokens, int grupo,
     const float* __restrict__ conv_ent, float* __restrict__ conv_sai, LDSColunasGDN& lds, uint32_t inicio, uint32_t inicioHistorico) {
     using f3_gdn::DIM;
@@ -1011,7 +1013,7 @@ __device__ __forceinline__ void preparar_grupo_gdn(const BuffersGDN& buffers, ui
         }
         sincronizar_colunas_gdn<true>();
     }
-    const bool gravarProducao = EXTREMOS_FUNDIDOS && inicio != 0;
+    const bool gravarProducao = EXTREMOS_FUNDIDOS && (BLOCO_INTEIRO || inicio != 0);
 #pragma unroll
     for (int c = 0; c < CANAIS; ++c)
 #pragma unroll
@@ -1024,7 +1026,9 @@ __device__ __forceinline__ void preparar_grupo_gdn(const BuffersGDN& buffers, ui
 /**
  * Recorrência delta de uma cabeça V para os tokens de um lançamento, com uma via por coluna V.
  * @tparam PROJECAO_BLOCADA lê a projeção pela bijeção do produtor
- * @tparam EXTREMOS_FUNDIDOS lê o estado de produção na primeira faixa e escreve nele na segunda
+ * @tparam EXTREMOS_FUNDIDOS lê o estado de produção na primeira faixa e escreve nele na segunda (ou no bloco único quando `BLOCO_INTEIRO == true`)
+ * @tparam VZ_BF16 verdadeiro quando `v` e `z` na projeção blocada estão compactados em `BF16` (`δ = 0`)
+ * @tparam BLOCO_INTEIRO verdadeiro quando o lançamento único percorre todo o bloco (`inicio == 0`) lendo e gravando diretamente nos bancos de produção
  * @param buffers bancos da camada
  * @param tokens tokens do lançamento
  * @param grupo cabeça K do grupo, uniforme
@@ -1036,7 +1040,7 @@ __device__ __forceinline__ void preparar_grupo_gdn(const BuffersGDN& buffers, ui
  *   Por lote: pede a porta de saída z do lote; tira da LDS o preparo do corrente e o fator RMS do anterior e grava a saída
  *   do anterior; avança os tokens; uma barreira. Os grupos das normas são somados de 0 na ordem dos grupos.
  */
-template <bool PROJECAO_BLOCADA, bool EXTREMOS_FUNDIDOS, bool VZ_BF16 = false>
+template <bool PROJECAO_BLOCADA, bool EXTREMOS_FUNDIDOS, bool VZ_BF16 = false, bool BLOCO_INTEIRO = false>
 __device__ __forceinline__ void recorrer_cabeca_colunas(const BuffersGDN& buffers, uint32_t tokens, int grupo, LDSColunasGDN& lds,
                                                         uint32_t inicio) {
     using f3_gdn::DIM;
@@ -1133,7 +1137,7 @@ __device__ __forceinline__ void recorrer_cabeca_colunas(const BuffersGDN& buffer
         sincronizar_colunas_gdn<false>();
     }
     if (lotes) publicar(lotes - 1, tokens_do_lote_gdn(lotes - 1, tokens));
-    const bool gravarProducao = EXTREMOS_FUNDIDOS && inicio != 0;
+    const bool gravarProducao = EXTREMOS_FUNDIDOS && (BLOCO_INTEIRO || inicio != 0);
     // Os endereços das gravações finais só nascem aqui, para não ocuparem registradores durante os lotes.
     const int xFinal = int(renovar_deslocamento_GDN(uint32_t(x), tokens));
     float* estadoGravado = gravarProducao ? buffers.checkpoint + (size_t(h) * 4 + onda) * DIM * 32 + xFinal % ONDA :
@@ -1149,7 +1153,9 @@ __device__ __forceinline__ void recorrer_cabeca_colunas(const BuffersGDN& buffer
 /**
  * Corpo de um grupo: as waves de colunas de cada cabeça V e as de preparo da cabeça K.
  * @tparam PROJECAO_BLOCADA lê a projeção pela bijeção do produtor
- * @tparam EXTREMOS_FUNDIDOS lê os bancos de produção na primeira faixa e escreve neles na segunda
+ * @tparam EXTREMOS_FUNDIDOS lê os bancos de produção na primeira faixa e escreve neles na segunda (ou no bloco único quando `BLOCO_INTEIRO == true`)
+ * @tparam VZ_BF16 verdadeiro quando `v` e `z` na projeção blocada estão compactados em `BF16` (`δ = 0`)
+ * @tparam BLOCO_INTEIRO verdadeiro quando o lançamento único percorre todo o bloco (`inicio == 0`) lendo e gravando diretamente nos bancos de produção
  * @param buffers bancos da camada
  * @param grupo cabeça K do grupo, uniforme
  * @param entrada histórico plano de entrada
@@ -1163,13 +1169,13 @@ __device__ __forceinline__ void recorrer_cabeca_colunas(const BuffersGDN& buffer
  * @llmdoc Os dois papéis passam pelas mesmas lotes + 1 barreiras: a primeira entrega o lote 0 e cada uma das outras encerra um
  *   lote das colunas e entrega o seguinte.
  */
-template <bool PROJECAO_BLOCADA, bool EXTREMOS_FUNDIDOS, bool VZ_BF16 = false>
+template <bool PROJECAO_BLOCADA, bool EXTREMOS_FUNDIDOS, bool VZ_BF16 = false, bool BLOCO_INTEIRO = false>
 __device__ __forceinline__ void recorrer_grupo_gdn(const BuffersGDN& buffers, int grupo, const float* __restrict__ entrada,
     float* __restrict__ saida, uint32_t inicio, uint32_t tokens, LDSColunasGDN& lds, uint32_t inicioHistorico = 0) {
     if (__builtin_amdgcn_readfirstlane(int(threadIdx.x)) < THREADS_COLUNAS_GDN)
-        recorrer_cabeca_colunas<PROJECAO_BLOCADA, EXTREMOS_FUNDIDOS, VZ_BF16>(buffers, tokens, grupo, lds, inicio);
+        recorrer_cabeca_colunas<PROJECAO_BLOCADA, EXTREMOS_FUNDIDOS, VZ_BF16, BLOCO_INTEIRO>(buffers, tokens, grupo, lds, inicio);
     else
-        preparar_grupo_gdn<PROJECAO_BLOCADA, EXTREMOS_FUNDIDOS, VZ_BF16>(buffers, tokens, grupo, entrada, saida, lds, inicio, inicioHistorico);
+        preparar_grupo_gdn<PROJECAO_BLOCADA, EXTREMOS_FUNDIDOS, VZ_BF16, BLOCO_INTEIRO>(buffers, tokens, grupo, entrada, saida, lds, inicio, inicioHistorico);
 }
 
 /**

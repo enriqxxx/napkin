@@ -23,7 +23,8 @@ enum Erro : uint32_t {
     SHARED_NPU_FALHOU = 16,
     LOOKAHEAD_DENSO_NPU_FALHOU = 32,
     SAIDA_DENSA_NPU_FALHOU = 64,
-    MOE_ROTEADO_NPU_FALHOU = 128
+    MOE_ROTEADO_NPU_FALHOU = 128,
+    HC_BAIXO_NPU_FALHOU = 256
 };
 
 /**
@@ -234,18 +235,19 @@ struct SelecaoMoENPULDS {
  * @llmdoc Especialista cedido mantém `quantidade` intacta para `a.deslocamentos`, mas emite `0` faixas na GPU.
  */
 __device__ __forceinline__ bool selecionar_especialistas_moe_npu_cta(
-    const Agrupamento& a, uint32_t especialista, uint32_t quantidade, SelecaoMoENPULDS& sel) {
+    const Agrupamento& a, uint32_t especialista, uint32_t quantidade, uint32_t faixas_gpu, SelecaoMoENPULDS& sel) {
     if (!a.plano_moe_npu || a.lotes_max_moe_npu == 0u) return false;
     static_assert(ROTEADOS <= 1024u && (ROTEADOS % 32u) == 0u, "ROTEADOS must be a multiple of 32 <= 1024");
     const uint32_t m_tile = (a.m_tile_moe_npu == 256u) ? 256u : 512u;
     const uint32_t cap_lotes = a.lotes_max_moe_npu < MAX_LOTES_MOE_NPU ? a.lotes_max_moe_npu : MAX_LOTES_MOE_NPU;
     const uint32_t cap_slots = cap_lotes * SLOTS_POR_LOTE_MOE_NPU;
-    const uint32_t piso_tps = (m_tile == 256u) ? 32u : 64u;
+    const uint32_t piso_tps = (m_tile == 256u) ? 16u : 32u;
 
     if (especialista < ROTEADOS) {
         const bool em_cache =
             ((a.mascara_cache_moe_npu[especialista >> 5] >> (especialista & 31u)) & 1u) != 0u;
-        sel.qtd_ou_base[especialista] = em_cache ? quantidade : 0u;
+        const uint32_t f_cap = faixas_gpu < 65535u ? faixas_gpu : 65535u;
+        sel.qtd_ou_base[especialista] = (em_cache && quantidade > 0u) ? ((f_cap << 16) | (quantidade & 0xFFFFu)) : 0u;
         sel.slot_base[especialista] = 0u;
     }
     if (threadIdx.x < PALAVRAS_MASCARA_MOE_NPU) sel.masc_npu[threadIdx.x] = 0u;
@@ -260,13 +262,16 @@ __device__ __forceinline__ bool selecionar_especialistas_moe_npu_cta(
             #pragma unroll
             for (uint32_t g = 0u; g < PALAVRAS_MASCARA_MOE_NPU; ++g) {
                 const uint32_t e_id = lane + g * 32u;
-                const uint32_t q = sel.qtd_ou_base[e_id];
+                const uint32_t pacote = sel.qtd_ou_base[e_id];
+                const uint32_t q = pacote & 0xFFFFu;
                 if (q > 0u) {
+                    const uint32_t f_e = pacote >> 16;
                     const uint32_t ns = (q + m_tile - 1u) / m_tile;
                     const uint32_t tps = q / ns;
                     if (slots_usados + ns <= cap_slots && tps >= piso_tps) {
+                        const uint32_t ganho = (f_e * 32u + q) / ns;
                         const uint32_t prio_ns = 15u - (ns < 15u ? ns : 15u);
-                        const uint32_t chave = (tps << 14) | (prio_ns << 10) | ((uint32_t(ROTEADOS) - 1u) - e_id);
+                        const uint32_t chave = (ganho << 14) | (prio_ns << 10) | ((uint32_t(ROTEADOS) - 1u) - e_id);
                         if (chave > melhor) melhor = chave;
                     }
                 }
@@ -278,7 +283,7 @@ __device__ __forceinline__ bool selecionar_especialistas_moe_npu_cta(
             }
             if (melhor == 0u) break;
             const uint32_t win_e = (uint32_t(ROTEADOS) - 1u) - (melhor & 0x3FFu);
-            const uint32_t q_win = sel.qtd_ou_base[win_e];
+            const uint32_t q_win = sel.qtd_ou_base[win_e] & 0xFFFFu;
             const uint32_t ns_win = (q_win + m_tile - 1u) / m_tile;
             if (lane == 0u) {
                 uint32_t idx_pool = 0u;
@@ -377,8 +382,9 @@ static __global__ __launch_bounds__(TAMANHO_BLOCO_FAIXAS) void prefixar_grupos_p
         const uint32_t grupos = (e.tokens + TOKENS_POR_GRUPO - 1) / TOKENS_POR_GRUPO;
         quantidade = prefixar_contagens(a, especialista, grupos, [](uint32_t, uint32_t) {});
     }
-    const bool cedido_npu = selecionar_especialistas_moe_npu_cta(a, especialista, quantidade, sel_npu);
-    const uint32_t faixas = cedido_npu ? 0u : (quantidade / TOKENS_POR_FAIXA + (quantidade % TOKENS_POR_FAIXA != 0u));
+    const uint32_t faixas_brutas = quantidade / TOKENS_POR_FAIXA + (quantidade % TOKENS_POR_FAIXA != 0u);
+    const bool cedido_npu = selecionar_especialistas_moe_npu_cta(a, especialista, quantidade, faixas_brutas, sel_npu);
+    const uint32_t faixas = cedido_npu ? 0u : faixas_brutas;
     const uint32_t curto = cedido_npu ? 0u : faixa_curta(especialista, quantidade, faixas);
     const PrefixosFaixas p = prefixar_faixas(somas_ondas, faixas_compartilhado, quantidade, faixas, curto);
     const uint32_t base_total = p.base_total, faixas_total = p.faixas_total;
@@ -512,7 +518,7 @@ static __global__ __launch_bounds__(TAMANHO_BLOCO_FAIXAS) void prefixar_grupos_p
         fronteiras[segmentos][especialista] = quantidade;
         faixas = percorrer_faixas_segmentos<false>(a, nullptr, especialista, fronteiras, segmentos, 0u, 0u);
     }
-    const bool cedido_npu = selecionar_especialistas_moe_npu_cta(a, especialista, quantidade, sel_npu);
+    const bool cedido_npu = selecionar_especialistas_moe_npu_cta(a, especialista, quantidade, faixas, sel_npu);
     if (cedido_npu) faixas = 0u;
     const uint32_t curto = cedido_npu ? 0u : faixa_curta(especialista, quantidade, faixas);
     const PrefixosFaixas p = prefixar_faixas(somas_ondas, faixas_compartilhado, quantidade, faixas, curto);
@@ -552,8 +558,11 @@ static __global__ __launch_bounds__(TAMANHO_BLOCO_FAIXAS) void prefixar_grupos_p
  *   linhas[token][0..9] é ordenado por ID, não por probabilidade; shared ocupa 10.
  */
 static __global__ __launch_bounds__(TAMANHO_BLOCO) void dispersar_rotas(Entrada e, Agrupamento a) {
-    if(blockIdx.x == 0 && threadIdx.x == 0 && a.bilhete_porta)  // a CSR para a NPU não tem porta na GPU
+    if(blockIdx.x == 0 && threadIdx.x == 0 && a.bilhete_porta) {  // a CSR para a NPU não tem porta na GPU
         __hip_atomic_store(a.bilhete_porta, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(a.bilhete_porta + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(a.bilhete_porta + 2, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
     if(*a.erro) return;
     __shared__ uint32_t mascaras[ESPECIALISTAS][4];
     __shared__ uint32_t lds_masc_npu[PALAVRAS_MASCARA_MOE_NPU];

@@ -14,6 +14,7 @@
  *   (fechar_roteador_onda) executa candidato::cauda com uma onda por token só sobre os logits.
  */
 #pragma once
+#include <hip/hip_ext.h>
 #include <algorithm>
 #include <functional>
 #include <string>
@@ -636,8 +637,10 @@ struct GradeAritmetica {
  *   A porta tem CTA de TAMANHO_BLOCO_PORTA threads; a redução, de TAMANHO_BLOCO_REDUCAO.
  */
 inline GradeAritmetica obter_grade_aritmetica() {
-    static const GradeAritmetica grade{grade_residente(calcular_porta_expansao,TAMANHO_BLOCO_PORTA),
-                                       grade_residente(calcular_reducao,TAMANHO_BLOCO_REDUCAO)};
+    static const GradeAritmetica grade{
+        grade_residente(calcular_porta_expansao, TAMANHO_BLOCO_PORTA),
+        std::min(grade_residente(calcular_reducao<false>, TAMANHO_BLOCO_REDUCAO),
+                 grade_residente(calcular_reducao<true>, TAMANHO_BLOCO_REDUCAO))};
     return grade;
 }
 
@@ -707,10 +710,14 @@ inline AreasVRAMMoENPU ligar_areas_moe_npu(uint32_t tokens, const Saidas& s, Agr
         const size_t b_pl = alinhar256(sizeof(PlanoMoENPU));
         const size_t b_ps = alinhar256(linhas_roti * sizeof(float));
         const size_t b_ln = alinhar256(size_t(tokens) * size_t(PARCELAS) * sizeof(uint32_t));
-        if (cur + b_cr + b_pl + b_ps + b_ln > fim_livre)
+        if (cur + b_pl + b_ps + b_ln > fim_livre)
             throw std::invalid_argument("Large MoE: insufficient free partials slack for routed NPU MoE");
-        out.c_dn_roti = reinterpret_cast<uint16_t*>(base + cur);
-        cur += b_cr;
+        if (cur + b_cr + b_pl + b_ps + b_ln <= fim_livre) {
+            out.c_dn_roti = reinterpret_cast<uint16_t*>(base + cur);
+            cur += b_cr;
+        } else {
+            out.c_dn_roti = nullptr;
+        }
         out.plano = reinterpret_cast<PlanoMoENPU*>(base + cur);
         cur += b_pl;
         out.pesos_roti = reinterpret_cast<float*>(base + cur);
@@ -741,26 +748,47 @@ inline AreasVRAMMoENPU ligar_areas_moe_npu(uint32_t tokens, const Saidas& s, Agr
  * @param b bancos imutáveis da camada
  * @param s saídas intermediario/parcelas
  * @param fluxo stream único do executor
+ * @param entre_porta_e_reducao ação opcional lançada logo após `calcular_porta_expansao`
+ * @param reducao_sem_barreira verdadeiro para despachar `calcular_reducao<true>` com `hipExtAnyOrderLaunch` sincronizando via `bilhete_porta[2]`
+ * @param porta_sem_barreira verdadeiro quando `apos_agrupamento` já inseriu um pacote `BARRIER = 1` após `dispersar_rotas` (ex.: `ponte_swiglu_persistente_E3` `dim3(8)` co-residente antes da porta)
  * @return void
  * @throws std::invalid_argument em ponteiro fora do contrato
  * @throws std::runtime_error em falha HIP de lançamento ou de leitura dos atributos
- * @llmdoc Porta e redução calculam K completo numa CTA por item, sem mudar a ordem das somas. A porta recebe a lista
- *   de faixas própria (faixas_porta); a redução, a lista por especialista crescente.
- *   Confere antes de lançar o acumulador que o lançador escolheu (exigir_acumulador_reducao).
+ * @llmdoc Porta e redução calculam K completo numa CTA por item, sem mudar a ordem das somas. Quando `porta_sem_barreira`
+ *   é falso, `calcular_porta_expansao` drena `dispersar_rotas` com `flags = 0u`; quando verdadeiro, a barreira já ocorreu
+ *   no pacote pós-agrupamento e `calcular_porta_expansao` entra imediatamente nos 20 WGPs em co-residência com a ponte E3.
+ *   Com `reducao_sem_barreira == true`, `calcular_reducao<true>` entra nos WGPs liberados pela cauda da porta sem drenar a
+ *   placa e aguarda `bilhete_porta[2] == 1` antes de consumir `s.intermediario` e `controle`.
  */
 inline void enfileirar_aritmetica(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo,
-    const std::function<void()>* entre_porta_e_reducao = nullptr) {
+    const std::function<void()>* entre_porta_e_reducao = nullptr,
+    bool reducao_sem_barreira = false,
+    bool porta_sem_barreira = false) {
     const GradeAritmetica grade = obter_grade_aritmetica();
     exigir_aritmetica(b,s);
     exigir_acumulador_reducao(e,a,s);
     exigir_ponteiro(a.bilhete_porta,4);
     exigir_ponteiro(a.faixas_porta,16);
+    const bool tem_entre = (entre_porta_e_reducao != nullptr && static_cast<bool>(*entre_porta_e_reducao));
+    const uint32_t flags_porta = porta_sem_barreira ? uint32_t(hipExtAnyOrderLaunch) : 0u;
     Agrupamento porta = a;
     porta.faixas = a.faixas_porta;
-    hipLaunchKernelGGL(calcular_porta_expansao,dim3(grade.portaExpansao),dim3(TAMANHO_BLOCO_PORTA),0,fluxo,e,porta,b,s);
+    void* args_porta[] = {&e, &porta, &b, &s};
+    exigir_HIP(hipExtLaunchKernel(
+        reinterpret_cast<const void*>(calcular_porta_expansao),
+        dim3(grade.portaExpansao), dim3(TAMANHO_BLOCO_PORTA), args_porta, 0, fluxo, nullptr, nullptr, flags_porta));
     exigir_HIP(hipGetLastError());
-    if(entre_porta_e_reducao && *entre_porta_e_reducao) (*entre_porta_e_reducao)();
-    hipLaunchKernelGGL(calcular_reducao,dim3(grade.reducao),dim3(TAMANHO_BLOCO_REDUCAO),0,fluxo,a,b,s,e.tokens);
+    if(tem_entre) (*entre_porta_e_reducao)();
+    if(reducao_sem_barreira) {
+        uint32_t tok = e.tokens;
+        void* args_red[] = {&a, &b, &s, &tok};
+        exigir_HIP(hipExtLaunchKernel(
+            reinterpret_cast<const void*>(calcular_reducao<true>),
+            dim3(grade.reducao), dim3(TAMANHO_BLOCO_REDUCAO), args_red, 0, fluxo, nullptr, nullptr,
+            uint32_t(hipExtAnyOrderLaunch)));
+    } else {
+        hipLaunchKernelGGL(calcular_reducao<false>,dim3(grade.reducao),dim3(TAMANHO_BLOCO_REDUCAO),0,fluxo,a,b,s,e.tokens);
+    }
     exigir_HIP(hipGetLastError());
 }
 
@@ -771,6 +799,10 @@ inline void enfileirar_aritmetica(Entrada e, Agrupamento a, Bancos b, Saidas s, 
  * @param b bancos imutáveis da camada, com escalas admitidas pela F3
  * @param s saídas dimensionadas por orcar
  * @param fluxo stream único do executor
+ * @param apos_agrupamento ação opcional enfileirada após `dispersar_rotas` e antes de `calcular_porta_expansao`
+ * @param entre_porta_e_reducao ação opcional enfileirada entre `calcular_porta_expansao` e `calcular_reducao`
+ * @param porta_sem_barreira verdadeiro somente quando `apos_agrupamento` já drenou `dispersar_rotas` com `BARRIER = 1`
+ *   e deixou kernel co-residente (ex.: `ponte_swiglu_persistente_E3`) nos recursos livres dos 20 WGPs
  * @return void
  * @throws std::invalid_argument em ponteiro/capacidade/grade fora do contrato
  * @throws std::runtime_error em falha HIP de lançamento ou de leitura dos atributos
@@ -784,49 +816,93 @@ inline void enfileirar_aritmetica(Entrada e, Agrupamento a, Bancos b, Saidas s, 
  */
 inline void enfileirar_sem_combinacao(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo,
     const std::function<void(const Agrupamento&)>* apos_agrupamento = nullptr,
-    const std::function<void()>* entre_porta_e_reducao = nullptr) {
+    const std::function<void()>* entre_porta_e_reducao = nullptr,
+    bool porta_sem_barreira = false) {
     (void)exigir_agrupamento(e,a);
     exigir_aritmetica(b,s);
     (void)obter_grade_aritmetica();
     ligar_controle_porta(e.tokens,s,a);
     enfileirar_agrupamento(e,a,fluxo);
-    if(apos_agrupamento && *apos_agrupamento) (*apos_agrupamento)(a);
-    enfileirar_aritmetica(e,a,b,s,fluxo,entre_porta_e_reducao);
+    const bool tem_apos_agrup = (apos_agrupamento != nullptr && static_cast<bool>(*apos_agrupamento));
+    if(tem_apos_agrup) (*apos_agrupamento)(a);
+    enfileirar_aritmetica(e,a,b,s,fluxo,entre_porta_e_reducao,true,porta_sem_barreira && tem_apos_agrup);
 }
 
 /**
  * Enfileira CSR e aritmética do bloco, com a soma das parcelas em s.saida.
+ * @param e entradas de top-k completas ou enfileiradas antes no mesmo stream
+ * @param a buffers disjuntos dimensionados por orcar
+ * @param b bancos imutáveis da camada, com escalas admitidas pela F3
+ * @param s saídas dimensionadas por orcar
+ * @param fluxo stream único do executor
+ * @param apos_agrupamento ação opcional enfileirada após `dispersar_rotas` e antes de `calcular_porta_expansao`
+ * @param entre_porta_e_reducao ação opcional enfileirada entre `calcular_porta_expansao` e `calcular_reducao`
+ * @param porta_sem_barreira verdadeiro somente quando `apos_agrupamento` já drenou `dispersar_rotas` com `BARRIER = 1`
+ * @return void
+ * @throws std::invalid_argument em ponteiro/capacidade/grade fora do contrato
+ * @throws std::runtime_error em falha HIP de lançamento
+ * @llmdoc Redireciona `s.acumulador = s.saida` e delega a `enfileirar_sem_combinacao`.
  */
 inline void enfileirar(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo,
     const std::function<void(const Agrupamento&)>* apos_agrupamento = nullptr,
-    const std::function<void()>* entre_porta_e_reducao = nullptr) {
+    const std::function<void()>* entre_porta_e_reducao = nullptr,
+    bool porta_sem_barreira = false) {
     s.acumulador = s.saida;
-    enfileirar_sem_combinacao(e,a,b,s,fluxo,apos_agrupamento,entre_porta_e_reducao);
+    enfileirar_sem_combinacao(e,a,b,s,fluxo,apos_agrupamento,entre_porta_e_reducao,porta_sem_barreira);
 }
 
 /**
  * Enfileira a CSR por segmentos e a aritmética de produção, sem somar as parcelas (MoE de N linhas do executor M8B).
+ * @param e entradas de top-k completas ou enfileiradas antes no mesmo stream
+ * @param a buffers disjuntos dimensionados por orcar_segmentos
+ * @param b bancos imutáveis da camada, com escalas admitidas pela F3
+ * @param s saídas dimensionadas por orcar_segmentos
+ * @param fluxo stream único do executor
+ * @param tokensSegmento tamanho máximo do segmento CSR (`LINHAS_SUBBLOCO_M8B` ou bloco M8C)
+ * @param apos_agrupamento ação opcional enfileirada após `dispersar_rotas_segmentos` e antes de `calcular_porta_expansao`
+ * @param entre_porta_e_reducao ação opcional enfileirada entre `calcular_porta_expansao` e `calcular_reducao`
+ * @param porta_sem_barreira verdadeiro somente quando `apos_agrupamento` já drenou `dispersar_rotas_segmentos` com `BARRIER = 1`
+ * @return void
+ * @throws std::invalid_argument em ponteiro/capacidade/grade fora do contrato
+ * @throws std::runtime_error em falha HIP de lançamento
+ * @llmdoc Preserva determinismo CSR por segmentos e co-residência opcional de `calcular_porta_expansao`.
  */
 inline void enfileirar_sem_combinacao_segmentos(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo,
     uint32_t tokensSegmento, const std::function<void(const Agrupamento&)>* apos_agrupamento = nullptr,
-    const std::function<void()>* entre_porta_e_reducao = nullptr) {
+    const std::function<void()>* entre_porta_e_reducao = nullptr,
+    bool porta_sem_barreira = false) {
     (void)exigir_agrupamento(e,a);
     exigir_aritmetica(b,s);
     (void)obter_grade_aritmetica();
     ligar_controle_porta(e.tokens,s,a);
     enfileirar_agrupamento_segmentos(e,a,fluxo,tokensSegmento);
-    if(apos_agrupamento && *apos_agrupamento) (*apos_agrupamento)(a);
-    enfileirar_aritmetica(e,a,b,s,fluxo,entre_porta_e_reducao);
+    const bool tem_apos_agrup = (apos_agrupamento != nullptr && static_cast<bool>(*apos_agrupamento));
+    if(tem_apos_agrup) (*apos_agrupamento)(a);
+    enfileirar_aritmetica(e,a,b,s,fluxo,entre_porta_e_reducao,true,porta_sem_barreira && tem_apos_agrup);
 }
 
 /**
  * Enfileira a CSR por segmentos e a aritmética com o acumulador na saída (camada anterior à PLE no M8B).
+ * @param e entradas de top-k completas ou enfileiradas antes no mesmo stream
+ * @param a buffers disjuntos dimensionados por orcar_segmentos
+ * @param b bancos imutáveis da camada, com escalas admitidas pela F3
+ * @param s saídas dimensionadas por orcar_segmentos
+ * @param fluxo stream único do executor
+ * @param tokensSegmento tamanho máximo do segmento CSR (`LINHAS_SUBBLOCO_M8B` ou bloco M8C)
+ * @param apos_agrupamento ação opcional enfileirada após `dispersar_rotas_segmentos` e antes de `calcular_porta_expansao`
+ * @param entre_porta_e_reducao ação opcional enfileirada entre `calcular_porta_expansao` e `calcular_reducao`
+ * @param porta_sem_barreira verdadeiro somente quando `apos_agrupamento` já drenou `dispersar_rotas_segmentos` com `BARRIER = 1`
+ * @return void
+ * @throws std::invalid_argument em ponteiro/capacidade/grade fora do contrato
+ * @throws std::runtime_error em falha HIP de lançamento
+ * @llmdoc Redireciona `s.acumulador = s.saida` e delega a `enfileirar_sem_combinacao_segmentos`.
  */
 inline void enfileirar_segmentos(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo,
     uint32_t tokensSegmento, const std::function<void(const Agrupamento&)>* apos_agrupamento = nullptr,
-    const std::function<void()>* entre_porta_e_reducao = nullptr) {
+    const std::function<void()>* entre_porta_e_reducao = nullptr,
+    bool porta_sem_barreira = false) {
     s.acumulador = s.saida;
-    enfileirar_sem_combinacao_segmentos(e,a,b,s,fluxo,tokensSegmento,apos_agrupamento,entre_porta_e_reducao);
+    enfileirar_sem_combinacao_segmentos(e,a,b,s,fluxo,tokensSegmento,apos_agrupamento,entre_porta_e_reducao,porta_sem_barreira);
 }
 
 /**

@@ -27,11 +27,12 @@
 //   lote_adaptativo_streak=<0..10>    passos cheios seguidos antes do verify T = 8 com uma vaga
 //   dflash2_pesos=<pasta>             checkpoint do proponente DFlash2 (uma vaga)
 //   imagem_linhas_max=<linhas>        tokens de imagem por requisição; vem com torre_visao=<shard da torre de visão>
-//   prefill_NPU_diretorio=<pasta>     artefatos E3 (só no Windows); vem com prefill_NPU=entrada e prefill_NPU_camadas=<lista>
+//   prefill_NPU_diretorio=<pasta>     artefatos E3; vem com prefill_NPU=entrada e prefill_NPU_camadas=<lista>
 //   prefill_NPU_lookahead=<modo>      lookahead zero-drain de entrada (auto|nao|sim|conservador|agressivo|equilibrado|maximo|cruzado|total; padrão auto)
 //   prefill_NPU_saida=<modo>          projeções out_proj/o_proj na NPU XDNA 2 (auto|nao|parcial|hibrido|misto|antecipado|total|adaptativo; padrão auto)
-//   prefill_NPU_shared=<auto|sim|nao> sobrepõe shared_expert GU+DN na NPU XDNA 2 em --fast (só no Windows; padrão auto)
+//   prefill_NPU_shared=<auto|sim|nao> sobrepõe shared_expert GU+DN na NPU XDNA 2 em --fast (padrão auto)
 //   prefill_NPU_moe_lotes=<valor>     lotes agrupados moe_G8_* de especialistas quentes na NPU em --fast (auto|0..16[x256|x512]; padrão auto)
+//   prefill_NPU_hc_baixo=<auto|sim|nao> sobrepõe hc_attn/hc_mlp.hc_down na NPU XDNA 2 em --fast (padrão auto)
 //   bitpack_int8_mascara=<0|1>        compressão Bitpack-INT8 sem perda (δ = 0) da lm_head
 //   modo=serve, prefill_grande=2048, prefill_M8B=sim, lote_prefixo_reaproveitado=vaga e mxfp4_delta_e8m0=sim têm valor
 //   único: o servidor e o residente leem o argv, e qualquer outro valor é recusado aqui.
@@ -123,7 +124,15 @@ struct OpcoesMistral5 {
     std::string torre_visao;
     uint32_t imagem_linhas_max=0u;
     bool prefixo_por_vaga=false;
+    bool prefill_npu_entrada=false;
+    std::string prefill_npu_diretorio;
+    uint64_t npu_mascara_camadas=(1ull<<dimensoes_mistral5::CAMADAS_FISICAS)-1ull;
+    bool npu_usar_entrada=true;
+    bool npu_usar_saida=true;
+    bool npu_usar_shared=true;
 };
+
+bool g_m5_e3_fechado_limpo=true;
 
 /**
  * Converte string decimal não-negativa estrita em `uint64_t` (recusa sinal, lixo ou overflow).
@@ -182,6 +191,7 @@ bool analisar_i64_estrito(const std::string& s,int64_t& valor_out) {
 OpcoesMistral5 ler_opcoes_mistral5(int argc,char** argv) {
     OpcoesMistral5 o;
     bool viu_pesos=false,viu_modo=false,viu_ctx=false,viu_vagas=false,viu_kv=false,viu_prefixo=false;
+    bool viu_npu=false,viu_npu_cam=false,viu_npu_dir=false,viu_npu_la=false,viu_npu_out=false,viu_npu_sh=false;
     for(int i=1;i<argc;++i) {
         const std::string arg=argv[i];
         const size_t eq=arg.find('=');
@@ -240,11 +250,69 @@ OpcoesMistral5 ler_opcoes_mistral5(int argc,char** argv) {
             if(v!="vaga") throw std::runtime_error("mistral5: lote_prefixo_reaproveitado accepts only 'vaga': "+v);
             o.prefixo_por_vaga=true;
             viu_prefixo=true;
+        } else if(k=="prefill_NPU") {
+            if(viu_npu) throw std::runtime_error("mistral5: prefill_NPU= repeated");
+            if(v=="entrada") o.prefill_npu_entrada=true;
+            else if(v=="nao" || v=="0" || v=="false") o.prefill_npu_entrada=false;
+            else throw std::runtime_error("mistral5: invalid prefill_NPU: "+v);
+            viu_npu=true;
+        } else if(k=="prefill_NPU_camadas") {
+            if(viu_npu_cam || v.empty()) throw std::runtime_error("mistral5: prefill_NPU_camadas= repeated or empty");
+            uint64_t masc_cam=0ull;
+            size_t p0=0u;
+            while(p0<=v.size()) {
+                const size_t p1=v.find(',',p0);
+                const std::string item=v.substr(p0,p1==std::string::npos ? std::string::npos : p1-p0);
+                uint64_t idx_c=0ull;
+                if(!analisar_u64_estrito(item,idx_c) || idx_c>=uint64_t(dimensoes_mistral5::CAMADAS_FISICAS))
+                    throw std::runtime_error("mistral5: invalid layer index in prefill_NPU_camadas: "+item);
+                const uint64_t bit_c=(1ull<<uint32_t(idx_c));
+                if((masc_cam & bit_c)!=0ull)
+                    throw std::runtime_error("mistral5: duplicate layer index in prefill_NPU_camadas: "+item);
+                masc_cam |= bit_c;
+                if(p1==std::string::npos) break;
+                p0=p1+1u;
+            }
+            if(masc_cam==0ull)
+                throw std::runtime_error("mistral5: empty layer mask in prefill_NPU_camadas");
+            o.npu_mascara_camadas=masc_cam;
+            viu_npu_cam=true;
+        } else if(k=="prefill_NPU_diretorio") {
+            if(viu_npu_dir || v.empty()) throw std::runtime_error("mistral5: prefill_NPU_diretorio= repeated or empty");
+            o.prefill_npu_diretorio=v;
+            viu_npu_dir=true;
+        } else if(k=="prefill_NPU_lookahead") {
+            if(viu_npu_la || v.empty()) throw std::runtime_error("mistral5: prefill_NPU_lookahead= repeated or empty");
+            if(v!="auto" && v!="nao" && v!="sim" && v!="conservador" && v!="agressivo" && v!="equilibrado" &&
+               v!="maximo" && v!="cruzado" && v!="total")
+                throw std::runtime_error("mistral5: invalid prefill_NPU_lookahead: "+v);
+            o.npu_usar_entrada=(v!="nao");
+            viu_npu_la=true;
+        } else if(k=="prefill_NPU_saida") {
+            if(viu_npu_out || v.empty()) throw std::runtime_error("mistral5: prefill_NPU_saida= repeated or empty");
+            if(v!="auto" && v!="nao" && v!="sim" && v!="parcial" && v!="hibrido" && v!="misto" &&
+               v!="antecipado" && v!="total" && v!="adaptativo")
+                throw std::runtime_error("mistral5: invalid prefill_NPU_saida: "+v);
+            o.npu_usar_saida=(v!="nao");
+            viu_npu_out=true;
+        } else if(k=="prefill_NPU_shared") {
+            if(viu_npu_sh || v.empty()) throw std::runtime_error("mistral5: prefill_NPU_shared= repeated or empty");
+            if(v!="auto" && v!="sim" && v!="nao")
+                throw std::runtime_error("mistral5: invalid prefill_NPU_shared: "+v);
+            o.npu_usar_shared=(v!="nao");
+            viu_npu_sh=true;
         } else {
             throw std::runtime_error("mistral5: unknown option: "+k);
         }
     }
     if(o.modo!="serve") throw std::runtime_error("mistral5: only modo=serve is supported");
+    const size_t opcoes_npu_m5=size_t(viu_npu)+size_t(viu_npu_cam)+size_t(viu_npu_dir);
+    if(opcoes_npu_m5%3u!=0u)
+        throw std::runtime_error("mistral5: prefill_NPU, prefill_NPU_camadas and prefill_NPU_diretorio must be provided together");
+    if(opcoes_npu_m5!=3u || !o.prefill_npu_entrada || o.prefill_npu_diretorio.empty())
+        throw std::runtime_error("mistral5: the NPU route (prefill_NPU=entrada, prefill_NPU_camadas and prefill_NPU_diretorio) is mandatory");
+    if(!o.npu_usar_entrada && !o.npu_usar_saida && !o.npu_usar_shared)
+        throw std::runtime_error("mistral5: at least one NPU projection must be enabled");
     if(!o.torre_visao.empty() && o.imagem_linhas_max==0u)
         throw std::runtime_error("mistral5: torre_visao= requires imagem_linhas_max=");
     if(o.imagem_linhas_max>0u && o.torre_visao.empty())
@@ -716,6 +784,14 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
             if(o.prefixo_por_vaga) s.prefixos.inicializar();
         }
         executor.reservar_arena(o.contexto);
+        struct GuardaSessaoNPUM5 {
+            ExecutorMistral5HIP& exec;
+            ~GuardaSessaoNPUM5() {
+                if(!exec.encerrar_sessao_npu()) g_m5_e3_fechado_limpo=false;
+            }
+        } guarda_npu_m5{executor};
+        executor.configurar_politica_npu(o.npu_usar_entrada,o.npu_usar_saida,o.npu_usar_shared,o.npu_mascara_camadas);
+        executor.montar_sessao_npu(std::filesystem::u8path(o.prefill_npu_diretorio));
 
 #if !defined(__HIP_DEVICE_COMPILE__)
         try {
@@ -1031,9 +1107,10 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                             s.prefixos.guardados[b]=PrefixoGuardadoM5{};
                             guarda_bloco.tokens[b]=fronteiras[b]-ini;
                         }
+                        const bool sincronizar_fim=(off+chunk==ids.size());
                         s.ultimo_token=executor.executar_prefill_bloco(
                             s.vaga,ids.data()+off,chunk,eh_ultimo,
-                            tem_v ? (vis_idx_total.data()+off) : nullptr,guarda_bloco);
+                            tem_v ? (vis_idx_total.data()+off) : nullptr,guarda_bloco,sincronizar_fim);
                     } else {
                         s.ultimo_token=executor.executar_passo_alvo(
                             s.vaga,ids.data()+off,chunk,
@@ -1238,10 +1315,11 @@ extern "C" MK395_M5_EXPORTAR int mk395_motor_executar(const megakernel::host_win
         megakernel::host_win::fechar_CRT_da_troca();
         return 2;
     }
+    g_m5_e3_fechado_limpo=true;
     int rc=executar_motor_mistral5(residentes->argc,residentes->argv,*residentes);
     const hipError_t pend=hipPeekAtLastError();
     const hipError_t sinc=hipDeviceSynchronize();
-    if(pend!=hipSuccess || sinc!=hipSuccess) {
+    if(pend!=hipSuccess || sinc!=hipSuccess || !g_m5_e3_fechado_limpo) {
         rc=2;
     } else if(rc!=0) {
         rc=megakernel::host_win::CODIGO_ERRO_HOST_LIMPO;
@@ -1268,11 +1346,7 @@ extern "C" MK395_M5_EXPORTAR int mk395_motor_executar(const megakernel::host_win
 #include "multimodal_hip.h"
 #include "fabricas_executores_hip.h"
 #include "secao_pixels.h"
-#if defined(_WIN32)
 #include "../native/gfx1151/npu_e3_prefill/dono_HOST_prefill_e3.h"
-#else
-#include "dono_HOST_prefill_e3_stub.h"
-#endif
 #include "sessao_NPU_lote.h"
 #include "cabeca_draft_hip.h"
 #include "../native/gfx1151/draft_mtp/cabeca_podada.h"
@@ -1380,13 +1454,14 @@ struct Opcoes {
     std::string dflash2_pesos;        ///< pasta do checkpoint DFlash2 (vazia = sem o proponente)
     uint32_t imagem_linhas_max=0;     ///< tokens de imagem por requisição (0 = só texto)
     std::string torre_visao;          ///< shard da torre de visão (vazio = só texto)
-    std::string prefill_NPU_diretorio;  ///< artefatos E3 da rota NPU (vazio = rota GPU, apenas fora do Windows)
+    std::string prefill_NPU_diretorio;  ///< artefatos E3 da rota NPU (obrigatório)
     std::vector<uint32_t> prefill_NPU_camadas;  ///< camadas GDN cedidas à NPU em ordem crescente
     std::string prefill_NPU_shared="auto";      ///< cede `shared_expert` `GU+DN` das camadas MoE à NPU XDNA 2 (`auto|sim|nao`)
     std::string prefill_NPU_moe_lotes="auto";   ///< lotes agrupados `moe_G8_*` de especialistas quentes na NPU (`auto|0..16[x256|x512]`)
     int32_t prefill_NPU_moe_lotes_cod=-1;       ///< valor canônico de `prefill_NPU_moe_lotes` (`-1` = `auto`, `0` = desligado, `1..16` = `x256`, `101..116` = `x512`)
     std::string prefill_NPU_lookahead="auto";  ///< pipeline lookahead zero-drain (`auto|nao|sim|conservador|agressivo|equilibrado|maximo|cruzado|total`)
     std::string prefill_NPU_saida="auto";      ///< pipeline zero-drain de `out_proj/o_proj` (`auto|nao|parcial|hibrido|misto|antecipado|total|adaptativo`)
+    std::string prefill_NPU_hc_baixo="auto";   ///< pipeline zero-drain de `hc_down` (`auto|sim|nao`)
     uint32_t bitpack_int8_mascara=propriedades_modelo::BITPACK_INT8_MASCARA_PADRAO;  ///< `Bitpack-INT8` lossless na `lm_head`
 };
 /** @llmdoc Altura do bloco do prefill grande: a forma dos sub-blocos e da parte fora do M8B. */
@@ -1446,7 +1521,7 @@ std::vector<uint32_t> ler_lista_camadas_NPU(const std::string& texto) {
  * @throws std::runtime_error: argumento sem '=', opção desconhecida, repetida ou fora do contrato, ou opção obrigatória
  *   ausente
  * @llmdoc Nenhuma opção obrigatória tem valor padrão. As de valor único existem porque o servidor e o residente leem o
- *   argv: aqui só o valor delas é conferido. As três da NPU vêm juntas (e são obrigatórias no Windows).
+ *   argv: aqui só o valor delas é conferido. As três da NPU vêm juntas (e são obrigatórias nos dois sistemas).
  */
 Opcoes ler_opcoes(int argc,char** argv) {
     static const std::map<std::string,std::string> valorUnico={
@@ -1522,6 +1597,11 @@ Opcoes ler_opcoes(int argc,char** argv) {
                 throw std::runtime_error("prefill_NPU_saida accepts only auto, nao, parcial, hibrido, misto, antecipado, total or adaptativo: "+v);
             o.prefill_NPU_saida=v;
         }
+        else if(k=="prefill_NPU_hc_baixo") {
+            if(v!="auto" && v!="sim" && v!="nao")
+                throw std::runtime_error("prefill_NPU_hc_baixo accepts only auto, sim or nao: "+v);
+            o.prefill_NPU_hc_baixo=v;
+        }
         else if(k=="bitpack_int8_mascara") o.bitpack_int8_mascara=uint32_t(ler_inteiro_opcao(k,v,0,1));
         else throw std::runtime_error("unknown option: "+k);
     }
@@ -1538,9 +1618,8 @@ Opcoes ler_opcoes(int argc,char** argv) {
         throw std::runtime_error("imagem_linhas_max and torre_visao go together");
     const size_t opcoesNPU=vistas.count("prefill_NPU")+vistas.count("prefill_NPU_camadas")+vistas.count("prefill_NPU_diretorio");
     if(opcoesNPU%3) throw std::runtime_error("the NPU route requires prefill_NPU, prefill_NPU_camadas and prefill_NPU_diretorio together");
-#if defined(_WIN32)
     if(opcoesNPU!=3)
-        throw std::runtime_error("the NPU route (prefill_NPU, prefill_NPU_camadas and prefill_NPU_diretorio) is mandatory on Windows");
+        throw std::runtime_error("the NPU route (prefill_NPU, prefill_NPU_camadas and prefill_NPU_diretorio) is mandatory for Qwen");
     if(o.prefill_NPU_shared=="sim" && (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || o.gdn_mxfp4==0))
         throw std::runtime_error("prefill_NPU_shared=sim requires selective MXFP4 fast mode on a supported model");
     if(o.prefill_NPU_moe_lotes_cod>0 &&
@@ -1555,26 +1634,24 @@ Opcoes ler_opcoes(int argc,char** argv) {
     if(o.prefill_NPU_saida!="nao" && o.prefill_NPU_saida!="auto" &&
        (!cadeia_NPU_E3::MODELO_SUPORTA_SAIDA_DENSA_E3 || o.gdn_mxfp4==0 || o.prefill_NPU_lookahead=="nao"))
         throw std::runtime_error("prefill_NPU_saida requires prefill_NPU_lookahead active in selective MXFP4 fast mode");
+    if(o.prefill_NPU_hc_baixo=="sim" &&
+       (!cadeia_NPU_E3::MODELO_SUPORTA_HC_BAIXO_E3 || o.gdn_mxfp4==0 || o.prefill_NPU_lookahead=="nao" || o.prefill_NPU_saida=="nao"))
+        throw std::runtime_error("prefill_NPU_hc_baixo=sim requires active lookahead and output dense NPU pipelines on a supported model");
     const bool comSharedOpt = cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 && o.gdn_mxfp4!=0 &&
         (o.prefill_NPU_shared=="sim" || o.prefill_NPU_shared=="auto");
-    const bool comMoERoTiOpt = cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 && o.gdn_mxfp4!=0 &&
-        o.prefill_NPU_moe_lotes_cod!=0;
+    const int32_t lotesMoEEfetivoOpt = (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || o.gdn_mxfp4==0)
+        ? 0
+        : o.prefill_NPU_moe_lotes_cod;
+    const bool comMoERoTiOpt = lotesMoEEfetivoOpt != 0;
     const bool comLookaheadOpt = cadeia_NPU_E3::MODELO_SUPORTA_LOOKAHEAD_DENSO_E3 && o.gdn_mxfp4!=0 &&
         o.prefill_NPU_lookahead!="nao";
     const bool comSaidaOpt = comLookaheadOpt && cadeia_NPU_E3::MODELO_SUPORTA_SAIDA_DENSA_E3 &&
         o.prefill_NPU_saida!="nao";
+    const bool comHCBaixoOpt = comSaidaOpt && cadeia_NPU_E3::MODELO_SUPORTA_HC_BAIXO_E3 &&
+        (o.prefill_NPU_hc_baixo=="sim");
     (void)prefill_grande::npu::conferir_artefato_entrada_E3(
         std::filesystem::path(o.prefill_NPU_diretorio),o.prefill_NPU_camadas.size(),comSharedOpt,
-        comLookaheadOpt,comSaidaOpt,comMoERoTiOpt);
-#else
-    if(opcoesNPU ||
-       (vistas.count("prefill_NPU_shared") && o.prefill_NPU_shared!="auto" && o.prefill_NPU_shared!="nao") ||
-       (vistas.count("prefill_NPU_moe_lotes") && o.prefill_NPU_moe_lotes_cod>0) ||
-       (vistas.count("prefill_NPU_lookahead") && o.prefill_NPU_lookahead!="auto" && o.prefill_NPU_lookahead!="nao") ||
-       (vistas.count("prefill_NPU_saida") && o.prefill_NPU_saida!="auto" && o.prefill_NPU_saida!="nao")) {
-        throw std::runtime_error("prefill_NPU unavailable in this build without XRT/NPU; use the GPU_declarada route (--no-npu)");
-    }
-#endif
+        comLookaheadOpt,comSaidaOpt,comMoERoTiOpt,comHCBaixoOpt);
     return o;
 }
 
@@ -1679,7 +1756,6 @@ void concluir_E3_HOST(Host& h) {
         relatar_falha("fechamento",falha_fechamento);
         std::rethrow_exception(falha_fechamento);
     }
-#if defined(_WIN32)
     if(resultado.ultimo_termino) {
         const auto desfecho=resultado.ultimo_termino->desfecho;
         const char* nome=desfecho==cadeia_NPU_E3::DesfechoFechamentoE3::DESTRUIDA ? "DESTRUIDA" :
@@ -1689,7 +1765,6 @@ void concluir_E3_HOST(Host& h) {
             unsigned(resultado.houve_impedimento));
         relatar_falha("fechamento_diagnostico",resultado.ultimo_termino->resultado.falha_diagnostico);
     }
-#endif
     if(resultado.falha) {
         relatar_falha("fechamento",resultado.falha);
         std::rethrow_exception(resultado.falha);
@@ -1697,7 +1772,6 @@ void concluir_E3_HOST(Host& h) {
     if(resultado.impedimento || resultado.houve_impedimento || resultado.diagnostico_incompleto ||
        resultado.capacidades_retidas || resultado.fatais)
         throw std::runtime_error("E3 route was blocked: invalid prefill session");
-#if defined(_WIN32)
     if(resultado.ultimo_termino && !h.reciboE3Emitido) {
         const auto& termino=*resultado.ultimo_termino;
         if(termino.resultado.falha_diagnostico) std::rethrow_exception(termino.resultado.falha_diagnostico);
@@ -1717,7 +1791,6 @@ void concluir_E3_HOST(Host& h) {
         std::fflush(stderr);
         h.reciboE3Emitido=true;
     }
-#endif
 }
 
 /**
@@ -2595,34 +2668,38 @@ struct ReservaPrefillGrandeHIP {
         bytes=bytes_arena_prefill_com_M8B(BLOCO_PREFILL_GRANDE,o.prefill_pedaco_M8B,o.contexto,BLOCOS_DISPATCH_PREFILL);
         arena=mk_alocar(h.s,bytes);
         if(!arena) throw std::runtime_error(std::string("arena prefill grande: ")+mk_erro(h.s));
-#if defined(_WIN32)
         if(!o.prefill_NPU_diretorio.empty()) {
             const bool usarShared = cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 && o.gdn_mxfp4!=0 &&
                 (o.prefill_NPU_shared=="sim" || o.prefill_NPU_shared=="auto");
-            const bool usarMoERoTi = cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 && o.gdn_mxfp4!=0 &&
-                o.prefill_NPU_moe_lotes_cod!=0;
+            const int32_t lotesMoERes = (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || o.gdn_mxfp4==0)
+                ? 0
+                : o.prefill_NPU_moe_lotes_cod;
+            const bool usarMoERoTi = lotesMoERes != 0;
             const bool usarLookahead = cadeia_NPU_E3::MODELO_SUPORTA_LOOKAHEAD_DENSO_E3 && o.gdn_mxfp4!=0 &&
                 o.prefill_NPU_lookahead!="nao";
             const bool usarSaida = usarLookahead && cadeia_NPU_E3::MODELO_SUPORTA_SAIDA_DENSA_E3 &&
                 o.prefill_NPU_saida!="nao";
+            const bool usarHCBaixo = usarSaida && cadeia_NPU_E3::MODELO_SUPORTA_HC_BAIXO_E3 &&
+                (o.prefill_NPU_hc_baixo=="sim");
             extrasE3=mk_alocar(h.s,prefill_grande::npu::BYTES_RESERVA_E3);
             if(!extrasE3) throw std::runtime_error(std::string("prefill E3 reservation: ")+mk_erro(h.s));
-            std::printf("serve reserve_E3_before_engram=%zu BO_XRT_E3=%zu layers_NPU=%zu lookahead_NPU=%s saida_NPU=%s shared_expert_NPU=%s moe_roteado_NPU=%s max=%u\n",
+            std::printf("serve reserve_E3_before_engram=%zu BO_XRT_E3=%zu layers_NPU=%zu lookahead_NPU=%s saida_NPU=%s hc_baixo_NPU=%s shared_expert_NPU=%s moe_roteado_NPU=%s max=%u\n",
                 prefill_grande::npu::BYTES_RESERVA_E3,
                 prefill_grande::npu::conferir_artefato_entrada_E3(std::filesystem::path(o.prefill_NPU_diretorio),
                                                                   o.prefill_NPU_camadas.size(),
                                                                   usarShared,
                                                                   usarLookahead,
                                                                   usarSaida,
-                                                                  usarMoERoTi),
+                                                                  usarMoERoTi,
+                                                                  usarHCBaixo),
                 o.prefill_NPU_camadas.size(),
                 usarLookahead ? "yes" : "no",
                 usarSaida ? "yes" : "no",
+                usarHCBaixo ? "yes" : "no",
                 usarShared ? "yes" : "no",
                 usarMoERoTi ? "yes" : "no",
                 BLOCO_PREFILL_GRANDE);
         }
-#endif
         HIPW(hipHostMalloc(reinterpret_cast<void**>(&tokensFixados),size_t(o.prefill_pedaco_M8B)*sizeof(int64_t),
                            hipHostMallocDefault));
         std::printf("serve reserve_prefill_grande_before_engram=%llu max=%u block=%u\n",(unsigned long long)bytes,
@@ -2653,7 +2730,6 @@ struct ReservaPrefillGrandeHIP {
     ReservaPrefillGrandeHIP& operator=(const ReservaPrefillGrandeHIP&)=delete;
 };
 
-#if defined(_WIN32)
 /**
  * Monta os descritores de pesos INT8 e `bfp16ebs8` pré-formatados de todas as camadas GDN cedidas à sessão E3.
  * @param plano bancos de pesos reais da sessão, já carregados na GPU
@@ -2847,6 +2923,16 @@ std::vector<cadeia_NPU_E3::EntradaCamadaLookaheadDensoMontagemE3> camadas_lookah
             if(b_mx_s.classe!="peso" || b_mx_s.dtype!="E8M0_DENSA" ||
                b_mx_s.forma!=forma_texto({n_mx,dimensoes_modelo::OCULTO/32u}) || !b_mx_s.endereco || b_mx_s.endereco%256)
                 throw std::runtime_error("lookahead dense E3 assembly: bank "+nome_mx_s+" outside E8M0_DENSA contract");
+            const int8_t* ptr_ab=nullptr;
+            if(!eh_qsa) {
+                const std::string nome_ab=pre+".gdn.in_proj_ab.peso";
+                const uint64_t n_ab=2ull*uint64_t(dimensoes_modelo::GDN_CABECAS_V);
+                const auto& b_ab=plano.bancos.at(plano.exigir(nome_ab));
+                if(b_ab.classe!="peso" || b_ab.dtype!="I8" ||
+                   b_ab.forma!=forma_texto({n_ab,dimensoes_modelo::OCULTO}) || !b_ab.endereco || b_ab.endereco%256)
+                    throw std::runtime_error("lookahead dense E3 assembly: bank "+nome_ab+" outside INT8 ab contract");
+                ptr_ab=reinterpret_cast<const int8_t*>(b_ab.endereco);
+            }
             saida.push_back({
                 c,
                 eh_qsa,
@@ -2854,6 +2940,7 @@ std::vector<cadeia_NPU_E3::EntradaCamadaLookaheadDensoMontagemE3> camadas_lookah
                 nullptr,
                 reinterpret_cast<const uint8_t*>(b_mx_p.endereco),
                 reinterpret_cast<const uint8_t*>(b_mx_s.endereco),
+                ptr_ab,
             });
         }
         return saida;
@@ -2910,7 +2997,36 @@ std::vector<cadeia_NPU_E3::EntradaCamadaLookaheadDensoMontagemE3> camadas_lookah
         return saida;
     }
 }
-#endif
+
+/**
+ * Monta os descritores INT8 `[260, 8192]` dos 80 misturadores `hc_attn.hc_down` e `hc_mlp.hc_down` das 40 camadas.
+ */
+std::vector<cadeia_NPU_E3::EntradaCamadaHCBaixoMontagemE3> camadas_hc_baixo_montagem_E3(const Plano& plano) {
+    if constexpr (!cadeia_NPU_E3::MODELO_SUPORTA_HC_BAIXO_E3) {
+        (void)plano;
+        return {};
+    } else {
+        const std::string forma_esp=forma_texto({uint64_t(dimensoes_modelo::HC_LINHAS_BAIXO),
+                                                 uint64_t(dimensoes_modelo::HC_LARGURA)});
+        const auto exigir_hc=[&](const std::string& nome) {
+            const auto& b=plano.bancos.at(plano.exigir(banco_do_binding(nome)));
+            if(b.classe!="peso" || b.dtype!="I8" || b.forma!=forma_esp || !b.endereco || b.endereco%256)
+                throw std::runtime_error("HC_baixo E3 assembly: bank "+nome+" outside INT8 contract");
+            return reinterpret_cast<const int8_t*>(b.endereco);
+        };
+        std::vector<cadeia_NPU_E3::EntradaCamadaHCBaixoMontagemE3> saida;
+        saida.reserve(dimensoes_modelo::CAMADAS);
+        for(uint32_t c=0;c<dimensoes_modelo::CAMADAS;++c) {
+            const std::string pre=prefixo_prefill_grande(c);
+            saida.push_back({
+                c,
+                exigir_hc(pre+".hc_attn.hc_down.peso"),
+                exigir_hc(pre+".hc_mlp.hc_down.peso"),
+            });
+        }
+        return saida;
+    }
+}
 
 /**
  * Cria coordenador E3 com donos reais e o registra antes da montagem.
@@ -2918,18 +3034,14 @@ std::vector<cadeia_NPU_E3::EntradaCamadaLookaheadDensoMontagemE3> camadas_lookah
  * @param o política e capacidade da receita
  * @param plano bancos de pesos reais da sessão
  * @param reserva arena e extras já alocados antes do Engram
- * @return std::shared_ptr<prefill_grande::npu::CoordenadorPrefillE3> nulo só no caminho GPU declarado (fora do Windows)
+ * @return std::shared_ptr<prefill_grande::npu::CoordenadorPrefillE3> coordenador obrigatório para Qwen nos dois sistemas
  * @throws std::exception política, reserva, lease, guarda ou montagem recusados
  */
 std::shared_ptr<prefill_grande::npu::CoordenadorPrefillE3> criar_plug_prefill_E3(Host& h,const Opcoes& o,
     const Plano& plano,const ReservaPrefillGrandeHIP& reserva) {
-#if !defined(_WIN32)
-    (void)h;(void)o;(void)plano;(void)reserva;
-    return nullptr;  // sem XRT, ler_opcoes já recusou a rota NPU
-#else
     namespace npu=prefill_grande::npu;
     if(o.prefill_NPU_diretorio.empty())
-        throw std::runtime_error("NPU prefill directory missing on Windows (NPU is mandatory on Windows)");
+        throw std::runtime_error("NPU prefill directory missing (NPU is mandatory for Qwen)");
     if(!h.dono || !reserva.extrasE3) throw std::runtime_error("prefill_NPU without a strong session owner or E3 reservation");
     std::vector<cadeia_NPU_E3::DonoAlocacaoE3> alocacoes{
         {h.dono,reinterpret_cast<const void*>(reserva.arena),size_t(reserva.bytes)},
@@ -2960,22 +3072,30 @@ std::shared_ptr<prefill_grande::npu::CoordenadorPrefillE3> criar_plug_prefill_E3
     auto camadasSaida = (modoSaida != cadeia_NPU_E3::ModoSaidaDensaE3::DESLIGADO)
         ? camadas_saida_densa_montagem_E3(plano)
         : std::vector<cadeia_NPU_E3::EntradaCamadaSaidaDensaMontagemE3>{};
+    const bool usarHCBaixo = (modoLookahead != cadeia_NPU_E3::ModoLookaheadDensoE3::DESLIGADO) &&
+        (modoSaida != cadeia_NPU_E3::ModoSaidaDensaE3::DESLIGADO) &&
+        cadeia_NPU_E3::MODELO_SUPORTA_HC_BAIXO_E3 &&
+        (o.prefill_NPU_hc_baixo=="sim");
+    const bool hcBaixoSomente4k = (o.prefill_NPU_hc_baixo == "auto");
+    auto camadasHCBaixo = usarHCBaixo
+        ? camadas_hc_baixo_montagem_E3(plano)
+        : std::vector<cadeia_NPU_E3::EntradaCamadaHCBaixoMontagemE3>{};
     auto plug=std::make_shared<npu::CoordenadorPrefillE3>(std::filesystem::path(o.prefill_NPU_diretorio),
         camadas_B_montagem_E3(plano,o.prefill_NPU_camadas),std::move(alocacoes),
         reinterpret_cast<void*>(reserva.extrasE3),std::move(camadasShared),
         modoLookahead,std::move(camadasLookahead),modoSaida,std::move(camadasSaida),
-        usarShared,lotesMoE);
+        usarShared,lotesMoE,std::move(camadasHCBaixo),usarHCBaixo,hcBaixoSomente4k);
     h.donoE3.assumir(plug,h.dono);
     plug->montar();
-    std::printf("serve prefill_NPU assembled layers_gdn=%zu lookahead_denso=%s saida_densa=%s shared_expert=%s moe_roteado=%s\n",
+    std::printf("serve prefill_NPU assembled layers_gdn=%zu lookahead_denso=%s saida_densa=%s hc_baixo=%s shared_expert=%s moe_roteado=%s\n",
                 o.prefill_NPU_camadas.size(),
                 plug->usa_lookahead_denso_NPU() ? "yes" : "no",
                 plug->usa_saida_densa_NPU() ? "yes" : "no",
+                plug->usa_hc_baixo_NPU() ? "yes" : "no",
                 plug->usa_shared_NPU() ? "yes" : "no",
                 plug->usa_moe_roteado_NPU() ? "yes" : "no");
     std::fflush(stdout);
     return plug;
-#endif
 }
 
 /**

@@ -121,7 +121,7 @@ constexpr uint32_t FAIXAS_CURTAS_NO_FIM = 20;
  *   parcelas antes da cópia FP16 (conferido por ligar_controle_porta).
  */
 constexpr size_t deslocamento_faixas_porta(uint32_t tokens) {
-    return (deslocamento_contadores_acumulador(tokens) + size_t(tokens) * BLOCOS_ACUMULADOR + 2u + 3u) / 4u * 4u;
+    return (deslocamento_contadores_acumulador(tokens) + size_t(tokens) * BLOCOS_ACUMULADOR + 4u + 3u) / 4u * 4u;
 }
 
 /**
@@ -216,8 +216,8 @@ struct alignas(64) PlanoMoENPU {
  * @llmdoc Preenchido por `ligar_areas_moe_npu` entre `faixas_porta` e `copia_ativacao_FP16`.
  */
 struct AreasVRAMMoENPU {
-    uint16_t* c_dn_roti = nullptr;
     uint16_t* y_moe_npu = nullptr;
+    uint16_t* c_dn_roti = nullptr;
     PlanoMoENPU* plano = nullptr;
     float* pesos_roti = nullptr;
     uint32_t* contadores_gpu = nullptr;

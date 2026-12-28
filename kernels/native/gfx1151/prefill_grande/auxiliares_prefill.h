@@ -32,6 +32,7 @@
 #include <string>
 #include "contrato_prefill.h"
 #include "../f3_qsahc/qsahc_device.h"
+#include "../f4_moe_grande/roteamento.h"
 #include "../f4_moe_grande/reducao.h"
 #include "../dimensoes_modelo.h"
 
@@ -221,86 +222,6 @@ __global__ void __launch_bounds__(256, 1) hc_normar_reusando_projecao_pares(
     }
 }
 
-
-/**
- * Norma HC da combinação da atenção, aos pares de ramos, sem gravar o resíduo novo: adia o resíduo da atenção.
- * @param p x (resíduo antes da atenção), y_bloco (saída F32 da atenção), inject (logits da injeção da atenção),
- *   w_norma e normado; x_saida não é usado
- * @param fatoresAtencao saída F32 [M][4] com o fator da injeção da atenção de cada ramo
- * @param contadores contadores split-K do HC baixo consumidor
- * @param quantidadeContadores quantidade de contadores reservados
- * @return void
- * @throws Não lança no device; o HOST confere forma e disjunção antes do lançamento.
- * @llmdoc Mesmo corpo de hc_normar_reusando_projecao_pares menos a gravação de x' = fmaf(y, fator, x): o valor de
- *   cada posição é o mesmo F32, calculado em registrador e usado só pela norma, então o normado sai com os mesmos
- *   bits. A via 0 de cada CTA grava os fatores dos seus dois ramos, os mesmos F32 usados nas FMAs daqui, e
- *   combinar_residuo_adiado_normar_HC refaz x' = fmaf(y, fator, x) com os mesmos três operandos, então o x' que a
- *   combinação usa tem os bits do x' que esta norma deixaria de gravar. Some a gravação de 84 MB de x' por camada.
- *   Os vinte w_norma da thread (dois ramos × POR) vão para registradores antes da barreira, junto com as cargas de x
- *   e y: o compilador não poderia adiantar a carga de w_norma sobre a gravação BF16 anterior do normado (ponteiros
- *   sem garantia de disjunção no device) e cada uma das vinte gravações esperaria a ida ao L2 do peso seguinte. O HOST já exige w_norma e normado disjuntos
- *   (enfileirar_norma_adiando_residuo), e a expressão valor · inversoRMS · (1 + w) é a mesma, na mesma ordem, com o
- *   mesmo F32 de w: bits iguais por construção.
- */
-__global__ void __launch_bounds__(256, 1) hc_normar_adiando_residuo_pares(
-    const f3_qsahc::ParamHCNorma p, float* fatoresAtencao, uint32_t* contadores, uint32_t quantidadeContadores) {
-    constexpr int RAMOS = 2;
-    constexpr int LARGURA = f3_qsahc::HIDDEN;
-    constexpr int VIAS = 256;
-    constexpr int POR = LARGURA / VIAS;
-    static_assert(f3_qsahc::HC == 4 && LARGURA == dimensoes_modelo::OCULTO);
-    const int via = int(threadIdx.x), token = int(blockIdx.y), primeiroRamo = int(blockIdx.x) * RAMOS;
-    if (blockIdx.x == 0 && blockIdx.y == 0)
-        for (uint32_t i = threadIdx.x; i < quantidadeContadores; i += VIAS)
-            __hip_atomic_store(&contadores[i], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    __shared__ float parciais[RAMOS][8];
-    float valores[RAMOS][POR], fatores[RAMOS], somas[RAMOS] = {};
-    const size_t inicio = (size_t(token) * f3_qsahc::HC + primeiroRamo) * LARGURA;
-#pragma unroll
-    for (int ramo = 0; ramo < RAMOS; ++ramo)
-        fatores[ramo] = fator_injecao_HC(p.inject[token * f3_qsahc::HC + primeiroRamo + ramo]);
-    if (via == 0)
-#pragma unroll
-        for (int ramo = 0; ramo < RAMOS; ++ramo)
-            fatoresAtencao[token * f3_qsahc::HC + primeiroRamo + ramo] = fatores[ramo];
-#pragma unroll
-    for (int e = 0; e < POR; ++e) {
-        const int d = via + VIAS * e;
-        const float projecao = p.y_bloco[size_t(token) * LARGURA + d];
-#pragma unroll
-        for (int ramo = 0; ramo < RAMOS; ++ramo) {
-            const float x_ant = __builtin_nontemporal_load(&p.x[inicio + ramo * LARGURA + d]);
-            const float valor = fmaf(projecao, fatores[ramo], x_ant);
-            valores[ramo][e] = valor;
-            somas[ramo] += valor * valor;
-        }
-    }
-    float pesos[RAMOS][POR];
-#pragma unroll
-    for (int ramo = 0; ramo < RAMOS; ++ramo)
-#pragma unroll
-        for (int e = 0; e < POR; ++e) pesos[ramo][e] = p.w_norma[(primeiroRamo + ramo) * LARGURA + via + VIAS * e];
-#pragma unroll
-    for (int ramo = 0; ramo < RAMOS; ++ramo) {
-        const float soma = f3_qsahc::soma_wave32(somas[ramo]);
-        if ((via & 31) == 0) parciais[ramo][via >> 5] = soma;
-    }
-    __syncthreads();
-#pragma unroll
-    for (int ramo = 0; ramo < RAMOS; ++ramo) {
-        float soma = 0.0f;
-#pragma unroll
-        for (int onda = 0; onda < 8; ++onda) soma += parciais[ramo][onda];
-        const float inversoRMS = rsqrtf(soma / float(LARGURA) + f3_qsahc::EPS);
-#pragma unroll
-        for (int e = 0; e < POR; ++e) {
-            const int d = via + VIAS * e;
-            const size_t indice = size_t(token) * dimensoes_modelo::PASSO_NORMADO + (primeiroRamo + ramo) * LARGURA + d;
-            p.normado[indice] = f3_qsahc::f32_para_bf16(valores[ramo][e] * inversoRMS * (1.0f + pesos[ramo][e]));
-        }
-    }
-}
-
 /**
  * Enfileira norma HC e, opcionalmente, a combinação residual precedente, zerando os contadores do HC baixo seguinte.
  * @tparam COMBINAR aplica a combinação residual na mesma primitiva
@@ -395,7 +316,110 @@ inline void exigir_intervalos_disjuntos(const IntervaloFusaoHC* intervalos, size
 }
 
 /**
- * Enfileira a norma HC da combinação da atenção que adia o resíduo da atenção, zerando os contadores do HC baixo.
+ * Norma HC unificada dos 4 ramos da combinação da atenção que adia o resíduo, zerando os contadores do HC baixo
+ * seguinte em uma única leitura de `y_bloco`.
+ *
+ * @param p `x` (resíduo antes da atenção), `y_bloco` (saída F32 da atenção), `inject` (logits da injeção da atenção),
+ *   `w_norma` e `normado`; `x_saida` não é usado
+ * @param fatoresAtencao destino F32 `[M][4]` dos fatores `2*sigmoid(inject/4)` da injeção da atenção
+ * @param contadores contadores split-K do HC baixo consumidor, zerados pelo CTA 0
+ * @param quantidadeContadores quantidade de contadores reservados
+ * @return void
+ * @throws Não lança no device; o HOST confere forma e disjunção antes do lançamento.
+ * @llmdoc Grade `dim3(tokens)` de `256` threads (`12..16` ondas/SIMD, `128 B` de LDS, apenas uma barreira de bloco):
+ *   lê `y_bloco` residente no MALL de `32 MiB` uma única vez por token para alimentar os 4 ramos HC, pré-carrega `w_norma`
+ *   uma única vez por CTA em VGPRs, difunde os 4 fatores de injeção por `readlane` sem LDS intermediária (`δ = 0` frente à
+ *   expansão VALU) e empacota pares BF16 vizinhos em escritas coalescidas `uint32_t` (`global_store_b32`) em `normado`.
+ */
+static __global__ void __launch_bounds__(256, 12) hc_normar_adiando_residuo_4ramos(
+    const f3_qsahc::ParamHCNorma p, float* __restrict__ fatoresAtencao,
+    uint32_t* contadores, uint32_t quantidadeContadores, uint32_t tokens) {
+    using f3_qsahc::HIDDEN;
+    using f3_qsahc::HC;
+    constexpr int POR = HIDDEN / 256;
+    static_assert(HC == 4 && POR * 256 == HIDDEN && (dimensoes_modelo::PASSO_NORMADO % 2) == 0,
+                  "4-branch deferred HC norm requires HIDDEN multiple of 256 and even PASSO_NORMADO");
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t onda = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (blockIdx.x == 0u) {
+        for (uint32_t i = tid; i < quantidadeContadores; i += 256u) {
+            __hip_atomic_store(&contadores[i], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+
+    float w_pre[HC][POR];
+    const float* __restrict__ const w_norma = p.w_norma;
+#pragma unroll
+    for (int r = 0; r < HC; ++r)
+#pragma unroll
+        for (int e = 0; e < POR; ++e)
+            w_pre[r][e] = w_norma[size_t(r) * size_t(HIDDEN) + size_t(tid + 256u * uint32_t(e))];
+
+    __shared__ float parciais[HC][8];
+    uint16_t* __restrict__ const normado = p.normado;
+    for (uint32_t token = blockIdx.x; token < tokens; token += gridDim.x) {
+        if (token != blockIdx.x) __syncthreads();
+        float logit = p.inject[size_t(token) * size_t(HC) + size_t(lane & 3u)];
+        asm volatile("" : "+v"(logit));
+        const float fat_lane = fator_injecao_HC(logit);
+        if (tid < uint32_t(HC)) {
+            fatoresAtencao[size_t(token) * size_t(HC) + size_t(tid)] = fat_lane;
+        }
+        const float fatores[HC] = {
+            __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(fat_lane), 0)),
+            __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(fat_lane), 1)),
+            __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(fat_lane), 2)),
+            __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(fat_lane), 3)),
+        };
+
+        float v[HC][POR];
+        float soma[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const size_t base_x = size_t(token) * size_t(HC) * size_t(HIDDEN);
+        const size_t base_y = size_t(token) * size_t(HIDDEN);
+#pragma unroll
+        for (int e = 0; e < POR; ++e) {
+            const size_t col = size_t(tid + 256u * uint32_t(e));
+            const float proj = p.y_bloco[base_y + col];
+#pragma unroll
+            for (int r = 0; r < HC; ++r) {
+                const float x_ant = __builtin_nontemporal_load(&p.x[base_x + size_t(r) * size_t(HIDDEN) + col]);
+                const float val = fmaf(proj, fatores[r], x_ant);
+                v[r][e] = val;
+                soma[r] += val * val;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < HC; ++r) {
+            const float s = f3_qsahc::soma_wave32(soma[r]);
+            if (lane == 0u) parciais[r][onda] = s;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int r = 0; r < HC; ++r) {
+            const size_t base_n = size_t(token) * dimensoes_modelo::PASSO_NORMADO + size_t(r) * size_t(HIDDEN);
+            float s = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) s += parciais[r][w];
+            const float rr = rsqrtf(s / float(HIDDEN) + f3_qsahc::EPS);
+#pragma unroll
+            for (int e = 0; e < POR; ++e) {
+                const size_t col = size_t(tid + 256u * uint32_t(e));
+                const uint32_t proprio = uint32_t(f3_qsahc::f32_para_bf16(v[r][e] * rr * (1.0f + w_pre[r][e])));
+                const uint32_t viz = __shfl_xor(proprio, 1, 32);
+                if ((lane & 1u) == 0u) {
+                    *reinterpret_cast<uint32_t*>(&normado[base_n + col]) = proprio | (viz << 16);
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Enfileira a norma HC de 4 ramos da combinação da atenção que adia o resíduo, zerando os contadores do HC baixo
+ * seguinte.
  * @param parametros x, y_bloco, inject, w_norma e normado; x_saida tem de ser nulo
  * @param fatoresAtencao destino F32 [M][4] dos fatores da injeção da atenção
  * @param tokens linhas do bloco externo
@@ -406,9 +430,10 @@ inline void exigir_intervalos_disjuntos(const IntervaloFusaoHC* intervalos, size
  * @return void
  * @throws std::runtime_error ponteiro ausente ou indevido, capacidade curta, bancos sobrepostos ou erro imediato de
  *   lançamento
- * @llmdoc Grade (2, M) e 256 threads, como hc_normar_reusando_projecao_pares. Exige todos os bancos dois a dois
- *   disjuntos. Quem chama tem de enfileirar combinar_residuo_adiado_normar_HC na mesma camada, com os mesmos x, y e
- *   fatores vivos até lá.
+ * @llmdoc Grade persistente `dim3(min(tokens, 40))` (`2` CTAs/WGP × `20` WGPs) de 256 threads cobrindo os 4 ramos em
+ *   passada única com `w_norma` pré-carregado 1× por CTA e `normado` retido no MALL de `32 MiB`. Exige todos os bancos
+ *   dois a dois disjuntos. Quem chama tem de enfileirar `combinar_residuo_adiado_normar_HC` na mesma camada, com os
+ *   mesmos x, y e fatores vivos até lá.
  */
 inline void enfileirar_norma_adiando_residuo(const f3_qsahc::ParamHCNorma& parametros, float* fatoresAtencao,
     uint32_t tokens, const CapacidadesHC& capacidades, uint32_t* contadoresHCBaixo, uint32_t quantidadeContadores,
@@ -429,11 +454,335 @@ inline void enfileirar_norma_adiando_residuo(const f3_qsahc::ParamHCNorma& param
         {parametros.normado, multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2)}, {fatoresAtencao, injecao},
         {contadoresHCBaixo, uint64_t(quantidadeContadores) * sizeof(uint32_t)}};
     exigir_intervalos_disjuntos(intervalos, std::size(intervalos), "deferred prefill norm");
-    hipLaunchKernelGGL(hc_normar_adiando_residuo_pares, dim3(2, tokens), dim3(256), 0, stream,
-                       parametros, fatoresAtencao, contadoresHCBaixo, quantidadeContadores);
-    const hipError_t erro = hipGetLastError();
-    if (erro != hipSuccess)
-        throw std::runtime_error(std::string("deferred prefill norm: ") + hipGetErrorString(erro));
+    const uint32_t ctas = std::min<uint32_t>(tokens, 40u);
+    hipLaunchKernelGGL(hc_normar_adiando_residuo_4ramos, dim3(ctas), dim3(256), 0, stream,
+                       parametros, fatoresAtencao, contadoresHCBaixo, quantidadeContadores, tokens);
+    const hipError_t erroHIP = hipGetLastError();
+    if (erroHIP != hipSuccess)
+        throw std::runtime_error(std::string("deferred prefill norm: ") + hipGetErrorString(erroHIP));
+}
+
+/** @llmdoc Vista POD de 64 B idêntica a `cadeia_NPU_E3::CaixaSinalLookaheadDensoE3` (compilável em ELF e COFF sem XRT). */
+struct alignas(64) CaixaSaidaDensaDiretaVista {
+    uint64_t seq_a_pronto;
+    uint64_t seq_c_pronto;
+    uint64_t seq_slot_livre;
+    uint32_t ctas_preparo;
+    uint32_t ctas_consumo;
+    uint32_t erro_preparo;
+    uint32_t erro_npu;
+    uint32_t reservado[6];
+};
+static_assert(sizeof(CaixaSaidaDensaDiretaVista) == 64u, "CaixaSaidaDensaDiretaVista must match 64 B cache line");
+
+/** @llmdoc Descritor de leitura direta dos ladrilhos `8x8` BF16 de `saida_densa.C[0..2]` dentro da norma HC adiada. */
+struct SaidaDensaNPUAdiada {
+    const uint16_t* c_src0 = nullptr;
+    const uint16_t* c_src1 = nullptr;
+    const uint16_t* c_src2 = nullptr;
+    void* caixa = nullptr;
+    uint64_t seq = 0ull;
+    uint64_t prazo_ciclos = 0ull;
+    const float* escala_int8 = nullptr;
+    uint32_t* erro_moe = nullptr;
+};
+
+/**
+ * Desempacota `8` valores BF16 de `uint4` em `8` valores FP32 exatos bit a bit.
+ * @param pacote quatro palavras de 32 bits com pares BF16 empacotados
+ * @param saida vetor de 8 floats resultantes
+ * @return void
+ * @llmdoc Preserva subnormais, ±0, ±Inf e NaN idêntico a `cadeia_NPU_E3::desempacotar_C_u4_em_f32`.
+ */
+__device__ __forceinline__ void desempacotar_bf16x8_saida_npu_HC(uint4 pacote, float (&saida)[8]) noexcept {
+    const uint32_t palavras[4] = {pacote.x, pacote.y, pacote.z, pacote.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        saida[2 * i] = __uint_as_float(palavras[i] << 16);
+        saida[2 * i + 1] = __uint_as_float(palavras[i] & 0xFFFF0000u);
+    }
+}
+
+/**
+ * Consome diretamente `saida_densa.C[0..METADES-1]` (`8x8` BF16) da NPU XDNA 2, transmite `p.y_bloco` (`saidaN`) com
+ * escritas não-temporais coalescidas sem poluir o MALL de `32 MiB`, calcula os 4 ramos da norma HC adiada em passada
+ * única (`δ = 0`) e libera `seq_slot_livre` do anel E3.
+ *
+ * @param p `x` (resíduo antes da atenção), `y_bloco` (destino F32 `[tokens][HIDDEN]` para a combinação MoE futura),
+ *   `inject` (logits da injeção da atenção), `w_norma` e `normado`; `x_saida` tem de ser nulo
+ * @param fatoresAtencao destino F32 `[tokens][4]` dos fatores `2*sigmoid(inject/4)`
+ * @param contadores contadores split-K do `HCMoE.baixo` seguinte, zerados pelo CTA 0
+ * @param quantidadeContadores quantidade de contadores a zerar
+ * @param tokens linhas válidas do sub-bloco (`1 .. 2048`)
+ * @param saidaNPU ponteiros GPU `C_out[0..2]`, caixa coerente, sequência, escala INT8 opcional e latch `erro_moe`
+ * @return void
+ * @llmdoc `lds_y[2][HIDDEN + 4]` (`16,4 KiB` no Qwen4, `20,5 KiB` no Flash-Next `<= 32 KiB`/CU -> `4` CTAs/WGP = `8`
+ *   ondas/SIMD): `4` vias consecutivas (`r4 = tid & 3u`) buscam cada linha de cache `64 B` (`4` linhas do ladrilho `8x8`)
+ *   uma única vez pelo Infinity Fabric com `__builtin_nontemporal_load` (`100%` de aproveitamento de linha de cache) e
+ *   entregam os pares `sub_q = 0, 1` pela LDS preservando `δ = 0` e `0` spill.
+ */
+static __global__ void __launch_bounds__(256, 2) hc_normar_adiando_residuo_4ramos_com_saida_npu(
+    const f3_qsahc::ParamHCNorma p, float* __restrict__ fatoresAtencao,
+    uint32_t* contadores, uint32_t quantidadeContadores, uint32_t tokens,
+    const SaidaDensaNPUAdiada saidaNPU) {
+    using f3_qsahc::HIDDEN;
+    using f3_qsahc::HC;
+    constexpr int POR = HIDDEN / 256;
+    constexpr uint32_t METADES_K_SAIDA = uint32_t(dimensoes_modelo::SAIDA_MISTURADOR) / 2048u;
+    constexpr uint32_t N_FISICO_C = (uint32_t(HIDDEN) + 1023u) & ~1023u;
+    constexpr size_t GRUPOS_CANAIS_C = size_t(N_FISICO_C >> 3);
+    constexpr uint32_t TILES8_HIDDEN = uint32_t(HIDDEN) >> 3;
+    constexpr uint32_t PASSES_TILES = (TILES8_HIDDEN + 63u) / 64u;
+    using VecU4SaidaNT = uint32_t __attribute__((ext_vector_type(4)));
+    static_assert((METADES_K_SAIDA == 2u || METADES_K_SAIDA == 3u) &&
+                  HC == 4 && POR * 256 == HIDDEN && (dimensoes_modelo::PASSO_NORMADO % 2) == 0,
+                  "fused NPU output + 4-branch HC norm geometry contract");
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t onda = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (blockIdx.x == 0u) {
+        for (uint32_t i = tid; i < quantidadeContadores; i += 256u) {
+            __hip_atomic_store(&contadores[i], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+
+    float w_pre[HC][POR];
+    const float* __restrict__ const w_norma = p.w_norma;
+#pragma unroll
+    for (int r = 0; r < HC; ++r)
+#pragma unroll
+        for (int e = 0; e < POR; ++e)
+            w_pre[r][e] = w_norma[size_t(r) * size_t(HIDDEN) + size_t(tid + 256u * uint32_t(e))];
+
+    __shared__ alignas(16) float lds_y[2][HIDDEN + 4];
+    __shared__ float parciais[2][HC][8];
+    __shared__ uint32_t lds_ok;
+
+    auto* const cx = static_cast<CaixaSaidaDensaDiretaVista*>(saidaNPU.caixa);
+    if (tid == 0u) {
+        uint32_t ok = 1u;
+        if (*saidaNPU.erro_moe) {
+            ok = 0u;
+        } else {
+            const uint64_t t0 = __builtin_readsteadycounter();
+            uint64_t lido = __scoped_atomic_load_n(&cx->seq_c_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+            while (lido < saidaNPU.seq) {
+                if (__builtin_readsteadycounter() - t0 > saidaNPU.prazo_ciclos) break;
+                __builtin_amdgcn_s_sleep(8);
+                lido = __scoped_atomic_load_n(&cx->seq_c_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+            }
+            const uint32_t ep = __scoped_atomic_load_n(&cx->erro_preparo, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+            const uint32_t en = __scoped_atomic_load_n(&cx->erro_npu, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+            if (lido < saidaNPU.seq || lido == ~uint64_t(0) || ep != 0u || en != 0u) {
+                atomicOr(saidaNPU.erro_moe, uint32_t(moe_grande::SAIDA_DENSA_NPU_FALHOU));
+                ok = 0u;
+            }
+        }
+        lds_ok = ok;
+    }
+    __syncthreads();
+
+    if (lds_ok) {
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+        const uint32_t r4 = tid & 3u;
+        const uint32_t t_slot4 = tid >> 2;
+        const uint32_t blocos_m8 = (tokens + 7u) >> 3;
+        uint16_t* __restrict__ const normado = p.normado;
+
+        for (uint32_t b8 = blockIdx.x; b8 < blocos_m8; b8 += gridDim.x) {
+            const uint32_t m_base = b8 << 3;
+#pragma unroll 1
+            for (uint32_t q_half = 0u; q_half < 2u; ++q_half) {
+                const uint32_t tok_half = m_base + (q_half << 2);
+                if (tok_half >= tokens) break;
+
+                float vals_reg[PASSES_TILES][8];
+                const uint32_t r_tile = (q_half << 2) + r4;
+#pragma unroll
+                for (uint32_t ps = 0u; ps < PASSES_TILES; ++ps) {
+                    const uint32_t tile_col = ps * 64u + t_slot4;
+                    if (tile_col < TILES8_HIDDEN) {
+                        const size_t off_c =
+                            (size_t(b8) * GRUPOS_CANAIS_C + size_t(tile_col)) * 64u + size_t(r_tile) * 8u;
+                        const VecU4SaidaNT v0_nt = __builtin_nontemporal_load(
+                            reinterpret_cast<const VecU4SaidaNT*>(saidaNPU.c_src0 + off_c));
+                        const VecU4SaidaNT v1_nt = __builtin_nontemporal_load(
+                            reinterpret_cast<const VecU4SaidaNT*>(saidaNPU.c_src1 + off_c));
+                        const uint4 raw0 = make_uint4(v0_nt[0], v0_nt[1], v0_nt[2], v0_nt[3]);
+                        const uint4 raw1 = make_uint4(v1_nt[0], v1_nt[1], v1_nt[2], v1_nt[3]);
+                        {
+#pragma clang fp contract(off)
+                            float vals0[8], vals1[8];
+                            desempacotar_bf16x8_saida_npu_HC(raw0, vals0);
+                            desempacotar_bf16x8_saida_npu_HC(raw1, vals1);
+                            if constexpr (METADES_K_SAIDA >= 3u) {
+                                const VecU4SaidaNT v2_nt = __builtin_nontemporal_load(
+                                    reinterpret_cast<const VecU4SaidaNT*>(saidaNPU.c_src2 + off_c));
+                                const uint4 raw2 = make_uint4(v2_nt[0], v2_nt[1], v2_nt[2], v2_nt[3]);
+                                float vals2[8];
+                                desempacotar_bf16x8_saida_npu_HC(raw2, vals2);
+#pragma unroll
+                                for (uint32_t i = 0u; i < 8u; ++i) vals_reg[ps][i] = (vals0[i] + vals1[i]) + vals2[i];
+                            } else {
+#pragma unroll
+                                for (uint32_t i = 0u; i < 8u; ++i) vals_reg[ps][i] = vals0[i] + vals1[i];
+                            }
+                            const uint32_t col0 = tile_col << 3;
+                            if (saidaNPU.escala_int8 != nullptr) {
+                                const auto* e = reinterpret_cast<const float4*>(saidaNPU.escala_int8 + col0);
+                                const float4 e0 = e[0], e1 = e[1];
+                                vals_reg[ps][0] *= e0.x; vals_reg[ps][1] *= e0.y; vals_reg[ps][2] *= e0.z; vals_reg[ps][3] *= e0.w;
+                                vals_reg[ps][4] *= e1.x; vals_reg[ps][5] *= e1.y; vals_reg[ps][6] *= e1.z; vals_reg[ps][7] *= e1.w;
+                            }
+                        }
+                    }
+                }
+
+#pragma unroll 1
+                for (uint32_t sub_q = 0u; sub_q < 2u; ++sub_q) {
+                    const uint32_t tok0 = tok_half + (sub_q << 1);
+                    if (tok0 >= tokens) break;
+                    if (b8 != blockIdx.x || q_half != 0u || sub_q != 0u) __syncthreads();
+
+                    if ((r4 >> 1) == sub_q) {
+                        const uint32_t row_lds = r4 & 1u;
+#pragma unroll
+                        for (uint32_t ps = 0u; ps < PASSES_TILES; ++ps) {
+                            const uint32_t tile_col = ps * 64u + t_slot4;
+                            if (tile_col < TILES8_HIDDEN) {
+                                auto* dst_lds = reinterpret_cast<float4*>(&lds_y[row_lds][tile_col << 3]);
+                                dst_lds[0] = make_float4(vals_reg[ps][0], vals_reg[ps][1], vals_reg[ps][2], vals_reg[ps][3]);
+                                dst_lds[1] = make_float4(vals_reg[ps][4], vals_reg[ps][5], vals_reg[ps][6], vals_reg[ps][7]);
+                            }
+                        }
+                    }
+                    __syncthreads();
+
+#pragma unroll 1
+                    for (uint32_t s_par = 0u; s_par < 2u; ++s_par) {
+                        const uint32_t token = tok0 + s_par;
+                        if (token >= tokens) break;
+
+                        float logit = p.inject[size_t(token) * size_t(HC) + size_t(lane & 3u)];
+                        asm volatile("" : "+v"(logit));
+                        const float fat_lane = fator_injecao_HC(logit);
+                        if (tid < uint32_t(HC)) {
+                            fatoresAtencao[size_t(token) * size_t(HC) + size_t(tid)] = fat_lane;
+                        }
+                        const float fatores[HC] = {
+                            __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(fat_lane), 0)),
+                            __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(fat_lane), 1)),
+                            __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(fat_lane), 2)),
+                            __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(fat_lane), 3)),
+                        };
+
+                        float v[HC][POR];
+                        float soma[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        const size_t base_x = size_t(token) * size_t(HC) * size_t(HIDDEN);
+                        const size_t base_y = size_t(token) * size_t(HIDDEN);
+#pragma unroll
+                        for (int e = 0; e < POR; ++e) {
+                            const size_t col = size_t(tid + 256u * uint32_t(e));
+                            const float proj = lds_y[s_par][col];
+                            __builtin_nontemporal_store(proj, &p.y_bloco[base_y + col]);
+#pragma unroll
+                            for (int r = 0; r < HC; ++r) {
+                                const float x_ant =
+                                    __builtin_nontemporal_load(&p.x[base_x + size_t(r) * size_t(HIDDEN) + col]);
+                                const float val = fmaf(proj, fatores[r], x_ant);
+                                v[r][e] = val;
+                                soma[r] += val * val;
+                            }
+                        }
+#pragma unroll
+                        for (int r = 0; r < HC; ++r) {
+                            const float s = f3_qsahc::soma_wave32(soma[r]);
+                            if (lane == 0u) parciais[s_par][r][onda] = s;
+                        }
+                        __syncthreads();
+
+#pragma unroll
+                        for (int r = 0; r < HC; ++r) {
+                            const size_t base_n =
+                                size_t(token) * dimensoes_modelo::PASSO_NORMADO + size_t(r) * size_t(HIDDEN);
+                            float s = 0.0f;
+#pragma unroll
+                            for (int w = 0; w < 8; ++w) s += parciais[s_par][r][w];
+                            const float rr = rsqrtf(s / float(HIDDEN) + f3_qsahc::EPS);
+#pragma unroll
+                            for (int e = 0; e < POR; ++e) {
+                                const size_t col = size_t(tid + 256u * uint32_t(e));
+                                const uint32_t proprio =
+                                    uint32_t(f3_qsahc::f32_para_bf16(v[r][e] * rr * (1.0f + w_pre[r][e])));
+                                const uint32_t viz = __shfl_xor(proprio, 1, 32);
+                                if ((lane & 1u) == 0u) {
+                                    *reinterpret_cast<uint32_t*>(&normado[base_n + col]) = proprio | (viz << 16);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    __syncthreads();
+    if (tid == 0u) {
+        const uint32_t feitos =
+            __scoped_atomic_fetch_add(&cx->ctas_consumo, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_SYSTEM) + 1u;
+        if (feitos == gridDim.x) {
+            cx->ctas_consumo = 0u;
+            __scoped_atomic_store_n(&cx->seq_slot_livre, saidaNPU.seq, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+/**
+ * Enfileira o consumo fundido de `saida_densa` da NPU XDNA 2 + norma HC adiada de 4 ramos, zerando os contadores de
+ * `HCMoE.baixo` e retendo `normado` quente no MALL de `32 MiB`.
+ * @param parametros `x`, `y_bloco`, `inject`, `w_norma` e `normado`; `x_saida` tem de ser nulo
+ * @param fatoresAtencao destino F32 `[tokens][4]` dos fatores da injeção da atenção
+ * @param tokens linhas válidas do sub-bloco
+ * @param capacidades capacidades reais dos spans HC
+ * @param contadoresHCBaixo contadores split-K de `HCMoE.baixo`
+ * @param quantidadeContadores quantidade de contadores (`>= 1`)
+ * @param saidaNPU descritor do slot preparado de `saida_densa`
+ * @param stream stream ordenado do executor
+ * @return void
+ * @throws std::runtime_error ponteiro ausente ou indevido, capacidade curta, bancos sobrepostos ou erro HIP
+ * @llmdoc Grade ordenada `dim3(min(ceil(tokens / 8), 60)), dim3(256)` sem `hipExtAnyOrderLaunch` (`3` CTAs/WGP × `20` WGPs).
+ */
+inline void enfileirar_norma_adiando_residuo_com_saida_npu(
+    const f3_qsahc::ParamHCNorma& parametros, float* fatoresAtencao,
+    uint32_t tokens, const CapacidadesHC& capacidades, uint32_t* contadoresHCBaixo, uint32_t quantidadeContadores,
+    const SaidaDensaNPUAdiada& saidaNPU, hipStream_t stream) {
+    conferir_quantidade_prefill(tokens);
+    const uint64_t residuo = multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 4);
+    const uint64_t injecao = multiplicar_bytes(tokens, dimensoes_modelo::HC_RAMOS * 4);
+    if (parametros.x_saida || !quantidadeContadores || !saidaNPU.c_src0 || !saidaNPU.c_src1 ||
+        (dimensoes_modelo::SAIDA_MISTURADOR > 4096 && !saidaNPU.c_src2) ||
+        !saidaNPU.caixa || !saidaNPU.erro_moe || saidaNPU.seq == 0ull)
+        throw std::runtime_error("fused NPU output + deferred prefill norm: invalid descriptor or counters");
+    if (capacidades.residuo < residuo ||
+        capacidades.saidaBloco < multiplicar_bytes(tokens, dimensoes_modelo::OCULTO * 4) ||
+        capacidades.injecao < injecao || capacidades.norma < dimensoes_modelo::HC_LARGURA * 4 ||
+        capacidades.normado < multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2))
+        throw std::runtime_error("fused NPU output + deferred prefill norm: short HC buffers");
+    const IntervaloFusaoHC intervalos[] = {
+        {parametros.x, residuo}, {parametros.y_bloco, multiplicar_bytes(tokens, dimensoes_modelo::OCULTO * 4)},
+        {parametros.inject, injecao}, {parametros.w_norma, dimensoes_modelo::HC_LARGURA * 4},
+        {parametros.normado, multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2)}, {fatoresAtencao, injecao},
+        {contadoresHCBaixo, uint64_t(quantidadeContadores) * sizeof(uint32_t)}};
+    exigir_intervalos_disjuntos(intervalos, std::size(intervalos), "fused NPU output + deferred prefill norm");
+    const uint32_t blocosM8 = (tokens + 7u) >> 3;
+    const uint32_t ctas = std::min<uint32_t>(blocosM8, 60u);
+    hipLaunchKernelGGL(hc_normar_adiando_residuo_4ramos_com_saida_npu, dim3(ctas), dim3(256), 0, stream,
+                       parametros, fatoresAtencao, contadoresHCBaixo, quantidadeContadores, tokens, saidaNPU);
+    const hipError_t erroHIP = hipGetLastError();
+    if (erroHIP != hipSuccess)
+        throw std::runtime_error(std::string("fused NPU output + deferred prefill norm: ") + hipGetErrorString(erroHIP));
 }
 
 /**
@@ -458,130 +807,345 @@ static __global__ void combinar_HC_prefill(f3_qsahc::ParamHCNorma parametros, ui
 constexpr uint32_t THREADS_COMBINACAO_FUNDIDA = 256;
 /**
  * @llmdoc Ondas por SIMD de combinar_residuo_adiado_normar_HC, mínimo e máximo do
- *   amdgpu_waves_per_eu: 16 ondas/SIMD impõem o teto físico de 96 VGPRs no gfx1151. Com o carregamento de w_norma
- *   fatiado por ramo (peso_r[POR], 10 VGPRs no Flash-Next e 8 no Qwen4, em vez de 40 simultâneos sobrepostos a
- *   v[4][POR]), o kernel compila com folga abaixo de 96 VGPRs (77 VGPRs no Flash-Next, 63 VGPRs no Qwen4,
- *   0 B/lane de spill), e usa acessos não temporais em RESIDUO_A para preservar p.normado no MALL de 32 MB.
+ *   amdgpu_waves_per_eu: 12 ondas/SIMD no Flash-Next (acomodando `w_reg[4][10]` pré-carregado 1× por CTA dentro do teto
+ *   de 120 VGPRs, 0 B/lane de spill) e 8 ondas/SIMD no Qwen4 (4 CTAs/WGP, acomodando 29,2 KiB de LDS/CTA <= 32 KiB/CU
+ *   para o cache de 7 fatias de shared.C_dn + 4 escalares uint32_t da 8ª fatia + `w_reg[4][8]` em ~95 VGPRs, 0 B/lane
+ *   de spill e rajada contínua de 40 cargas não-temporais em RESIDUO_A).
  */
-constexpr int ONDAS_SIMD_COMBINACAO_FUNDIDA = 16;
+constexpr int ONDAS_SIMD_COMBINACAO_FUNDIDA = propriedades_modelo::FLASH_NEXT ? 12 : 8;
 /**
  * @llmdoc CTAs de combinar_residuo_adiado_normar_HC: uma por WGP, 160 das 1.280 vagas de onda da placa. A combinação é
  *   limitada pela banda e já enche o barramento com elas; as vagas que sobram recebem o GEMM que o executor M8B lança ao
  *   lado, sem bit de barreira.
  */
 constexpr uint32_t CTAS_COMBINACAO_FUNDIDA = 20;
+/**
+ * @llmdoc CTAs de `combinar_residuo_adiado_normar_HC` no pipeline NPU zero-drain (`2` CTAs/WGP × `20` WGPs = `40`
+ *   CTAs sequenciais, saturando a banda LPDDR5X com cargas não-temporais enquanto retém `p.normado` no MALL de 32 MiB
+ *   para `HCAtencao.baixo` invertido).
+ */
+constexpr uint32_t CTAS_COMBINACAO_FUNDIDA_DIRETA = 40;
 
-/** @llmdoc Parcela opcional em BF16 `[M, HIDDEN]` produzida pelo pipeline MoE da NPU XDNA 2 (residente no MALL de `32 MiB`)
- *  para soma direta dentro de `combinar_residuo_adiado_normar_HC`, eliminando o RMW de `acumulador` nas camadas `1..39`. */
+/** @llmdoc Vista POD de 64 B idêntica a `cadeia_NPU_E3::CaixaSinalSharedE3` (compilável em ELF e COFF sem cabeçalhos XRT). */
+struct alignas(64) CaixaSharedDiretaVista {
+    uint64_t seq_a_pronto;
+    uint64_t seq_c_gu_pronto;
+    uint64_t seq_a_dn_pronto;
+    uint64_t seq_vram_pronto;
+    uint64_t seq_slot_livre;
+    uint32_t ctas_preparo;
+    uint32_t ctas_ponte;
+    uint32_t erro_preparo;
+    uint32_t erro_npu;
+    uint32_t ctas_consumo;
+    uint32_t reservado[1];
+};
+static_assert(sizeof(CaixaSharedDiretaVista) == 64u, "CaixaSharedDiretaVista must match 64 B cache line");
+
+/** @llmdoc Parcela opcional produzida pelo pipeline MoE da NPU XDNA 2 (via `y_bf16` no MALL ou leitura direta dos ladrilhos
+ *  `8x8` BF16 de `shared.C_dn`) para soma direta dentro de `combinar_residuo_adiado_normar_HC`, eliminando o RMW de
+ *  `acumulador` e o lançamento intermediário de `acumular_moe_npu_camada_E3` nas camadas `1..39`. */
 struct ParcelaMoENPUCombinacao {
     const uint16_t* y_bf16 = nullptr;
     const uint32_t* contadores_gpu = nullptr;
+    const uint16_t* c_dn_shared_8x8 = nullptr;   ///< ponteiro GPU mapeado de `shared.C_dn[slot]` (ladrilhos `8x8` BF16)
+    const float* compartilhado_shared = nullptr; ///< `sigmoid(logit_shared)` calculado por `projetar_roteador`
+    void* caixa_shared = nullptr;                ///< `CaixaSinalSharedE3*` do `slot`
+    uint64_t seq_shared = 0ull;                  ///< sequência monotônica esperada em `seq_vram_pronto`
+    uint64_t prazo_ciclos_shared = 0ull;         ///< prazo em ciclos `__builtin_readsteadycounter`
+    uint32_t desl_tok_macro = 0u;                ///< deslocamento de linhas deste sub-bloco dentro do macro `C_dn[slot]`
+    uint32_t tokens_shared_sub = 0u;             ///< linhas cobertas pelo `shared_expert` neste sub-bloco (`0..tokens`)
+    uint32_t ctas_esperadas_macro = 0u;          ///< total de CTAs que consomem este macro antes de liberar `seq_slot_livre`
 };
 
 /**
  * Resíduo da atenção adiado + acumulador MoE + combinação HC + norma HC seguinte de um token, num kernel só.
  * @param p x (resíduo antes da atenção, regravado no lugar), y_bloco (saída F32 da atenção), inject (logits da
  *   injeção do MoE), x_saida (o mesmo endereço de x), w_norma (peso da norma seguinte) e normado; carimbos não é lido
- * @param fatoresAtencao fatores F32 [M][4] da injeção da atenção gravados por hc_normar_adiando_residuo_pares
+ * @param fatoresAtencao fatores F32 [M][4] da injeção da atenção gravados por hc_normar_adiando_residuo_4ramos
  * @param parcelas acumulador F32 [M][PASSO_ACUMULADOR] no começo da área de parcelas do MoE
  * @param erro latch de erro de dado do MoE
  * @param tokens linhas a tratar, a partir da primeira de cada banco
  * @param contadores contadores split-K do HC baixo do misturador seguinte, zerados pelo bloco 0
  * @param quantidadeContadores quantos contadores zerar
- * @param moeNPU parcela BF16 opcional calculada na NPU XDNA 2 (`nullptr` quando tudo rodou na GPU)
+ * @param moeNPU parcela BF16 opcional calculada na NPU XDNA 2 (`y_bf16` ou leitura direta `8x8` de `c_dn_shared_8x8`)
  * @return void
  * @throws Não lança no device; o HOST confere forma e disjunção antes do lançamento.
- * @llmdoc Grade de até CTAS_COMBINACAO_FUNDIDA CTAs de 256 threads; a CTA c trata as linhas c, c + grade, c + 2·grade. A thread t trata as
- *   colunas d = t + 256e (e = 0..9) dos 4 ramos do token. Primeiro refaz x' = fmaf(yAtencao, fatorAtencao, x), a
- *   mesma FMA com os mesmos três F32 da norma adiada (logo os bits do x' que o controle gravava em RESIDUO_B), e
- *   depois combina o MoE e normaliza com x' no lugar do resíduo relido: fmaf(yMoE, fator, x'),
- *   gravação não temporal do resíduo novo, quadrados em e crescente, soma_wave32, parciais 0..7, rsqrtf e
- *   f32_para_bf16 com w_norma (__restrict__) fatiado por ramo peso_r[POR] sobre normado (__restrict__). Todas as
- *   cargas não temporais de x de uma thread são cercadas por __builtin_amdgcn_sched_barrier(0) antes da primeira
- *   gravação não temporal em x_saida (que aponta para o mesmo banco x, único alias aceito, sem __restrict__ entre x e
- *   x_saida), e cada posição é lida e gravada só pela sua thread. Com o latch de erro ligado não grava resíduo nem normado,
- *   e os contadores são zerados antes do teste, como no controle.
+ * @llmdoc Grade de até CTAS_COMBINACAO_FUNDIDA CTAs de 256 threads percorrendo blocos contíguos de 8 linhas (`b8 * 8 + sub`).
+ *   A thread t trata as colunas d = t + 256e dos 4 ramos do token. Primeiro refaz x' = fmaf(yAtencao, fatorAtencao, x),
+ *   e depois combina o MoE (incluindo leitura não-temporal coalescida `512 B` por onda dos ladrilhos `8x8` BF16 de
+ *   `shared.C_dn` transposta via LDS uma única vez por bloco `b8` quando `c_dn_shared_8x8` está presente) e normaliza
+ *   no lugar sobre `normado`.
  */
 static __global__ void __launch_bounds__(THREADS_COMBINACAO_FUNDIDA)
 __attribute__((amdgpu_waves_per_eu(ONDAS_SIMD_COMBINACAO_FUNDIDA, ONDAS_SIMD_COMBINACAO_FUNDIDA)))
 combinar_residuo_adiado_normar_HC(
     const f3_qsahc::ParamHCNorma p, const float* __restrict__ fatoresAtencao, const float* __restrict__ parcelas,
-    const uint32_t* erro, uint32_t tokens, uint32_t* contadores, uint32_t quantidadeContadores,
+    uint32_t* erro, uint32_t tokens, uint32_t* contadores, uint32_t quantidadeContadores,
     ParcelaMoENPUCombinacao moeNPU) {
     using f3_qsahc::HIDDEN;
     using f3_qsahc::HC;
     constexpr int POR = HIDDEN / int(THREADS_COMBINACAO_FUNDIDA);
+    constexpr uint32_t N_DN_PAD = (uint32_t(HIDDEN) + 1023u) & ~1023u;
+    constexpr size_t GRUPOS_CANAIS_C = size_t(N_DN_PAD >> 3);
     static_assert(POR * int(THREADS_COMBINACAO_FUNDIDA) == HIDDEN && THREADS_COMBINACAO_FUNDIDA == 256,
                   "the virtual threads of hc_normar_ramo<·,256>");
     if (blockIdx.x == 0)
         for (uint32_t i = threadIdx.x; i < quantidadeContadores; i += THREADS_COMBINACAO_FUNDIDA)
             __hip_atomic_store(&contadores[i], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     if (*erro) return;
-    __shared__ float parciais[HC][8];
-    __shared__ float lds_fat_at[HC];
-    __shared__ float lds_fat_moe[HC];
+    __shared__ float parciais[2][HC][8];
     const int t = int(threadIdx.x);
-    for (uint32_t m = blockIdx.x; m < tokens; m += gridDim.x) {
-        // Separa a leitura das parciais e dos fatores da linha anterior da gravação dos da linha nova.
-        __syncthreads();
-        if (t < HC) {
-            lds_fat_at[t] = fatoresAtencao[m * HC + t];
-            float logit = p.inject[m * HC + t];
-            // O logit é uniforme no bloco: sem isto o compilador faz a expansão do expf na SALU, com outros arredondamentos.
-            asm volatile("" : "+v"(logit));
-            lds_fat_moe[t] = fator_injecao_HC(logit);
-        }
-        __syncthreads();
-        float v[HC][POR];
+    float w_reg[HC][POR];
+    const float* __restrict__ const w_norma = p.w_norma;
 #pragma unroll
-        for (int e = 0; e < POR; ++e) {
-            const float a_e = p.y_bloco[size_t(m) * HIDDEN + t + 256 * e];
+    for (int r = 0; r < HC; ++r)
 #pragma unroll
-            for (int r = 0; r < HC; ++r) {
-                const float x_ant = __builtin_nontemporal_load(&p.x[(size_t(m) * HC + r) * HIDDEN + t + 256 * e]);
-                v[r][e] = fmaf(a_e, lds_fat_at[r], x_ant);
+        for (int e = 0; e < POR; ++e)
+            w_reg[r][e] = w_norma[r * HIDDEN + t + 256 * e];
+
+    if constexpr (propriedades_modelo::FLASH_NEXT) {
+        __shared__ float lds_fat_at[HC];
+        __shared__ float lds_fat_moe[HC];
+        for (uint32_t m = blockIdx.x; m < tokens; m += gridDim.x) {
+            __syncthreads();
+            if (t < HC) {
+                lds_fat_at[t] = fatoresAtencao[m * HC + t];
+                float logit = p.inject[m * HC + t];
+                asm volatile("" : "+v"(logit));
+                lds_fat_moe[t] = fator_injecao_HC(logit);
             }
-        }
-        __builtin_amdgcn_sched_barrier(0);
-        const bool ler_gpu = !moeNPU.contadores_gpu ||
-            (moeNPU.contadores_gpu[size_t(m) * moe_grande::BLOCOS_ACUMULADOR] != 0u);
-        float soma[HC];
-#pragma unroll
-        for (int r = 0; r < HC; ++r) soma[r] = 0.0f;
-#pragma unroll
-        for (int e = 0; e < POR; ++e) {
-            const size_t col = size_t(t + 256 * e);
-            float y_e = ler_gpu ? parcelas[size_t(m) * moe_grande::PASSO_ACUMULADOR + col] : 0.0f;
-            if (moeNPU.y_bf16) {
-                y_e += __uint_as_float(uint32_t(moeNPU.y_bf16[size_t(m) * HIDDEN + col]) << 16);
-            }
-#pragma unroll
-            for (int r = 0; r < HC; ++r) {
-                const size_t base = (size_t(m) * HC + r) * HIDDEN;
-                v[r][e] = fmaf(y_e, lds_fat_moe[r], v[r][e]);
-                __builtin_nontemporal_store(v[r][e], &p.x_saida[base + t + 256 * e]);
-                soma[r] += v[r][e] * v[r][e];
-            }
-        }
-#pragma unroll
-        for (int r = 0; r < HC; ++r) {
-            const float s = f3_qsahc::soma_wave32(soma[r]);
-            if ((t & 31) == 0) parciais[r][t >> 5] = s;
-        }
-        __syncthreads();
-        const float* __restrict__ const w_norma = p.w_norma;
-        uint16_t* __restrict__ const normado = p.normado;
-#pragma unroll
-        for (int r = 0; r < HC; ++r) {
-            const size_t base = size_t(m) * dimensoes_modelo::PASSO_NORMADO + r * HIDDEN;
-            float s = 0.0f;
-#pragma unroll
-            for (int w = 0; w < 8; ++w) s += parciais[r][w];
-            const float rr = rsqrtf(s / float(HIDDEN) + f3_qsahc::EPS);
+            __syncthreads();
+            float v[HC][POR];
 #pragma unroll
             for (int e = 0; e < POR; ++e) {
-                const float w_e = w_norma[r * HIDDEN + t + 256 * e];
-                normado[base + t + 256 * e] = f3_qsahc::f32_para_bf16(v[r][e] * rr * (1.0f + w_e));
+                const float a_e = __builtin_nontemporal_load(&p.y_bloco[size_t(m) * HIDDEN + t + 256 * e]);
+#pragma unroll
+                for (int r = 0; r < HC; ++r) {
+                    const float x_ant = __builtin_nontemporal_load(&p.x[(size_t(m) * HC + r) * HIDDEN + t + 256 * e]);
+                    v[r][e] = fmaf(a_e, lds_fat_at[r], x_ant);
+                }
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            const bool ler_gpu = !moeNPU.contadores_gpu ||
+                (moeNPU.contadores_gpu[size_t(m) * moe_grande::BLOCOS_ACUMULADOR] != 0u);
+            float soma[HC];
+#pragma unroll
+            for (int r = 0; r < HC; ++r) soma[r] = 0.0f;
+#pragma unroll
+            for (int e = 0; e < POR; ++e) {
+                const size_t col = size_t(t + 256 * e);
+                float y_e = ler_gpu ? __builtin_nontemporal_load(&parcelas[size_t(m) * moe_grande::PASSO_ACUMULADOR + col]) : 0.0f;
+                if (moeNPU.y_bf16) {
+                    y_e += __uint_as_float(uint32_t(moeNPU.y_bf16[size_t(m) * HIDDEN + col]) << 16);
+                }
+#pragma unroll
+                for (int r = 0; r < HC; ++r) {
+                    const size_t base = (size_t(m) * HC + r) * HIDDEN;
+                    v[r][e] = fmaf(y_e, lds_fat_moe[r], v[r][e]);
+                    __builtin_nontemporal_store(v[r][e], &p.x_saida[base + t + 256 * e]);
+                    soma[r] += v[r][e] * v[r][e];
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < HC; ++r) {
+                const float s = f3_qsahc::soma_wave32(soma[r]);
+                if ((t & 31) == 0) parciais[0][r][t >> 5] = s;
+            }
+            __syncthreads();
+            uint16_t* __restrict__ const normado = p.normado;
+#pragma unroll
+            for (int r = 0; r < HC; ++r) {
+                const size_t base = size_t(m) * dimensoes_modelo::PASSO_NORMADO + r * HIDDEN;
+                float s = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) s += parciais[0][r][w];
+                const float rr = rsqrtf(s / float(HIDDEN) + f3_qsahc::EPS);
+#pragma unroll
+                for (int e = 0; e < POR; ++e) {
+                    const uint32_t proprio = uint32_t(f3_qsahc::f32_para_bf16(v[r][e] * rr * (1.0f + w_reg[r][e])));
+                    const uint32_t viz = __shfl_xor(proprio, 1, 32);
+                    if ((t & 1) == 0) {
+                        *reinterpret_cast<uint32_t*>(&normado[base + t + 256 * e]) = proprio | (viz << 16);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    constexpr int FATIAS_LDS_SH = (POR > 1) ? (POR - 1) : POR;
+    static_assert(POR <= 8, "non-Flash-Next direct shared.C_dn path expects POR <= 8");
+    __shared__ float lds_fat_at_b8[8][HC];
+    __shared__ float lds_fat_moe_b8[8][HC];
+    __shared__ float lds_w_sh_b8[8];
+    __shared__ uint16_t lds_sh_cache[8][FATIAS_LDS_SH * 256 + 8];
+    __shared__ uint32_t lds_ok;
+
+    if (moeNPU.c_dn_shared_8x8 != nullptr) {
+        if (threadIdx.x == 0u) {
+            auto* cx = static_cast<CaixaSharedDiretaVista*>(moeNPU.caixa_shared);
+            uint32_t ok = 1u;
+            const uint64_t t0 = __builtin_readsteadycounter();
+            uint64_t lido = __scoped_atomic_load_n(&cx->seq_vram_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+            while (lido < moeNPU.seq_shared) {
+                if (__builtin_readsteadycounter() - t0 > moeNPU.prazo_ciclos_shared) break;
+                __builtin_amdgcn_s_sleep(8);
+                lido = __scoped_atomic_load_n(&cx->seq_vram_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+            }
+            const uint32_t ep = __scoped_atomic_load_n(&cx->erro_preparo, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+            const uint32_t en = __scoped_atomic_load_n(&cx->erro_npu, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+            if (lido < moeNPU.seq_shared || lido == ~uint64_t(0) || ep != 0u || en != 0u) {
+                atomicOr(erro, uint32_t(moe_grande::SHARED_NPU_FALHOU));
+                ok = 0u;
+            }
+            lds_ok = ok;
+        }
+        __syncthreads();
+        if (!lds_ok) return;
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    }
+
+    typedef uint32_t VecU4Sh __attribute__((ext_vector_type(4)));
+    const uint32_t onda = uint32_t(t) >> 5;
+    const uint32_t lane = uint32_t(t) & 31u;
+    const uint32_t g_sub = lane >> 3;
+    const uint32_t r_in = lane & 7u;
+    const uint32_t blocos_m8 = (tokens + 7u) >> 3;
+    for (uint32_t b8 = blockIdx.x; b8 < blocos_m8; b8 += gridDim.x) {
+        const uint32_t m_base = b8 << 3;
+        __syncthreads();
+        if (t < 32) {
+            const uint32_t s_loc = uint32_t(t) >> 2;
+            const uint32_t r_loc = uint32_t(t) & 3u;
+            const uint32_t m_loc = m_base + s_loc;
+            if (m_loc < tokens) {
+                lds_fat_at_b8[s_loc][r_loc] = fatoresAtencao[m_loc * HC + r_loc];
+                float logit = p.inject[m_loc * HC + r_loc];
+                // O logit é uniforme na linha: preserva a expansão VALU do expf bit a bit.
+                asm volatile("" : "+v"(logit));
+                lds_fat_moe_b8[s_loc][r_loc] = fator_injecao_HC(logit);
+            }
+        } else if (t < 40 && moeNPU.c_dn_shared_8x8 != nullptr) {
+            const uint32_t s_loc = uint32_t(t - 32);
+            const uint32_t m_loc = m_base + s_loc;
+            if (m_loc < tokens && m_loc < moeNPU.tokens_shared_sub) {
+                lds_w_sh_b8[s_loc] = moeNPU.compartilhado_shared[m_loc];
+            }
+        }
+
+        uint32_t sh_ult0 = 0u, sh_ult1 = 0u, sh_ult2 = 0u, sh_ult3 = 0u;
+        const bool b8_tem_sh = (moeNPU.c_dn_shared_8x8 != nullptr && m_base < moeNPU.tokens_shared_sub);
+        if (b8_tem_sh) {
+            const uint32_t b8_macro = (moeNPU.desl_tok_macro + m_base) >> 3;
+            const uint16_t* const base_b8_ptr =
+                moeNPU.c_dn_shared_8x8 + size_t(b8_macro) * GRUPOS_CANAIS_C * 64u;
+            if constexpr (POR > FATIAS_LDS_SH) {
+                const uint32_t qg_ult = uint32_t(FATIAS_LDS_SH) * 8u + onda;
+                const VecU4Sh v_ult = __builtin_nontemporal_load(
+                    reinterpret_cast<const VecU4Sh*>(base_b8_ptr + size_t(qg_ult) * 256u + size_t(lane) * 8u));
+                *reinterpret_cast<uint4*>(&lds_sh_cache[r_in][onda * 32u + g_sub * 8u]) =
+                    make_uint4(v_ult[0], v_ult[1], v_ult[2], v_ult[3]);
+                __syncthreads();
+                sh_ult0 = uint32_t(lds_sh_cache[0][t]) | (uint32_t(lds_sh_cache[1][t]) << 16);
+                sh_ult1 = uint32_t(lds_sh_cache[2][t]) | (uint32_t(lds_sh_cache[3][t]) << 16);
+                sh_ult2 = uint32_t(lds_sh_cache[4][t]) | (uint32_t(lds_sh_cache[5][t]) << 16);
+                sh_ult3 = uint32_t(lds_sh_cache[6][t]) | (uint32_t(lds_sh_cache[7][t]) << 16);
+                __syncthreads();
+            }
+#pragma unroll
+            for (int e = 0; e < FATIAS_LDS_SH; ++e) {
+                const uint32_t qg = uint32_t(e) * 8u + onda;
+                const VecU4Sh v_nt = __builtin_nontemporal_load(
+                    reinterpret_cast<const VecU4Sh*>(base_b8_ptr + size_t(qg) * 256u + size_t(lane) * 8u));
+                *reinterpret_cast<uint4*>(&lds_sh_cache[r_in][uint32_t(e) * 256u + onda * 32u + g_sub * 8u]) =
+                    make_uint4(v_nt[0], v_nt[1], v_nt[2], v_nt[3]);
+            }
+        }
+        __syncthreads();
+        for (uint32_t sub = 0u; sub < 8u; ++sub) {
+            const uint32_t m = m_base + sub;
+            if (m >= tokens) break;
+            const uint32_t buf_p = sub & 1u;
+            const bool tem_sh_m = (moeNPU.c_dn_shared_8x8 != nullptr && m < moeNPU.tokens_shared_sub);
+            float v[HC][POR];
+#pragma unroll
+            for (int e = 0; e < POR; ++e) {
+                const float a_e = __builtin_nontemporal_load(&p.y_bloco[size_t(m) * HIDDEN + t + 256 * e]);
+#pragma unroll
+                for (int r = 0; r < HC; ++r) {
+                    const float x_ant = __builtin_nontemporal_load(&p.x[(size_t(m) * HC + r) * HIDDEN + t + 256 * e]);
+                    v[r][e] = fmaf(a_e, lds_fat_at_b8[sub][r], x_ant);
+                }
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            const bool ler_gpu = !moeNPU.contadores_gpu ||
+                (moeNPU.contadores_gpu[size_t(m) * moe_grande::BLOCOS_ACUMULADOR] != 0u);
+            const float w_sh_m = tem_sh_m ? lds_w_sh_b8[sub] : 0.0f;
+            float soma[HC];
+#pragma unroll
+            for (int r = 0; r < HC; ++r) soma[r] = 0.0f;
+#pragma unroll
+            for (int e = 0; e < POR; ++e) {
+                const size_t col = size_t(t + 256 * e);
+                float y_e = ler_gpu ? __builtin_nontemporal_load(&parcelas[size_t(m) * moe_grande::PASSO_ACUMULADOR + col]) : 0.0f;
+                if (tem_sh_m) {
+                    uint32_t raw_sh = 0u;
+                    if (e < FATIAS_LDS_SH) {
+                        raw_sh = uint32_t(lds_sh_cache[sub][e * 256 + t]);
+                    } else {
+                        const uint32_t par01 = (sub & 2u) ? sh_ult1 : sh_ult0;
+                        const uint32_t par23 = (sub & 2u) ? sh_ult3 : sh_ult2;
+                        const uint32_t par = (sub & 4u) ? par23 : par01;
+                        raw_sh = (sub & 1u) ? (par >> 16) : (par & 0xFFFFu);
+                    }
+                    y_e = fmaf(__uint_as_float(raw_sh << 16), w_sh_m, y_e);
+                } else if (moeNPU.y_bf16) {
+                    y_e += __uint_as_float(uint32_t(moeNPU.y_bf16[size_t(m) * HIDDEN + col]) << 16);
+                }
+#pragma unroll
+                for (int r = 0; r < HC; ++r) {
+                    const size_t base = (size_t(m) * HC + r) * HIDDEN;
+                    v[r][e] = fmaf(y_e, lds_fat_moe_b8[sub][r], v[r][e]);
+                    __builtin_nontemporal_store(v[r][e], &p.x_saida[base + t + 256 * e]);
+                    soma[r] += v[r][e] * v[r][e];
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < HC; ++r) {
+                const float s = f3_qsahc::soma_wave32(soma[r]);
+                if ((t & 31) == 0) parciais[buf_p][r][t >> 5] = s;
+            }
+            __syncthreads();
+            uint16_t* __restrict__ const normado = p.normado;
+#pragma unroll
+            for (int r = 0; r < HC; ++r) {
+                const size_t base = size_t(m) * dimensoes_modelo::PASSO_NORMADO + r * HIDDEN;
+                float s = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) s += parciais[buf_p][r][w];
+                const float rr = rsqrtf(s / float(HIDDEN) + f3_qsahc::EPS);
+#pragma unroll
+                for (int e = 0; e < POR; ++e) {
+                    const uint32_t proprio = uint32_t(f3_qsahc::f32_para_bf16(v[r][e] * rr * (1.0f + w_reg[r][e])));
+                    const uint32_t viz = __shfl_xor(proprio, 1, 32);
+                    if ((lane & 1u) == 0u) {
+                        *reinterpret_cast<uint32_t*>(&normado[base + t + 256 * e]) = proprio | (viz << 16);
+                    }
+                }
+            }
+        }
+    }
+
+    if (moeNPU.c_dn_shared_8x8 != nullptr) {
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            auto* cx = static_cast<CaixaSharedDiretaVista*>(moeNPU.caixa_shared);
+            const uint32_t feitos =
+                __scoped_atomic_fetch_add(&cx->ctas_consumo, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_SYSTEM) + 1u;
+            if (feitos == moeNPU.ctas_esperadas_macro) {
+                cx->ctas_consumo = 0u;
+                __scoped_atomic_store_n(&cx->seq_slot_livre, moeNPU.seq_shared, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
             }
         }
     }
@@ -599,6 +1163,8 @@ combinar_residuo_adiado_normar_HC(
  * @param contadoresHCBaixo contadores split-K do HC baixo que o chamador enfileira logo depois
  * @param quantidadeContadores quantidade de contadores (pelo menos 1)
  * @param stream stream único da cadeia de prefill
+ * @param moeNPU parcela opcional calculada na NPU XDNA 2
+ * @param maxCTAs teto de CTAs do lançamento (`CTAS_COMBINACAO_FUNDIDA` com GEMM ao lado, `CTAS_COMBINACAO_FUNDIDA_DIRETA` sozinho)
  * @return void
  * @throws std::runtime_error x_saida diferente de x, ponteiro ausente, capacidade curta, bancos sobrepostos ou erro
  *   imediato de lançamento
@@ -608,8 +1174,8 @@ combinar_residuo_adiado_normar_HC(
  */
 inline void enfileirar_combinacao_residuo_adiado_normar_HC(const f3_qsahc::ParamHCNorma& parametros,
     const float* fatoresAtencao, uint32_t tokens, const CapacidadesHC& capacidades, const float* parcelas,
-    const uint32_t* erro, uint32_t* contadoresHCBaixo, uint32_t quantidadeContadores, hipStream_t stream,
-    ParcelaMoENPUCombinacao moeNPU = {}) {
+    uint32_t* erro, uint32_t* contadoresHCBaixo, uint32_t quantidadeContadores, hipStream_t stream,
+    ParcelaMoENPUCombinacao moeNPU = {}, uint32_t maxCTAs = CTAS_COMBINACAO_FUNDIDA) {
     conferir_quantidade_prefill(tokens);
     const uint64_t residuo = multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 4);
     const uint64_t injecao = multiplicar_bytes(tokens, dimensoes_modelo::HC_RAMOS * 4);
@@ -620,10 +1186,11 @@ inline void enfileirar_combinacao_residuo_adiado_normar_HC(const f3_qsahc::Param
         capacidades.injecao < injecao || capacidades.norma < dimensoes_modelo::HC_LARGURA * 4 ||
         capacidades.normado < multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2))
         throw std::runtime_error("deferred prefill combination: short HC buffers");
-    const uint64_t bytesParcelasConferidas = moeNPU.y_bf16
+    const bool usaMoENPU = (moeNPU.y_bf16 != nullptr || moeNPU.c_dn_shared_8x8 != nullptr);
+    const uint64_t bytesParcelasConferidas = usaMoENPU
         ? multiplicar_bytes(tokens, uint64_t(moe_grande::PASSO_ACUMULADOR) * sizeof(float))
         : multiplicar_bytes(multiplicar_bytes(tokens, moe_grande::PARCELAS), uint64_t(moe_grande::OCULTO) * 4);
-    IntervaloFusaoHC intervalos[11] = {
+    IntervaloFusaoHC intervalos[12] = {
         {parametros.x, residuo}, {parametros.y_bloco, multiplicar_bytes(tokens, dimensoes_modelo::OCULTO * 4)},
         {fatoresAtencao, injecao}, {parametros.inject, injecao},
         {parametros.w_norma, dimensoes_modelo::HC_LARGURA * 4},
@@ -638,8 +1205,16 @@ inline void enfileirar_combinacao_residuo_adiado_normar_HC(const f3_qsahc::Param
         intervalos[numIntervalos++] = {
             moeNPU.contadores_gpu, multiplicar_bytes(tokens, uint64_t(moe_grande::BLOCOS_ACUMULADOR) * 4)};
     }
+    if (moeNPU.c_dn_shared_8x8 && moeNPU.compartilhado_shared && moeNPU.tokens_shared_sub > 0u) {
+        intervalos[numIntervalos++] = {
+            moeNPU.compartilhado_shared, multiplicar_bytes(moeNPU.tokens_shared_sub, sizeof(float))};
+    }
     exigir_intervalos_disjuntos(intervalos, numIntervalos, "deferred prefill combination");
-    hipLaunchKernelGGL(combinar_residuo_adiado_normar_HC, dim3(std::min(tokens, CTAS_COMBINACAO_FUNDIDA)),
+    const uint32_t blocos_m8 = (tokens + 7u) >> 3;
+    const uint32_t ctas = propriedades_modelo::FLASH_NEXT
+        ? std::min(tokens, maxCTAs)
+        : std::min(blocos_m8, maxCTAs);
+    hipLaunchKernelGGL(combinar_residuo_adiado_normar_HC, dim3(ctas),
                        dim3(THREADS_COMBINACAO_FUNDIDA), 0, stream, parametros, fatoresAtencao, parcelas, erro, tokens,
                        contadoresHCBaixo, quantidadeContadores, moeNPU);
     const hipError_t erroHIP = hipGetLastError();

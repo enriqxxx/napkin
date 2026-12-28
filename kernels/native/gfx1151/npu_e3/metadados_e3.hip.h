@@ -3,20 +3,19 @@
  * Responsabilidades: ler os metadados, conferir a forma e ler os binários pelo
  * caminho antes de criar recursos XRT; conservar os bytes lidos para o carregamento.
  * @package megakernel.gfx1151.NPU.E3
- * @llmdoc Windows nativo. Protocolo v1 preservado; v2 traz a declaração dos três
+ * @llmdoc Protocolo v1 preservado; v2 traz a declaração dos três
  *   únicos argumentos HOST feita pelo gerador. Os SHA-256 e o campo `fontes` dos
  *   metadados ficam só como registro. Não cria dispositivo, não compila e não
  *   constitui validação numérica da aritmética ou parser universal de instruções.
  */
 #pragma once
-#ifndef _WIN32
-#error "E3 metadata requires native Windows"
-#endif
-#ifndef NOMINMAX
+#if defined(_WIN32) && !defined(NOMINMAX)
 #define NOMINMAX
 #endif
 #include "cadeia_e3.hip.h"
+#if defined(_WIN32)
 #include <windows.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
