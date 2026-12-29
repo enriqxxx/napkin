@@ -60,7 +60,11 @@ struct ContratoBloco {
  *   seleção em ladrilhos de selecao_QSA_ladrilhos.h. O consumidor deve preencher comprimentos[r]=posicao+r e usar uma tabela de páginas única.
  *   Partes/tiles não são escolhidos aqui: alterá-los muda a ordem da atenção.
  *   A janela só agrupa linhas M independentes por lançamento e dimensiona os
- *   temporários por janela; não entra na ordem de nenhuma redução. Parciais
+ *   temporários por janela; não entra na ordem de nenhuma redução. Acima de 32.768 tokens (g > 8192) e com janela de
+ *   entrada >= 256, a janela interna j é limitada a max(256, (16777216 / g) & ~15) para manter o banco de escores em
+ *   ~64 MiB até 256k e em 256 MiB em 1M (economizando 1,73 GiB de VRAM permanente e eliminando dezenas de GiB de tráfego
+ *   DRAM por chamada M8B, com δ = 0 bit-exato), preservando escores >= 16777216 e ids/contagens dimensionados para m
+ *   de modo 100% monotônico e idempotente para o planejador de arena. Parciais
  *   globais só existem com janela efetiva ≤ JANELA_MAXIMA_PARCIAIS; acima disso
  *   ficam com zero elementos e a cadeia QSA usa a atenção fundida à combinação
  *   (o executar_qsa_bloco recusa o caminho de quatro etapas sem elas).
@@ -73,17 +77,28 @@ inline ContratoBloco montar_contrato_bloco(uint32_t tokens, uint32_t posicao,
         fim > CONTEXTO_MAXIMO_BLOCOS || !partes || partes > 256 || !tiles_por_parte ||
         uint64_t(partes) * tiles_por_parte * 16 < 2051)
         throw std::invalid_argument("invalid GDN/QSA block shape");
-    const size_t m = tokens, j = tokens < janela ? tokens : janela;
-    const size_t jp = j <= JANELA_MAXIMA_PARCIAIS ? j : 0;
+    const size_t m = tokens;
+    const size_t j_orig = tokens < janela ? tokens : janela;
     const uint32_t grupos = uint32_t(fim / 4);
     // Uma coluna alocada mesmo sem grupo completo: a seleção ignora escores
     // quando todos os tokens cabem no orçamento de atenção.
     const size_t g = grupos ? grupos : 1;
+    constexpr size_t ORCAMENTO_ESCORES_JANELA = 16777216u;
+    size_t j = j_orig;
+    size_t escores_elem = j * g;
+    const bool janela_reduzida = (j_orig >= 256u) &&
+        (std::max<size_t>(256u, (ORCAMENTO_ESCORES_JANELA / g) & ~size_t(15u)) <= j_orig);
+    if (janela_reduzida) {
+        j = std::max<size_t>(256u, (ORCAMENTO_ESCORES_JANELA / g) & ~size_t(15u));
+        escores_elem = std::max<size_t>(j * g, ORCAMENTO_ESCORES_JANELA);
+    }
+    const size_t jp = j <= JANELA_MAXIMA_PARCIAIS ? j : 0;
+    const size_t j_ids = janela_reduzida ? m : j;
     return {tokens, posicao, uint32_t(j), partes, tiles_por_parte, uint32_t(g),
             m * dimensoes_modelo::SAIDA_MISTURADOR,
             m * dimensoes_modelo::ATENCAO_DIM,
             m * (dimensoes_modelo::INDEXADOR_CABECAS * dimensoes_modelo::INDEXADOR_DIM_CABECA),
-            j * g, j * 2051, j,
+            escores_elem, j_ids * 2051, j_ids,
             jp * 2 * partes * dimensoes_modelo::ATENCAO_Q_POR_KV * dimensoes_modelo::ATENCAO_DIM_CABECA,
             jp * 2 * partes * dimensoes_modelo::ATENCAO_Q_POR_KV * 2,
             dimensoes_modelo::GDN_CABECAS_V * dimensoes_modelo::GDN_DIM_CABECA * dimensoes_modelo::GDN_DIM_CABECA,

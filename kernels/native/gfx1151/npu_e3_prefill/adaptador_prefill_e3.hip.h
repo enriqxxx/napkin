@@ -545,7 +545,8 @@ public:
             throw std::invalid_argument("E3 session request base not a multiple of 16 below the prompt");
         const uint32_t prefixo = (tokensPrompt - base) / LINHAS;
         if (prefixo > e3::BLOCOS_ENTRADA_E3_MAX)
-            throw std::invalid_argument("E3 session request exceeds 128 M2048 blocks");
+            throw std::invalid_argument("E3 session request exceeds " + std::to_string(e3::BLOCOS_ENTRADA_E3_MAX) +
+                                        " M2048 blocks");
         if (prefixo) admissaoSessao_->ampliar_sessao(prefixo * uint32_t(camadas_.size()));
         prefixoSessao_ = prefixo;
         baseSessao_ = base;

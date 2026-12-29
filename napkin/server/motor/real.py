@@ -259,18 +259,25 @@ class LimiteDosPesosIlegivel(ValueError):
 
 
 def max_posicoes_dos_pesos(pasta_pesos: str) -> int:
-    """Lê o `max_position_embeddings` do `config.json` de uma pasta de pesos.
+    """Lê o `max_position_embeddings` do `config.json` (ou `params.json` em checkpoints Tekken/Mistral 5) de uma pasta de pesos.
 
     @param pasta_pesos pasta do checkpoint (caminho Windows ou POSIX).
     @return int o limite de posições do modelo de texto: `text_config.max_position_embeddings` quando o `config.json`
-            tem `text_config` (modelos multimodais, como os dois Qwen do catálogo), senão o do topo.
-    @throws LimiteDosPesosIlegivel `config.json` ilegível (a falha de leitura vai encadeada), JSON inválido ou campo
-            ausente, não inteiro ou menor que 1.
+            tem `text_config` (modelos multimodais, como os dois Qwen do catálogo), senão `max_position_embeddings` ou
+            `max_seq_len` do topo (com fallback nativo `1048576` quando um `params.json` Tekken/Mistral 5 não declara
+            chave explícita de contexto).
+    @throws LimiteDosPesosIlegivel `config.json`/`params.json` ilegível (a falha de leitura vai encadeada), JSON
+            inválido ou campo ausente (em `config.json`), não inteiro ou menor que 1.
     @llmdoc Só é lido para perfis acima de CONTEXTO_MAXIMO_VARIAS_VAGAS (`conferir_contexto_do_perfil`), então os
-            perfis de até 262.144 não ganham leitura nem falha nova. Sem valor legível o perfil é recusado: nada é
-            presumido.
+            perfis de até 262.144 não ganham leitura nem falha nova. Em `config.json` sem valor legível o perfil é
+            recusado; em `params.json` Tekken/Mistral 5 sem chave de contexto vale `CONTEXTO_MAX_NATIVO = 1048576`.
     """
-    caminho = _caminho_leitura_local(pasta_pesos) / "config.json"
+    pasta = _caminho_leitura_local(pasta_pesos)
+    caminho = pasta / "config.json"
+    eh_params = False
+    if not caminho.is_file() and (pasta / "params.json").is_file():
+        caminho = pasta / "params.json"
+        eh_params = True
     try:
         configuracao = json.loads(caminho.read_text(encoding="utf-8"))
     except OSError as erro:
@@ -279,7 +286,14 @@ def max_posicoes_dos_pesos(pasta_pesos: str) -> int:
         raise LimiteDosPesosIlegivel("weights config.json unreadable as JSON: %s (%s)" % (caminho, erro)) from erro
     texto = configuracao.get("text_config") if isinstance(configuracao, dict) else None
     origem = texto if isinstance(texto, dict) else configuracao
-    limite = origem.get("max_position_embeddings") if isinstance(origem, dict) else None
+    limite = None
+    if isinstance(origem, dict):
+        if "max_position_embeddings" in origem:
+            limite = origem.get("max_position_embeddings")
+        elif "max_seq_len" in origem:
+            limite = origem.get("max_seq_len")
+        elif eh_params:
+            return 1048576
     if isinstance(limite, bool) or not isinstance(limite, int) or limite < 1:
         raise LimiteDosPesosIlegivel("weights config.json without a positive integer max_position_embeddings: %s (%r)"
                                      % (caminho, limite))

@@ -24,6 +24,10 @@
     "torre_visao={visao}"
   ],
   "programas": {
+    "1048576": {
+      "yarn_fator": 4.0,
+      "quente_linhas": 10500000
+    },
     "524288": {
       "yarn_fator": 2.0,
       "quente_linhas": 10500000

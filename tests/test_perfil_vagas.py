@@ -434,6 +434,24 @@ class TestesRegraContexto(unittest.TestCase):
             self.assertIsNone(conferir_contexto_do_perfil(1, 524288, str(topo)))
             with self.assertRaises(ContextoForaDaRegra):
                 conferir_contexto_do_perfil(1, 524289, str(topo))
+            mistral_params = pasta / "pesos-mistral5"
+            mistral_params.mkdir()
+            _gravar_json(mistral_params / "params.json", {"max_position_embeddings": 1048576})
+            self.assertIsNone(conferir_contexto_do_perfil(1, 1048576, str(mistral_params)))
+            with self.assertRaises(ContextoForaDaRegra):
+                conferir_contexto_do_perfil(1, 1048577, str(mistral_params))
+            mistral_seq_len = pasta / "pesos-mistral5-seqlen"
+            mistral_seq_len.mkdir()
+            _gravar_json(mistral_seq_len / "params.json", {"max_seq_len": 524288})
+            self.assertIsNone(conferir_contexto_do_perfil(1, 524288, str(mistral_seq_len)))
+            with self.assertRaises(ContextoForaDaRegra):
+                conferir_contexto_do_perfil(1, 524289, str(mistral_seq_len))
+            mistral_tekken = pasta / "pesos-mistral5-tekken"
+            mistral_tekken.mkdir()
+            _gravar_json(mistral_tekken / "params.json", {"dim": 3072, "n_layers": 40})
+            self.assertIsNone(conferir_contexto_do_perfil(1, 1048576, str(mistral_tekken)))
+            with self.assertRaises(ContextoForaDaRegra):
+                conferir_contexto_do_perfil(1, 1048577, str(mistral_tekken))
             sem_limite = pasta / "pesos-sem-limite"
             sem_limite.mkdir()
             _gravar_json(sem_limite / "config.json", {"text_config": {}})

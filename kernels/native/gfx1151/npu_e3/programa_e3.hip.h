@@ -4,8 +4,8 @@
  * prova, possuir fluxos/eventos/palavras host e registrar cada usuário GPU/XRT.
  * @package megakernel.gfx1151.NPU.E3
  * @llmdoc A entrada GDN camada0 exige capacidade privada com donos reais e plano
- *   finito, que começa sem comando e soma de 1 a 128 por requisição, no cabeçalho dela, devolvendo-os se a requisição for
- *   recusada antes do primeiro bloco. Reuso exige COMPLETED, FROM_DEVICE e prova do consumidor HIP anterior.
+ *   finito, que começa sem comando e soma de 1 a 512 blocos M2048 (1.048.576 tokens) por requisição, no cabeçalho dela,
+ *   devolvendo-os se a requisição for recusada antes do primeiro bloco. Reuso exige COMPLETED, FROM_DEVICE e prova do consumidor HIP anterior.
  *   INDETERMINADO retém o owner; erro ou timeout nunca se convertem em fence.
  */
 #pragma once
@@ -99,8 +99,8 @@ struct DonoAlocacaoE3 {
   size_t bytes = 0;
 };
 
-/** @llmdoc Blocos M2048 máximos de um prompt único na entrada: 128 × 2048 = 262144 tokens de contexto. */
-inline constexpr uint32_t BLOCOS_ENTRADA_E3_MAX = 128;
+/** @llmdoc Blocos M2048 máximos de um prompt único na entrada: 512 × 2048 = 1.048.576 tokens (1M) de contexto. */
+inline constexpr uint32_t BLOCOS_ENTRADA_E3_MAX = 512;
 /** @llmdoc Comandos E3 máximos de um prompt único (até `BLOCOS_ENTRADA_E3_MAX` sub-blocos × `CAMADAS_GDN_MODELO` camadas GDN). */
 inline constexpr uint32_t COMANDOS_ENTRADA_E3_MAX = BLOCOS_ENTRADA_E3_MAX * CAMADAS_GDN_MODELO;
 /** Capacidade privada da entrada GDN, com donos integrais e contagem finita.

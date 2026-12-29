@@ -2,6 +2,33 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
+## 2.9.1 (2026-12-29)
+
+Patch release fixing the `128 × M2048` (`262,144`-token) NPU E3 session admission cap, bounding the QSA prefill indexer score window
+up to `1M` tokens (`1,048,576` tokens = `512` `M2048` blocks), and unlocking `1M`-token context serving across all three models
+(`engine-qwen4-35b-a3b-v10`, `engine-qwen3.8-flash-next-v10` and `engine-mistral-5-nano-v10`).
+
+### Before you update
+
+- **Stop `napkin serve` and `napkin resident --stop`, then run `git pull` and `napkin pull all`, and load the weights again.**
+  `napkin pull` downloads only the updated engine packages (`engine-qwen4-35b-a3b-v10`, `engine-qwen3.8-flash-next-v10` and
+  `engine-mistral-5-nano-v10`); no model weights are downloaded again.
+
+### Fixes
+
+- **NPU E3 session admission up to 1M tokens (`Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`):** raised `BLOCOS_ENTRADA_E3_MAX` from `128`
+  (`262,144` tokens) to `512` (`512 × 2,048 = 1,048,576` tokens) in `programa_e3.hip.h` and updated the `CoordenadorPrefillE3` error
+  message in `adaptador_prefill_e3.hip.h`, fixing the `"E3 session request exceeds 128 M2048 blocks"` failure on prompts longer than
+  `262,144` tokens.
+- **Bit-exact (`δ = 0`) QSA prefill score-window cap above 32k up to 1M tokens:** bounded the internal QSA scoring/selection window
+  `j` in `montar_contrato_bloco` (`contrato_blocos.h`) above `32,768` tokens (`g > 8,192` compressed groups) to
+  `max(256, (16,777,216 / g) & ~15)` with monotonic/idempotent arena reservation (`0` change up to `32k`), saving `1.73 GiB` of
+  permanent prefill arena VRAM at `1M` context and eliminating multi-tens-of-GiB per-chunk score-buffer DRAM spill at `256k..1M`.
+- **1M context profiles across all three models:** added the `1048576` (`yarn_fator = 4.0`) profile to
+  `models/engines/qwen3.8-flash-next.json` (for opt-in `--yarn`), added native `524288` and `1048576` profiles to
+  `models/engines/mistral-5-nano.json`, set `"context_max": 1048576` across `models/catalog.json`, and taught `max_posicoes_dos_pesos`
+  to read `params.json` (`max_position_embeddings` / `max_seq_len`, with `1048576` native fallback for Tekken/Mistral 5 checkpoints).
+
 ## 2.9.0 (2026-12-28)
 
 Full-layer zero-drain XDNA 2 NPU prefill across **all three engines** (Windows 11 and native Linux), **`--eco-mode` (< 40 W)** with
