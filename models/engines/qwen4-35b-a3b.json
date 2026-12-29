@@ -457,18 +457,18 @@
   },
   "release": {
     "linux": {
-      "tag": "engine-qwen4-35b-a3b-v9",
+      "tag": "engine-qwen4-35b-a3b-v10",
       "partes": [
         {
           "nome": "napkin-qwen4-35b-a3b-engine-linux.tar.001",
           "bytes": 24801280,
-          "sha256": "145e0c71d04416adc9aee9c86fc8718f6591c219efe06ff1367130150e07d930"
+          "sha256": "e0b3d04497d19a6cde16ebb6dc840c0e35417cbecbd5675c8959342dcf1e3efd"
         }
       ],
       "binarios": {
-        "libnapkin-engine.so": "84aecd5be395d45e2942d51d3d2996e48f9665d06958a92fc2722d455d43026a",
+        "libnapkin-engine.so": "c4ae5e0d690c45d8238b3e075b187fab24115362cf78112f6d40bdef785eecf9",
         "napkin-resident": "21a0f42ead82cacb197551a4c1afa160861234a8e2d962bfaa6fa0651b751c64",
-        "build-receipt.tsv": "b134a0821d1ea944b7e4fa8b5c2ac8d203510b83ff177c06fd853f328578d38c"
+        "build-receipt.tsv": "40afe24c446666a6ab23d3c94198822d7376bfd42f1aaf35bd5e3225245eba3e"
       },
       "requisitos": {
         "glibc": "2.38",
@@ -477,18 +477,18 @@
       }
     },
     "windows": {
-      "tag": "engine-qwen4-35b-a3b-v9",
+      "tag": "engine-qwen4-35b-a3b-v10",
       "partes": [
         {
           "nome": "napkin-qwen4-35b-a3b-engine.tar.001",
           "bytes": 25118720,
-          "sha256": "bc464b8eee8456833b47f7a1fe526e20bd4b89ee11d1166b1adbe36e33100721"
+          "sha256": "677e02bb567135626cc1b058964f66dd8ee5b2328af3cb7c2e5052626140c433"
         }
       ],
       "binarios": {
-        "napkin-engine.dll": "bd21e26eae711f9aab84965eaec2d58e020e22492fd4f41f51492b0c7b72df20",
+        "napkin-engine.dll": "9859970af2110a1b909585da7dfe238c99842cdf832734cedf5bb710ca9b6df3",
         "napkin-resident.exe": "c1f317d67f958e025eceedd98fb8e07797a9de5ba9a57f218762145bd2f53ea4",
-        "build-receipt.tsv": "7567d8e525fde9f7a6fe267abc19226b93ec0bea237b67be1567c7c1fbc16055"
+        "build-receipt.tsv": "9d79d3453c5b329146c0d2264d8b83736327cfa5845d5b733ffc5b2fd9db743d"
       }
     }
   }

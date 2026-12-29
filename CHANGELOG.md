@@ -24,10 +24,11 @@ up to `1M` tokens (`1,048,576` tokens = `512` `M2048` blocks), and unlocking `1M
   `j` in `montar_contrato_bloco` (`contrato_blocos.h`) above `32,768` tokens (`g > 8,192` compressed groups) to
   `max(256, (16,777,216 / g) & ~15)` with monotonic/idempotent arena reservation (`0` change up to `32k`), saving `1.73 GiB` of
   permanent prefill arena VRAM at `1M` context and eliminating multi-tens-of-GiB per-chunk score-buffer DRAM spill at `256k..1M`.
-- **1M context profiles across all three models:** added the `1048576` (`yarn_fator = 4.0`) profile to
-  `models/engines/qwen3.8-flash-next.json` (for opt-in `--yarn`), added native `524288` and `1048576` profiles to
-  `models/engines/mistral-5-nano.json`, set `"context_max": 1048576` across `models/catalog.json`, and taught `max_posicoes_dos_pesos`
-  to read `params.json` (`max_position_embeddings` / `max_seq_len`, with `1048576` native fallback for Tekken/Mistral 5 checkpoints).
+- **1M context profiles across all three models:** added the `1048576` (`yarn_fator = 4.0`, `quente_linhas = 2,000,000`) profile and
+  tuned `524288` (`quente_linhas = 6,000,000`) in `models/engines/qwen3.8-flash-next.json` (for opt-in `--yarn`), added native `524288`
+  and `1048576` profiles to `models/engines/mistral-5-nano.json`, set `"context_max": 1048576` across `models/catalog.json`, and taught
+  `max_posicoes_dos_pesos` to read `params.json` (`max_position_embeddings` / `max_seq_len`, with `1048576` native fallback for
+  Tekken/Mistral 5 checkpoints).
 
 ## 2.9.0 (2026-12-28)
 

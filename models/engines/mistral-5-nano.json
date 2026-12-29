@@ -185,18 +185,18 @@
   ],
   "release": {
     "linux": {
-      "tag": "engine-mistral-5-nano-v9",
+      "tag": "engine-mistral-5-nano-v10",
       "partes": [
         {
           "nome": "napkin-mistral-5-nano-engine-linux.tar.001",
           "bytes": 7966720,
-          "sha256": "a3d5a54e2a2721ab54b0cf67e7b408f595a7ea9e7b9a9b7f7ca0e98e4ca81d69"
+          "sha256": "7fd43117c9f7daa0b044dc02548c1e6fa38c707aacc86f6d585483436c1c2301"
         }
       ],
       "binarios": {
         "libnapkin-engine.so": "1a6a055bc35e22a7191d9958da1840cdc108fea04c164fa887243bf0a2e0d93b",
         "napkin-resident": "12332a5eac0eb1e1b1233f13f22bc2e83cfec60dfe2bf29265a7baa1616bb204",
-        "build-receipt.tsv": "4125a7c95a3014348c35ec57f96ad72c312d4fa70f816179d8989ab9783d8216"
+        "build-receipt.tsv": "73fa6dabbdc717a6139618897f453e0f01e6cb523993b2414afa81e4d094a437"
       },
       "requisitos": {
         "glibc": "2.38",
@@ -205,18 +205,18 @@
       }
     },
     "windows": {
-      "tag": "engine-mistral-5-nano-v9",
+      "tag": "engine-mistral-5-nano-v10",
       "partes": [
         {
           "nome": "napkin-mistral-5-nano-engine.tar.001",
           "bytes": 8591360,
-          "sha256": "3995c25f7e2d547f5707950d81321d9572390058c8f94ac1c932a7ecc171a8d4"
+          "sha256": "3849b736569852d94c21c0519ae87f4ba4a6c503600be22e754f34deeff2cd84"
         }
       ],
       "binarios": {
         "napkin-engine.dll": "3fd36a7a10449866832e64b1caaa1757126ec1c6246670c6f9eade5b22e3c660",
         "napkin-resident.exe": "67547b59aef3b057f8455067186a93cb1dda7629d798a8bbfa2655032bffa88d",
-        "build-receipt.tsv": "27b673bff452ca8e055a5bcbd2d799e59b9b3dab2566dab385df3c59d04b4145"
+        "build-receipt.tsv": "6e19943a593602f544fb372dacb0818f4d3933131e7f8b93c77204fbc435bf95"
       }
     }
   },
