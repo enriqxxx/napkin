@@ -481,39 +481,54 @@
   },
   "release": {
     "linux": {
-      "tag": "engine-qwen4-35b-a3b-v10",
+      "tag": "engine-qwen4-35b-a3b-v11",
       "partes": [
         {
           "nome": "napkin-qwen4-35b-a3b-engine-linux.tar.001",
-          "bytes": 24801280,
-          "sha256": "e0b3d04497d19a6cde16ebb6dc840c0e35417cbecbd5675c8959342dcf1e3efd"
+          "bytes": 834037760,
+          "sha256": "f1b49540292023a0271b26f3635de3a412fa532848abb452baf5b2f9e197cb02"
         }
       ],
       "binarios": {
-        "libnapkin-engine.so": "c4ae5e0d690c45d8238b3e075b187fab24115362cf78112f6d40bdef785eecf9",
-        "napkin-resident": "21a0f42ead82cacb197551a4c1afa160861234a8e2d962bfaa6fa0651b751c64",
-        "build-receipt.tsv": "40afe24c446666a6ab23d3c94198822d7376bfd42f1aaf35bd5e3225245eba3e"
+        "libnapkin-engine.so": "e4047758d4b889582410e5d50f900aa41c82cf555724ac6004fa5a5c0274adc3",
+        "napkin-resident": "a9618c4f5a4c9bc48ccb61e765f1d0fe283c47432ee65e4b28502b52794c3953",
+        "build-receipt.tsv": "a661174e89033332c62c80c5182105fa11ccad1f374529a700286f6d2d19187a"
       },
       "requisitos": {
         "glibc": "2.38",
         "glibcxx": "3.4.32",
-        "hip": "libamdhip64.so.7"
-      }
+        "hip": "libamdhip64.so.7",
+        "alvos_gpu": [
+          "gfx1150",
+          "gfx1151",
+          "gfx1152"
+        ]
+      },
+      "alvos_gpu": [
+        "gfx1150",
+        "gfx1151",
+        "gfx1152"
+      ]
     },
     "windows": {
-      "tag": "engine-qwen4-35b-a3b-v10",
+      "tag": "engine-qwen4-35b-a3b-v11",
       "partes": [
         {
           "nome": "napkin-qwen4-35b-a3b-engine.tar.001",
-          "bytes": 25118720,
-          "sha256": "677e02bb567135626cc1b058964f66dd8ee5b2328af3cb7c2e5052626140c433"
+          "bytes": 834396160,
+          "sha256": "f766e1a4bd4dc252d6119f82b592d7cadd054001bee54346d892136c8224393b"
         }
       ],
       "binarios": {
-        "napkin-engine.dll": "9859970af2110a1b909585da7dfe238c99842cdf832734cedf5bb710ca9b6df3",
-        "napkin-resident.exe": "c1f317d67f958e025eceedd98fb8e07797a9de5ba9a57f218762145bd2f53ea4",
-        "build-receipt.tsv": "9d79d3453c5b329146c0d2264d8b83736327cfa5845d5b733ffc5b2fd9db743d"
-      }
+        "napkin-engine.dll": "357e76dbb9d323e14c2f19d8fbd7a9c89a9a51f39f7d9d36e0e752252cd830b2",
+        "napkin-resident.exe": "535f0ab2dc671b0989ca1b22edbc40621195d6a3bbbecd626cbb395f4e9436c7",
+        "build-receipt.tsv": "401bd728cac0dfedb05ce9842922656e56f0aad096b4ad12a2c8d401fd656b81"
+      },
+      "alvos_gpu": [
+        "gfx1150",
+        "gfx1151",
+        "gfx1152"
+      ]
     }
   }
 }
