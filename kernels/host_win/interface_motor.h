@@ -4,7 +4,8 @@
 //   1. nome do símbolo exportado pelo motor e as estruturas da troca, só com tipos simples
 //      (o residente e o motor têm cada um a sua CRT estática: nada de std:: atravessa a fronteira);
 //   2. do lado do motor (Windows): conferir que os descritores 0, 1 e 2 da CRT da DLL são os HANDLE da troca e, no
-//      fim, descarregar e fechar os fluxos e os descritores dessa CRT (as cópias que o residente lhe deu).
+//      fim, descarregar e fechar os fluxos e os descritores dessa CRT (as cópias que o residente lhe deu);
+//   3. dos dois lados (Windows): pôr a CRT em UTF-8, a codificação dos caminhos que chegam em texto estreito.
 // @package megakernel.host_win
 // @llmdoc Incluído pelo pesos_residentes.h (motor e residente) e pelo troca_win32.h (residente).
 #pragma once
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <string>
 #if defined(_WIN32)
+#include <clocale>
 #include <io.h>
 #endif
 
@@ -42,18 +44,32 @@ struct InterfaceMotor {
 
 #if defined(_WIN32)
 /**
- * Confere, dentro da DLL do motor, que os descritores 0, 1 e 2 da CRT dela são os HANDLE da troca.
+ * Põe a CRT deste módulo em UTF-8.
+ *
+ * @return bool a CRT aceitou a localidade
+ * @llmdoc Sem isto, std::filesystem::path e fopen leem o texto estreito na página ANSI do Windows, e um caminho com
+ *   acento não abre. Só LC_CTYPE muda (números continuam com ponto). A CRT é estática: o residente e cada motor
+ *   chamam a sua.
+ */
+inline bool CRT_em_UTF8() { return std::setlocale(LC_CTYPE,".UTF-8")!=nullptr; }
+
+/**
+ * Prepara a CRT da DLL do motor para a troca: UTF-8 e descritores 0, 1 e 2 iguais aos HANDLE da troca.
  *
  * @param i interface da troca
  * @param relato recebe os valores encontrados e os esperados quando diferem
- * @return bool descritores iguais aos da troca
+ * @return bool CRT em UTF-8 e descritores iguais aos da troca
  * @llmdoc A CRT estática da DLL adota os descritores padrão a partir de GetStdHandle na iniciação do LoadLibrary; o
  *   residente põe os HANDLE da troca com SetStdHandle antes de carregar. Se isso não valer, o protocolo iria a outro
  *   lugar: quem chama recusa a troca.
  */
 inline bool descritores_da_troca(const InterfaceMotor& i,std::string& relato) {
     const intptr_t d0=_get_osfhandle(0),d1=_get_osfhandle(1),d2=_get_osfhandle(2);
-    if(d0==intptr_t(i.entrada) && d1==intptr_t(i.saida) && d2==intptr_t(i.erros)) return true;
+    if(d0==intptr_t(i.entrada) && d1==intptr_t(i.saida) && d2==intptr_t(i.erros)) {
+        if(CRT_em_UTF8()) return true;
+        relato="the C runtime does not support the UTF-8 locale";
+        return false;
+    }
     char b[256];
     std::snprintf(b,sizeof b,"0=%lld/%llu 1=%lld/%llu 2=%lld/%llu",(long long)d0,(unsigned long long)i.entrada,(long long)d1,
                   (unsigned long long)i.saida,(long long)d2,(unsigned long long)i.erros);

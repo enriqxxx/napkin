@@ -57,7 +57,8 @@ def empacotar_ids_i32(ids: list) -> memoryview | None:
 
 def chave_igual_prefixo(alvo: list, prefixo: list, pos: int,
                         alvo_mv: memoryview | None = None,
-                        pref_mv: memoryview | None = None) -> bool:
+                        pref_mv: memoryview | None = None,
+                        sem_deslocamento: bool = False) -> bool:
     """Compara `alvo[:pos] == prefixo[:pos]` sem alocar fatias de lista.
 
     @param alvo chave ou lista de IDs do prompt novo.
@@ -65,20 +66,30 @@ def chave_igual_prefixo(alvo: list, prefixo: list, pos: int,
     @param pos quantidade de elementos a comparar (0 <= pos).
     @param alvo_mv `memoryview` opcional de `alvo` (de `empacotar_ids_i32`).
     @param pref_mv `memoryview` opcional de `prefixo` (de `empacotar_ids_i32`).
+    @param sem_deslocamento verdadeiro ignora o d da `MarcaRequisicao`, no motor em que o KV não depende da posição.
     @return bool True se os `pos` primeiros elementos forem exatamente iguais.
     @llmdoc Rejeita divergências em O(1) checando início, meio e fim antes da varredura completa; quando ambos têm
             `memoryview` int32, usa `memcmp` em C sem cópia; em chaves com imagens, percorre via `islice` sem alocar
-            lista intermediária.
+            lista intermediária. Sem o d, o prefixo de um prompt de texto é igual ao de um prompt com a imagem depois
+            dele; as imagens de dentro do prefixo continuam comparadas, cada uma pela `MarcaImagem`.
     """
     if pos == 0:
         return True
     if len(alvo) < pos or len(prefixo) < pos:
         return False
-    if alvo[pos - 1] != prefixo[pos - 1] or alvo[0] != prefixo[0] or alvo[pos >> 1] != prefixo[pos >> 1]:
+    primeiro_alvo, primeiro_prefixo = alvo[0], prefixo[0]
+    if sem_deslocamento:
+        primeiro_alvo, primeiro_prefixo = (e.elemento if isinstance(e, MarcaRequisicao) else e
+                                           for e in (primeiro_alvo, primeiro_prefixo))
+    if primeiro_alvo != primeiro_prefixo:
+        return False
+    if pos == 1:
+        return True
+    if alvo[pos - 1] != prefixo[pos - 1] or alvo[pos >> 1] != prefixo[pos >> 1]:
         return False
     if alvo_mv is not None and pref_mv is not None:
         return alvo_mv[:pos] == pref_mv[:pos]
-    return all(a == b for a, b in zip(islice(alvo, pos), islice(prefixo, pos)))
+    return all(a == b for a, b in zip(islice(alvo, 1, pos), islice(prefixo, 1, pos)))
 
 
 def _fnv1a64_bytes(dados: bytes, anterior: int | None) -> int:
@@ -389,8 +400,7 @@ class ArvorePrefixoRadix:
     """Espelho, no servidor, da árvore de prefixos que o HOST compartilha entre vagas (`ArvorePrefixoRadixHIP`).
 
     @llmdoc Tem os lugares que o HOST alocou e repete a regra de despejo dele (`guardar`, `restaurar` e
-            `despejar_folha_lru` em `host_win/radix_prefixo_hip.h`): sai a folha usada há mais tempo que não esteja
-            fixada nem seja ancestral do nó novo. O condutor chama cada operação na ordem em que o HOST a executa. Só o
+            `ceder_lugar` em `host_win/radix_prefixo_hip.h`), descrita em `_escolher_vitima`. O condutor chama cada operação na ordem em que o HOST a executa. Só o
             despejo por falta de páginas no pool KV não é visto daqui: nesse caso o `entrar` volta recusado e
             `esquecer_chave` acerta o espelho.
     """
@@ -448,7 +458,7 @@ class ArvorePrefixoRadix:
         @return None
         @throws ValueError se guarda inválido ou tamanho divergente, numa árvore com lugares.
         @llmdoc Mesmos desfechos do `guardar` do HOST: nó já existente só renova o uso; chave igual com outros ids fica
-                marcada como colidida e o nó antigo continua no lugar; sem lugar e sem folha despejável, nada é guardado.
+                marcada como colidida e o nó antigo continua no lugar; sem lugar e sem nó que possa sair, nada é guardado.
                 Sem árvore (0 lugares), nada é conferido: a guarda fina do Mistral 5 é só da vaga e não cai em múltiplo
                 de PAGINA_PREFIXO.
         """
@@ -467,28 +477,46 @@ class ArvorePrefixoRadix:
             return
         pai = max((c for c, no in self._nos.items()
                    if c[0] < guarda and chave_igual_prefixo(copia, no.ids, c[0], copia_mv, no.ids_mv)), default=None)
-        protegidos = self._cadeia(pai)
         while len(self._nos) >= self._lugares:
-            folhas = [(no.uso, c) for c, no in self._nos.items()
-                      if not no.filhos and not no.fixacoes and c not in protegidos]
-            if not folhas:
+            vitima = self._escolher_vitima(pai)
+            if vitima is None:
                 return
-            self._remover(min(folhas)[1])
+            self._remover(vitima)
         novo = _NoEspelho(copia, copia_mv, pai, 0)
         self._usar(novo)
         self._nos[chave] = novo
         if pai is not None:
             self._nos[pai].filhos += 1
 
-    def _remover(self, chave: tuple[int, int]) -> None:
-        """Tira uma folha da árvore.
+    def _escolher_vitima(self, pai: tuple[int, int] | None) -> tuple[int, int] | None:
+        """Nó que cede o lugar a um nó novo.
 
-        @param chave nó sem filhos.
+        @param pai pai do nó novo, que não pode sair, ou None.
+        @return tuple[int, int] | None chave do nó, ou None sem nenhum que possa sair.
+        @llmdoc Mesma regra de `ceder_lugar` do HOST. Primeiro os nós com um filho só, que se fundem a ele: sai o de menor
+                trecho próprio e, no empate, o de uso mais antigo, porque a conversa continua retomável do filho e perde só
+                esse ponto de parada. Sem nenhum, sai a folha de uso mais antigo.
+        """
+        candidatos = []
+        for chave, no in self._nos.items():
+            if no.filhos > 1 or no.fixacoes or chave == pai:
+                continue
+            trecho = chave[0] - (no.pai[0] if no.pai is not None else 0)
+            candidatos.append((not no.filhos, trecho if no.filhos else 0, no.uso, chave))
+        return min(candidatos)[3] if candidatos else None
+
+    def _remover(self, chave: tuple[int, int]) -> None:
+        """Tira um nó da árvore; os filhos dele passam ao avô.
+
+        @param chave nó que sai.
         @return None
         """
         no = self._nos.pop(chave)
+        for filho in self._nos.values():
+            if filho.pai == chave:
+                filho.pai = no.pai
         if no.pai is not None:
-            self._nos[no.pai].filhos -= 1
+            self._nos[no.pai].filhos += no.filhos - 1
 
     def retrato_nos(self) -> list[tuple[int, int, list[int], memoryview | None]]:
         """Cópia rasa dos nós que podem ser oferecidos, para consulta fora de trava.
@@ -542,14 +570,14 @@ class ArvorePrefixoRadix:
             self._usar(self._nos[chave])
 
     def esquecer_chave(self, pos: int, fnv: int) -> None:
-        """Remove o nó que o HOST recusou, com os descendentes que ninguém fixou.
+        """Remove o nó que o HOST recusou; os filhos passam ao avô.
 
         @param pos posição G.
         @param fnv hash FNV-1a.
         @return None
-        @llmdoc O HOST só despeja folhas, então os descendentes saíram com o nó. A exceção é o descendente que ele guardou de
-                novo, sem o pai: se uma vaga o fixou, ele existe no HOST, e aqui fica sem pai até ser restaurado. O próprio nó
-                fixado também fica, marcado como colidido, para não ser oferecido de novo. Sem o nó, nada muda.
+        @llmdoc A recusa só prova a falta deste nó: o HOST pode ter fundido o nó ao filho e continuar com ele. O descendente
+                que também saiu do HOST cai na recusa dele. O nó fixado fica, marcado como colidido, para não ser oferecido
+                de novo. Sem o nó, nada muda.
         """
         chave = (pos, fnv)
         no = self._nos.get(chave)
@@ -558,11 +586,6 @@ class ArvorePrefixoRadix:
         if no.fixacoes:
             no.colidida = True
             return
-        for filho in [c for c, n in self._nos.items() if n.pai == chave]:
-            if self._nos[filho].fixacoes:
-                self._nos[filho].pai = None
-            else:
-                self.esquecer_chave(*filho)
         self._remover(chave)
 
     def limpar(self) -> None:

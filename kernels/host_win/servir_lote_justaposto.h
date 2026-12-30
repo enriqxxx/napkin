@@ -126,6 +126,25 @@ constexpr size_t SLOTS_RADIX=6;
 constexpr int32_t LOOKUP_NGRAMA_MINIMO=7;
 
 /**
+ * Extrai a cota pós-pesos de memória GPU (`orcamento_gpu_mb`) atribuída a esta `SessaoTroca` em modo co-residente,
+ * ou `0` quando nenhum limite explícito foi configurado.
+ *
+ * @tparam Opt tipo da estrutura `Opcoes`
+ * @param o opções lidas do `argv`
+ * @return uint64_t orçamento pós-pesos da sessão em bytes (`0` = usar toda a folga física reportada pelo host)
+ * @llmdoc `orcamento_ram_gb` governa exclusivamente o degrau de BOs XRT em RAM do host (`calcular_orcamento_bo_E3`)
+ *   via `EscopoOrcamentoRamE3`, enquanto `orcamento_gpu_mb` limita o consumo de VRAM/UMA desta sessão acima dos pesos
+ *   residentes já carregados.
+ */
+template<class Opt>
+inline uint64_t orcamento_sessao_gpu_lote_bytes(const Opt& o) noexcept {
+    if constexpr (requires { o.orcamento_gpu_mb; }) {
+        if(o.orcamento_gpu_mb>0u) return uint64_t(o.orcamento_gpu_mb)<<20;
+    }
+    return 0ull;
+}
+
+/**
  * Aloca e zera um banco próprio.
  * @param h host
  * @param bytes tamanho lógico
@@ -133,6 +152,7 @@ constexpr int32_t LOOKUP_NGRAMA_MINIMO=7;
  * @param total soma dos bytes próprios
  * @return uint64_t endereço
  * @throws std::runtime_error: alocação recusada
+ * @llmdoc Alinha a alocação pelo contrato do prefill grande e acumula em `total` para o orçamento da sessão.
  */
 inline uint64_t alocar_banco_lote(Host& h,uint64_t bytes,const std::string& nome,uint64_t& total) {
     const uint64_t alinhados=prefill_grande::alinhar_bytes(bytes);
@@ -155,6 +175,7 @@ struct CabecaCompletaDraft {
  * @param plano pesos carregados
  * @return CabecaCompletaDraft endereços do peso e das escalas
  * @throws std::runtime_error: dtype, forma, tamanho ou alinhamento fora do contrato
+ * @llmdoc Exige alinhamento de 16 B em `global.lm_head.peso` para as cópias `uint4` da cauda privada.
  */
 inline CabecaCompletaDraft conferir_cabeca_completa_draft(const Plano& plano) {
     const auto& peso=plano.bancos.at(plano.exigir("global.lm_head.peso"));
@@ -312,6 +333,17 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             }
         }
     }
+    const uint64_t tetoOrcamentoBytes = orcamento_sessao_gpu_lote_bytes(o);
+    uint64_t usadoGpuBaseSessao = 0ull;
+    bool temBaseGpuSessao = false;
+    if(tetoOrcamentoBytes > 0ull) {
+        uint64_t livreBase = 0ull, totalBase = 0ull;
+        bool viaDXBase = false;
+        if(engram::consultar_folga_gpu_real(livreBase, totalBase, viaDXBase) && totalBase >= livreBase) {
+            usadoGpuBaseSessao = totalBase - livreBase;
+            temBaseGpuSessao = true;
+        }
+    }
     uint64_t bytes_proprios=0,escalaEngramLote=0;
     uint64_t scratchTempInativo = 0u;
     if(maxBytesTempInativo > 0u) {
@@ -322,6 +354,17 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             : 0u;
         std::printf("serve lote scratch_temporario_inativo_mb=%.2f vram_poupada_mb=%.2f\n",
                     double(alocadoAlinhado) / (1024.0 * 1024.0), double(liquidoPoupado) / (1024.0 * 1024.0));
+    }
+    // Reserva a arena M8B e instancia a sessão NPU E3 (BOs XRT) ANTES do dimensionamento do pool KV da QSA e do Engram,
+    // garantindo que os BOs XRT já estejam descontados da folga real em hosts de 48/64/96 GiB.
+    ReservaPrefillGrandeHIP reservaGrande(h,o);
+    const auto plugE3=criar_plug_prefill_E3(h,o,plano,reservaGrande);
+    std::unique_ptr<SessaoNPULote> sessaoNPU;
+    std::vector<std::unique_ptr<PlugPrefillE3Vaga>> fachadasNPU;
+    if(plugE3) {
+        sessaoNPU=std::make_unique<SessaoNPULote>(*plugE3);
+        for(uint32_t k=0;k<N;++k) fachadasNPU.push_back(std::make_unique<PlugPrefillE3Vaga>(*sessaoNPU,k));
+        std::printf("serve lote NPU session=open_single vagas=%u\n",N);
     }
     // Bancos físicos do pool paginado de KV da QSA, comum às vagas.
     const auto ehKvPoolQSA = [](const std::string& nome) -> bool {
@@ -346,7 +389,15 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         const uint64_t desejadas = uint64_t(N) * paginasPorVaga;
         const uint64_t bytesPorPag = megakernel::host_win::GerenciadorPoolPaginasQSA::bytes_por_pagina_modelo(kvFp8);
         const uint64_t bytesPorPagBf16 = megakernel::host_win::GerenciadorPoolPaginasQSA::bytes_por_pagina_modelo(false);
-        if (o.lote_kv_paginas) {
+        if (o.lote_kv_paginas && tetoOrcamentoBytes == 0ull) {
+            // Antes de alocar o pool, a mesma folga que dimensionar_nivel_quente vai exigir com ele já alocado: o que não
+            // passa aqui não passaria lá, então nada que abre hoje é recusado. Sem leitura da memória, quem recusa é ele.
+            const uint64_t precisa = RESERVA_ENGRAM + minimo_engram * uint64_t(ENGRAM_LARGURA) +
+                                     uint64_t(o.lote_kv_paginas) * bytesPorPag;
+            uint64_t livre = 0, total = 0;
+            bool viaDX = false;
+            if (engram::consultar_folga_gpu_real(livre, total, viaDX) && precisa > livre)
+                throw std::runtime_error(engram::mensagem_falta_memoria(precisa, livre));
             paginasPoolQSA = o.lote_kv_paginas;
         } else {
             uint64_t livreGpu = 0, totalGpu = 0;
@@ -354,38 +405,60 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             const bool infoOk = engram::consultar_folga_gpu_real(livreGpu, totalGpu, viaDX);
             size_t hipLivre = 0, hipTotal = 0;
             const bool hipOk = (hipMemGetInfo(&hipLivre, &hipTotal) == hipSuccess);
+            // DFlash2 (`~420 + 12*N MiB`) e slots Radix (`<= 900 MiB`, ajustáveis pela sobra) são alocados DEPOIS de
+            // `dimensionar_nivel_quente` e já saem de `RESERVA_ENGRAM` (`2048 MiB`); não cobrá-los em duplicidade aqui.
             const uint64_t fixosSemQuente =
-                (1400ull << 20)                                         // arenas M8B + draft_bloco + triagem lm_head + DFlash2
+                (750ull << 20)                                          // draft_bloco + resíduo draft + triagem lm_head + Delta-E8M0
                 + uint64_t(N) * (320ull << 20)                          // recorrentes + guarda prefixo por vaga
                 + (o.torre_visao.empty() ? 0ull : (1400ull << 20))      // torre de visão
-                + SLOTS_RADIX*(150ull << 20)                            // slots recorrentes Radix zero-copy (~144 MiB)
-                + (512ull << 20);                                       // margem física segura
-            // Dois tetos independentes no Windows; no Linux, consultar_folga_gpu_real já traz VRAM+GTT unificados.
-            // (1) DXCore (Windows) ou unificada VRAM+GTT (Linux), menos a reserva que dimensionar_nivel_quente deixa livre.
-            // (2) No ROCm 10.2 Windows WDDM acima de 64 GiB (~2x), hipMemGetInfo limita hipMalloc em hipLivre/2.
-            //     No Linux bare-metal com carveout BIOS pequeno (ex.: 512 MiB VRAM + 110 GiB GTT), hipMemGetInfo pode
-            //     reportar apenas o carveout VRAM, então o menor dos dois tetos estrangularia falsamente o pool.
+                + (256ull << 20);                                       // margem física pré-Engram (além dos 2 GiB pós-Engram)
+            // No Windows com DXCore ativo (viaDX == true), confiar diretamente em `livreGpu` como no Linux, sem
+            // estrangular pelo teto artificial `hipLivre / 2`; `tetoHip` fica restrito ao fallback sem DXCore.
 #if defined(_WIN32)
             const uint64_t tetoHip = hipOk ? uint64_t(hipLivre) / 2ull + RESERVA_ENGRAM : 0ull;
-            const uint64_t livre = (infoOk && hipOk) ? std::min<uint64_t>(livreGpu, tetoHip) : (infoOk ? livreGpu : tetoHip);
+            uint64_t livre = (infoOk && viaDX)
+                ? livreGpu
+                : ((infoOk && hipOk) ? std::min<uint64_t>(livreGpu, tetoHip) : (infoOk ? livreGpu : tetoHip));
 #else
-            const uint64_t livre = infoOk ? livreGpu : (hipOk ? uint64_t(hipLivre) + RESERVA_ENGRAM : 0ull);
+            uint64_t livre = infoOk ? livreGpu : (hipOk ? uint64_t(hipLivre) + RESERVA_ENGRAM : 0ull);
 #endif
-            const uint64_t util = livre > RESERVA_ENGRAM ? livre - RESERVA_ENGRAM : 0ull;
-            const auto paginasCom = [&](uint64_t linhasQuente) -> uint64_t {
-                const uint64_t fixos = fixosSemQuente + linhasQuente * uint64_t(ENGRAM_LARGURA);
-                return util > fixos ? (util - fixos) / bytesPorPag : 0ull;
-            };
-            // O nível quente cede antes de o pool ficar menor que o contexto de uma vaga.
-            uint64_t cabem = paginasCom(o.quente_linhas);
-            if (cabem < paginasPorVaga) {
-                if (paginasCom(minimo_engram) < paginasPorVaga)
-                    throw std::runtime_error(engram::mensagem_falta_memoria(
-                        RESERVA_ENGRAM + fixosSemQuente + minimo_engram * uint64_t(ENGRAM_LARGURA) + paginasPorVaga * bytesPorPag,
-                        livre));
-                cabem = paginasPorVaga;
+            if (tetoOrcamentoBytes > 0ull) {
+                if (temBaseGpuSessao && infoOk && totalGpu >= livreGpu) {
+                    const uint64_t usadoAtual = totalGpu - livreGpu;
+                    const uint64_t alocadoSessao = (usadoAtual > usadoGpuBaseSessao) ? (usadoAtual - usadoGpuBaseSessao) : 0ull;
+                    const uint64_t livreOrc = (tetoOrcamentoBytes > alocadoSessao) ? (tetoOrcamentoBytes - alocadoSessao) : 0ull;
+                    livre = std::min<uint64_t>(livre, livreOrc);
+                } else {
+                    const uint64_t alocadoAprox = bytes_proprios + uint64_t(reservaGrande.bytes);
+                    const uint64_t livreOrc = (tetoOrcamentoBytes > alocadoAprox) ? (tetoOrcamentoBytes - alocadoAprox) : 0ull;
+                    livre = std::min<uint64_t>(livre, livreOrc);
+                }
             }
-            paginasPoolQSA = uint32_t(std::min<uint64_t>(std::min<uint64_t>(desejadas, cabem), 262143ull));
+            if (o.lote_kv_paginas) {
+                const uint64_t precisa =
+                    RESERVA_ENGRAM + fixosSemQuente + minimo_engram * uint64_t(ENGRAM_LARGURA) +
+                    uint64_t(o.lote_kv_paginas) * bytesPorPag;
+                if (precisa > livre) {
+                    throw std::runtime_error(engram::mensagem_falta_memoria(precisa, livre));
+                }
+                paginasPoolQSA = o.lote_kv_paginas;
+            } else {
+                const uint64_t util = livre > RESERVA_ENGRAM ? livre - RESERVA_ENGRAM : 0ull;
+                const auto paginasCom = [&](uint64_t linhasQuente) -> uint64_t {
+                    const uint64_t fixos = fixosSemQuente + linhasQuente * uint64_t(ENGRAM_LARGURA);
+                    return util > fixos ? (util - fixos) / bytesPorPag : 0ull;
+                };
+                // O nível quente cede antes de o pool ficar menor que o contexto de uma vaga.
+                uint64_t cabem = paginasCom(o.quente_linhas);
+                if (cabem < paginasPorVaga) {
+                    if (paginasCom(minimo_engram) < paginasPorVaga)
+                        throw std::runtime_error(engram::mensagem_falta_memoria(
+                            RESERVA_ENGRAM + fixosSemQuente + minimo_engram * uint64_t(ENGRAM_LARGURA) + paginasPorVaga * bytesPorPag,
+                            livre));
+                    cabem = paginasPorVaga;
+                }
+                paginasPoolQSA = uint32_t(std::min<uint64_t>(std::min<uint64_t>(desejadas, cabem), 262143ull));
+            }
         }
         poolPaginasQSA = std::make_unique<megakernel::host_win::GerenciadorPoolPaginasQSA>(N, o.contexto, paginasPoolQSA);
         auto alocarBancoPool = [&](const Ligacao& l) {
@@ -572,17 +645,6 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     }
     const void* zeros=zeros_bytes ? reinterpret_cast<const void*>(h.copiar(nullptr,zeros_bytes)) : nullptr;
     HIPW(hipDeviceSynchronize());
-    ReservaPrefillGrandeHIP reservaGrande(h,o);
-    // Com a NPU, a sessão E3 única nasce aqui (BOs XRT antes do dimensionamento do Engram) e cada vaga recebe a sua
-    // fachada; sem ela, plugE3 é nulo.
-    const auto plugE3=criar_plug_prefill_E3(h,o,plano,reservaGrande);
-    std::unique_ptr<SessaoNPULote> sessaoNPU;
-    std::vector<std::unique_ptr<PlugPrefillE3Vaga>> fachadasNPU;
-    if(plugE3) {
-        sessaoNPU=std::make_unique<SessaoNPULote>(*plugE3);
-        for(uint32_t k=0;k<N;++k) fachadasNPU.push_back(std::make_unique<PlugPrefillE3Vaga>(*sessaoNPU,k));
-        std::printf("serve lote NPU session=open_single vagas=%u\n",N);
-    }
     const int64_t vocab=cfg["vocab_size"].inteiro(),eos=cfg["eos_token_id"].inteiro();
     for(auto& q:seqs) {
         sequencia_lote_stderr=int(q.seq);
@@ -614,7 +676,35 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             std::make_unique<PublicadorMultimodalHIP>(h.s,o.contexto,o.imagem_linhas_max,*torreVisao));
     }
     const megakernel::host_win::BancoDeltaE8M0SessaoHIP bancoDeltaE8M0(plano);
-    const auto conta=engram::dimensionar_nivel_quente(RESERVA_ENGRAM,o.quente_linhas,minimo_engram);
+    uint64_t quenteLinhasAlvo = o.quente_linhas;
+    if (tetoOrcamentoBytes > 0ull) {
+        uint64_t folgaOrc = 0ull;
+        uint64_t livreAntesQuente = 0, totalAntesQuente = 0;
+        bool viaDXQuente = false;
+        if (temBaseGpuSessao &&
+            engram::consultar_folga_gpu_real(livreAntesQuente, totalAntesQuente, viaDXQuente) &&
+            totalAntesQuente >= livreAntesQuente) {
+            const uint64_t usadoAntesQuente = totalAntesQuente - livreAntesQuente;
+            const uint64_t alocadoSessao = (usadoAntesQuente > usadoGpuBaseSessao)
+                ? (usadoAntesQuente - usadoGpuBaseSessao)
+                : 0ull;
+            folgaOrc = (tetoOrcamentoBytes > alocadoSessao)
+                ? (tetoOrcamentoBytes - alocadoSessao)
+                : 0ull;
+        } else {
+            const uint64_t alocadoAprox = bytes_proprios + uint64_t(reservaGrande.bytes);
+            folgaOrc = (tetoOrcamentoBytes > alocadoAprox)
+                ? (tetoOrcamentoBytes - alocadoAprox)
+                : 0ull;
+        }
+        const uint64_t minimoQuenteBytes = RESERVA_ENGRAM + minimo_engram * uint64_t(ENGRAM_LARGURA);
+        if (folgaOrc < minimoQuenteBytes) {
+            throw std::runtime_error(engram::mensagem_falta_memoria(minimoQuenteBytes, folgaOrc));
+        }
+        const uint64_t dispQuente = folgaOrc - RESERVA_ENGRAM;
+        quenteLinhasAlvo = std::min<uint64_t>(quenteLinhasAlvo, dispQuente / uint64_t(ENGRAM_LARGURA));
+    }
+    const auto conta=engram::dimensionar_nivel_quente(RESERVA_ENGRAM,quenteLinhasAlvo,minimo_engram);
     const uint64_t quente_bytes_alinhados=(conta.bytes+255)/256*256;
     const uint64_t quente_end=mk_alocar(h.s,quente_bytes_alinhados);
     if(!quente_end) throw std::runtime_error(std::string("batch hot tier: ")+mk_erro(h.s));
@@ -666,8 +756,11 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     {
         const std::function<const uint8_t*(const uint8_t*,const char*)> mapearDelta=
             [&bancoDeltaE8M0](const uint8_t* ptr,const char* ctx) { return bancoDeltaE8M0.mapear_escala_moe(ptr,ctx); };
+        const std::function<const uint8_t*(const uint8_t*)> mapearOpcional=
+            [&bancoDeltaE8M0](const uint8_t* ptr) { return bancoDeltaE8M0.mapear_escala_opcional(ptr); };
         pesosVerifyM16=criar_pesos_verify_m16_hip(
             F4.ls,seqs.at(0).v.at(s4).end,&plano,yarnFreqDev,mapearDelta,o.bitpack_int8_mascara);
+        aplicar_delta_e8m0_pesos_m16_hip(pesosVerifyM16.get(),nullptr,mapearDelta,mapearOpcional);
         // Substitui verify-m4 B1 (V = 1, M = 4) por ExecutorVerifyLoteHIP<1>.
         for(uint32_t k=0;k<N;++k) {
             ParamVerifyLoteFabrica pv{};
@@ -716,8 +809,25 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         if constexpr (V==2) res=criar_verify_lote_v2_hip(pv);
         else if constexpr (V==3) res=criar_verify_lote_v3_hip(pv);
         else res=criar_verify_lote_v4_hip(pv);
-        if(!vagas.empty() && vagas[0]==0u && !exs.empty() && exs[0].dflash2TapsBrutos && res.configurar_taps_dflash2) {
-            res.configurar_taps_dflash2(exs[0].dflash2TapsBrutos);
+        std::array<uint16_t*,4> tapsConj{};
+        std::array<int32_t*,4> resumosConj{};
+        bool algumTap=false;
+        bool algumResumo=false;
+        for(int k=0;k<V;++k) {
+            const uint32_t idxVaga = vagas.at(size_t(k));
+            tapsConj[size_t(k)]=exs.at(idxVaga).dflash2TapsBrutos;
+            if(tapsConj[size_t(k)]!=nullptr) algumTap=true;
+            const auto itV1 = exs.at(idxVaga).dedicados.find(s4);
+            if(itV1 != exs.at(idxVaga).dedicados.end() && itV1->second) {
+                resumosConj[size_t(k)] = itV1->second->endereco_resumo_verify_device();
+                if(resumosConj[size_t(k)] != nullptr) algumResumo = true;
+            }
+        }
+        if(algumTap && res.executor) {
+            res.executor->configurar_taps_dflash2_lote(tapsConj.data(),size_t(V));
+        }
+        if(algumResumo && res.executor) {
+            res.executor->configurar_resumos_verify_lote(resumosConj.data(),size_t(V));
         }
         std::printf("serve lote verify_dedicated_m16=yes J%d vagas=%s arena_bytes=%llu\n",
                     V,rotulo_vagas(vagas).c_str(),(unsigned long long)res.bytes_arena);
@@ -726,10 +836,19 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     };
     // Draft dedicado hipGraph_t fatiado na arena do prefill grande (V ∈ {1, 2, 3, 4}) e redraft-m{1,2,3}.
     std::shared_ptr<megakernel::host_win::PesosModeloDraftM16> pesosDraftM16;
+    std::shared_ptr<megakernel::host_win::RecursosCompartilhadosDFlash2HIP> recursosDFlash2;
     {
+        const std::function<const uint8_t*(const uint8_t*,const char*)> mapearDelta=
+            [&bancoDeltaE8M0](const uint8_t* ptr,const char* ctx) { return bancoDeltaE8M0.mapear_escala_moe(ptr,ctx); };
+        const std::function<const uint8_t*(const uint8_t*)> mapearOpcional=
+            [&bancoDeltaE8M0](const uint8_t* ptr) { return bancoDeltaE8M0.mapear_escala_opcional(ptr); };
         pesosDraftM16=criar_pesos_draft_m16_hip(
             Fd3.ls,seqs.at(0).v.at(sd3).end,plano,reinterpret_cast<const uint8_t*>(cabecaCompleta.peso),
             reinterpret_cast<const float*>(cabecaCompleta.escala),selecaoCabeca,yarnFreqDev);
+        aplicar_delta_e8m0_pesos_m16_hip(nullptr,pesosDraftM16.get(),mapearDelta,mapearOpcional);
+        if(!o.dflash2_pesos.empty()) {
+            recursosDFlash2=criar_recursos_dflash2_hip(o.dflash2_pesos,pesosVerifyM16.get());
+        }
         for(uint32_t k=0;k<N;++k) {
             // Executores dedicados dos drafts unidos e do re-draft avulso da vaga k.
             {
@@ -770,10 +889,11 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                     pa.arena_bytes=reservaGrande.bytes;
                     auto resAd=criar_adaptativo_b1_hip(pa);
                     exs[k].adaptativoB1=std::move(resAd.executor);
-                    // DFlash2 (dflash2_pesos=<dir>, vaga 0): MXFP4 + cabeça podada + HIP Graph + histerese.
-                    if(k==0u && !o.dflash2_pesos.empty()) {
+                    // DFlash2 multi-vaga (`k = 0..N-1` quando `dflash2_pesos=<dir>`): recursos compartilhados 1× + SWA-2048 por vaga.
+                    if(recursosDFlash2) {
                         ParamDFlash2Fabrica pf{};
                         pf.dir_checkpoint=o.dflash2_pesos;
+                        pf.recursos_compartilhados=recursosDFlash2;
                         pf.pesos_v=pesosVerifyM16.get();
                         pf.pesos_d=pesosDraftM16.get();
                         pf.ls_fd3=&Fd3.ls;
@@ -785,9 +905,11 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                         exs[k].dflash2TapsPrefill=resDf.taps_prefill;
                         if(exs[k].configurarTapsVerifyM16B1) exs[k].configurarTapsVerifyM16B1(resDf.taps_brutos);
                         if(resAd.configurar_taps_dflash2) resAd.configurar_taps_dflash2(resDf.taps_brutos);
-                        std::printf("serve lote dflash2=yes dir=%s head_mxfp4=%d tail_rows=%d weights_gpu_mb=%.1f\n",
-                                    o.dflash2_pesos.c_str(),resDf.mx_linhas,resDf.cauda_linhas,
-                                    double(resDf.bytes_pesos_gpu)/(1024.0*1024.0));
+                        if(k==0u) {
+                            std::printf("serve lote dflash2=yes vagas=%u dir=%s head_mxfp4=%d tail_rows=%d weights_gpu_mb=%.1f\n",
+                                        N,o.dflash2_pesos.c_str(),resDf.mx_linhas,resDf.cauda_linhas,
+                                        double(resDf.bytes_pesos_gpu)/(1024.0*1024.0));
+                        }
                     }
                     exs[k].capturar_dedicados.push_back(std::move(resAd.capturar));
                 }
@@ -961,13 +1083,13 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         {
             const auto& redraft1=formas.at(sm[1]);
             auto vinculosDraft=resolver_draft_prefill_bloco(
-                redraft1.ls,q.v.at(sm[1]).end,propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4 && plano.gdn_mxfp4_modo!=0,paginasPoolFp8);
+                redraft1.ls,q.v.at(sm[1]).end,propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4,paginasPoolFp8);
             if(yarnFreqDev) vinculosDraft.frequencias=reinterpret_cast<uint64_t>(yarnFreqDev);
             vinculosDraft.mscaleYarn=yarnMscale;
             x.draftBloco=std::make_unique<ExecutorDraftPrefillBlocoHIP>(
                 vinculosDraft,reservaDraftBloco.orcamento,
                 reservaDraftBloco.arena,reservaDraftBloco.orcamento.bytes,
-                reservaDraftBloco.stagingTokens,reservaDraftBloco.stagingAnteriores);
+                reservaDraftBloco.stagingTokens,reservaDraftBloco.stagingAnteriores,&bancoDeltaE8M0);
             laco.registrar_draft_prefill_bloco(*x.draftBloco);
             std::printf("serve draft_prefill path=block rows=%u blocks=%u\n",
                         reservaDraftBloco.orcamento.linhas,reservaDraftBloco.orcamento.blocos);
@@ -1048,7 +1170,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     }
     static_assert(PlanoTextoLote::SUBBLOCO_MINIMO==prefill_grande::RESTO_MAXIMO_M8B+1);
     std::printf("serve MTP pronto k=3 prefill_grande=%u proprios_sem_quente=%llu %s cap=%d kv_pool_paginas=%u radix_lugares=%zu "
-                "lote=%u prefixo=vaga\n",
+                "mtp_max=8 lote=%u prefixo=vaga\n",
                 BLOCO_PREFILL_GRANDE,(unsigned long long)bytes_proprios,conta.resumo().c_str(),CAP_GDN,
                 paginasPoolQSA,arvoreRadix->lugares(),N);
     std::fflush(stdout);

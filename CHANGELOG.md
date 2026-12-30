@@ -2,6 +2,108 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
+## 2.10.0 (2026-12-30)
+
+Multi-arch RDNA 3.5 + XDNA 2 APU support (`gfx1150` Strix Point, `gfx1151` Strix Halo, `gfx1152` Krackan Point, `48–128 GB`),
+multi-model co-residency (`napkin serve <model1> <model2>` and `--auto-load-lru`), **`Qwen4-35B-A3B v2`** numerical & HumanEval
+upgrades (`95.12%` Normal / `93.29%` `--fast`) with full-layer zero-drain XDNA 2 NPU prefill in Normal mode, **`DFlash2 T = 8`
+`Tree Verify M = 8`** + GPU-fused `M = 1 / logprobs`, `napkin update`, `llm-http-server 1.4.0` (`recover` tool-call policy), and
+full codebase audit fixes across all three engines.
+
+### Before you update
+
+- **Stop `napkin serve` and `napkin resident --stop`, then run `git pull`, the installer (`installer\install.ps1` or
+  `./installer/install.sh`, which upgrades `llm-http-server` to `1.4.0+`) and `napkin pull all`, and load the weights again.**
+  On existing `Qwen4-35B-A3B` folders, `napkin pull` upgrades the 40-layer `shared_expert` to `v2` (`BF16` on disk) in place by
+  streaming ~240 MiB without re-downloading the checkpoint.
+- **Tool-call policy (`llm-http-server 1.4.0`):** the default policy is now `recover` (up to one automatic regeneration within the same
+  output budget on invalid/missing required tool calls, returning HTTP 422 or a terminal stream error if still invalid instead of raw text).
+  Set `LLM_HTTP_TOOL_POLICY=compat` before `napkin serve` if you need the `2.9.1` pass-through behavior.
+
+### Features & engine evolution
+
+- **Qwen4-35B-A3B v2 numerical quality & HumanEval (`95.12%` Normal / `93.29%` `--fast`):**
+  - Converter `v2` (`conversor_qwen4.py`) preserves the 40-layer `shared_expert` in raw `BF16` on disk (`napkin pull` upgrades existing
+    `v1` folders in place by streaming ~240 MiB without re-downloading text weights) and loads it into per-channel `INT8` on the GPU and
+    lossless `bfp16ebs8` (`δ_W = 0`) on the XDNA 2 NPU.
+  - Eliminated intermediate `FP32 -> BF16 -> FP8` double rounding in the 64 KiB Engram/PLE LUT (`quantizacao_mx.py`) and replaced max-abs
+    RTN with MSE-optimal `E8M0` exponent selection on `--fast` MXFP4 dense projections.
+  - Official `164`-problem **HumanEval** (`temperature = 0`, clean resident): **Normal** reaches **`156 / 164` (`95.12%`, `294.5 tok/s`
+    across 4 slots, up from `154 / 164` = `93.90%`)** and **`--fast`** reaches **`153 / 164` (`93.29%`, `308.3 tok/s`, up from
+    `151 / 164` = `92.07%`)**.
+- **Full-layer zero-drain XDNA 2 NPU in Normal mode (`gdn_mxfp4=0`) & adaptive XRT BO budget (`−8.44 GiB`):**
+  - Enabled all 5 zero-drain NPU prefill pipelines (`lookahead_denso`, `saida_densa`, `shared_expert`, `moe_roteado`, `hc_baixo`) and
+    `--eco-mode` in Normal mode on `Qwen4-35B-A3B` directly from monolithic INT8 weight banks (`3,618–4,039 tok/s` Cold and
+    `4,213–4,577 tok/s` Hot prefill at 93 W on Windows 11).
+  - Activated QSA-window `B_pool` routing (`roti_so_qsa=auto`), cutting pinned XRT host RAM on 128 GB systems from `20.93` to **`12.49 GiB`**
+    (`−8.44 GiB`) and scaling XRT ring budgets dynamically to **`4.77 GiB`** on `64 GB` hosts and **`3.72 GiB`** on `48 GB` hosts.
+- **Lossless (`δ = 0`) decode, speculative verification & storage:**
+  - Single-active-row `M = 1` MoE (`ExecutorVerifyLoteHIP<1>`), fused GPU FP64 `logsumexp` + top-20 `logprobs` (`184 B` D2H, skipping
+    draft KV when speculation is off), lifting `M = 1 / logprobs` throughput by **`+40.2%`** in Normal (`41.86 → 58.68 tok/s`,
+    `61.31 tok/s` Code) and **`+35.4%`** in `--fast` (`45.13 → 61.10 tok/s`, `63.69 tok/s` Code).
+  - Cooperative LDS radix/histogram `top_p`/`top_k` stochastic sampling (`< 0.15 ms`, exact target distribution), `O(1)` rolling-hash
+    Prompt Lookup, `DFlash2 T = 8` (`RadixArk/Qwen4-35B-A3B-Dflash2`) with **`Tree Verify M = 8`** (`top-2` branching on uncertain nodes,
+    8×8 causal QSA mask and GDN/PLE parent selection, `100% δ = 0`), and `0.00 ms` GPU post-verify chaining. Imported Qwen variants
+    automatically share the base engine package's DFlash2 drafter when their weights folder does not carry a dedicated copy.
+  - Promoted all MTP weights to `MXFP4 + Delta-E8M0` in both Normal and `--fast` (`−400 MiB` resident VRAM: `19.53 → 19.14 GiB` Normal,
+    `19.02 → 18.63 GiB` `--fast`, `0%` target loss), extended `Delta-E8M0` to MXFP4 dense scales, added bit-exact **`Int8-6b-Patch`**
+    (`0 ULP`, fixed 48 B/64-weight base plane + sparse outlier patches with `<= 1/64` density gate), and added automatic RAM-aware
+    background Engram warmup (`>= table + 12 GiB` free RAM, yielding NVMe whenever requests are active).
+- **Multi-arch RDNA 3.5 portability (`gfx1150` Strix Point, `gfx1151` Strix Halo, `gfx1152` Krackan Point) for `48 GB` & `64 GB` APUs:**
+  - Runtime topology (`topologia_wgp.h`) querying real WGP count, `1,536` vs `1,024` VGPRs/SIMD, 32 MiB MALL presence, and physical host
+    RAM; tri-arch fatbin compilation on `Qwen4-35B-A3B` (`0 B/lane` scratch/VGPR spill across all `3,317` Linux ELF + `3,317` Windows COFF
+    embedded kernels across the three engines); automatic `4 → 2 → 1` slot and `FP8` KV fallback aligned with exact C++ engine opening
+    headroom; hybrid APU + dGPU filtering; and graceful `--eco-mode` degradation without G-Helper or on Linux `power1_cap_max`.
+- **Multi-model co-residency on 128 GB (`napkin serve <model1> <model2>`, `--auto-load-lru`) & `napkin update`:**
+  - Isolated `napkin-resident` processes and registries (`dados/residente/<model>.json`), two-phase post-weights GPU/RAM budgeting
+    (`orcamento_gpu_mb`, `orcamento_ram_gb`) covering full pre-check session host RAM and GPU allocations without double-counting shared host
+    RAM, on-demand unloading of idle residents when both models do not fit, dynamic per-session budget recomputation from live free memory,
+    exact Normal vs `--fast` alias restoration after unloading, official `api_id` model reporting across engines, cross-process NPU prefill
+    arbiter (`qos={}`, `GuardaPrefillNPUMultiprocesso`), refcounted `(PID, FILETIME)` power leases, and `MultiEngineRouter` +
+    `GPUExecutionArbiter` in `llm-http-server 1.4.0`.
+  - Added `napkin update` to stop a running server/resident cleanly, update code/packages/engines, and restore the previous resident and
+    server configuration (including `LLM_HTTP_TOOL_*` variables) without opening stray console windows on Windows.
+- **Tool calls, new default of `llm-http-server` 1.4.0:** the policy is now `recover`. When the model writes an invalid tool call, or skips
+  a required one, the server can ask it once more, within the same output limit. When nothing usable is left, the client gets HTTP 422, or
+  an error at the end of the stream, instead of the raw call as text. Clients must handle that error. To keep the behavior of 2.9.1, set
+  `LLM_HTTP_TOOL_POLICY=compat` before `napkin serve`.
+
+### Fixes
+
+- **Mistral 5 Nano prompt format, images, rounding & `--fast` scales:**
+  - Prompt formatting now follows the official Tekken v15 instruct layout (system prompt position preserved, tool definitions and
+    reasoning setting placed before the first user turn, tool results ordered by call, default reasoning effort applied when omitted).
+  - Image preprocessing matches `mistral-common`: dimensions round instead of truncating, bicubic resize runs without antialiasing, and
+    transparent regions composite onto a white background.
+  - Wide Residual stream read weights and stream mixing round to BF16 as in Mistral's reference implementation, while `--fast` dense MXFP4
+    requantization selects the lower-MSE E8M0 exponent across adjacent candidates within the 15-exponent column window.
+  - New images in an ongoing conversation preserve the KV prefix prior to the image; concurrent prefill slices to `4,096`-token chunks
+    while another slot is generating; literal `[IMG]` in `/v1/completions` text is treated as plain text (while raw image token IDs return
+    HTTP 400 before prefill starts); the Pixtral vision tower extracts directly from local weights when present (`65 GB` total on disk);
+    and `napkin import` warns when a variant uses unsupported `router_bias_space`, `lower_bound`, `max_forget` or
+    `squared_relu_tanh_clamp_scale` parameters.
+- **Shared Radix KV prefix tree, `--kv-cache fp8` prefill & `logprobs`:** fixed the 2-slot `V` prefetch stride (`LOTE_V_FP8_PREFILL = 2`) in
+  `atender_QSA_onda_prefill<true>` (`qsa_blocos.h`) for `--kv-cache fp8` on `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`; requests with
+  `logprobs` no longer publish prefixes without draft KV into the shared Radix tree (nor hold concurrent requests waiting for them); and
+  when the Radix tree is full a single-child node merges into its child instead of dropping prefix reuse.
+- **Multimodal & PDF caching across models:** converted pages of scanned PDFs stay in the image cache across follow-up turns; transparent
+  images in Qwen models composite onto a white background; and PNG EXIF orientation reads `info["exif"]` without triggering premature full
+  image decoding.
+- **`napkin import`, `napkin pull`, `napkin doctor` & UTF-8 paths:**
+  - `napkin import` supports official `Qwen/Qwen4-35B-A3B-FP8` and `Qwen/Qwen3.8-Flash-Next-FP8` checkpoints (`weight_scale_inv`) and picks
+    the largest GGUF file of the selected quantization when a repository contains several shards/variants.
+  - `napkin pull` refuses in-place weight upgrades while a resident is serving that folder, and `Ctrl+C` aborts Qwen conversions
+    immediately.
+  - `napkin doctor` on Windows tolerates unreadable registry subkeys when querying GPU adapter memory.
+  - Folders with accents or other non-ASCII characters work end-to-end on Windows and in the resident JSON control channel (`\uXXXX`
+    decoding + UTF-8 CRT locale and wide command-line parsing).
+- **Live switching, resident recovery & Linux Engram warmup:**
+  - Model switches from `/chat` without an explicit profile select the largest context (and automatic slot count) that fits in memory.
+  - Out-of-memory errors during session opening abort cleanly without marking the resident GPU weights as contaminated, and `napkin serve`
+    gives an actionable error (while `/chat` reloads automatically) if a resident was halted by an earlier hardware fault.
+  - Linux Engram file-cache warmup issues `posix_fadvise` in `128 KiB` windows so the kernel does not silently truncate large readahead
+    ranges, and `napkin-resident` ignores `SIGPIPE` on POSIX control sockets.
+
 ## 2.9.1 (2026-12-29)
 
 Patch release fixing the `128 × M2048` (`262,144`-token) NPU E3 session admission cap, bounding the QSA prefill indexer score window
@@ -32,8 +134,8 @@ up to `1M` tokens (`1,048,576` tokens = `512` `M2048` blocks), and unlocking `1M
 
 ## 2.9.0 (2026-12-28)
 
-Full-layer zero-drain XDNA 2 NPU prefill across **all three engines** (Windows 11 and native Linux), **`--eco-mode` (< 40 W)** with
-27–30 °C lower GPU temperatures, `−7.07 GiB` lower host memory on Qwen3.8-Flash-Next, low-latency HTTP serving, and `napkin import`
+Full-layer zero-drain XDNA 2 NPU prefill across **all three engines** (Windows 11 and native Linux), **`--eco-mode`** (< 40 W on Windows 11)
+with 27–30 °C lower GPU temperatures, `−7.07 GiB` lower host memory on Qwen3.8-Flash-Next, low-latency HTTP serving, and `napkin import`
 to convert fine-tunes, merges and LoRAs of the three models. The three engine packages are new: `engine-qwen4-35b-a3b-v9`,
 `engine-qwen3.8-flash-next-v9` and `engine-mistral-5-nano-v9`.
 
@@ -52,30 +154,35 @@ to convert fine-tunes, merges and LoRAs of the three models. The three engine pa
 ### Speed
 
 Tokens per second at **93 W**, `--fast`, `temperature 0`, thinking off, measured end-to-end through the HTTP server against the
-published **v2.8.0** HTTP `93 W` baseline (Native Linux `28/12` warm Engram cache; Windows 11 `28/12` Hot & Cold details and
-`+100`-token follow-ups are in [BENCHMARKS.md](BENCHMARKS.md)):
+published **v2.8.0** HTTP `93 W` baseline, which ran on Windows 11 with the GPU only (`--no-npu`) and the Engram table out of the file
+cache. The first rows compare the Qwen models in that same cold state. The warm rows have no 2.8.0 value: a warm Engram cache alone makes the
+prefill faster. Mistral 5 Nano has no Engram table. The conditions and the `+100`-token follow-ups are in [BENCHMARKS.md](BENCHMARKS.md):
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
 |---|---|---|---|
-| Prefill, 4k prompt | 1,682 → **2,004** Linux (**2,090** Win) | 3,417 → **4,505** Linux (**4,454** Win) | 2,462 → **3,107** Linux (**2,900** Win) |
-| Prefill, 8k prompt | 1,726 → **2,168** Linux (**2,243** Win) | 3,500 → **4,596** Linux (**4,583** Win) | 2,414 → **3,043** Linux (**2,852** Win) |
-| Prefill, 32k prompt | 1,749 → **2,094** Linux (**2,122** Win) | 3,507 → **4,333** Linux (**4,282** Win) | 2,363 → **2,934** Linux (**2,755** Win) |
+| Prefill, 4k prompt, cold Engram (Win) | 1,682 → **1,877** | 3,417 → **3,598** | 2,462 → **2,900** (**3,107** Linux) |
+| Prefill, 8k prompt, cold Engram (Win) | 1,726 → **2,008** | 3,500 → **3,896** | 2,414 → **2,852** (**3,043** Linux) |
+| Prefill, 32k prompt, cold Engram (Win) | 1,749 → **2,085** | 3,507 → **4,075** | 2,363 → **2,755** (**2,934** Linux) |
+| Prefill, 4k prompt, warm Engram | 2,004 Linux (2,090 Win) | 4,505 Linux (4,454 Win) | — |
+| Prefill, 8k prompt, warm Engram | 2,168 Linux (2,243 Win) | 4,596 Linux (4,583 Win) | — |
+| Prefill, 32k prompt, warm Engram | 2,094 Linux (2,122 Win) | 4,333 Linux (4,282 Win) | — |
 | Prefill, 256k prompt (Linux) | 1,524 → **1,777** | 2,986 → **3,392** | 1,907 → **2,218** |
 | Decode, code (`B=1`) | 75.7 → **77.9** Linux (**79.1** Win) | 183.4 → 182.7 Linux (176.6 Win) | 105.7 → **106.2** Linux (**109.8** Win) |
 | Decode, prose (`B=1`) | 50.9 → **51.8** Linux (**58.5** Win) | 108.7 → 92.7 Linux (**123.1** Win) | 87.5 → 87.1 Linux (**92.2** Win) |
 | Four requests together, mixed | 103.1 → 103.3 Linux (**109.7** Win) | 231.1 → 222.4 Linux (**259.0** Win) | 150.7 → **152.2** Linux (**153.5** Win) |
 | Follow-up `+100` TTFT (4k–32k, Win) | `238–275 ms` | **`109–148 ms`** | `182–235 ms` |
 
-### Eco mode (`--eco-mode`, < 40 W)
+### Eco mode (`--eco-mode`)
 
-- `napkin serve --fast --eco-mode` (and `napkin resident --fast --eco-mode`) caps APU package power to **36 W** (**35.0 W** sustained
-  median, **−62% power**) while offloading additional MoE and dense prefill projections to the ~0.5 W XDNA 2 NPU across all three models.
+- `napkin resident --fast --eco-mode`, followed by `napkin serve`, offloads additional MoE and dense prefill projections to the ~0.5 W
+  XDNA 2 NPU across all three models. On Windows 11 it also caps APU package power to **36 W** (**35.0 W** sustained median, **−62% power**),
+  which needs G-Helper with **Apply Power Limits** enabled in the active profile. On native Linux there is no cap: `amdgpu` does not offer
+  `power1_cap` on this APU. Without the cap, NAPKIN prints a warning and continues with the additional NPU work only.
 - **Thermals & acoustics (Windows 11, 16k–32k sustained prefill):** GPU temperature drops **27–30 °C** (`56–58 °C` vs `83–89 °C` at
   93 W), SoC drops `18–22 °C` (`53–55 °C`), and fan speed drops from `2,975 RPM` to `2,045–2,361 RPM`.
-- **Throughput at 35 W:** up to **2,429 tok/s** prefill and **130.2 tok/s** code decode on Qwen4-35B-A3B, **1,443 tok/s** prefill on
+- **Throughput at 35 W (Windows 11):** up to **2,429 tok/s** prefill and **130.2 tok/s** code decode on Qwen4-35B-A3B, **1,443 tok/s** prefill on
   Mistral 5 Nano, and **1,115 tok/s** prefill on Qwen3.8-Flash-Next.
-- Automatically records the active power limits (G-Helper on Windows 11; `amdgpu` `power1_cap` on Linux) and restores them on exit or
-  `napkin resident --stop`.
+- On Windows 11, it records the active power limits of G-Helper and restores them on exit or `napkin resident --stop`.
 
 ### Importing models
 

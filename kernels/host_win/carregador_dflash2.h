@@ -54,7 +54,7 @@ inline float df2_host_bf16_para_f32(uint16_t b) noexcept {
  *
  * @param v valor já dividido pela escala E8M0 do bloco de 32 elementos
  * @return uint8_t nibble em `0..15` (bit 3 = sinal exceto em zero, onde `mag == 0` devolve sempre `0x0`)
- * @llmdoc Idêntico bit a bit a `quantizar_bf16_mxfp4_bloco32` (`leiaute_pesos.h`) e `quantizar_cabeca_draft_mxfp4_n16`
+ * @llmdoc Mesmo arredondamento E2M1 por nibble de `quantizar_bf16_mxfp4_bloco32` (`leiaute_pesos.h`) e `quantizar_cabeca_draft_mxfp4_n16`
  *   (`draft_mxfp4_m16.h`): empates (`0,25`, `0,75`, `1,25`, `1,75`, `2,5`, `3,5`, `5,0`) arredondam para o código par
  *   e `-0,0` (`0x8`) é canonicalizado para `+0,0` (`0x0`).
  */
@@ -83,8 +83,8 @@ inline uint8_t quantizar_e2m1_nibble(float v) noexcept {
  * @return void
  * @throws std::runtime_error quando N não é múltiplo de 16, K não é múltiplo de 32 ou há peso BF16 não finito
  * @llmdoc Exatamente o leiaute consumido por `dflash2_gemm_mxfp4_bf16_w32` e `densa_w4a16_wmma_lote_m16`:
- *   recusa valores `NaN`/`Inf` fail-loud e extrai o expoente IEEE-754 de `max_abs` sem conversão `double -> int`
- *   fora de faixa, igual a `quantizar_bf16_mxfp4_bloco32`.
+ *   recusa valores `NaN`/`Inf` fail-loud e extrai o expoente teto `e8m0_ceil` IEEE-754 de `max_abs` sem conversão
+ *   `double -> int` fora de faixa (sem a busca MSE de `e8m0_ceil - 1` usada nas densas do alvo em `quantizar_bf16_mxfp4_bloco32`).
  */
 inline void quantizar_bf16_para_mxfp4_n16k32(const uint16_t* bf16,
                                              int N,
@@ -214,8 +214,11 @@ inline void validar_config_dflash2(const std::filesystem::path& dir_checkpoint) 
         taps_val->lista.size() != size_t(dflash2::NUM_TAPS_DF2)) {
         throw std::runtime_error("DFlash2 config.json: target_layer_ids missing or with a mismatched size");
     }
+    // No formato SGLang/SpecForge para taps `mixed_a` (`!TAP_MODO_HC_MEAN_DF2`), `target_layer_ids` grava o índice `l`
+    // pós-camada (`[19, 23, 27, 31, 35]`), que corresponde ao estado `hc_mix` da camada `l + 1` (`{20, 24, 28, 32, 36}`).
+    constexpr int64_t OFFSET_JSON_MIXED_A = dflash2::TAP_MODO_HC_MEAN_DF2 ? 0 : 1;
     for (size_t i = 0; i < size_t(dflash2::NUM_TAPS_DF2); ++i) {
-        if (taps_val->lista[i].inteiro() != int64_t(dflash2::CAMADAS_TAP_DF2[i])) {
+        if (taps_val->lista[i].inteiro() + OFFSET_JSON_MIXED_A != int64_t(dflash2::CAMADAS_TAP_DF2[i])) {
             throw std::runtime_error("DFlash2 config.json: target_layer_ids[" + std::to_string(i) + "] incompatible");
         }
     }
@@ -250,6 +253,7 @@ public:
      *
      * @param caminho caminho completo de `model.safetensors`
      * @throws std::runtime_error arquivo ilegível ou cabeçalho malformado
+     * @llmdoc Valida o tamanho do cabeçalho (`<= 64 MiB`) e os intervalos `[ini, fim)` antes de ler qualquer tensor.
      */
     explicit LeitorSafetensorsDF2(const std::filesystem::path& caminho) : caminho_(caminho) {
         arquivo_.open(caminho, std::ios::binary);
@@ -290,6 +294,7 @@ public:
      * @param alias nome alternativo opcional (ex.: `candidate_selector.*_codebook.weight`)
      * @return std::vector<uint16_t> dados BF16 em memória de host
      * @throws std::runtime_error tensor ausente, dtype != BF16 ou forma divergente
+     * @llmdoc Posiciona e lê apenas a fatia `[ini, fim)` do tensor pedido, sem reter o restante do arquivo em RAM.
      */
     std::vector<uint16_t> ler_bf16(const std::string& nome,
                                    const std::vector<int64_t>& forma_esperada,
@@ -299,7 +304,7 @@ public:
         if (it == indice_.end()) throw std::runtime_error("DFlash2: tensor missing in safetensors: " + nome);
         const auto& e = it->second;
         if (e.dtype != "BF16")
-            throw std::runtime_error("DFlash2: expected dtype BF16 in " + it->first + ", obtido " + e.dtype);
+            throw std::runtime_error("DFlash2: expected dtype BF16 in " + it->first + ", got " + e.dtype);
         if (e.forma != forma_esperada)
             throw std::runtime_error("DFlash2: mismatched shape in " + it->first);
         uint64_t elems = 1;
@@ -418,7 +423,7 @@ public:
         pesos_.norm_final = subir_bf16(leitor.ler_bf16("norm.weight", {H}), "norm");
         {
             const auto hp = leitor.ler_bf16("candidate_selector.hidden_projection.weight", {SELETOR_RANK_DF2, H});
-            pesos_.seletor_h_proj_mxfp4 = subir_mxfp4(hp.data(), SELETOR_RANK_DF2, OCULTO_DF2, "seletor_h_proj");
+            pesos_.seletor_h_proj_mxfp4 = subir_mxfp4(hp.data(), SELETOR_RANK_DF2, OCULTO_DF2, "selector_h_proj");
         }
         pesos_.seletor_pred_codebook = subir_bf16(
             leitor.ler_bf16("candidate_selector.predecessor_codebook", {V, SELETOR_RANK_DF2},
@@ -547,7 +552,20 @@ public:
         pesos_.cauda_linhas = cauda_linhas;
     }
 
+    /**
+     * Devolve a estrutura imutável de ponteiros GPU do DFlash2 já carregados.
+     *
+     * @return const dflash2::PesosDFlash2GPU& descritor de pesos residentes
+     * @llmdoc Leitura constante sem cópia, usada na captura dos grafos HIP do proponente.
+     */
     const dflash2::PesosDFlash2GPU& pesos() const noexcept { return pesos_; }
+
+    /**
+     * Devolve o total de bytes próprios alocados na VRAM por este banco de pesos DFlash2.
+     *
+     * @return size_t bytes alocados via `hipMalloc`
+     * @llmdoc Exclui `embed_tokens` e a cabeça podada compartilhados com o modelo alvo.
+     */
     size_t bytes_gpu() const noexcept { return bytes_gpu_; }
 
 private:

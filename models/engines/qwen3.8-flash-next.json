@@ -520,7 +520,20 @@
     "fator_host_kv": 1.2,
     "bytes_por_token_bf16": 27456,
     "bytes_por_token_fp8": 14352,
-    "pool_padrao_tokens_fp8": 786432
+    "pool_padrao_tokens_fp8": 786432,
+    "exigencia_motor": {
+      "fixo_mib": 4454,
+      "por_vaga_mib": 320,
+      "arena_prefill_mib": {
+        "65536": 2037,
+        "131072": 2037,
+        "262144": 2037,
+        "524288": 2060,
+        "1048576": 2188
+      },
+      "bytes_linha_quente": 160,
+      "cabecas_engram": 16
+    }
   },
   "release": {
     "linux": {

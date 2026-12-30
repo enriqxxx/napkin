@@ -20,7 +20,7 @@ import numpy as np
 
 from .escritor import Leiaute, Trecho
 from .mapa_qwen import IGNORADOS, VISAO, _inteiro, _log_do_oposto
-from .quantizacao_mx import bf16_para_f32, expoente_e8m0_par
+from .quantizacao_mx import _quantizar_grupos_com_escala, bf16_para_f32, desquantizar_e8m0, expoente_e8m0_teto
 from .tensores import Bruto
 
 RE_CAMADA = re.compile(r"^(mtp_layers|layers)\.(\d+)\.(.+)$")
@@ -295,10 +295,30 @@ def conferir_escalas(leiaute: Leiaute, pasta: Path) -> None:
             if alvo.escala is not None:
                 expoentes = bytes_.reshape(fonte.linhas, -1)
             else:
-                valores = np.abs(bf16_para_f32(np.frombuffer(bytes_.tobytes(), np.uint16))).reshape(alvo.linhas, -1, 32)
-                expoentes = expoente_e8m0_par(valores.max(axis=-1))
-            faixa = int((expoentes.max(axis=0).astype(int) - expoentes.min(axis=0)).max())
-            if faixa > FAIXA_ESCALAS:
+                if alvo.nome.startswith("mtp_layers."):
+                    continue
+                grupos = bf16_para_f32(np.frombuffer(bytes_.tobytes(), np.uint16)).reshape(alvo.linhas, -1, 32)
+                amax = np.abs(grupos).max(axis=-1)
+                nulos = amax < np.float32(1.0e-30)
+                tetos = np.where(nulos, np.uint8(0), np.clip(expoente_e8m0_teto(amax), 1, 240).astype(np.uint8))
+                cand1 = np.maximum(tetos, np.uint8(2)) - np.uint8(1)
+                _, _, deq0 = _quantizar_grupos_com_escala(grupos, tetos)
+                _, _, deq1 = _quantizar_grupos_com_escala(grupos, cand1)
+                mse0 = np.sum((grupos - deq0) ** 2, axis=-1, dtype=np.float32)
+                mse1 = np.sum((grupos - deq1) ** 2, axis=-1, dtype=np.float32)
+                elegivel1 = (~nulos) & (tetos > np.uint8(1)) & (amax <= np.float32(7.25) * desquantizar_e8m0(cand1))
+                expoentes = np.where(elegivel1 & (mse1 < mse0), cand1, tetos)
+                maior_col = expoentes.max(axis=0)
+                menor_col = expoentes.min(axis=0)
+                estourou = (maior_col.astype(int) - menor_col.astype(int)) > FAIXA_ESCALAS
+                if np.any(estourou):
+                    reverter = estourou[None, :] & (expoentes < tetos) & (
+                        (maior_col.astype(int)[None, :] - expoentes.astype(int)) > FAIXA_ESCALAS
+                    )
+                    expoentes = np.where(reverter, tetos, expoentes)
+            maior_e = expoentes.max(axis=0).astype(int)
+            faixa = int((maior_e - expoentes.min(axis=0).astype(int)).max())
+            if faixa > FAIXA_ESCALAS or int(maior_e.max()) > 240:
                 raise ValueError(f"{alvo.nome} has weights of very different sizes (scale range {faixa}, the engine accepts "
                                  f"{FAIXA_ESCALAS})")
         del dados

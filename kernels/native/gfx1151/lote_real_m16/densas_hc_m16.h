@@ -23,7 +23,9 @@
 #include "memoria_m16.h"
 #include "../argmax_chave.h"
 #include "../bitpack_int8_lossless.h"
+#include "../int8_6b_patch_lossless.h"
 #include "../leiaute_densas.h"
+#include "../mxfp4_delta_e8m0.h"
 #include "../f3_gdn/gdn_w8a16.h"
 #include "../f3_moe/moe_w4a16_device.h"
 #include "../f3_qsahc/qsahc_device.h"
@@ -272,7 +274,7 @@ __device__ __forceinline__ int resolver_coluna_saida_densa_m16(int linha_compact
  *   (ATIVACAO_ANTES em V = 1..2): no FIFO vmcnt em ordem do RDNA 3.5, pedir a ativação depois obrigaria a esperar
  *   também o peso fi+1 da DRAM.
  */
-template <int V, int K, int R, int ONDAS_BLK>
+template <int V, int K, int R, int ONDAS_BLK, int M_ATIVOS = TOKENS_POR_VAGA * V>
 __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_m16(
     const int8_t* __restrict__ W,
     const float* __restrict__ escala,
@@ -282,9 +284,14 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
     int passo_saida = 0,
     uint8_t mapa_saida = MAPA_SAIDA_LINEAR) {
     static_assert(K % 512 == 0, "K must be a multiple of 512");
-    constexpr int M = TOKENS_POR_VAGA * V;
+    static_assert(M_ATIVOS >= 1 && M_ATIVOS <= TOKENS_POR_VAGA * V, "M_ATIVOS out of range");
+    constexpr int M = M_ATIVOS;
     constexpr int FATIAS = K / 512;
-    constexpr bool ATIVACAO_ANTES = V <= 2;
+    constexpr bool ATIVACAO_ANTES = M <= 8;
+
+    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(W);
+    const auto vis_p6b = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W)
+                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
 
     const int tid = int(threadIdx.x);
     const int onda = tid >> 5;
@@ -305,22 +312,31 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
 
     float esc_linha[R];
     const f3_gdn::v4i32* ptr_w[R];
+    uint32_t idx16_base[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const int ln = min(linha0 + r, N - 1);
+        idx16_base[r] = uint32_t(ln) * uint32_t(K >> 4) + uint32_t(lane);
         ptr_w[r] = reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K)) + lane;
     }
     f3_gdn::v4i32 w_prox[R];
+    int8_6b_patch_lossless::PacoteBase16Int8P6B pct_prox[R];
+    if (eh_p6b) {
 #pragma unroll
-    for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r]);
+        for (int r = 0; r < R; ++r)
+            pct_prox[r] = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_p6b, idx16_base[r]);
+    } else {
+#pragma unroll
+        for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r]);
+    }
     if constexpr (ATIVACAO_ANTES) {
 #pragma unroll
         for (int r = 0; r < R; ++r) esc_linha[r] = escala[min(linha0 + r, N - 1)];
         __builtin_amdgcn_sched_barrier(0);
     }
 
-#pragma unroll 1
-    for (int fi = 0; fi < FATIAS; ++fi) {
+    const auto executar_fatia_w8 = [&](int fi, auto pedir_prox_tag) __attribute__((always_inline)) {
+        constexpr bool PEDIR_PROX = decltype(pedir_prox_tag)::value;
         const int desl_x = fi * 64;
         uint4 x_fatia[M][2];
         const auto pedir_ativacao = [&]() {
@@ -335,21 +351,41 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
             __builtin_amdgcn_sched_barrier(0);
         }
         f3_gdn::v4i32 wv[R];
+        int8_6b_patch_lossless::PacoteBase16Int8P6B pct_cur[R];
 #pragma unroll
-        for (int r = 0; r < R; ++r) wv[r] = w_prox[r];
-        if (fi + 1 < FATIAS) {
+        for (int r = 0; r < R; ++r) {
+            wv[r] = w_prox[r];
+            pct_cur[r] = pct_prox[r];
+        }
+        if constexpr (PEDIR_PROX) {
             const int desl_w = (fi + 1) * 32;
+            if (eh_p6b) {
 #pragma unroll
-            for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r] + desl_w);
+                for (int r = 0; r < R; ++r) {
+                    pct_prox[r] = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(
+                        vis_p6b, idx16_base[r] + uint32_t(desl_w));
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r] + desl_w);
+            }
         }
         if constexpr (ATIVACAO_ANTES) __builtin_amdgcn_sched_barrier(0);
         else pedir_ativacao();
         float wf[R][16];
+        if (eh_p6b) {
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
+            for (int r = 0; r < R; ++r) {
+                int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
+                    vis_p6b, pct_cur[r], idx16_base[r] + uint32_t(fi * 32), wf[r]);
+            }
+        } else {
 #pragma unroll
-            for (int j = 0; j < 16; ++j)
-                wf[r][j] = float(int32_t(uint32_t(wv[r][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int j = 0; j < 16; ++j)
+                    wf[r][j] = float(int32_t(uint32_t(wv[r][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+            }
         }
 #pragma unroll
         for (int m = 0; m < M; ++m) {
@@ -362,7 +398,13 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
                 for (int j = 0; j < 16; ++j) acc[r][m] = __builtin_fmaf(wf[r][j], xf[j], acc[r][m]);
             }
         }
+    };
+
+    if constexpr (FATIAS > 1) {
+#pragma unroll 1
+        for (int fi = 0; fi < FATIAS - 1; ++fi) executar_fatia_w8(fi, std::true_type{});
     }
+    executar_fatia_w8(FATIAS - 1, std::false_type{});
 
     const int ld_saida = (passo_saida > 0) ? passo_saida : N;
 #pragma unroll
@@ -423,23 +465,35 @@ struct CodigoSemAquecer {
 };
 
 /**
- * Projeção HC_down + inject (HC_LINHAS_BAIXO × HC_LARGURA) em VALU sem LDS (δ = 0).
+ * Blocos de lançamento de `densa_hc_baixo_valu_lote_m16<V, M_ATIVOS>`.
  *
  * @tparam V número de vagas do conjunto (1..4)
- * @param W peso INT8 [N][HC_LARGURA], com o passo de leiaute_densas::passo_linha_int8
- * @param escala escala FP32 [N]
- * @param x ativação BF16 [4·V][HC_LARGURA] (hc_norm)
- * @param N linhas de saída (HC_LINHAS_BAIXO, ou HC_POSTO no misturador final)
- * @param saida_f32 logits do inject F32 [4·V][4] (só as linhas depois de HC_POSTO; nulo no misturador final)
- * @param saida_bf16 hc_silu BF16 [4·V][HC_POSTO]
- * @return void
- * @llmdoc Grid (N / LINHAS_GRUPO_HC_BAIXO) × fios_hc_baixo_valu_m16<V>(). Em V = 1 (e em V = 2 quando
- *   HC_BAIXO_V2_UMA_ONDA, Qwen4), uma única onda lê cada linha de peso uma só vez e acumula os 4·V tokens na mesma ordem
- *   de fatia e elemento (com somar_cruzado_m16<4> fechando os 8 tokens em V = 2); nos demais casos (V > 2, ou V = 2 no
- *   Qwen3.8-Flash-Next com 128 fios/CTA e 648 ondas na grade), V ondas vizinhas dividem as vagas. Sem LDS nem barreira;
- *   as ativações da fatia fi são pedidas antes do peso da fatia fi+1 e dos FMAs da fatia fi.
+ * @tparam M_ATIVOS linhas ativas (`1` no decode `M = 1`, `4 * V` no verify padrão)
+ * @param n linhas de saída (`HC_LINHAS_BAIXO` ou `HC_POSTO`)
+ * @return uint32_t grupos de trabalho na grade (`(n + 3) / 4` em `M_ATIVOS == 1` com `R = 2` linhas/onda; `n / 2` nos demais)
  */
-template <int V>
+template <int V, int M_ATIVOS = TOKENS_POR_VAGA * V>
+constexpr uint32_t blocos_hc_baixo_valu_m16(int n) {
+    return (V == 1 && M_ATIVOS == 1) ? uint32_t((n + 3) / 4) : uint32_t(n / LINHAS_GRUPO_HC_BAIXO);
+}
+
+/**
+ * Projeção HC_down + inject (HC_LINHAS_BAIXO × HC_LARGURA) em VALU sem LDS (δ = 0, compatível com `Int8-6b-Patch` 0 ULP).
+ *
+ * @tparam V número de vagas do conjunto (1..4)
+ * @tparam M_ATIVOS linhas ativas (`4 * V` no verify padrão; `1` no decode `M = 1` real com `R = 2` linhas/onda)
+ * @param W peso INT8 ou `Int8-6b-Patch` [N][HC_LARGURA]
+ * @param escala escala FP32 [N]
+ * @param x ativação BF16 [M_ATIVOS][HC_LARGURA] (hc_norm)
+ * @param N linhas de saída (HC_LINHAS_BAIXO, ou HC_POSTO no misturador final)
+ * @param saida_f32 logits do inject F32 [M_ATIVOS][4] (só as linhas depois de HC_POSTO; nulo no misturador final)
+ * @param saida_bf16 hc_silu BF16 [M_ATIVOS][HC_POSTO]
+ * @return void
+ * @llmdoc Grid `blocos_hc_baixo_valu_m16<V, M_ATIVOS>(N)` × `fios_hc_baixo_valu_m16<V>()`. Em `V == 1 && M_ATIVOS == 1`,
+ *   cada onda processa `R = 2` linhas de peso simultaneamente reutilizando a ativação do único token e reduzindo ambas
+ *   na mesma árvore `D = 1 -> 2 -> 4 -> 8 -> 16` via `somar_cruzado_m16<1>` (`0 ULP`, `δ = 0`).
+ */
+template <int V, int M_ATIVOS = TOKENS_POR_VAGA * V>
 __global__ void __launch_bounds__(fios_hc_baixo_valu_m16<V>()) densa_hc_baixo_valu_lote_m16(
     const int8_t* __restrict__ W,
     const float* __restrict__ escala,
@@ -449,11 +503,117 @@ __global__ void __launch_bounds__(fios_hc_baixo_valu_m16<V>()) densa_hc_baixo_va
     uint16_t* __restrict__ saida_bf16) {
     constexpr int K = dimensoes_modelo::HC_LARGURA;
     static_assert(K % 512 == 0, "K must be a multiple of 512");
+    static_assert(M_ATIVOS == TOKENS_POR_VAGA * V || (V == 1 && M_ATIVOS == 1), "supported M_ATIVOS");
     constexpr int M = TOKENS_POR_VAGA;
     constexpr int FATIAS = K / 512;
     const std::conditional_t<V == 1, CodigoAquecido<1>, CodigoSemAquecer> codigo{};
     const int tid = int(threadIdx.x);
     const int lane = tid & 31;
+
+    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(W);
+    const auto vis_p6b = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W)
+                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+
+    if constexpr (V == 1 && M_ATIVOS == 1) {
+        constexpr int R = 2;
+        const int linha0 = (int(blockIdx.x) * LINHAS_GRUPO_HC_BAIXO + (tid >> 5)) * R;
+        if (linha0 >= N) return;
+
+        float acc[R] = {0.0f, 0.0f};
+        float esc[R];
+        const f3_gdn::v4i32* ptr_w[R];
+        uint32_t idx16_base[R];
+        f3_gdn::v4i32 w_prox[R];
+        int8_6b_patch_lossless::PacoteBase16Int8P6B pct_prox[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int ln = min(linha0 + r, N - 1);
+            esc[r] = escala[ln];
+            idx16_base[r] = uint32_t(ln) * uint32_t(K >> 4) + uint32_t(lane);
+            ptr_w[r] = reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K)) + lane;
+            if (eh_p6b) pct_prox[r] = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_p6b, idx16_base[r]);
+            else w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r]);
+        }
+        const uint4* ptr_x = reinterpret_cast<const uint4*>(x) + 2 * lane;
+        __builtin_amdgcn_sched_barrier(0);
+
+        const auto executar_fatia_hcb_m1 = [&](int fi, auto pedir_prox_tag) __attribute__((always_inline)) {
+            constexpr bool PEDIR_PROX = decltype(pedir_prox_tag)::value;
+            const uint4* px = ptr_x + fi * 64;
+            const uint4 xa = px[0];
+            const uint4 xb = px[1];
+            __builtin_amdgcn_sched_barrier(0);
+            f3_gdn::v4i32 wv[R];
+            int8_6b_patch_lossless::PacoteBase16Int8P6B pct_cur[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                wv[r] = w_prox[r];
+                pct_cur[r] = pct_prox[r];
+            }
+            if constexpr (PEDIR_PROX) {
+                const int desl_w = (fi + 1) * 32;
+                if (eh_p6b) {
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        pct_prox[r] = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(
+                            vis_p6b, idx16_base[r] + uint32_t(desl_w));
+                } else {
+#pragma unroll
+                    for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r] + desl_w);
+                }
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            float wf[R][16];
+            if (eh_p6b) {
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
+                        vis_p6b, pct_cur[r], idx16_base[r] + uint32_t(fi * 32), wf[r]);
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+#pragma unroll
+                    for (int j = 0; j < 16; ++j)
+                        wf[r][j] = float(int32_t(uint32_t(wv[r][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+                }
+            }
+            float xf[16];
+            f3_qsahc::bf16x8_para_f32(xa, xf);
+            f3_qsahc::bf16x8_para_f32(xb, xf + 8);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) acc[r] = __builtin_fmaf(wf[r][j], xf[j], acc[r]);
+            }
+        };
+
+        if constexpr (FATIAS > 1) {
+#pragma unroll 1
+            for (int fi = 0; fi < FATIAS - 1; ++fi) executar_fatia_hcb_m1(fi, std::true_type{});
+        }
+        executar_fatia_hcb_m1(FATIAS - 1, std::false_type{});
+
+        float s = somar_cruzado_m16<1>(acc[0], acc[1]);
+        s += f3_qsahc::trocar_xor<2>(s);
+        s += f3_qsahc::trocar_xor<4>(s);
+        s += f3_qsahc::trocar_xor<8>(s);
+        const float soma = s + f3_qsahc::outra_linha16(s);
+        if (lane < R) {
+            const int ln_out = linha0 + lane;
+            if (ln_out < N) {
+                const float v = soma * (lane == 0 ? esc[0] : esc[1]);
+                if (ln_out < f3_qsahc::LOWRANK) {
+                    const float u = v * (1.0f / f3_qsahc::HC);
+                    saida_bf16[ln_out] = f3_qsahc::f32_para_bf16(u / (1.0f + expf(-u)));
+                } else if (saida_f32) {
+                    saida_f32[ln_out - f3_qsahc::LOWRANK] = v;
+                }
+            }
+        }
+        codigo.soltar();
+        return;
+    }
 
     if constexpr (V == 2 && propriedades_modelo::HC_BAIXO_V2_UMA_ONDA) {
         const int ln = int(blockIdx.x) * LINHAS_GRUPO_HC_BAIXO + (tid >> 5);
@@ -465,13 +625,17 @@ __global__ void __launch_bounds__(fios_hc_baixo_valu_m16<V>()) densa_hc_baixo_va
         const uint4* ptr_x0 = reinterpret_cast<const uint4*>(x) + 2 * lane;
         const uint4* ptr_x1 = reinterpret_cast<const uint4*>(x + size_t(M) * K) + 2 * lane;
 
+        const uint32_t idx16_base = uint32_t(ln) * uint32_t(K >> 4) + uint32_t(lane);
         const f3_gdn::v4i32* ptr_w =
             reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K)) + lane;
-        f3_gdn::v4i32 w_prox = f3_gdn::carregar_peso<true>(ptr_w);
+        f3_gdn::v4i32 w_prox{};
+        int8_6b_patch_lossless::PacoteBase16Int8P6B pct_prox{};
+        if (eh_p6b) pct_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_p6b, idx16_base);
+        else w_prox = f3_gdn::carregar_peso<true>(ptr_w);
         __builtin_amdgcn_sched_barrier(0);
 
-#pragma unroll 1
-        for (int fi = 0; fi < FATIAS; ++fi) {
+        const auto executar_fatia_hcb_v2 = [&](int fi, auto pedir_prox_tag) __attribute__((always_inline)) {
+            constexpr bool PEDIR_PROX = decltype(pedir_prox_tag)::value;
             uint4 x0_fatia[M][2];
             uint4 x1_fatia[M][2];
 #pragma unroll
@@ -485,11 +649,23 @@ __global__ void __launch_bounds__(fios_hc_baixo_valu_m16<V>()) densa_hc_baixo_va
             }
             __builtin_amdgcn_sched_barrier(0);
             const f3_gdn::v4i32 wv = w_prox;
-            if (fi + 1 < FATIAS) w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
+            const auto pct_cur = pct_prox;
+            if constexpr (PEDIR_PROX) {
+                if (eh_p6b)
+                    pct_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(
+                        vis_p6b, idx16_base + uint32_t((fi + 1) * 32));
+                else
+                    w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
+            }
             __builtin_amdgcn_sched_barrier(0);
             float wf[16];
+            if (eh_p6b) {
+                int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
+                    vis_p6b, pct_cur, idx16_base + uint32_t(fi * 32), wf);
+            } else {
 #pragma unroll
-            for (int j = 0; j < 16; ++j) wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+                for (int j = 0; j < 16; ++j) wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+            }
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 float xf0[16];
@@ -506,7 +682,13 @@ __global__ void __launch_bounds__(fios_hc_baixo_valu_m16<V>()) densa_hc_baixo_va
 #pragma unroll
                 for (int j = 0; j < 16; ++j) acc1[m] = __builtin_fmaf(wf[j], xf1[j], acc1[m]);
             }
+        };
+
+        if constexpr (FATIAS > 1) {
+#pragma unroll 1
+            for (int fi = 0; fi < FATIAS - 1; ++fi) executar_fatia_hcb_v2(fi, std::true_type{});
         }
+        executar_fatia_hcb_v2(FATIAS - 1, std::false_type{});
 
         const float s0 = somar_cruzado_m16<2>(somar_cruzado_m16<1>(acc0[0], acc0[1]), somar_cruzado_m16<1>(acc0[2], acc0[3]));
         const float s1 = somar_cruzado_m16<2>(somar_cruzado_m16<1>(acc1[0], acc1[1]), somar_cruzado_m16<1>(acc1[2], acc1[3]));
@@ -534,13 +716,17 @@ __global__ void __launch_bounds__(fios_hc_baixo_valu_m16<V>()) densa_hc_baixo_va
     const float esc = escala[ln];
     const uint4* ptr_x = reinterpret_cast<const uint4*>(x + size_t(m0) * K) + 2 * lane;
 
+    const uint32_t idx16_base = uint32_t(ln) * uint32_t(K >> 4) + uint32_t(lane);
     const f3_gdn::v4i32* ptr_w =
         reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K)) + lane;
-    f3_gdn::v4i32 w_prox = f3_gdn::carregar_peso<true>(ptr_w);
+    f3_gdn::v4i32 w_prox{};
+    int8_6b_patch_lossless::PacoteBase16Int8P6B pct_prox{};
+    if (eh_p6b) pct_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_p6b, idx16_base);
+    else w_prox = f3_gdn::carregar_peso<true>(ptr_w);
     __builtin_amdgcn_sched_barrier(0);
 
-#pragma unroll 1
-    for (int fi = 0; fi < FATIAS; ++fi) {
+    const auto executar_fatia_hcb = [&](int fi, auto pedir_prox_tag) __attribute__((always_inline)) {
+        constexpr bool PEDIR_PROX = decltype(pedir_prox_tag)::value;
         uint4 x_fatia[M][2];
 #pragma unroll
         for (int m = 0; m < M; ++m) {
@@ -550,11 +736,23 @@ __global__ void __launch_bounds__(fios_hc_baixo_valu_m16<V>()) densa_hc_baixo_va
         }
         __builtin_amdgcn_sched_barrier(0);
         const f3_gdn::v4i32 wv = w_prox;
-        if (fi + 1 < FATIAS) w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
+        const auto pct_cur = pct_prox;
+        if constexpr (PEDIR_PROX) {
+            if (eh_p6b)
+                pct_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(
+                    vis_p6b, idx16_base + uint32_t((fi + 1) * 32));
+            else
+                w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
+        }
         __builtin_amdgcn_sched_barrier(0);
         float wf[16];
+        if (eh_p6b) {
+            int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
+                vis_p6b, pct_cur, idx16_base + uint32_t(fi * 32), wf);
+        } else {
 #pragma unroll
-        for (int j = 0; j < 16; ++j) wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+            for (int j = 0; j < 16; ++j) wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+        }
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             float xf[16];
@@ -563,7 +761,13 @@ __global__ void __launch_bounds__(fios_hc_baixo_valu_m16<V>()) densa_hc_baixo_va
 #pragma unroll
             for (int j = 0; j < 16; ++j) acc[m] = __builtin_fmaf(wf[j], xf[j], acc[m]);
         }
+    };
+
+    if constexpr (FATIAS > 1) {
+#pragma unroll 1
+        for (int fi = 0; fi < FATIAS - 1; ++fi) executar_fatia_hcb(fi, std::true_type{});
     }
+    executar_fatia_hcb(FATIAS - 1, std::false_type{});
 
     // A soma do token m0 + i fica nas vias com lane % 4 == i.
     float s = somar_cruzado_m16<2>(somar_cruzado_m16<1>(acc[0], acc[1]), somar_cruzado_m16<1>(acc[2], acc[3]));
@@ -619,16 +823,21 @@ constexpr uint32_t blocos_hc_cima_valu_m16() {
  *   HC_POSTO = 320 (Flash-Next): cada onda trata um `d`, com V ≤ 2, no máximo 96 VGPRs e a ordem de FMA j = 0..15.
  *   Com CAPTURAR_TAP = false não há instrução a mais; com true, dispensa os 5 kernels separados de tap por passo.
  */
+#if defined(__gfx1151__)
+inline constexpr int MIN_BLOCOS_HC_CIMA_320_M16 = 16;
+#else
+inline constexpr int MIN_BLOCOS_HC_CIMA_320_M16 = 12;
+#endif
+
 template <int V, bool CAPTURAR_TAP = false>
-__global__ void __launch_bounds__(256, (f3_qsahc::LOWRANK == 256) ? 1 : 16) densa_hc_cima_valu_lote_m16(
+__global__ void __launch_bounds__(256, (f3_qsahc::LOWRANK == 256) ? 1 : MIN_BLOCOS_HC_CIMA_320_M16) densa_hc_cima_valu_lote_m16(
     const int8_t* __restrict__ W,
     const float* __restrict__ escala,
     const uint16_t* __restrict__ x,
     const uint16_t* __restrict__ normado,
     uint16_t* __restrict__ misturado,
     const float* __restrict__ tap_res_hc = nullptr,
-    uint16_t* __restrict__ tap_dst = nullptr,
-    int tap_m_max = 0) {
+    BancoTapsVerifyM16<V> taps = {}) {
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int K = f3_qsahc::LOWRANK;
     constexpr int PEDACOS = K / 16;
@@ -702,7 +911,9 @@ __global__ void __launch_bounds__(256, (f3_qsahc::LOWRANK == 256) ? 1 : 16) dens
             const uint16_t mix_bf16 = f3_qsahc::f32_para_bf16(soma * (1.0f / f3_qsahc::HC));
             misturado[size_t(m_via) * f3_qsahc::HIDDEN + d] = mix_bf16;
             if constexpr (CAPTURAR_TAP) {
-                if (tap_dst != nullptr && m_via < tap_m_max) {
+                uint16_t* dst_v = taps.dst[m_via / TOKENS_POR_VAGA];
+                if (dst_v != nullptr) {
+                    const int m_loc = m_via % TOKENS_POR_VAGA;
                     uint16_t tap = mix_bf16;
                     if (tap_res_hc != nullptr) {
                         const float* base = tap_res_hc + size_t(m_via) * size_t(f3_qsahc::HC * f3_qsahc::HIDDEN) + d;
@@ -710,7 +921,7 @@ __global__ void __launch_bounds__(256, (f3_qsahc::LOWRANK == 256) ? 1 : 16) dens
                                             base[3 * f3_qsahc::HIDDEN];
                         tap = f3_qsahc::f32_para_bf16(s_tap * 0.25f);
                     }
-                    tap_dst[size_t(m_via) * size_t(5 * f3_qsahc::HIDDEN) + size_t(d)] = tap;
+                    dst_v[size_t(m_loc) * size_t(5 * f3_qsahc::HIDDEN) + size_t(d)] = tap;
                 }
             }
         }
@@ -778,19 +989,225 @@ __global__ void __launch_bounds__(256, (f3_qsahc::LOWRANK == 256) ? 1 : 16) dens
                 const uint16_t mix_bf16 = f3_qsahc::f32_para_bf16(soma[m] * (1.0f / f3_qsahc::HC));
                 misturado[size_t(m) * f3_qsahc::HIDDEN + d] = mix_bf16;
                 if constexpr (CAPTURAR_TAP) {
-                    if (tap_dst != nullptr && tap_res_hc == nullptr && m < tap_m_max) {
-                        tap_dst[size_t(m) * size_t(5 * f3_qsahc::HIDDEN) + size_t(d)] = mix_bf16;
+                    uint16_t* dst_v = taps.dst[m / TOKENS_POR_VAGA];
+                    if (dst_v != nullptr && tap_res_hc == nullptr) {
+                        dst_v[size_t(m % TOKENS_POR_VAGA) * size_t(5 * f3_qsahc::HIDDEN) + size_t(d)] = mix_bf16;
                     }
                 }
             }
         }
         if constexpr (CAPTURAR_TAP) {
-            if (tap_dst != nullptr && tap_res_hc != nullptr && lane < tap_m_max) {
-                const float* base = tap_res_hc + size_t(lane) * size_t(f3_qsahc::HC * f3_qsahc::HIDDEN);
-                const float s_tap = base[d] + base[f3_qsahc::HIDDEN + d] +
-                                    base[2 * f3_qsahc::HIDDEN + d] + base[3 * f3_qsahc::HIDDEN + d];
-                tap_dst[size_t(lane) * size_t(5 * f3_qsahc::HIDDEN) + size_t(d)] =
-                    f3_qsahc::f32_para_bf16(s_tap * 0.25f);
+            if (tap_res_hc != nullptr && lane < M) {
+                uint16_t* dst_v = taps.dst[lane / TOKENS_POR_VAGA];
+                if (dst_v != nullptr) {
+                    const float* base = tap_res_hc + size_t(lane) * size_t(f3_qsahc::HC * f3_qsahc::HIDDEN);
+                    const float s_tap = base[d] + base[f3_qsahc::HIDDEN + d] +
+                                        base[2 * f3_qsahc::HIDDEN + d] + base[3 * f3_qsahc::HIDDEN + d];
+                    dst_v[size_t(lane % TOKENS_POR_VAGA) * size_t(5 * f3_qsahc::HIDDEN) + size_t(d)] =
+                        f3_qsahc::f32_para_bf16(s_tap * 0.25f);
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Blocos de 256 threads para `densa_hc_cima_valu_m1_m16`.
+ *
+ * @return uint32_t blocos na grade (`HIDDEN / 16` em `HC_POSTO == 256`, `HIDDEN / 8` em `HC_POSTO == 320`)
+ */
+constexpr uint32_t blocos_hc_cima_valu_m1_m16() {
+    return uint32_t(f3_qsahc::LOWRANK == 256 ? f3_qsahc::HIDDEN / 16 : f3_qsahc::HIDDEN / 8);
+}
+
+/**
+ * Projeção HC_up + mistura dos 4 ramos (HC_LARGURA × HC_POSTO) dedicada ao decode `M = 1` real (`__launch_bounds__(256, 2)`,
+ * `0` LDS, `0` barreiras, `100% δ = 0` contra o token `0` de `densa_hc_cima_valu_lote_m16<1>`).
+ *
+ * @tparam CAPTURAR_TAP quando `true`, grava o tap DFlash2 do token `0` em `taps.dst[0]`
+ * @param W peso INT8 ou `Int8-6b-Patch` `[HC_LARGURA][HC_POSTO]` permutado `d * 4 + r`
+ * @param escala escala FP32 `[HC_LARGURA]`
+ * @param x ativação BF16 `[1][HC_POSTO]` (`hc_silu`)
+ * @param normado entrada BF16 `[1][HC_LARGURA]` (`hc_norm`)
+ * @param misturado saída BF16 `[1][OCULTO]` (`hc_mix`)
+ * @param tap_res_hc resíduo pós-MoE FP32 `[1][4][OCULTO]` da camada anterior (`nullptr` no Qwen4)
+ * @param taps ponteiro opcional `taps.dst[0]` para captura DFlash2
+ * @return void
+ * @llmdoc Preserva bit a bit a árvore de redução `D = 1 -> 2 -> 4 -> 8` (e `16` em `LOWRANK == 320`) e a cadeia de
+ *   mistura dos 4 ramos de `densa_hc_cima_valu_lote_m16<1>`.
+ */
+template <bool CAPTURAR_TAP = false>
+__global__ void __launch_bounds__(256, 2) densa_hc_cima_valu_m1_m16(
+    const int8_t* __restrict__ W,
+    const float* __restrict__ escala,
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ normado,
+    uint16_t* __restrict__ misturado,
+    const float* __restrict__ tap_res_hc = nullptr,
+    BancoTapsVerifyM16<1> taps = {}) {
+    constexpr int K = f3_qsahc::LOWRANK;
+    constexpr int PEDACOS = K / 16;
+    static_assert(PEDACOS == 16 || PEDACOS <= 32, "LOWRANK must fit in one wave32");
+
+    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(W);
+    const auto vis_p6b = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W)
+                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int onda = int(blockIdx.x) * 8 + (tid >> 5);
+
+    if constexpr (PEDACOS == 16) {
+        const int l16 = lane & 15;
+        const int d = onda * 2 + (lane >> 4);
+        if (d >= f3_qsahc::HIDDEN) return;
+        const int r_via = l16 & 3;
+
+        f3_gdn::v4i32 wv[4];
+        int8_6b_patch_lossless::PacoteBase16Int8P6B pct[4];
+        if (eh_p6b) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                pct[r] = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(
+                    vis_p6b, uint32_t(d * 4 + r) * uint32_t(PEDACOS) + uint32_t(l16));
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                wv[r] = f3_gdn::carregar_peso<true>(
+                    reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(d * 4 + r) * leiaute_densas::passo_linha_int8(K)) + l16);
+            }
+        }
+        const float esc = escala[d * 4 + r_via];
+        const uint16_t norm = normado[r_via * f3_qsahc::HIDDEN + d];
+        const uint4* px = reinterpret_cast<const uint4*>(x) + 2 * l16;
+        const uint4 xa = px[0];
+        const uint4 xb = px[1];
+        __builtin_amdgcn_sched_barrier(0);
+
+        float xf[16];
+        f3_qsahc::bf16x8_para_f32(xa, xf);
+        f3_qsahc::bf16x8_para_f32(xb, xf + 8);
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float wf[16];
+            if (eh_p6b) {
+                int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
+                    vis_p6b, pct[r], uint32_t(d * 4 + r) * uint32_t(PEDACOS) + uint32_t(l16), wf);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 16; ++j)
+                    wf[j] = float(int32_t(uint32_t(wv[r][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+            }
+#pragma unroll
+            for (int j = 0; j < 16; ++j) acc[r] = __builtin_fmaf(wf[j], xf[j], acc[r]);
+        }
+
+        float s = somar_cruzado_m16<2>(somar_cruzado_m16<1>(acc[0], acc[1]), somar_cruzado_m16<1>(acc[2], acc[3]));
+        s += f3_qsahc::trocar_xor<4>(s);
+        s += f3_qsahc::trocar_xor<8>(s);
+        const float g = s * esc;
+        const float sig = 1.0f / (1.0f + expf(-g));
+        const float nb = f3_qsahc::bf16_para_f32(norm);
+        constexpr int ROW_ROR_1 = 0x121;
+        float soma = __builtin_fmaf(nb, sig, 0.0f);
+#pragma unroll
+        for (int r = 1; r < 4; ++r) {
+            const int anterior = __builtin_amdgcn_mov_dpp(__float_as_int(soma), ROW_ROR_1, 0xf, 0xf, true);
+            soma = __builtin_fmaf(nb, sig, __int_as_float(anterior));
+        }
+        if (l16 == 3) {
+            const uint16_t mix_bf16 = f3_qsahc::f32_para_bf16(soma * (1.0f / f3_qsahc::HC));
+            misturado[d] = mix_bf16;
+            if constexpr (CAPTURAR_TAP) {
+                uint16_t* dst_v = taps.dst[0];
+                if (dst_v != nullptr) {
+                    uint16_t tap = mix_bf16;
+                    if (tap_res_hc != nullptr) {
+                        const float* base = tap_res_hc + d;
+                        const float s_tap = base[0] + base[f3_qsahc::HIDDEN] + base[2 * f3_qsahc::HIDDEN] +
+                                            base[3 * f3_qsahc::HIDDEN];
+                        tap = f3_qsahc::f32_para_bf16(s_tap * 0.25f);
+                    }
+                    dst_v[d] = tap;
+                }
+            }
+        }
+    } else {
+        const int d = onda;
+        if (d >= f3_qsahc::HIDDEN) return;
+        f3_gdn::v4i32 wv[4];
+        int8_6b_patch_lossless::PacoteBase16Int8P6B pct[4];
+        uint4 xa{}, xb{};
+        if (lane < PEDACOS) {
+            const uint4* px = reinterpret_cast<const uint4*>(x) + 2 * lane;
+            xa = px[0];
+            xb = px[1];
+            if (eh_p6b) {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    pct[r] = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(
+                        vis_p6b, uint32_t(d * 4 + r) * uint32_t(PEDACOS) + uint32_t(lane));
+                }
+            } else {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    wv[r] = f3_gdn::carregar_peso<true>(
+                        reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(d * 4 + r) * leiaute_densas::passo_linha_int8(K)) + lane);
+                }
+            }
+        }
+        const float4 esc4 = *reinterpret_cast<const float4*>(escala + d * 4);
+        float norm_meu = 0.0f;
+        if (lane < 4) {
+            norm_meu = f3_qsahc::bf16_para_f32(normado[lane * f3_qsahc::HIDDEN + d]);
+        }
+        float xf[16];
+        if (lane < PEDACOS) {
+            f3_qsahc::bf16x8_para_f32(xa, xf);
+            f3_qsahc::bf16x8_para_f32(xb, xf + 8);
+        }
+        float soma = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float acc = 0.0f;
+            if (lane < PEDACOS) {
+                float wf[16];
+                if (eh_p6b) {
+                    int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
+                        vis_p6b, pct[r], uint32_t(d * 4 + r) * uint32_t(PEDACOS) + uint32_t(lane), wf);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 16; ++j)
+                        wf[j] = float(int32_t(uint32_t(wv[r][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+                }
+#pragma unroll
+                for (int j = 0; j < 16; ++j) acc = __builtin_fmaf(wf[j], xf[j], acc);
+            }
+            const float esc_r = (r == 0) ? esc4.x : (r == 1) ? esc4.y : (r == 2) ? esc4.z : esc4.w;
+            const float sr = f3_qsahc::soma_wave32(acc);
+            const float nb = __shfl(norm_meu, r, 32);
+            if (lane == 0) {
+                const float g = sr * esc_r;
+                soma += nb * (1.0f / (1.0f + expf(-g)));
+            }
+        }
+        if (lane == 0) {
+            const uint16_t mix_bf16 = f3_qsahc::f32_para_bf16(soma * (1.0f / f3_qsahc::HC));
+            misturado[d] = mix_bf16;
+            if constexpr (CAPTURAR_TAP) {
+                uint16_t* dst_v = taps.dst[0];
+                if (dst_v != nullptr) {
+                    if (tap_res_hc != nullptr) {
+                        const float s_tap = tap_res_hc[d] + tap_res_hc[f3_qsahc::HIDDEN + d] +
+                                            tap_res_hc[2 * f3_qsahc::HIDDEN + d] + tap_res_hc[3 * f3_qsahc::HIDDEN + d];
+                        dst_v[d] = f3_qsahc::f32_para_bf16(s_tap * 0.25f);
+                    } else {
+                        dst_v[d] = mix_bf16;
+                    }
+                }
             }
         }
     }
@@ -836,9 +1253,9 @@ __global__ void __launch_bounds__(256) cabeca_converter_x_f16_lote_m16(const uin
  *   mesmos bits de x_f16, que nenhum kernel grava enquanto a cabeça roda. É o contrato de calcular_unidade_int8
  *   (ativação na LDS), o mesmo que draft_cabeca_base_comum_lote_m16 já segue.
  */
-template <int V>
+template <int V, int M_VAGA = TOKENS_POR_VAGA>
 __device__ __forceinline__ const uint32_t* copiar_ativacao_cabeca_lds(const uint32_t* __restrict__ x_f16) {
-    constexpr int PALAVRAS = V * TOKENS_POR_VAGA * (dimensoes_modelo::OCULTO / 2);
+    constexpr int PALAVRAS = V * M_VAGA * (dimensoes_modelo::OCULTO / 2);
     static_assert(PALAVRAS % 4 == 0, "the copy advances in 16 B words");
     __shared__ __attribute__((aligned(16))) uint32_t x_lds[PALAVRAS];
     const uint4* origem = reinterpret_cast<const uint4*>(x_f16);
@@ -870,14 +1287,15 @@ __device__ __forceinline__ const uint32_t* copiar_ativacao_cabeca_lds(const uint
  *   Com V ≤ VAGAS_ATIVACAO_CABECA_LDS, a ativação é lida de uma cópia na LDS
  *   (copiar_ativacao_cabeca_lds).
  */
-template <int V, bool BITPACK = false>
+template <int V, bool BITPACK = false, int M_ATIVOS = TOKENS_POR_VAGA * V>
 __global__ void __launch_bounds__(128) cabeca_faixa_lote_m16(const uint32_t* __restrict__ x_f16,
                                                              const uint8_t* __restrict__ peso,
                                                              const float* __restrict__ escala,
                                                              float* __restrict__ logits_saida) {
+    static_assert(M_ATIVOS == TOKENS_POR_VAGA * V || (V == 1 && M_ATIVOS == 1), "supported M_ATIVOS");
     constexpr int K = dimensoes_modelo::OCULTO;
-    constexpr int M_VAGA = TOKENS_POR_VAGA;
-    constexpr int V_BORB = 2 * M_VAGA;  // 8
+    constexpr int M_VAGA = (V == 1 && M_ATIVOS == 1) ? 1 : TOKENS_POR_VAGA;
+    constexpr int V_BORB = 2 * M_VAGA;
     constexpr int NL = f3s::cargas_unidade_int8<K, 2>();
 
     const uint32_t faixa = blockIdx.x;
@@ -890,9 +1308,10 @@ __global__ void __launch_bounds__(128) cabeca_faixa_lote_m16(const uint32_t* __r
     const int idx_b = f3s::indice_borboleta<V_BORB>(int(lane));
     const uint32_t r_lane = uint32_t(idx_b / M_VAGA);
     const uint32_t t_lane = uint32_t(idx_b - int(r_lane) * M_VAGA);
+    const bool unica = (lane & uint32_t((f3s::ONDA / V_BORB) - 1)) == 0u;
 
     const uint32_t* x_origem = x_f16;
-    if constexpr (V <= VAGAS_ATIVACAO_CABECA_LDS) x_origem = copiar_ativacao_cabeca_lds<V>(x_f16);
+    if constexpr (V <= VAGAS_ATIVACAO_CABECA_LDS) x_origem = copiar_ativacao_cabeca_lds<V, M_VAGA>(x_f16);
 
     bitpack_int8_lossless::VisaoBitpackInt8 vis_bp{};
     if constexpr (BITPACK) vis_bp = bitpack_int8_lossless::abrir_visao_bitpack_int8(peso);
@@ -932,7 +1351,7 @@ __global__ void __launch_bounds__(128) cabeca_faixa_lote_m16(const uint32_t* __r
             f3s::calcular_unidade_int8<K, 2, M_VAGA>(qv, x_unidade + size_t(v * M_VAGA) * (K / 2), int(lane), acc);
             f3s::reduzir_borboleta<V_BORB>(acc, int(lane));
             const float val = acc[0] * esc_col;
-            logits_saida[size_t(v * M_VAGA + int(t_lane)) * dimensoes_modelo::VOCABULARIO + col] = val;
+            if (unica) logits_saida[size_t(v * M_VAGA + int(t_lane)) * dimensoes_modelo::VOCABULARIO + col] = val;
         }
     }
 }
@@ -1015,27 +1434,51 @@ __device__ __forceinline__ void corpo_hc_baixo_wmma_s8_m16(const int8_t* __restr
     f3_gdn::v16i16 a2 = f3_gdn::ler_fragmento(pa + 32);
     f3_gdn::v16i16 a3 = f3_gdn::ler_fragmento(pa + 48);
 
+    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(W);
+    const auto vis_p6b = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W)
+                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+
     f3_gdn::v8f32 acc = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
+    const uint32_t idx16_base = uint32_t(n_clamp) * uint32_t(K >> 4) + uint32_t(onda * 4 + 2 * metade);
     const int8_t* pl = W + size_t(n_clamp) * leiaute_densas::passo_linha_int8(K) + onda * 64 + 32 * metade;
-    f3_gdn::v4i32 m0 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 0);
-    f3_gdn::v4i32 m1 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 1);
+    f3_gdn::v4i32 m0{}, m1{};
+    int8_6b_patch_lossless::PacotePar32Int8P6B pct_prox{};
+    if (eh_p6b) {
+        pct_prox = int8_6b_patch_lossless::pedir_par32_int8_6b_patch<false>(vis_p6b, idx16_base);
+    } else {
+        m0 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 0);
+        m1 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 1);
+    }
 #pragma unroll 1
     for (int f = 0; f < NFATIAS; ++f) {
-        const f3_gdn::v4i32 c0 = m0;
-        const f3_gdn::v4i32 c1 = m1;
+        f3_gdn::v4i32 c0 = m0;
+        f3_gdn::v4i32 c1 = m1;
+        const auto pct_cur = pct_prox;
         const f3_gdn::v16i16 b0 = a0;
         const f3_gdn::v16i16 b1 = a1;
         const f3_gdn::v16i16 b2 = a2;
         const f3_gdn::v16i16 b3 = a3;
         if (f + 1 < NFATIAS) {
             const int kf = (f + 1) * KT;
-            const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl + kf);
-            m0 = f3_gdn::carregar_peso<false>(p64 + 0);
-            m1 = f3_gdn::carregar_peso<false>(p64 + 1);
+            if (eh_p6b) {
+                pct_prox = int8_6b_patch_lossless::pedir_par32_int8_6b_patch<false>(
+                    vis_p6b, idx16_base + uint32_t(kf >> 4));
+            } else {
+                const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl + kf);
+                m0 = f3_gdn::carregar_peso<false>(p64 + 0);
+                m1 = f3_gdn::carregar_peso<false>(p64 + 1);
+            }
             a0 = f3_gdn::ler_fragmento(pa + kf + 0);
             a1 = f3_gdn::ler_fragmento(pa + kf + 16);
             a2 = f3_gdn::ler_fragmento(pa + kf + 32);
             a3 = f3_gdn::ler_fragmento(pa + kf + 48);
+        }
+        if (eh_p6b) {
+            int8_6b_patch_lossless::i32x4_p6b u0{}, u1{};
+            int8_6b_patch_lossless::reconstruir_par32_v4i32_int8_6b_patch(
+                vis_p6b, pct_cur, idx16_base + uint32_t((f * KT) >> 4), u0, u1);
+            c0 = __builtin_bit_cast(f3_gdn::v4i32, u0);
+            c1 = __builtin_bit_cast(f3_gdn::v4i32, u1);
         }
         f3_gdn::v4i32 o0;
 #pragma unroll
@@ -1108,13 +1551,16 @@ __device__ __forceinline__ void corpo_hc_cima_wmma_m16(const int8_t* __restrict_
                                                        const uint16_t* __restrict__ normado,
                                                        uint16_t* __restrict__ misturado,
                                                        const float* __restrict__ tap_res_hc = nullptr,
-                                                       uint16_t* __restrict__ tap_dst = nullptr,
-                                                       int tap_m_max = 0) {
+                                                       BancoTapsVerifyM16<(M + TOKENS_POR_VAGA - 1) / TOKENS_POR_VAGA> taps = {}) {
     static_assert(M >= 1 && M <= 16, "corpo_hc_cima_wmma_m16: M in 1..16");
     constexpr int K = f3_qsahc::LOWRANK;  // 320
     constexpr int PASSO = K + 8;          // 328
     constexpr int BLOCOS64 = K / 64;      // 5
     static_assert(K % 64 == 0, "LOWRANK multiple of 64");
+
+    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(W);
+    const auto vis_p6b = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W)
+                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
 
     __shared__ __attribute__((aligned(16))) uint16_t lds_x[M * PASSO];
 
@@ -1134,12 +1580,30 @@ __device__ __forceinline__ void corpo_hc_cima_wmma_m16(const int8_t* __restrict_
     float esc = 0.0f;
     float nv[8];
     if (ativa) {
-        const int8_t* pl = W + size_t(n) * leiaute_densas::passo_linha_int8(K) + 32 * metade;
+        if (eh_p6b) {
+            const uint32_t idx16_base = uint32_t(n) * uint32_t(K >> 4) + uint32_t(2 * metade);
+            int8_6b_patch_lossless::PacotePar32Int8P6B pct[BLOCOS64];
 #pragma unroll
-        for (int b = 0; b < BLOCOS64; ++b) {
-            const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl + b * 64);
-            w0[b] = f3_gdn::carregar_peso<false>(p64 + 0);
-            w1[b] = f3_gdn::carregar_peso<false>(p64 + 1);
+            for (int b = 0; b < BLOCOS64; ++b) {
+                pct[b] = int8_6b_patch_lossless::pedir_par32_int8_6b_patch<false>(
+                    vis_p6b, idx16_base + uint32_t(b * 4));
+            }
+#pragma unroll
+            for (int b = 0; b < BLOCOS64; ++b) {
+                int8_6b_patch_lossless::i32x4_p6b u0{}, u1{};
+                int8_6b_patch_lossless::reconstruir_par32_v4i32_int8_6b_patch(
+                    vis_p6b, pct[b], idx16_base + uint32_t(b * 4), u0, u1);
+                w0[b] = __builtin_bit_cast(f3_gdn::v4i32, u0);
+                w1[b] = __builtin_bit_cast(f3_gdn::v4i32, u1);
+            }
+        } else {
+            const int8_t* pl = W + size_t(n) * leiaute_densas::passo_linha_int8(K) + 32 * metade;
+#pragma unroll
+            for (int b = 0; b < BLOCOS64; ++b) {
+                const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl + b * 64);
+                w0[b] = f3_gdn::carregar_peso<false>(p64 + 0);
+                w1[b] = f3_gdn::carregar_peso<false>(p64 + 1);
+            }
         }
         esc = escala[n];
 #pragma unroll
@@ -1194,15 +1658,17 @@ __device__ __forceinline__ void corpo_hc_cima_wmma_m16(const int8_t* __restrict_
             const uint16_t mix_bf16 = f3_qsahc::f32_para_bf16(termo * (1.0f / f3_qsahc::HC));
             misturado[size_t(m) * f3_qsahc::HIDDEN + d] = mix_bf16;
             if constexpr (CAPTURAR_TAP) {
-                if (tap_dst != nullptr && m < tap_m_max) {
+                uint16_t* dst_v = taps.dst[m / TOKENS_POR_VAGA];
+                if (dst_v != nullptr) {
+                    const int m_loc = m % TOKENS_POR_VAGA;
                     if (tap_res_hc != nullptr) {
                         const float* base = tap_res_hc + size_t(m) * size_t(f3_qsahc::HC * f3_qsahc::HIDDEN);
                         const float s_tap = base[d] + base[f3_qsahc::HIDDEN + d] +
                                             base[2 * f3_qsahc::HIDDEN + d] + base[3 * f3_qsahc::HIDDEN + d];
-                        tap_dst[size_t(m) * size_t(5 * f3_qsahc::HIDDEN) + size_t(d)] =
+                        dst_v[size_t(m_loc) * size_t(5 * f3_qsahc::HIDDEN) + size_t(d)] =
                             f3_qsahc::f32_para_bf16(s_tap * 0.25f);
                     } else {
-                        tap_dst[size_t(m) * size_t(5 * f3_qsahc::HIDDEN) + size_t(d)] = mix_bf16;
+                        dst_v[size_t(m_loc) * size_t(5 * f3_qsahc::HIDDEN) + size_t(d)] = mix_bf16;
                     }
                 }
             }
@@ -1230,7 +1696,7 @@ __device__ __forceinline__ void corpo_hc_cima_wmma_m16(const int8_t* __restrict_
  *   L1/L2 (20–80 KiB) e antecipa pesos e fragmentos A do bloco K64 seguinte antes dos 4 WMMA do atual (δ = 0 contra a
  *   versão com LDS).
  */
-template <int V, int K, int KT, int ONDAS_BLK, int NTIL>
+template <int V, int K, int KT, int ONDAS_BLK, int NTIL, int M_ATIVOS = TOKENS_POR_VAGA * V>
 __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_wmma_lote_m16(const int8_t* __restrict__ W,
                                                                             const float* __restrict__ escala,
                                                                             const uint16_t* __restrict__ x,
@@ -1239,9 +1705,13 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_wmma_lote_m16(cons
                                                                             int passo_saida = 0,
                                                                             uint8_t mapa_saida = MAPA_SAIDA_LINEAR) {
     static_assert(K % KT == 0 && KT % 64 == 0, "KT must divide K and be a multiple of 64 (cache line)");
-    constexpr int M = TOKENS_POR_VAGA * V;
+    constexpr int M = M_ATIVOS;
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int NBLOCOS64 = K / 64;
+
+    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(W);
+    const auto vis_p6b = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W)
+                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
 
     const int lane = int(threadIdx.x & 31u);
     const int onda = int(threadIdx.x >> 5);
@@ -1267,26 +1737,38 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_wmma_lote_m16(cons
     f3_gdn::v16i16 a3 = f3_gdn::ler_fragmento(pa + 48);
 
     const int8_t* pl[NTIL];
+    uint32_t idx16_base[NTIL];
 #pragma unroll
     for (int t = 0; t < NTIL; ++t) {
-        const int n0 = n0_base + t * 16;
-        pl[t] = W + size_t(min(n0 + l16, N - 1)) * leiaute_densas::passo_linha_int8(K) + 32 * metade;
+        const int n_clamp = min(n0_base + t * 16 + l16, N - 1);
+        idx16_base[t] = uint32_t(n_clamp) * uint32_t(K >> 4) + uint32_t(2 * metade);
+        pl[t] = W + size_t(n_clamp) * leiaute_densas::passo_linha_int8(K) + 32 * metade;
     }
     f3_gdn::v4i32 m0[NTIL], m1[NTIL];
+    int8_6b_patch_lossless::PacotePar32Int8P6B pct_prox[NTIL];
+    if (eh_p6b) {
 #pragma unroll
-    for (int t = 0; t < NTIL; ++t) {
-        const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl[t]);
-        m0[t] = f3_gdn::carregar_peso<false>(p64 + 0);
-        m1[t] = f3_gdn::carregar_peso<false>(p64 + 1);
+        for (int t = 0; t < NTIL; ++t) {
+            pct_prox[t] = int8_6b_patch_lossless::pedir_par32_int8_6b_patch<false>(vis_p6b, idx16_base[t]);
+        }
+    } else {
+#pragma unroll
+        for (int t = 0; t < NTIL; ++t) {
+            const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl[t]);
+            m0[t] = f3_gdn::carregar_peso<false>(p64 + 0);
+            m1[t] = f3_gdn::carregar_peso<false>(p64 + 1);
+        }
     }
 
 #pragma unroll 1
     for (int g64 = 0; g64 < NBLOCOS64; ++g64) {
         f3_gdn::v4i32 c0[NTIL], c1[NTIL];
+        int8_6b_patch_lossless::PacotePar32Int8P6B pct_cur[NTIL];
 #pragma unroll
         for (int t = 0; t < NTIL; ++t) {
             c0[t] = m0[t];
             c1[t] = m1[t];
+            pct_cur[t] = pct_prox[t];
         }
         const f3_gdn::v16i16 b0 = a0;
         const f3_gdn::v16i16 b1 = a1;
@@ -1294,16 +1776,34 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_wmma_lote_m16(cons
         const f3_gdn::v16i16 b3 = a3;
         if (g64 + 1 < NBLOCOS64) {
             const int kf = (g64 + 1) * 64;
+            if (eh_p6b) {
 #pragma unroll
-            for (int t = 0; t < NTIL; ++t) {
-                const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl[t] + kf);
-                m0[t] = f3_gdn::carregar_peso<false>(p64 + 0);
-                m1[t] = f3_gdn::carregar_peso<false>(p64 + 1);
+                for (int t = 0; t < NTIL; ++t) {
+                    pct_prox[t] = int8_6b_patch_lossless::pedir_par32_int8_6b_patch<false>(
+                        vis_p6b, idx16_base[t] + uint32_t(kf >> 4));
+                }
+            } else {
+#pragma unroll
+                for (int t = 0; t < NTIL; ++t) {
+                    const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl[t] + kf);
+                    m0[t] = f3_gdn::carregar_peso<false>(p64 + 0);
+                    m1[t] = f3_gdn::carregar_peso<false>(p64 + 1);
+                }
             }
             a0 = f3_gdn::ler_fragmento(pa + kf + 0);
             a1 = f3_gdn::ler_fragmento(pa + kf + 16);
             a2 = f3_gdn::ler_fragmento(pa + kf + 32);
             a3 = f3_gdn::ler_fragmento(pa + kf + 48);
+        }
+        if (eh_p6b) {
+#pragma unroll
+            for (int t = 0; t < NTIL; ++t) {
+                int8_6b_patch_lossless::i32x4_p6b u0{}, u1{};
+                int8_6b_patch_lossless::reconstruir_par32_v4i32_int8_6b_patch(
+                    vis_p6b, pct_cur[t], idx16_base[t] + uint32_t(g64 * 4), u0, u1);
+                c0[t] = __builtin_bit_cast(f3_gdn::v4i32, u0);
+                c1[t] = __builtin_bit_cast(f3_gdn::v4i32, u1);
+            }
         }
 #pragma unroll
         for (int t = 0; t < NTIL; ++t) {
@@ -1355,17 +1855,21 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_wmma_lote_m16(cons
  * @llmdoc Grid (ceil(N/16)) × 128 (4 waves = Split-K S = 4). Usa apenas 768–3.072 B de LDS para a redução final
  *   acc0+acc1+acc2+acc3 (uma única barreira no kernel), antecipando pesos e fragmentos A da fatia f + 1 (δ = 0).
  */
-template <int V, int K>
+template <int V, int K, int M_ATIVOS = TOKENS_POR_VAGA * V>
 __global__ void __launch_bounds__(128) densa_w8a16_wmma_splitk4_lote_m16(const int8_t* __restrict__ W,
                                                                          const float* __restrict__ escala,
                                                                          const uint16_t* __restrict__ x,
                                                                          int N,
                                                                          float* __restrict__ saida) {
     static_assert(K % 256 == 0, "K must be a multiple of 256 for Split-K S = 4 with 64 B/wave");
-    constexpr int M = TOKENS_POR_VAGA * V;
+    constexpr int M = M_ATIVOS;
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int KT = 256;
     constexpr int NFATIAS = K / KT;
+
+    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(W);
+    const auto vis_p6b = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W)
+                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
 
     __shared__ float red[3 * M_PARES * 32];
 
@@ -1377,11 +1881,18 @@ __global__ void __launch_bounds__(128) densa_w8a16_wmma_splitk4_lote_m16(const i
     const int n0 = int(blockIdx.x) * 16;
     const int n_clamp = min(n0 + l16, N - 1);
     // Cada wave cobre 64 B contíguos da fatia KT = 256: metade 0 lê [0..31], metade 1 lê [32..63].
+    const uint32_t idx16_base = uint32_t(n_clamp) * uint32_t(K >> 4) + uint32_t(onda * 4 + 2 * metade);
     const int8_t* pl = W + size_t(n_clamp) * leiaute_densas::passo_linha_int8(K) + onda * 64 + 32 * metade;
     const uint16_t* pa = x + size_t(m_linha) * K + onda * 64;
 
-    f3_gdn::v4i32 m0 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 0);
-    f3_gdn::v4i32 m1 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 1);
+    f3_gdn::v4i32 m0{}, m1{};
+    int8_6b_patch_lossless::PacotePar32Int8P6B pct_prox{};
+    if (eh_p6b) {
+        pct_prox = int8_6b_patch_lossless::pedir_par32_int8_6b_patch<false>(vis_p6b, idx16_base);
+    } else {
+        m0 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 0);
+        m1 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 1);
+    }
     f3_gdn::v16i16 a0 = f3_gdn::ler_fragmento(pa + 0);
     f3_gdn::v16i16 a1 = f3_gdn::ler_fragmento(pa + 16);
     f3_gdn::v16i16 a2 = f3_gdn::ler_fragmento(pa + 32);
@@ -1390,21 +1901,34 @@ __global__ void __launch_bounds__(128) densa_w8a16_wmma_splitk4_lote_m16(const i
     f3_gdn::v8f32 acc = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll 1
     for (int f = 0; f < NFATIAS; ++f) {
-        const f3_gdn::v4i32 c0 = m0;
-        const f3_gdn::v4i32 c1 = m1;
+        f3_gdn::v4i32 c0 = m0;
+        f3_gdn::v4i32 c1 = m1;
+        const auto pct_cur = pct_prox;
         const f3_gdn::v16i16 b0 = a0;
         const f3_gdn::v16i16 b1 = a1;
         const f3_gdn::v16i16 b2 = a2;
         const f3_gdn::v16i16 b3 = a3;
         if (f + 1 < NFATIAS) {
             const int kf = (f + 1) * KT;
-            const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl + kf);
-            m0 = f3_gdn::carregar_peso<false>(p64 + 0);
-            m1 = f3_gdn::carregar_peso<false>(p64 + 1);
+            if (eh_p6b) {
+                pct_prox = int8_6b_patch_lossless::pedir_par32_int8_6b_patch<false>(
+                    vis_p6b, idx16_base + uint32_t(kf >> 4));
+            } else {
+                const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl + kf);
+                m0 = f3_gdn::carregar_peso<false>(p64 + 0);
+                m1 = f3_gdn::carregar_peso<false>(p64 + 1);
+            }
             a0 = f3_gdn::ler_fragmento(pa + kf + 0);
             a1 = f3_gdn::ler_fragmento(pa + kf + 16);
             a2 = f3_gdn::ler_fragmento(pa + kf + 32);
             a3 = f3_gdn::ler_fragmento(pa + kf + 48);
+        }
+        if (eh_p6b) {
+            int8_6b_patch_lossless::i32x4_p6b u0{}, u1{};
+            int8_6b_patch_lossless::reconstruir_par32_v4i32_int8_6b_patch(
+                vis_p6b, pct_cur, idx16_base + uint32_t(f * 16), u0, u1);
+            c0 = __builtin_bit_cast(f3_gdn::v4i32, u0);
+            c1 = __builtin_bit_cast(f3_gdn::v4i32, u1);
         }
         f3_gdn::v4i32 o0;
 #pragma unroll
@@ -1505,7 +2029,7 @@ __device__ __forceinline__ f3_gdn::v16i16 e2m1_16_para_bf16(uint32_t w0, uint32_
  *   num único lançamento com 0 B/lane de spill, eliminando 47 lançamentos separados por passo de verify em Flash-Next
  *   (36 em Qwen4) e preservando 100% da ordem de FMA e soma_wave32 (δ = 0).
  */
-template <int V, int K, int KT, int ONDAS_BLK = 8, int NTIL = 1, bool TEM_CAUDA_AB = false>
+template <int V, int K, int KT, int ONDAS_BLK = 8, int NTIL = 1, bool TEM_CAUDA_AB = false, int M_ATIVOS = TOKENS_POR_VAGA * V>
 __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(const uint8_t* __restrict__ W,
                                                                             const uint8_t* __restrict__ escala_e8m0,
                                                                             const uint16_t* __restrict__ x,
@@ -1520,7 +2044,7 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
     static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "V must be in 1..4");
     static_assert(K % KT == 0 && KT % 64 == 0, "KT must divide K and be a multiple of 64");
     static_assert(!TEM_CAUDA_AB || (K % 512 == 0), "TEM_CAUDA_AB requires K multiple of 512");
-    constexpr int M = TOKENS_POR_VAGA * V;
+    constexpr int M = M_ATIVOS;
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int NBLOCOS64 = K / 64;
     constexpr size_t GRUPOS_K = size_t(K / 32);
@@ -1541,17 +2065,24 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
             const int ln_ab = (int(blockIdx.x) - blocos_mxfp4) * ONDAS_BLK + onda;
             if (ln_ab >= N_ab) return;
             constexpr int FATIAS = K / 512;
+            const bool eh_p6b_ab = int8_6b_patch_lossless::eh_banco_int8_6b_patch(W_ab);
+            const auto vis_ab = eh_p6b_ab ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W_ab)
+                                          : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+            const uint32_t idx16_ab = uint32_t(ln_ab) * uint32_t(K >> 4) + uint32_t(lane);
             float acc_ab[M];
 #pragma unroll
             for (int m = 0; m < M; ++m) acc_ab[m] = 0.0f;
             const float esc = escala_ab[ln_ab];
             const f3_gdn::v4i32* ptr_w = reinterpret_cast<const f3_gdn::v4i32*>(W_ab + size_t(ln_ab) * leiaute_densas::passo_linha_int8(K)) + lane;
-            f3_gdn::v4i32 w_prox = f3_gdn::carregar_peso<true>(ptr_w);
+            f3_gdn::v4i32 w_prox{};
+            int8_6b_patch_lossless::PacoteBase16Int8P6B pct_prox{};
+            if (eh_p6b_ab) pct_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_ab, idx16_ab);
+            else w_prox = f3_gdn::carregar_peso<true>(ptr_w);
             __builtin_amdgcn_sched_barrier(0);
-#pragma unroll 1
-            for (int fi = 0; fi < FATIAS; ++fi) {
+            const auto executar_fatia_ab = [&](int fi, auto pedir_prox_tag) __attribute__((always_inline)) {
+                constexpr bool PEDIR_PROX = decltype(pedir_prox_tag)::value;
                 const int desl_x = fi * 64 + 2 * lane;
-                if constexpr (V <= 2) {
+                if constexpr (M <= 8) {
                     uint4 x_ab[M][2];
 #pragma unroll
                     for (int m = 0; m < M; ++m) {
@@ -1561,12 +2092,24 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
                     }
                     __builtin_amdgcn_sched_barrier(0);
                     const f3_gdn::v4i32 wv = w_prox;
-                    if (fi + 1 < FATIAS) w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
+                    const auto pct_cur = pct_prox;
+                    if constexpr (PEDIR_PROX) {
+                        if (eh_p6b_ab)
+                            pct_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(
+                                vis_ab, idx16_ab + uint32_t((fi + 1) * 32));
+                        else
+                            w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
+                    }
                     __builtin_amdgcn_sched_barrier(0);
                     float wf[16];
+                    if (eh_p6b_ab) {
+                        int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
+                            vis_ab, pct_cur, idx16_ab + uint32_t(fi * 32), wf);
+                    } else {
 #pragma unroll
-                    for (int j = 0; j < 16; ++j)
-                        wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+                        for (int j = 0; j < 16; ++j)
+                            wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+                    }
 #pragma unroll
                     for (int m = 0; m < M; ++m) {
                         float xf[16];
@@ -1577,13 +2120,19 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
                     }
                 } else {
                     const f3_gdn::v4i32 wv = w_prox;
-                    if (fi + 1 < FATIAS) w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
+                    const auto pct_cur = pct_prox;
                     float wf[16];
+                    if (eh_p6b_ab) {
+                        int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
+                            vis_ab, pct_cur, idx16_ab + uint32_t(fi * 32), wf);
+                    } else {
 #pragma unroll
-                    for (int j = 0; j < 16; ++j)
-                        wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+                        for (int j = 0; j < 16; ++j)
+                            wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+                    }
+                    uint4 x_ultimo_a{}, x_ultimo_b{};
 #pragma unroll 2
-                    for (int m = 0; m < M; ++m) {
+                    for (int m = 0; m < M - 1; ++m) {
                         const uint4* px = reinterpret_cast<const uint4*>(x + size_t(m) * K) + desl_x;
                         const uint4 a = px[0];
                         const uint4 b = px[1];
@@ -1593,8 +2142,34 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
 #pragma unroll
                         for (int j = 0; j < 16; ++j) acc_ab[m] = __builtin_fmaf(wf[j], xf[j], acc_ab[m]);
                     }
+                    {
+                        const uint4* px_last = reinterpret_cast<const uint4*>(x + size_t(M - 1) * K) + desl_x;
+                        x_ultimo_a = px_last[0];
+                        x_ultimo_b = px_last[1];
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+                    if constexpr (PEDIR_PROX) {
+                        if (eh_p6b_ab)
+                            pct_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(
+                                vis_ab, idx16_ab + uint32_t((fi + 1) * 32));
+                        else
+                            w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+                    {
+                        float xf[16];
+                        f3_qsahc::bf16x8_para_f32(x_ultimo_a, xf);
+                        f3_qsahc::bf16x8_para_f32(x_ultimo_b, xf + 8);
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) acc_ab[M - 1] = __builtin_fmaf(wf[j], xf[j], acc_ab[M - 1]);
+                    }
                 }
+            };
+            if constexpr (FATIAS > 1) {
+#pragma unroll 1
+                for (int fi = 0; fi < FATIAS - 1; ++fi) executar_fatia_ab(fi, std::true_type{});
             }
+            executar_fatia_ab(FATIAS - 1, std::false_type{});
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const float s = f3_qsahc::soma_wave32(acc_ab[m]);
@@ -1607,9 +2182,14 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
     const int tile0_base = (int(blockIdx.x) * ONDAS_BLK + onda) * NTIL;
     if (tile0_base >= num_tiles) return;
 
+    const bool eh_delta = (*reinterpret_cast<const uint32_t*>(escala_e8m0) == mxfp4_delta_e8m0::MAGICA_DELTA_E8M0);
+    const auto vis_delta = eh_delta ? mxfp4_delta_e8m0::abrir_visao_delta_e8m0(escala_e8m0)
+                                    : mxfp4_delta_e8m0::VisaoDeltaE8M0{};
+
     f3_gdn::v8f32 acc[NTIL];
     const uint8_t* pw[NTIL];
     const uint8_t* pe[NTIL];
+    uint32_t w32_base[NTIL];
     bool ativa[NTIL];
 #pragma unroll
     for (int t = 0; t < NTIL; ++t) {
@@ -1620,6 +2200,7 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
         const size_t no_ladrilho = size_t(metade) * 16u + size_t(l16);
         pw[t] = W + ladrilho * leiaute_densas::passo_ladrilho_mxfp4(K) + no_ladrilho * 16u;
         pe[t] = escala_e8m0 + ladrilho * GRUPOS_K * 16u + no_ladrilho;
+        w32_base[t] = uint32_t(ladrilho * (GRUPOS_K >> 1));
     }
     const uint16_t* pa = x + size_t(m_linha) * K;
 
@@ -1628,7 +2209,9 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
 #pragma unroll
     for (int t = 0; t < NTIL; ++t) {
         w_meu[t] = f3moe::carregar_peso<true>(pw[t]);
-        e_meu[t] = f3moe::carregar_escala<false>(pe[t]);
+        e_meu[t] = eh_delta
+                       ? mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(vis_delta, w32_base[t], uint32_t(lane))
+                       : f3moe::carregar_escala<false>(pe[t]);
     }
     f3_gdn::v16i16 a0 = f3_gdn::ler_fragmento(pa + 0);
     f3_gdn::v16i16 a1 = f3_gdn::ler_fragmento(pa + 16);
@@ -1653,7 +2236,10 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
 #pragma unroll
             for (int t = 0; t < NTIL; ++t) {
                 w_meu[t] = f3moe::carregar_peso<true>(pw[t] + off_g * 16u);
-                e_meu[t] = f3moe::carregar_escala<false>(pe[t] + off_g);
+                e_meu[t] = eh_delta
+                               ? mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(
+                                     vis_delta, w32_base[t] + uint32_t(g64 + 1), uint32_t(lane))
+                               : f3moe::carregar_escala<false>(pe[t] + off_g);
             }
             const int kf = (g64 + 1) * 64;
             a0 = f3_gdn::ler_fragmento(pa + kf + 0);
@@ -1718,7 +2304,7 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
  *   onda 0+1+2+3 (uma única barreira no kernel), streaming não temporal nos pesos MXFP4 (carregar_peso<true>) e escalas
  *   cacheáveis (carregar_escala<false>, δ = 0). O próprio código entra na L2 no início (CodigoAquecido).
  */
-template <int V, int K>
+template <int V, int K, int M_ATIVOS = TOKENS_POR_VAGA * V>
 __global__ void __launch_bounds__(128) densa_w4a16_wmma_splitk4_lote_m16(const uint8_t* __restrict__ W,
                                                                          const uint8_t* __restrict__ escala_e8m0,
                                                                          const uint16_t* __restrict__ x,
@@ -1726,11 +2312,15 @@ __global__ void __launch_bounds__(128) densa_w4a16_wmma_splitk4_lote_m16(const u
                                                                          float* __restrict__ saida) {
     static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "V must be in 1..4");
     static_assert(K % 256 == 0, "K must be a multiple of 256 for Split-K S = 4");
-    constexpr int M = TOKENS_POR_VAGA * V;
+    constexpr int M = M_ATIVOS;
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int KT = 256;
     constexpr int NFATIAS = K / KT;
     constexpr size_t GRUPOS_K = size_t(K / 32);
+
+    const bool eh_delta = (*reinterpret_cast<const uint32_t*>(escala_e8m0) == mxfp4_delta_e8m0::MAGICA_DELTA_E8M0);
+    const auto vis_delta = eh_delta ? mxfp4_delta_e8m0::abrir_visao_delta_e8m0(escala_e8m0)
+                                    : mxfp4_delta_e8m0::VisaoDeltaE8M0{};
 
     __shared__ float red[3 * M_PARES * 32];
     const CodigoAquecido<1> codigo;
@@ -1746,10 +2336,13 @@ __global__ void __launch_bounds__(128) densa_w4a16_wmma_splitk4_lote_m16(const u
     const size_t no_ladrilho = size_t(onda * 2 + metade) * 16u + size_t(l16);
     const uint8_t* pw = W + ladrilho * leiaute_densas::passo_ladrilho_mxfp4(K) + no_ladrilho * 16u;
     const uint8_t* pe = escala_e8m0 + ladrilho * GRUPOS_K * 16u + no_ladrilho;
+    const uint32_t w32_base = uint32_t(ladrilho * (GRUPOS_K >> 1) + size_t(onda));
     const uint16_t* pa = x + size_t(m_linha) * K + onda * 64;
 
     uint4 w_meu = f3moe::carregar_peso<true>(pw);
-    uint32_t e_meu = f3moe::carregar_escala<false>(pe);
+    uint32_t e_meu = eh_delta
+                         ? mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(vis_delta, w32_base, uint32_t(lane))
+                         : f3moe::carregar_escala<false>(pe);
     f3_gdn::v16i16 a0 = f3_gdn::ler_fragmento(pa + 0);
     f3_gdn::v16i16 a1 = f3_gdn::ler_fragmento(pa + 16);
     f3_gdn::v16i16 a2 = f3_gdn::ler_fragmento(pa + 32);
@@ -1767,7 +2360,10 @@ __global__ void __launch_bounds__(128) densa_w4a16_wmma_splitk4_lote_m16(const u
         if (f + 1 < NFATIAS) {
             const size_t off_g = size_t((f + 1) * 8) * 16u;
             w_meu = f3moe::carregar_peso<true>(pw + off_g * 16u);
-            e_meu = f3moe::carregar_escala<false>(pe + off_g);
+            e_meu = eh_delta
+                        ? mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(
+                              vis_delta, w32_base + uint32_t((f + 1) * 4), uint32_t(lane))
+                        : f3moe::carregar_escala<false>(pe + off_g);
             const int kf = (f + 1) * KT;
             a0 = f3_gdn::ler_fragmento(pa + kf + 0);
             a1 = f3_gdn::ler_fragmento(pa + kf + 16);
@@ -1870,10 +2466,9 @@ __global__ void __launch_bounds__(256) densa_hc_cima_wmma_lote_m16(const int8_t*
                                                                    const uint16_t* __restrict__ normado,
                                                                    uint16_t* __restrict__ misturado,
                                                                    const float* __restrict__ tap_res_hc = nullptr,
-                                                                   uint16_t* __restrict__ tap_dst = nullptr,
-                                                                   int tap_m_max = 0) {
+                                                                   BancoTapsVerifyM16<V> taps = {}) {
     corpo_hc_cima_wmma_m16<TOKENS_POR_VAGA * V, CAPTURAR_TAP>(
-        W, escala, x, normado, misturado, tap_res_hc, tap_dst, tap_m_max);
+        W, escala, x, normado, misturado, tap_res_hc, taps);
 }
 
 /**
@@ -1891,12 +2486,12 @@ __global__ void __launch_bounds__(256) densa_hc_cima_wmma_lote_m16(const int8_t*
  *   30–40 barreiras __syncthreads() por CTA lendo x (20–80 KiB) direto do L1/L2, antecipando os pesos do bloco K64
  *   seguinte e mantendo a exata ordem de acumulação sub = 0, 1, 2, 3 (k+0, k+16, k+32, k+48) e a partição K7c (δ = 0).
  */
-template <int V, bool BITPACK = false>
+template <int V, bool BITPACK = false, int M_ATIVOS = TOKENS_POR_VAGA * V>
 __global__ void __launch_bounds__(256) cabeca_faixa_wmma_lote_m16(const uint16_t* __restrict__ x,
                                                                   const uint8_t* __restrict__ peso,
                                                                   const float* __restrict__ escala,
                                                                   float* __restrict__ logits_saida) {
-    constexpr int M = TOKENS_POR_VAGA * V;
+    constexpr int M = M_ATIVOS;
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int K = dimensoes_modelo::OCULTO;  // 2560 ou 2048
     constexpr int NBLOCOS64 = K / 64;            // 40 ou 32

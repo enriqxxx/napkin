@@ -24,6 +24,7 @@
 #include "porta_expansao.h"
 #include "reducao.h"
 #include "../f3_moe/roteador_f3.h"
+#include "../topologia_wgp.h"
 
 namespace moe_grande {
 static_assert(PASSO_TRABALHO_ROTEADOR == candidato::BYTES_TRABALHO &&
@@ -97,8 +98,12 @@ constexpr uint32_t GRUPOS_FAIXA_PREFILL = 128 / LINHAS_BLOCO_PREFILL;
 constexpr uint32_t CARGAS_LINHA_PREFILL = OCULTO / (32 * 8);
 /** Bytes de uma linha de W_gate ou de um token de h (BF16). */
 constexpr uint32_t BYTES_LINHA_PREFILL = OCULTO * 2;
-/** Ondas por SIMD pedidas ao alocador na projeção (teto de 1536/8 = 192 VGPRs). */
+/** Ondas por SIMD pedidas ao alocador na projeção (teto de 192 VGPRs: 1536/8 no gfx1151, 1024/5 em gfx1150/1152). */
+#if defined(__gfx1151__)
 constexpr uint32_t ONDAS_SIMD_ROTEADOR_PREFILL = 8;
+#else
+constexpr uint32_t ONDAS_SIMD_ROTEADOR_PREFILL = 5;
+#endif
 /** Linhas de W_gate e tokens de h na LDS da CTA. */
 constexpr uint32_t ENTRADAS_LDS_PREFILL = LINHAS_BLOCO_PREFILL + TOKENS_BLOCO_PREFILL;
 /** Entradas da LDS que cada onda traz da memória global. */
@@ -552,18 +557,12 @@ inline void enfileirar_agrupamento_segmentos(Entrada e, Agrupamento a, hipStream
     hipLaunchKernelGGL(dispersar_rotas,dim3(d.grupos),dim3(TAMANHO_BLOCO),0,fluxo,e,a); exigir_HIP(hipGetLastError());
 }
 
-/** CUs por WGP do gfx1151 em modo WGP (o runtime HIP relata os WGPs como multiprocessadores). */
+/** CUs por WGP do RDNA 3.5 em modo WGP (o runtime HIP relata os WGPs como multiprocessadores). */
 constexpr uint32_t CUS_POR_WGP = 2;
-/** WGPs do produto (Radeon 8060S: 40 CUs). */
-constexpr uint32_t WGPS = 40 / CUS_POR_WGP;
 /** SIMD32 por WGP (dois por CU). */
 constexpr uint32_t SIMDS_POR_WGP = 4;
 /** Teto de ondas residentes por SIMD no RDNA3.5. */
 constexpr uint32_t ONDAS_MAXIMAS_POR_SIMD = 16;
-/** VGPRs por lane no arquivo de um SIMD em wave32 (tabela do alvo). */
-constexpr uint32_t VGPRS_POR_SIMD = 1536;
-/** Grânulo de alocação de VGPR em wave32 (tabela do alvo). */
-constexpr uint32_t GRANULO_VGPR = 24;
 /** VGPRs arquiteturais máximos por onda. */
 constexpr uint32_t VGPRS_MAXIMOS_POR_ONDA = 256;
 /** LDS de um WGP em modo WGP: 64 KiB por CU. */
@@ -587,9 +586,11 @@ static_assert(TAMANHO_BLOCO % 32 == 0 && TAMANHO_BLOCO_REDUCAO % 32 == 0 && TAMA
  */
 inline uint32_t blocos_residentes_por_WGP(uint32_t VGPRs, uint32_t bytesLDS, uint32_t ondasPorCTA) {
     if(VGPRs == 0 || VGPRs > VGPRS_MAXIMOS_POR_ONDA || bytesLDS > BYTES_LDS_POR_WGP || ondasPorCTA == 0)
-        throw std::runtime_error("Large MoE: kernel resources outside the gfx1151 target");
-    const uint32_t alocados = (VGPRs + GRANULO_VGPR - 1) / GRANULO_VGPR * GRANULO_VGPR;
-    const uint32_t ondasPorSIMD = std::min(ONDAS_MAXIMAS_POR_SIMD, VGPRS_POR_SIMD / alocados);
+        throw std::runtime_error("Large MoE: kernel resources outside the RDNA 3.5 target");
+    const uint32_t granulo = megakernel::topologia_wgp::granulo_vgpr_atual();
+    const uint32_t vgprsPorSIMD = megakernel::topologia_wgp::vgprs_por_simd_atual();
+    const uint32_t alocados = (VGPRs + granulo - 1) / granulo * granulo;
+    const uint32_t ondasPorSIMD = std::min(ONDAS_MAXIMAS_POR_SIMD, vgprsPorSIMD / alocados);
     const uint32_t porVGPR = SIMDS_POR_WGP * ondasPorSIMD / ondasPorCTA;
     const uint32_t porLDS = bytesLDS ? BYTES_LDS_POR_WGP / bytesLDS : porVGPR;
     const uint32_t blocos = std::min(porVGPR, porLDS);
@@ -598,21 +599,25 @@ inline uint32_t blocos_residentes_por_WGP(uint32_t VGPRs, uint32_t bytesLDS, uin
 }
 
 /**
- * Grade residente de um kernel, a partir dos atributos do código objeto carregado.
+ * Grade residente de um kernel, a partir dos atributos do código objeto carregado e dos WGPs ativos do dispositivo.
  * @param kernel ponteiro do kernel HIP
  * @param threads threads da CTA com que o kernel é lançado
- * @return WGPS vezes as CTAs residentes por WGP
+ * @param wgps quantidade de WGPs do dispositivo HIP corrente
+ * @return `wgps` vezes as CTAs residentes por WGP
  * @throws std::runtime_error em falha HIP ou recursos fora do alvo
  * @llmdoc hipFuncGetAttributes só lê os metadados do código objeto (VGPRs e LDS
- *   estática); não lança, não sincroniza e não consulta ocupação do runtime.
+ *   estática); não lança, não sincroniza e não consulta ocupação do runtime. Com `wgps` real (`20` no `gfx1151`,
+ *   `8` no `gfx1150`, `2` no `gfx1152`), toda a grade cabe simultaneamente residente nos WGPs físicos, eliminando
+ *   deadlock em `calcular_reducao<true>` com `hipExtAnyOrderLaunch`.
  */
 template <typename Kernel>
-inline uint32_t grade_residente(Kernel kernel, uint32_t threads) {
+inline uint32_t grade_residente(Kernel kernel, uint32_t threads,
+                                uint32_t wgps = megakernel::topologia_wgp::wgps_dispositivo_atual()) {
     hipFuncAttributes atributos{};
     exigir_HIP(hipFuncGetAttributes(&atributos, reinterpret_cast<const void*>(kernel)));
     if(atributos.numRegs <= 0 || atributos.maxThreadsPerBlock < int(threads))
         throw std::runtime_error("Large MoE: kernel attributes outside the contract");
-    return WGPS * blocos_residentes_por_WGP(uint32_t(atributos.numRegs), uint32_t(atributos.sharedSizeBytes),
+    return wgps * blocos_residentes_por_WGP(uint32_t(atributos.numRegs), uint32_t(atributos.sharedSizeBytes),
         threads / 32);
 }
 
@@ -628,20 +633,34 @@ struct GradeAritmetica {
 };
 
 /**
- * Grades da aritmética, calculadas uma vez por processo.
- * @return grade residente de cada kernel
+ * Grades da aritmética dimensionadas para os WGPs do dispositivo HIP corrente.
+ * @return grade residente de cada kernel para o par `(dispositivo, wgps)` atual
  * @throws std::runtime_error em falha HIP ou recursos fora do alvo
- * @llmdoc Inicialização estática local: os atributos são lidos na primeira
- *   chamada e reaproveitados; falha na leitura relança e tenta de novo na chamada
- *   seguinte. O código objeto já foi carregado pela reserva do prefill grande.
- *   A porta tem CTA de TAMANHO_BLOCO_PORTA threads; a redução, de TAMANHO_BLOCO_REDUCAO.
+ * @llmdoc Cacheia os atributos por `(dispositivo, wgps)` e recalcula automaticamente se `hipSetDevice` ou
+ *   `NAPKIN_SIMULAR_WGPS` alterar a topologia ativa. A porta tem CTA de `TAMANHO_BLOCO_PORTA` threads; a redução, de
+ *   `TAMANHO_BLOCO_REDUCAO`.
  */
 inline GradeAritmetica obter_grade_aritmetica() {
-    static const GradeAritmetica grade{
-        grade_residente(calcular_porta_expansao, TAMANHO_BLOCO_PORTA),
-        std::min(grade_residente(calcular_reducao<false>, TAMANHO_BLOCO_REDUCAO),
-                 grade_residente(calcular_reducao<true>, TAMANHO_BLOCO_REDUCAO))};
-    return grade;
+    const uint32_t wgps = megakernel::topologia_wgp::wgps_dispositivo_atual();
+    int dev = 0;
+    (void)hipGetDevice(&dev);
+    struct CacheGradeThread {
+        int dev = -1;
+        uint32_t wgps = 0u;
+        GradeAritmetica grade{};
+    };
+    thread_local CacheGradeThread cache{};
+    if (cache.dev == dev && cache.wgps == wgps) {
+        return cache.grade;
+    }
+    const GradeAritmetica nova{
+        grade_residente(calcular_porta_expansao, TAMANHO_BLOCO_PORTA, wgps),
+        std::min(grade_residente(calcular_reducao<false>, TAMANHO_BLOCO_REDUCAO, wgps),
+                 grade_residente(calcular_reducao<true>, TAMANHO_BLOCO_REDUCAO, wgps))};
+    cache.dev = dev;
+    cache.wgps = wgps;
+    cache.grade = nova;
+    return nova;
 }
 
 /**
@@ -764,13 +783,15 @@ inline void enfileirar_aritmetica(Entrada e, Agrupamento a, Bancos b, Saidas s, 
     const std::function<void()>* entre_porta_e_reducao = nullptr,
     bool reducao_sem_barreira = false,
     bool porta_sem_barreira = false) {
+    const uint32_t wgps = megakernel::topologia_wgp::wgps_dispositivo_atual();
     const GradeAritmetica grade = obter_grade_aritmetica();
     exigir_aritmetica(b,s);
     exigir_acumulador_reducao(e,a,s);
     exigir_ponteiro(a.bilhete_porta,4);
     exigir_ponteiro(a.faixas_porta,16);
     const bool tem_entre = (entre_porta_e_reducao != nullptr && static_cast<bool>(*entre_porta_e_reducao));
-    const uint32_t flags_porta = porta_sem_barreira ? uint32_t(hipExtAnyOrderLaunch) : 0u;
+    const bool porta_co_residente = porta_sem_barreira && (wgps >= 20u);
+    const uint32_t flags_porta = porta_co_residente ? uint32_t(hipExtAnyOrderLaunch) : 0u;
     Agrupamento porta = a;
     porta.faixas = a.faixas_porta;
     void* args_porta[] = {&e, &porta, &b, &s};

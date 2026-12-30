@@ -43,6 +43,8 @@
 #include <filesystem>
 #include <memory>
 #include "../native/gfx1151/mistral5/npu_mistral5_e3.hip.h"
+#include "../native/gfx1151/npu_e3/arbitro_npu_multiprocesso.h"
+#include "../native/gfx1151/prefill_denso/envio_fluxo.h"
 #include "../native/gfx1151/modelos/mistral5_nano.h"
 #include "carregador_pesos_mistral5.h"
 #include "lookup_draft.h"
@@ -860,9 +862,23 @@ struct EstadoVagaMistral5HIP {
             const size_t al = ((bytes + 255u) / 256u) * 256u;
             alocacoes_.reserve(alocacoes_.size() + 1u);
             void* p = nullptr;
-            if (hipMalloc(&p, al) != hipSuccess || hipMemset(p, 0, al) != hipSuccess) {
+            const hipError_t e_m = hipMalloc(&p, al);
+            if (e_m != hipSuccess || !p || hipMemset(p, 0, al) != hipSuccess) {
+                if (e_m == hipErrorOutOfMemory) (void)hipGetLastError();
                 if (p) (void)hipFree(p);
                 throw std::runtime_error("EstadoVagaMistral5HIP: hipMalloc/hipMemset failure");
+            }
+            alocacoes_.push_back(p);
+            return p;
+        };
+        auto alocar_sem_z = [&](size_t bytes) -> void* {
+            const size_t al = ((bytes + 255u) / 256u) * 256u;
+            alocacoes_.reserve(alocacoes_.size() + 1u);
+            void* p = nullptr;
+            const hipError_t e_m = hipMalloc(&p, al);
+            if (e_m != hipSuccess || !p) {
+                if (e_m == hipErrorOutOfMemory) (void)hipGetLastError();
+                throw std::runtime_error("EstadoVagaMistral5HIP: hipMalloc failure");
             }
             alocacoes_.push_back(p);
             return p;
@@ -883,12 +899,12 @@ struct EstadoVagaMistral5HIP {
             throw std::runtime_error("EstadoVagaMistral5HIP: hipMemcpy of tabela_paginas failed");
         }
         for (int i = 0; i < CAMADAS_DSA_TOTAL; ++i) {
-            dsa_k_fp8[i] = static_cast<uint8_t*>(alocar_z(size_t(contexto) * DSA_DIM_CABECA));
-            dsa_k_esc[i] = static_cast<float*>(alocar_z(size_t(contexto) * sizeof(float)));
-            dsa_v_fp8[i] = static_cast<uint8_t*>(alocar_z(size_t(contexto) * DSA_DIM_CABECA));
-            dsa_v_esc[i] = static_cast<float*>(alocar_z(size_t(contexto) * sizeof(float)));
-            dsa_idx_k_fp8[i] = static_cast<uint8_t*>(alocar_z(size_t(contexto) * DSA_IDX_DIM));
-            dsa_idx_k_esc[i] = static_cast<float*>(alocar_z(size_t(contexto) * sizeof(float)));
+            dsa_k_fp8[i] = static_cast<uint8_t*>(alocar_sem_z(size_t(contexto) * DSA_DIM_CABECA));
+            dsa_k_esc[i] = static_cast<float*>(alocar_sem_z(size_t(contexto) * sizeof(float)));
+            dsa_v_fp8[i] = static_cast<uint8_t*>(alocar_sem_z(size_t(contexto) * DSA_DIM_CABECA));
+            dsa_v_esc[i] = static_cast<float*>(alocar_sem_z(size_t(contexto) * sizeof(float)));
+            dsa_idx_k_fp8[i] = static_cast<uint8_t*>(alocar_sem_z(size_t(contexto) * DSA_IDX_DIM));
+            dsa_idx_k_esc[i] = static_cast<float*>(alocar_sem_z(size_t(contexto) * sizeof(float)));
         }
 
         const size_t M = max_m;
@@ -946,7 +962,9 @@ struct EstadoVagaMistral5HIP {
         const size_t off_tok_out = alinhar64(off_vis_idx + tam_vis_idx);
         const size_t off_param_am = alinhar64(off_tok_out + 4u * sizeof(int32_t));
         const size_t total_fixado = alinhar64(off_param_am + sizeof(megakernel::amostragem::ParamAmostragemDev));
-        if (hipHostMalloc(&bloco_host_fixado_, total_fixado, hipHostMallocDefault) != hipSuccess) {
+        const hipError_t e_hm = hipHostMalloc(&bloco_host_fixado_, total_fixado, hipHostMallocDefault);
+        if (e_hm != hipSuccess || !bloco_host_fixado_) {
+            if (e_hm == hipErrorOutOfMemory) (void)hipGetLastError();
             bloco_host_fixado_ = nullptr;
             throw std::runtime_error("EstadoVagaMistral5HIP: hipHostMalloc failure");
         }
@@ -1097,7 +1115,9 @@ struct ArenaPrefillMistral5HIP {
             const size_t al = ((bytes + 255u) / 256u) * 256u;
             alocacoes_.reserve(alocacoes_.size() + 1u);
             void* p = nullptr;
-            if (hipMalloc(&p, al) != hipSuccess || !p) {
+            const hipError_t e_al = hipMalloc(&p, al);
+            if (e_al != hipSuccess || !p) {
+                if (e_al == hipErrorOutOfMemory) (void)hipGetLastError();
                 liberar();
                 throw std::runtime_error("ArenaPrefillMistral5HIP: hipMalloc failure");
             }
@@ -1152,7 +1172,9 @@ struct ArenaPrefillMistral5HIP {
         }
         const size_t bytes_tok_pin = M * sizeof(int32_t);
         const size_t total_pin = 4u * bytes_tok_pin + 64u;
-        if (hipHostMalloc(&bloco_host_pin_, total_pin, hipHostMallocMapped) != hipSuccess || !bloco_host_pin_) {
+        const hipError_t e_pin = hipHostMalloc(&bloco_host_pin_, total_pin, hipHostMallocMapped);
+        if (e_pin != hipSuccess || !bloco_host_pin_) {
+            if (e_pin == hipErrorOutOfMemory) (void)hipGetLastError();
             liberar();
             throw std::runtime_error("ArenaPrefillMistral5HIP: hipHostMallocMapped failure");
         }
@@ -1258,10 +1280,15 @@ public:
             colunas.lista[i] = uint16_t(c);
             colunas.mapa[c >> 5] |= 1u << (c & 31u);
         }
-        if (hipMalloc(reinterpret_cast<void**>(&lm_plano_), size_t(M5_CABECA_BYTES_PLANO)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&lm_par_), bytes_par) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&lm_colunas_), sizeof(colunas)) != hipSuccess ||
-            (!cabeca_int8() && hipMalloc(reinterpret_cast<void**>(&lm_escala_), size_t(VOCABULARIO) * sizeof(float)) != hipSuccess) ||
+        auto alocar_lm = [](void** dst, size_t bytes) -> bool {
+            const hipError_t e = hipMalloc(dst, bytes);
+            if (e == hipErrorOutOfMemory) (void)hipGetLastError();
+            return (e == hipSuccess && *dst != nullptr);
+        };
+        if (!alocar_lm(reinterpret_cast<void**>(&lm_plano_), size_t(M5_CABECA_BYTES_PLANO)) ||
+            !alocar_lm(reinterpret_cast<void**>(&lm_par_), bytes_par) ||
+            !alocar_lm(reinterpret_cast<void**>(&lm_colunas_), sizeof(colunas)) ||
+            (!cabeca_int8() && !alocar_lm(reinterpret_cast<void**>(&lm_escala_), size_t(VOCABULARIO) * sizeof(float))) ||
             hipMemcpy(lm_colunas_, &colunas, sizeof(colunas), hipMemcpyHostToDevice) != hipSuccess) {
             liberar_triagem_();
             throw std::runtime_error("ExecutorMistral5HIP: hipMalloc failed for the lm_head triage plane");
@@ -1335,15 +1362,26 @@ public:
      * Monta a sessão NPU XDNA 2 zero-drain (`_lr_urtp`, `K = 1536`) pré-formatando os pesos cedidos dos 44 blocos em RAM.
      *
      * @param pasta_npu diretório dos contratos `.e3` instalados em `kernels/mistral-5-nano/npu`
+     * @param modo_eco verdadeiro com `--eco-mode` (`< 40 W`), omitindo a exigência de modo Turbo XRT na NPU
      * @return void
      * @throws std::exception em falha de abertura XRT, confirmação Turbo ou formatação dos pesos
      */
-    void montar_sessao_npu(const std::filesystem::path& pasta_npu) const {
+    void montar_sessao_npu(const std::filesystem::path& pasta_npu, bool modo_eco = false) const {
         arena_prefill_.garantir();
         if (!sessao_npu_) {
             sessao_npu_ = std::make_unique<megakernel::mistral5::npu_e3::SessaoNPUMistral5E3>();
         }
-        sessao_npu_->montar(pasta_npu, pesos_);
+        sessao_npu_->montar(pasta_npu, pesos_, modo_eco || npu_entrada_maxima_);
+    }
+
+    /** Garante drenagem completa do stream da vaga e do trabalhador XRT antes de soltar a trava multi-processo da NPU. */
+    void drenar_npu_linha(EstadoVagaMistral5HIP& vaga) const noexcept {
+        if (vaga.stream_exec != nullptr) {
+            (void)hipStreamSynchronize(vaga.stream_exec);
+        }
+        if (sessao_npu_) {
+            try { sessao_npu_->aguardar_ociosa(); } catch (...) {}
+        }
     }
 
     /**
@@ -1437,7 +1475,7 @@ public:
                                     uint32_t tokens, uint32_t somar, hipStream_t stream,
                                     const uint16_t* wide_in_read_logit, const uint16_t* wide_in_norm,
                                     uint16_t* wide_out_buf, const uint16_t* wide_out_write,
-                                    const uint16_t* wide_out_ret) {
+                                    const uint16_t* wide_out_ret, bool ao_lado = false) {
         using namespace megakernel::mistral5;
         if (m.formato == FormatoMatrizDensa::INT8PorCanal && (m.colunas % 16u) != 0u) {
             throw std::runtime_error("ExecutorMistral5HIP::lancar_densa_passos: INT8 K must be a multiple of 16");
@@ -1449,19 +1487,17 @@ public:
             const dim3 grade((m.linhas + 8u * uint32_t(REP) - 1u) / (8u * uint32_t(REP)), (tokens + uint32_t(TM) - 1u) / uint32_t(TM));
             if (m.formato == FormatoMatrizDensa::INT8PorCanal) {
                 if constexpr (forma_gemv_int8_m5(TM, REP, PASSOS, FUSAO_ENTRADA, FUSAO_SAIDA)) {
-                    hipLaunchKernelGGL((mistral5_gemv_int8_m16<TM, REP, PASSOS, FUSAO_ENTRADA, FUSAO_SAIDA>), grade, dim3(256u), 0, stream,
-                                       x, reinterpret_cast<const int8_t*>(m.dados), m.escalas_f32,
-                                       y_bf16, y_f32, tokens, m.linhas, m.colunas, somar,
-                                       wide_in_read_logit, wide_in_norm, wide_out_buf, wide_out_write, wide_out_ret);
-                    checar_lancamento_hip("mistral5_gemv_int8_m16");
+                    lancar_kernel(mistral5_gemv_int8_m16<TM, REP, PASSOS, FUSAO_ENTRADA, FUSAO_SAIDA>, grade, dim3(256u), stream, ao_lado,
+                                  x, reinterpret_cast<const int8_t*>(m.dados), m.escalas_f32,
+                                  y_bf16, y_f32, tokens, m.linhas, m.colunas, somar,
+                                  wide_in_read_logit, wide_in_norm, wide_out_buf, wide_out_write, wide_out_ret);
                     return;
                 }
             } else if (m.formato == FormatoMatrizDensa::MXFP4Bloco32) {
                 if constexpr (forma_gemv_mxfp4_m5(REP, PASSOS, FUSAO_ENTRADA, FUSAO_SAIDA)) {
-                    hipLaunchKernelGGL((mistral5_gemv_mxfp4_m16<TM, REP, PASSOS, FUSAO_ENTRADA, FUSAO_SAIDA>), grade, dim3(256u), 0, stream,
-                                       x, m.dados, m.escalas_e8m0, y_bf16, tokens, m.linhas, m.colunas, somar,
-                                       wide_in_read_logit, wide_in_norm, wide_out_buf, wide_out_write, wide_out_ret);
-                    checar_lancamento_hip("mistral5_gemv_mxfp4_m16");
+                    lancar_kernel(mistral5_gemv_mxfp4_m16<TM, REP, PASSOS, FUSAO_ENTRADA, FUSAO_SAIDA>, grade, dim3(256u), stream, ao_lado,
+                                  x, m.dados, m.escalas_e8m0, y_bf16, tokens, m.linhas, m.colunas, somar,
+                                  wide_in_read_logit, wide_in_norm, wide_out_buf, wide_out_write, wide_out_ret);
                     return;
                 }
             }
@@ -1506,7 +1542,8 @@ public:
                                    const uint16_t* wide_in_norm = nullptr,
                                    uint16_t* wide_out_buf = nullptr,
                                    const uint16_t* wide_out_write = nullptr,
-                                   const uint16_t* wide_out_ret = nullptr) {
+                                   const uint16_t* wide_out_ret = nullptr,
+                                   bool ao_lado = false) {
         using namespace megakernel::mistral5;
         if constexpr (FUSAO_ENTRADA == 1) {
             if (m.colunas != uint32_t(dimensoes_mistral5::OCULTO)) {
@@ -1520,22 +1557,21 @@ public:
                     throw std::runtime_error("ExecutorMistral5HIP::lancar_densa_fusao: invalid shape for the sparse w2 projection");
                 }
                 auto lancar_esparsa = [&]<int TM>() {
-                    hipLaunchKernelGGL(megakernel::mistral5::mistral5_gemv_w2_esparso_m5<TM>,
-                                       dim3(m.linhas / 256u, (tokens + uint32_t(TM) - 1u) / uint32_t(TM)), dim3(512u), 0, stream,
-                                       x, m.dados_coluna, m.escalas_coluna, y_bf16, tokens, m.linhas, m.colunas, somar,
-                                       wide_out_buf, wide_out_write, wide_out_ret);
+                    lancar_kernel(megakernel::mistral5::mistral5_gemv_w2_esparso_m5<TM>,
+                                  dim3(m.linhas / 256u, (tokens + uint32_t(TM) - 1u) / uint32_t(TM)), dim3(512u), stream, ao_lado,
+                                  x, m.dados_coluna, m.escalas_coluna, y_bf16, tokens, m.linhas, m.colunas, somar,
+                                  wide_out_buf, wide_out_write, wide_out_ret);
                 };
                 if (tokens == 1u) lancar_esparsa.template operator()<1>();
                 else if (tokens == 2u) lancar_esparsa.template operator()<2>();
                 else lancar_esparsa.template operator()<4>();
-                checar_lancamento_hip("mistral5_gemv_w2_esparso_m5");
                 return;
             }
         }
         auto lancar = [&]<uint32_t PASSOS>(std::integral_constant<uint32_t, PASSOS>) {
             lancar_densa_passos<PASSOS, FUSAO_ENTRADA, FUSAO_SAIDA>(m, x, y_bf16, y_f32, tokens, somar, stream,
                                                                     wide_in_read_logit, wide_in_norm, wide_out_buf,
-                                                                    wide_out_write, wide_out_ret);
+                                                                    wide_out_write, wide_out_ret, ao_lado);
         };
         const uint32_t passos = passos_gemv_m5(m.colunas);
         if constexpr (FUSAO_ENTRADA == 1 || FUSAO_SAIDA == 2) {
@@ -1555,8 +1591,9 @@ public:
 
     /** Wrapper padrão sem fusões de prólogo/epílogo. */
     static void lancar_densa(const MatrizDensaGPU& m, const uint16_t* x, uint16_t* y_bf16, float* y_f32,
-                             uint32_t tokens, uint32_t somar, hipStream_t stream) {
-        lancar_densa_fusao<0, 0>(m, x, y_bf16, y_f32, tokens, somar, stream);
+                             uint32_t tokens, uint32_t somar, hipStream_t stream, bool ao_lado = false) {
+        lancar_densa_fusao<0, 0>(m, x, y_bf16, y_f32, tokens, somar, stream,
+                                 nullptr, nullptr, nullptr, nullptr, nullptr, ao_lado);
     }
 
     /** Projeção de um lançamento conjunto: matriz, entrada e uma das duas saídas. */
@@ -1569,7 +1606,7 @@ public:
 
     /**
      * Despacha projeções densas independentes de `3072` colunas: as MXFP4 e as INT8 pequenas dividem um lançamento; as
-     * demais saem sozinhas.
+     * demais saem sozinhas (co-lançadas com `ao_lado = true` após o primeiro kernel da chamada).
      *
      * @param itens projeções; nenhuma pode ler a saída de outra
      * @param tokens quantidade M
@@ -1580,6 +1617,7 @@ public:
         using namespace megakernel::mistral5;
         GrupoEntradaM5 grupo{};
         uint32_t blocos_i8 = 0u;
+        bool ja_lancou = false;
         for (const auto& it : itens) {
             const bool cabe = (it.m.colunas == uint32_t(dimensoes_mistral5::OCULTO));
             if (cabe && it.m.formato == FormatoMatrizDensa::MXFP4Bloco32 && it.y_bf16 != nullptr &&
@@ -1593,25 +1631,24 @@ public:
                                                             it.y_bf16, it.y_f32, it.m.linhas, blocos_i8};
                 blocos_i8 += (it.m.linhas + 7u) / 8u;
             } else {
-                lancar_densa(it.m, it.x, it.y_bf16, it.y_f32, tokens, 0u, stream);
+                lancar_densa(it.m, it.x, it.y_bf16, it.y_f32, tokens, 0u, stream, ja_lancou);
+                ja_lancou = true;
             }
         }
         const uint32_t grade_t = (tokens + 3u) / 4u;
         if (grupo.quantidade > 0u) {
             const uint32_t total = grupo.blocos_mxfp4 + blocos_i8;
             if (tokens == 1u) {
-                hipLaunchKernelGGL(mistral5_gemv_entrada_bloco_m5<1>, dim3(total, 1u), dim3(256u), 0, stream, grupo, 1u);
+                lancar_kernel(mistral5_gemv_entrada_bloco_m5<1>, dim3(total, 1u), dim3(256u), stream, ja_lancou, grupo, 1u);
             } else {
-                hipLaunchKernelGGL(mistral5_gemv_entrada_bloco_m5<4>, dim3(total, grade_t), dim3(256u), 0, stream, grupo, tokens);
+                lancar_kernel(mistral5_gemv_entrada_bloco_m5<4>, dim3(total, grade_t), dim3(256u), stream, ja_lancou, grupo, tokens);
             }
-            checar_lancamento_hip("mistral5_gemv_entrada_bloco_m5");
         } else if (blocos_i8 > 0u) {
             if (tokens == 1u) {
-                hipLaunchKernelGGL(mistral5_gemv_int8_grupo_m5<1>, dim3(blocos_i8, 1u), dim3(256u), 0, stream, grupo.int8, 1u);
+                lancar_kernel(mistral5_gemv_int8_grupo_m5<1>, dim3(blocos_i8, 1u), dim3(256u), stream, ja_lancou, grupo.int8, 1u);
             } else {
-                hipLaunchKernelGGL(mistral5_gemv_int8_grupo_m5<4>, dim3(blocos_i8, grade_t), dim3(256u), 0, stream, grupo.int8, tokens);
+                lancar_kernel(mistral5_gemv_int8_grupo_m5<4>, dim3(blocos_i8, grade_t), dim3(256u), stream, ja_lancou, grupo.int8, tokens);
             }
-            checar_lancamento_hip("mistral5_gemv_int8_grupo_m5");
         }
     }
 
@@ -1631,7 +1668,8 @@ public:
         const MatrizDensaGPU& bd = g.w_beta_decay;
         if (w.formato != FormatoMatrizDensa::MXFP4Bloco32 || bd.formato != FormatoMatrizDensa::INT8PorCanal || bd.linhas > 1024u) {
             lancar_densa_fusao<1, 0>(w, vaga.wide_buf, vaga.buf_gdp_in, nullptr, tokens, 0u, stream, g.conexao.read_logit, g.attn_norm);
-            lancar_densa_fusao<1, 0>(bd, vaga.wide_buf, vaga.buf_gdp_bd, nullptr, tokens, 0u, stream, g.conexao.read_logit, g.attn_norm);
+            lancar_densa_fusao<1, 0>(bd, vaga.wide_buf, vaga.buf_gdp_bd, nullptr, tokens, 0u, stream,
+                                     g.conexao.read_logit, g.attn_norm, nullptr, nullptr, nullptr, true);
             return;
         }
         const ProjecaoGemvM5 p = {vaga.wide_buf, w.dados, w.escalas_e8m0, vaga.buf_gdp_in, w.linhas, w.colunas};
@@ -1778,16 +1816,29 @@ public:
         using namespace megakernel::mistral5;
         using namespace dimensoes_mistral5;
 
-        // Lightning Indexer exige `q_input_norm` (LayerNorm com bias, eps = 1e-6) antes de `idx_wq_b`.
-        hipLaunchKernelGGL(mistral5_layernorm_vetor_m16, dim3(tokens), dim3(256u), 0, stream,
-                           x_in, d.idx_q_input_norm_w, d.idx_q_input_norm_b, vaga.x_idx_q_norm,
-                           tokens, OCULTO, DSA_IDX_NORM_EPS);
-        checar_lancamento_hip("mistral5_layernorm_vetor_m16");
+        bool precisa_esparsa = false;
+        for (const ParteDoPasso& p : partes) {
+            if (p.posicao + p.tokens > uint32_t(DSA_TOPK)) {
+                precisa_esparsa = true;
+                break;
+            }
+        }
         const ItemDensaConjunta q = {d.wq, x_in, vaga.buf_q, nullptr}, k = {d.wk, x_in, vaga.buf_k, nullptr},
-                                v = {d.wv, x_in, vaga.buf_v, nullptr}, iq = {d.idx_wq_b, vaga.x_idx_q_norm, vaga.buf_idx_q, nullptr},
-                                ik = {d.idx_wk, x_in, vaga.buf_idx_k, nullptr}, iw = {d.idx_weights_proj, x_in, vaga.buf_idx_w, nullptr};
-        lancar_densas_conjuntas({q, k, v, iq, ik, iw, {moe.gate, vaga.x_moe_norm, nullptr, vaga.buf_router_logits},
-                                 {moe.down_proj, vaga.x_moe_norm, vaga.buf_latente_in, nullptr}}, tokens, stream);
+                                v = {d.wv, x_in, vaga.buf_v, nullptr}, ik = {d.idx_wk, x_in, vaga.buf_idx_k, nullptr},
+                                g_moe = {moe.gate, vaga.x_moe_norm, nullptr, vaga.buf_router_logits},
+                                dn_moe = {moe.down_proj, vaga.x_moe_norm, vaga.buf_latente_in, nullptr};
+        if (precisa_esparsa) {
+            // Lightning Indexer exige `q_input_norm` (LayerNorm com bias, eps = 1e-6) antes de `idx_wq_b`.
+            hipLaunchKernelGGL(mistral5_layernorm_vetor_m16, dim3(tokens), dim3(256u), 0, stream,
+                               x_in, d.idx_q_input_norm_w, d.idx_q_input_norm_b, vaga.x_idx_q_norm,
+                               tokens, OCULTO, DSA_IDX_NORM_EPS);
+            checar_lancamento_hip("mistral5_layernorm_vetor_m16");
+            const ItemDensaConjunta iq = {d.idx_wq_b, vaga.x_idx_q_norm, vaga.buf_idx_q, nullptr},
+                                    iw = {d.idx_weights_proj, x_in, vaga.buf_idx_w, nullptr};
+            lancar_densas_conjuntas({q, k, v, iq, ik, iw, g_moe, dn_moe}, tokens, stream);
+        } else {
+            lancar_densas_conjuntas({q, k, v, ik, g_moe, dn_moe}, tokens, stream);
+        }
 
         for (const ParteDoPasso& p : partes) {
             const EstadoVagaMistral5HIP& kv = *p.vaga;
@@ -1911,13 +1962,14 @@ public:
         if (wide_tronco) {
             if (!w1_com_up) {
                 lancar_densa_fusao<1, 2>(w1, vaga.wide_buf, vaga.buf_ffn_inter, nullptr, tokens, 0u, stream,
-                                         bloco.conexao_ffn.read_logit, bloco.ffn_norm);
+                                         bloco.conexao_ffn.read_logit, bloco.ffn_norm, nullptr, nullptr, nullptr, true);
             }
             lancar_densa_fusao<0, 1>(bloco.shared_w2, vaga.buf_ffn_inter, saida, nullptr, tokens, 1u, stream,
                                      nullptr, nullptr, vaga.wide_buf, bloco.conexao_ffn.write_logit,
                                      bloco.conexao_ffn.retention_logit);
         } else {
-            lancar_densa_fusao<0, 2>(bloco.shared_w1, x_shared, vaga.buf_ffn_inter, nullptr, tokens, 0u, stream);
+            lancar_densa_fusao<0, 2>(bloco.shared_w1, x_shared, vaga.buf_ffn_inter, nullptr, tokens, 0u, stream,
+                                     nullptr, nullptr, nullptr, nullptr, nullptr, true);
             lancar_densa(bloco.shared_w2, vaga.buf_ffn_inter, saida, nullptr, tokens, 1u, stream);
         }
     }
@@ -2302,18 +2354,25 @@ public:
      * @param guarda estados recorrentes a gravar no meio ou no fim do bloco (o prefixo não corta o bloco)
      * @param sincronizar_fim verdadeiro para sincronizar `st` ao fim de blocos intermediários; falso permite encavalar
      *   múltiplos blocos de `4096` tokens dentro do mesmo comando `bloco` de `8192+` tokens sem dreno intermediário
+     * @param ja_sob_trava_npu verdadeiro quando o chamador já detém `GuardaPrefillNPUMultiprocesso` na linha `bloco`
      * @return int32_t próximo token se `calcular_logits=true`, ou `-1` se intermediário
      */
     int32_t executar_prefill_bloco(EstadoVagaMistral5HIP& vaga, const int32_t* tokens_ids_host,
                                    uint32_t n_tokens, bool calcular_logits,
                                    const int32_t* visao_idx_host = nullptr,
                                    const GuardaPrefixoBloco& guarda = {},
-                                   bool sincronizar_fim = true) const {
+                                   bool sincronizar_fim = true,
+                                   bool ja_sob_trava_npu = false) const {
         using namespace megakernel::mistral5;
         using namespace dimensoes_mistral5;
         if (vaga.contaminada) {
             throw std::runtime_error("ExecutorMistral5HIP::executar_prefill_bloco: slot contaminated");
         }
+        const uint32_t tokens_arbitro_npu = (!ja_sob_trava_npu && sessao_npu_ && n_tokens >= 1536u)
+            ? std::max<uint32_t>(n_tokens, cadeia_NPU_E3::LIMIAR_TOKENS_M8B_ARBITRO_NPU)
+            : 0u;
+        cadeia_NPU_E3::GuardaPrefillNPUMultiprocesso guarda_npu_mp(false, tokens_arbitro_npu);
+        if (guarda_npu_mp.ativa()) sincronizar_fim = true;
         const bool guardar = !guarda.vazia();
         const bool dois_estados = guarda.tokens[0] > 0u && guarda.tokens[1] > 0u;
         if (guarda.tokens[0] > n_tokens || guarda.tokens[1] > n_tokens || (dois_estados && guarda.tokens[0] >= guarda.tokens[1]) ||
@@ -2803,15 +2862,21 @@ public:
                                                                     passo_x, m1_npu, st, ar.d_erro_npu, false);
                         }
                     }
-                    lancar_kernel(mistral5_layernorm_vetor_m16, dim3(n_tokens), dim3(256u), st, npu_usar_entrada_,
-                                  ar.x_norm, d.idx_q_input_norm_w, d.idx_q_input_norm_b, ar.x_idx_q_norm,
-                                  n_tokens, uint32_t(OCULTO), DSA_IDX_NORM_EPS, passo_x);
-                    lancar_densa_wmma(bm.gate, ar.x_moe_norm, nullptr, ar.buf_router_logits, n_tokens, 0u, 0u, st, passo_x, 0u, true);
+                    const bool precisa_esparsa = (vaga.posicao_atual + n_tokens > uint32_t(DSA_TOPK));
+                    if (precisa_esparsa) {
+                        lancar_kernel(mistral5_layernorm_vetor_m16, dim3(n_tokens), dim3(256u), st, npu_usar_entrada_,
+                                      ar.x_norm, d.idx_q_input_norm_w, d.idx_q_input_norm_b, ar.x_idx_q_norm,
+                                      n_tokens, uint32_t(OCULTO), DSA_IDX_NORM_EPS, passo_x);
+                    }
+                    lancar_densa_wmma(bm.gate, ar.x_moe_norm, nullptr, ar.buf_router_logits, n_tokens, 0u, 0u, st, passo_x, 0u,
+                                      precisa_esparsa || npu_usar_entrada_);
                     lancar_densa_wmma(bm.down_proj, ar.x_moe_norm, ar.buf_latente_in, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
                     lancar_densa_wmma(d.wk, ar.x_norm, ar.buf_k, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
                     lancar_densa_wmma(d.wv, ar.x_norm, ar.buf_v, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
                     lancar_densa_wmma(d.idx_wk, ar.x_norm, ar.buf_idx_k, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
-                    lancar_densa_wmma(d.idx_weights_proj, ar.x_norm, ar.buf_idx_w, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
+                    if (precisa_esparsa) {
+                        lancar_densa_wmma(d.idx_weights_proj, ar.x_norm, ar.buf_idx_w, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
+                    }
                     if (c_wq_npu == 0u) {
                         lancar_densa_wmma(d.wq, ar.x_norm, ar.buf_q, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
                     } else if (c_wq_npu < 4096u) {
@@ -2819,8 +2884,10 @@ public:
                         lancar_densa_wmma(wq_cauda, ar.x_norm, ar.buf_q + c_wq_npu, nullptr, n_tokens, 0u, 0u, st, passo_x, d.wq.linhas, true);
                     }
 
-                    lancar_densa_wmma(d.idx_wq_b, ar.x_idx_q_norm, ar.buf_idx_q, nullptr, n_tokens, 0u, 0u, st, 0u, 0u, false);
-                    lancar_kernel(dsa_preparar_fp8_m16, dim3(n_tokens), dim3(256u), st, true,
+                    if (precisa_esparsa) {
+                        lancar_densa_wmma(d.idx_wq_b, ar.x_idx_q_norm, ar.buf_idx_q, nullptr, n_tokens, 0u, 0u, st, 0u, 0u, false);
+                    }
+                    lancar_kernel(dsa_preparar_fp8_m16, dim3(n_tokens), dim3(256u), st, precisa_esparsa,
                                   ar.buf_k, ar.buf_v, ar.buf_idx_k, d.idx_k_norm_w, d.idx_k_norm_b,
                                   vaga.tabela_paginas, vaga.dsa_k_fp8[di], vaga.dsa_k_esc[di],
                                   vaga.dsa_v_fp8[di], vaga.dsa_v_esc[di], vaga.dsa_idx_k_fp8[di],
@@ -2933,19 +3000,26 @@ public:
                 }
                 passo_x = ler_residual(PASSO_OCULTO, bm.shortcut_read_logit, bm.shortcut_pre_norm, ar.x_moe_norm,
                                        d.conexao.read_logit, d.attn_norm, ar.x_norm);
-                lancar_kernel(mistral5_layernorm_vetor_m16, dim3(n_tokens), dim3(256u), st, false,
-                              ar.x_norm, d.idx_q_input_norm_w, d.idx_q_input_norm_b, ar.x_idx_q_norm,
-                              n_tokens, uint32_t(OCULTO), DSA_IDX_NORM_EPS, passo_x);
-                lancar_densa_wmma(bm.gate, ar.x_moe_norm, nullptr, ar.buf_router_logits, n_tokens, 0u, 0u, st, passo_x, 0u, true);
+                const bool precisa_esparsa = (vaga.posicao_atual + n_tokens > uint32_t(DSA_TOPK));
+                if (precisa_esparsa) {
+                    lancar_kernel(mistral5_layernorm_vetor_m16, dim3(n_tokens), dim3(256u), st, false,
+                                  ar.x_norm, d.idx_q_input_norm_w, d.idx_q_input_norm_b, ar.x_idx_q_norm,
+                                  n_tokens, uint32_t(OCULTO), DSA_IDX_NORM_EPS, passo_x);
+                }
+                lancar_densa_wmma(bm.gate, ar.x_moe_norm, nullptr, ar.buf_router_logits, n_tokens, 0u, 0u, st, passo_x, 0u, precisa_esparsa);
                 lancar_densa_wmma(bm.down_proj, ar.x_moe_norm, ar.buf_latente_in, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
                 lancar_densa_wmma(d.wk, ar.x_norm, ar.buf_k, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
                 lancar_densa_wmma(d.wv, ar.x_norm, ar.buf_v, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
                 lancar_densa_wmma(d.idx_wk, ar.x_norm, ar.buf_idx_k, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
-                lancar_densa_wmma(d.idx_weights_proj, ar.x_norm, ar.buf_idx_w, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
+                if (precisa_esparsa) {
+                    lancar_densa_wmma(d.idx_weights_proj, ar.x_norm, ar.buf_idx_w, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
+                }
                 lancar_densa_wmma(d.wq, ar.x_norm, ar.buf_q, nullptr, n_tokens, 0u, 0u, st, passo_x, 0u, true);
 
-                lancar_densa_wmma(d.idx_wq_b, ar.x_idx_q_norm, ar.buf_idx_q, nullptr, n_tokens, 0u, 0u, st, 0u, 0u, false);
-                lancar_kernel(dsa_preparar_fp8_m16, dim3(n_tokens), dim3(256u), st, true,
+                if (precisa_esparsa) {
+                    lancar_densa_wmma(d.idx_wq_b, ar.x_idx_q_norm, ar.buf_idx_q, nullptr, n_tokens, 0u, 0u, st, 0u, 0u, false);
+                }
+                lancar_kernel(dsa_preparar_fp8_m16, dim3(n_tokens), dim3(256u), st, precisa_esparsa,
                               ar.buf_k, ar.buf_v, ar.buf_idx_k, d.idx_k_norm_w, d.idx_k_norm_b,
                               vaga.tabela_paginas, vaga.dsa_k_fp8[di], vaga.dsa_k_esc[di],
                               vaga.dsa_v_fp8[di], vaga.dsa_v_esc[di], vaga.dsa_idx_k_fp8[di],
@@ -3457,6 +3531,7 @@ public:
         if (vaga.posicao_atual >= vaga.contexto_max) return;
         vaga.plano_mtp = planejar_passo_mtp(vaga, token_ancora, limite_aceitos);
         enfileirar_passo_mtp(vaga);
+        megakernel::prefill_denso::enviar_fluxo_sem_espera(vaga.stream_exec);
     }
 
     /**

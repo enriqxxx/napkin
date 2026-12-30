@@ -1,20 +1,25 @@
 /**
- * Executor dedicado HIP + hipGraph_t para especulação adaptativa B1 (V = 1, T = 8 verify + drafts K ∈ {1, 7} +
- * re-draft R ∈ {1..7}), 100% δ = 0.
+ * Executor dedicado HIP + hipGraph_t para especulação adaptativa B1 (`V = 1`, `T = 8` linear ou `Tree Verify M = 8`
+ * `top-2` + drafts `K ∈ {1, 7}` + re-draft `R ∈ {1..8}` + encadeamento GPU pós-verify `0,00 ms`), com verificação
+ * `δ = 0` exata em relação aos logits avaliados da cabeça do modelo alvo.
  *
  * Responsabilidades:
- * - gerenciar os pequenos buffers dedicados da vaga (~5 MiB total, sem colidir com ArenaM8B) para entradas/saídas T = 8,
- *   ple_conv_entrada_t8, hyper_input_t8 e gdn_cauda_anel;
- * - capturar num hipGraphExec_t o verify T = 8 do PLE em diante (camadas VALU δ = 0 reutilizando os kernels M = 8
- *   sem LDS/NT de densas_hc_m16.h, moe_m16.h, recorrencias_m16.h e cabeca_triagem_m16.h + recorrências T = 8 de
- *   adaptativo_b1.h + publicação variável PLE 1..8 e cauda GDN);
- * - capturar hipGraphExec_t dedicados para drafts neurais encadeados K = 1 e K = 7 (contrato em QUANTIDADES_DRAFT) e
- *   executar re-draft de 1..7 linhas para manter o KV causal do draft 100% consistente tanto após Prompt Lookup quanto
- *   após verify T = 8.
+ * - gerenciar os buffers dedicados da vaga (`ent_v`, `sai_v`, `ple_conv_entrada_t8`, `hyper_input_t8`, `gdn_cauda_anel`
+ *   e fatias na `ArenaM8B` para `gdn_pilha_arvore` e `qsa_raw_t8`);
+ * - capturar num `hipGraphExec_t` o verify `T = 8` do PLE em diante (linear ou árvore `top-2`, `δ = 0` sobre a
+ *   avaliação da cabeça do alvo, com co-lançamento `OrdemM16::JUNTO` do `shared_expert` INT8, publicação seletiva
+ *   PLE/GDN e compactação pós-verify de GDN, QSA, `hyper_input_t8` e `taps_dflash2`);
+ * - encadear diretamente na GPU (`encadear_pos_verify_gpu`) o próximo passo `DFlash2` antes da sincronização CPU/IPC;
+ * - capturar `hipGraphExec_t` dedicados para drafts neurais encadeados `K ∈ {1, 7}` (`100% MXFP4 + Delta-E8M0`) e
+ *   executar re-draft `R ∈ 1..8` mantendo o KV causal do MTP sem buracos para transição `B_ativo: 1 <-> 2..4`.
  *
  * @package megakernel.host_win
- * @llmdoc Incluído por mk395_host.cpp (unidade HIP do motor).
- *   Todas as operações usam VALU FP32 exato (δ = 0 contra B1 verify-m4 em PROSA e PHP).
+ * @llmdoc Incluído por `tu/tu_adaptativo_dflash2.hip`. O forward das camadas, a caminhada de verificação linear/árvore
+ *   e a amostragem por rejeição preservam `δ = 0` exato sobre a avaliação da cabeça do alvo: com cortes `top_p`/`top_k`
+ *   ativos (`grafo_v8_stoch_exec_`) calcula a `lm_head` inteira (`cabeca_faixa_lote_m16`), enquanto no caminho de
+ *   triagem (`grafo_v8_exec_`, `T = 0` ou Gumbel-max sem cortes) a própria cabeça do alvo aplica a triagem estatística
+ *   de 2 bits `CABECA_Z_ALVO = 8` (`cabeca_dois_bits_m16.h:74-79`, cota `8σ` sem perda medida em 43.884 passos de
+ *   referência, não Cauchy-Schwarz determinístico) seguida de refino INT8 exato.
  */
 #pragma once
 #include <hip/hip_runtime.h>
@@ -40,14 +45,15 @@ struct EntradasDraftAdaptativoB1 {
     int32_t saidas_draft[7];
 };
 
-/** Entradas de um re-draft de até 7 linhas, na GPU e no espelho fixado do HOST. */
+/** Entradas de um re-draft de até 8 linhas, na GPU e no espelho fixado do HOST. */
 struct EntradasRedraftAdaptativoB1 {
-    int32_t tokens[7];
-    int32_t comprimentos[7];
+    int32_t tokens[8];
+    int32_t comprimentos[8];
 };
 
 /**
- * Executor HIP do caminho adaptativo B1 (verify T = 8 + drafts K ∈ {1, 7} + re-draft R ∈ {1..7}, δ = 0).
+ * Executor HIP do caminho adaptativo B1 (verify `T = 8` + drafts `K ∈ {1, 7}` + re-draft `R ∈ {1..8}`, com verificação
+ * `δ = 0` sobre a avaliação da cabeça do alvo).
  *
  * @llmdoc Compartilha PesosModeloVerifyM16, PesosModeloDraftM16 e ArenaM8B já residentes; aloca apenas ~5,2 MiB de
  *   buffers dedicados fora da ArenaM8B (hyper_input_t8, ple_conv_entrada_t8, gdn_cauda_anel, entradas/saídas) para
@@ -72,6 +78,7 @@ public:
      * @param arena_base base da ArenaM8B residente
      * @param arena_bytes capacidade da ArenaM8B
      * @throws std::runtime_error erro HIP de alocação ou arena insuficiente
+     * @llmdoc Verifica na construção a consistência do modo `kv_cache` (`fp8` vs `bf16`) entre todas as camadas QSA do verify e o draft.
      */
     ExecutorAdaptativoB1HIP(const PesosModeloVerifyM16& pesos_v,
                             const PesosModeloDraftM16& pesos_d,
@@ -95,7 +102,7 @@ public:
           arena_base_(arena_base),
           arena_bytes_(arena_bytes),
           arena_v_(lote_real_m16::fatiar_arena_verify_m16(arena_base, arena_bytes)),
-          arena_d_(lote_real_m16::fatiar_arena_draft_m16(arena_base, arena_bytes, 1, 7, grupos_max_qsa)) {
+          arena_d_(lote_real_m16::fatiar_arena_draft_m16(arena_base, arena_bytes, 1, 8, grupos_max_qsa)) {
         using namespace megakernel::lote_real_m16;
         {
             const bool fp8_ref = (vaga_v.qsa_k_escala[0] != nullptr);
@@ -133,8 +140,31 @@ public:
             alloc(reinterpret_cast<void**>(&moe_ticket_dev_), sizeof(unsigned int), "adapt moe_ticket");
             exigir_hip_verify_m16(hipMemset(moe_ticket_dev_, 0, sizeof(unsigned int)), "adapt init moe_ticket");
             alloc(reinterpret_cast<void**>(&param_amostragem_dev_), sizeof(param_na_gpu_), "adapt param_amostragem");
-            exigir_hip_verify_m16(hipMemcpy(param_amostragem_dev_, &param_na_gpu_, sizeof(param_na_gpu_), hipMemcpyHostToDevice),
+            exigir_hip_verify_m16(hipMemcpy(param_amostragem_dev_, param_na_gpu_.data(), sizeof(param_na_gpu_), hipMemcpyHostToDevice),
                                   "adapt init param_amostragem");
+            exigir_hip_verify_m16(hipEventCreateWithFlags(&ev_verify_, hipEventDisableTiming), "adapt ev_verify");
+
+            // Fatia `gdn_pilha_arvore` (8–12 MiB) e `qsa_raw_t8` (24 KiB) na ArenaM8B após `arena_v_.bytes_usados`, com fallback hipMalloc.
+            {
+                const size_t bytes_pilha = size_t(dimensoes_modelo::GDN_CABECAS_V) * size_t(ADAPT_GDN_PILHA_SLOTS) *
+                                           32u * 512u * sizeof(float);
+                const size_t bytes_raw_t8 = size_t(CAMADAS_QSA) * size_t(ADAPT_T8) * size_t(f3_qsahc::DIM_IDX) *
+                                            sizeof(uint16_t);
+                uint64_t off_extra = (arena_v_.bytes_usados + 255u) & ~uint64_t(255u);
+                const uint64_t off_pilha_fim = (off_extra + bytes_pilha + 255u) & ~uint64_t(255u);
+                const uint64_t off_raw_fim = (off_pilha_fim + bytes_raw_t8 + 255u) & ~uint64_t(255u);
+                if (off_raw_fim <= arena_bytes_) {
+                    gdn_pilha_dev_ = reinterpret_cast<float*>(arena_base_ + off_extra);
+                    qsa_raw_t8_dev_ = reinterpret_cast<uint16_t*>(arena_base_ + off_pilha_fim);
+                    off_pos_verify_ = off_raw_fim;
+                } else {
+                    alloc(reinterpret_cast<void**>(&gdn_pilha_own_dev_), bytes_pilha, "adapt gdn_pilha_own");
+                    alloc(reinterpret_cast<void**>(&qsa_raw_t8_own_dev_), bytes_raw_t8, "adapt qsa_raw_t8_own");
+                    gdn_pilha_dev_ = gdn_pilha_own_dev_;
+                    qsa_raw_t8_dev_ = qsa_raw_t8_own_dev_;
+                    off_pos_verify_ = off_extra;
+                }
+            }
 
             exigir_hip_verify_m16(hipHostMalloc(reinterpret_cast<void**>(&ent_v_host_), sizeof(EntradasVerifyAdaptativoB1)),
                                   "adapt ent_v_host");
@@ -147,7 +177,7 @@ public:
                                   "adapt ent_r_host");
 
             {
-                alloc(reinterpret_cast<void**>(&tri_cotas_dev_), size_t(ADAPT_T8) * size_t(CABECA_UNIDADES) * sizeof(float), "adapt tri_cotas");
+                tri_cotas_dev_ = arena_v_.tri_cotas_dev;
                 alloc(reinterpret_cast<void**>(&tri_melhor_dev_), size_t(ADAPT_T8) * sizeof(long long), "adapt tri_melhor");
                 alloc(reinterpret_cast<void**>(&tri_parcial_dev_),
                       size_t(CABECA_GRUPOS) * size_t(ADAPT_T8) * sizeof(f3s::ResultadoCabeca), "adapt tri_parcial");
@@ -162,8 +192,8 @@ public:
             }
 
             triagem_d_.alocar(1);
-            banco_d_base_.partes_comuns = lote_real_m16::DRAFT_REFINO_GRUPOS;
-            banco_d_base_.partes_podadas = banco_d_base_.partes_comuns + lote_real_m16::DRAFT_CAUDA_PARTES_VALU;
+            banco_d_base_.partes_comuns = int32_t(lote_real_m16::draft_refino_grupos_atual_m16());
+            banco_d_base_.partes_podadas = banco_d_base_.partes_comuns + int32_t(lote_real_m16::draft_cauda_partes_atual_m16());
         } catch (...) {
             liberar_recursos_();
             throw;
@@ -178,7 +208,16 @@ public:
         banco_v_.ple_conv_entrada_t8 = ple_ent_t8_dev_;
         banco_v_.hyper_input_t8 = hyper_t8_dev_;
         banco_v_.gdn_cauda_anel = gdn_cauda_dev_;
+        banco_v_.gdn_pilha_arvore = gdn_pilha_dev_;
+        banco_v_.qsa_raw_t8 = qsa_raw_t8_dev_;
         banco_v_.mscale_yarn = banco_d_base_.mscale_yarn;
+        for (int c = 0; c < int(dimensoes_modelo::CAMADAS); ++c) {
+            if (camada_e_QSA(c)) {
+                const int iq = indice_QSA_camada(c);
+                pesos_qsa_comp_.w_iknorm[iq] = pesos_v_.camadas[size_t(c)].qsa_pesos.w_iknorm;
+                pesos_qsa_comp_.frequencias[iq] = pesos_v_.camadas[size_t(c)].qsa_pesos.frequencias;
+            }
+        }
 
         // Espelho BancoVagasVerifyM16<2> para reutilizar integralmente os kernels M = 8 de densas, QSA, MoE e lm_head.
         banco2_.nivel_quente = nivel_quente_dev;
@@ -209,8 +248,17 @@ public:
         liberar_recursos_();
     }
 
-    /** Configura o buffer device `[8, 5*H]` BF16 para captura contínua dos 5 taps HC do DFlash2 em verify T=8. */
-    void configurar_taps_dflash2(uint16_t* dst_taps) noexcept { taps_dflash2_dev_ = dst_taps; }
+    /**
+     * Configura o buffer device `[8, 5*H]` BF16 para captura contínua e compactação pós-verify dos 5 taps HC do DFlash2.
+     *
+     * @param dst_taps ponteiro device privado da vaga para os 5 taps HC (ou `nullptr` sem DFlash2)
+     * @return void
+     * @llmdoc Deve ser chamado antes de `capturar()` para que os nós de `hc_cima` e compactação capturem o ponteiro final.
+     */
+    void configurar_taps_dflash2(uint16_t* dst_taps) noexcept {
+        taps_dflash2_dev_ = dst_taps;
+        banco_v_.taps_dflash2 = dst_taps;
+    }
 
     /**
      * Captura antecipadamente o grafo do verify T = 8 e um grafo de draft por quantidade de QUANTIDADES_DRAFT.
@@ -312,12 +360,7 @@ public:
 
     /**
      * @copydoc ExecutorAdaptativoB1Serve::executar_verify_t8
-     * @throws std::runtime_error argumentos fora do contrato ou erro HIP
-     * @llmdoc O embedding e as camadas antes do PLE vão para a GPU antes do preparo do Engram, que só o PLE lê.
-     *   Uma espera do fluxo nulo, a do verify, porque o HOST lê sai_v_host_ logo depois. O re-draft interno e a
-     *   cópia da âncora são enfileirados e enviados sem espera: a resposta sai enquanto a GPU os faz, e o passo
-     *   seguinte entra atrás deles no mesmo fluxo. O espelho deles, ent_r_host_[1], só é reescrito depois da espera do
-     *   verify seguinte. O que não é passo MTP chama concluir_pendente antes.
+     * @llmdoc Delega integralmente a `executar_verify_arvore_t8` com topologia linear `1×8` (`eh_arvore = 0`).
      */
     ResultadoVerifyAdaptativoB1 executar_verify_t8(
         const std::array<int64_t, 8>& tokens,
@@ -327,61 +370,127 @@ public:
         int32_t limite_n,
         uint64_t destino_hidden_ancora,
         const megakernel::amostragem::ConfigAmostragemReq* amostragem = nullptr) override {
+        return executar_verify_arvore_t8(tokens, topologia_linear_m8_serve(), contexto_engram, posicao, controles_gdn,
+                                         limite_n, destino_hidden_ancora, amostragem, nullptr, false);
+    }
+
+    /**
+     * @copydoc ExecutorAdaptativoB1Serve::executar_verify_arvore_t8
+     * @throws std::runtime_error argumentos fora do contrato ou erro HIP
+     * @llmdoc Prepara 3-gramas Engram pela ancestralidade quando `eh_arvore != 0`, sobrepõe a abertura com o preparo do
+     *   Engram, lança o grafo `M = 8` (`T = 0` ou `T > 0` com posição RNG por par `pos0 + profundidade[2*i]`), encadeia
+     *   opcionalmente o próximo passo `DFlash2` na GPU antes de esperar `ev_verify_` (`0,00 ms` de vão host-GPU), e em
+     *   seguida enfileira o re-draft MTP (`R = n` nos passos DFlash2, `R = n - 1` nos demais) + cópia da próxima âncora.
+     */
+    ResultadoVerifyAdaptativoB1 executar_verify_arvore_t8(
+        const std::array<int64_t, 8>& tokens,
+        const TopologiaArvoreM8Serve& topologia,
+        const std::array<int64_t, 2>& contexto_engram,
+        int32_t posicao,
+        const std::vector<ControleGDN>& controles_gdn,
+        int32_t limite_n,
+        uint64_t destino_hidden_ancora,
+        const megakernel::amostragem::ConfigAmostragemReq* amostragem = nullptr,
+        ExecutorDFlash2Serve* dflash2_encadear = nullptr,
+        bool redraft_ancora_completa = false) override {
         using namespace megakernel::lote_real_m16;
         if (controles_gdn.size() != size_t(CAMADAS_GDN) || posicao < 0 || limite_n < 1 || limite_n > ADAPT_T8 ||
             !destino_hidden_ancora)
-            throw std::runtime_error("adaptive B1: invalid arguments in executar_verify_t8");
-        const auto p_am = (amostragem != nullptr && amostragem->ativa())
-            ? megakernel::amostragem::montar_param_amostragem(*amostragem, uint64_t(posicao))
-            : megakernel::amostragem::ParamAmostragemDev{};
-        // Só `top_p` e `top_k` precisam de todos os logits: a triagem sorteia sozinha com `temperature`.
-        const bool logits_inteiros = megakernel::amostragem::tem_cortes_sorteio(p_am, uint32_t(dimensoes_modelo::VOCABULARIO));
+            throw std::runtime_error("adaptive B1: invalid arguments in executar_verify_arvore_t8");
+        const bool tem_am = (amostragem != nullptr && amostragem->ativa());
+        std::array<megakernel::amostragem::ParamAmostragemDev, 4> params_am{};
+        bool logits_inteiros = false;
+        if (tem_am) {
+            for (size_t i = 0; i < 4u; ++i) {
+                const int32_t prof_par = topologia.eh_arvore ? topologia.profundidade[2u * i] : int32_t(2u * i);
+                params_am[i] = megakernel::amostragem::montar_param_amostragem(
+                    *amostragem, uint64_t(posicao + prof_par));
+            }
+            logits_inteiros = megakernel::amostragem::tem_cortes_sorteio(
+                params_am[0], uint32_t(dimensoes_modelo::VOCABULARIO));
+        }
         if (!grafo_v8_exec_) capturar_verify_t8();
         if (logits_inteiros && !grafo_v8_stoch_exec_) capturar_verify_t8_estocastico_();
 
-        // 1) Prepara entradas no buffer fixado (tokens, comprimentos, controles GDN, limite_n).
+        // 1) Prepara entradas no buffer fixado (tokens, slots QSA temporários pos0+0..7, controles GDN, topologia).
         for (int j = 0; j < ADAPT_T8; ++j) {
             ent_v_host_->tokens[j] = int32_t(tokens[size_t(j)]);
             ent_v_host_->comprimentos[j] = posicao + j;
+            ent_v_host_->pai[j] = topologia.pai[size_t(j)];
+            ent_v_host_->profundidade[j] = topologia.profundidade[size_t(j)];
+            for (int r = 0; r < ADAPT_T8; ++r) {
+                ent_v_host_->anc_prof[j][r] = topologia.anc_prof[size_t(j)][size_t(r)];
+            }
+            ent_v_host_->slot_pilha_gdn[j] = topologia.slot_pilha_gdn[size_t(j)];
+            ent_v_host_->fonte_pilha_gdn[j] = topologia.fonte_pilha_gdn[size_t(j)];
         }
         for (int c = 0; c < CAMADAS_GDN; ++c) {
             for (int k = 0; k < 4; ++k) ent_v_host_->gdn_controle[c][k] = controles_gdn[size_t(c)][size_t(k)];
         }
         ent_v_host_->limite_n = limite_n;
+        ent_v_host_->pos0 = posicao;
+        ent_v_host_->eh_arvore = topologia.eh_arvore;
 
-        // Copia campos de entrada (exceto engram_slots que o engram::preparar_passo_no_fluxo grava no device).
         exigir_hip_verify_m16(hipMemcpyAsync(ent_v_dev_, ent_v_host_, offsetof(EntradasVerifyAdaptativoB1, engram_slots),
                                              hipMemcpyHostToDevice, nullptr),
                               "adapt v8 entradas H2D");
-        if (std::memcmp(&param_na_gpu_, &p_am, sizeof(p_am)) != 0) {
-            param_na_gpu_ = p_am;
-            exigir_hip_verify_m16(hipMemcpyAsync(param_amostragem_dev_, &param_na_gpu_, sizeof(param_na_gpu_),
+        if (std::memcmp(param_na_gpu_.data(), params_am.data(), sizeof(params_am)) != 0) {
+            param_na_gpu_ = params_am;
+            exigir_hip_verify_m16(hipMemcpyAsync(param_amostragem_dev_, param_na_gpu_.data(), sizeof(param_na_gpu_),
                                                  hipMemcpyHostToDevice, nullptr),
                                   "adapt v8 param_amostragem H2D");
         }
 
         if (tri_sujo_) garantir_triagem_limpa_();
+        bool encadeou_df2 = false;
         try {
-            // 2) Abertura (embedding e camadas antes do PLE) já na GPU enquanto o HOST prepara o Engram dos 8 tokens, que
-            // grava direto em ent_v_dev_->engram_slots.
+            // 2) Abertura (embedding e camadas antes do PLE) já na GPU enquanto o HOST prepara o Engram dos 8 nós.
             enfileirar_cadeia_verify_t8(nullptr, ParteVerifyT8::ABERTURA);
 #if defined(_WIN32)
-            prefill_denso::enviar_fluxo_sem_espera(nullptr);  // no Linux o lançamento já toca a fila da placa
+            prefill_denso::enviar_fluxo_sem_espera(nullptr);
 #endif
-            const int32_t inicios[2] = {0, ADAPT_T8};
-            engram::preparar_passo_no_fluxo(tabela_engram_, quente_engram_, tokens.data(), uint32_t(ADAPT_T8),
-                                                  inicios, 1u, contexto_engram.data(), eos_, ids_engram_dev_,
-                                                  ent_v_dev_->engram_slots, nullptr);
+            if (topologia.eh_arvore == 0) {
+                const int32_t inicios[2] = {0, ADAPT_T8};
+                engram::preparar_passo_no_fluxo(tabela_engram_, quente_engram_, tokens.data(), uint32_t(ADAPT_T8),
+                                                inicios, 1u, contexto_engram.data(), eos_, ids_engram_dev_,
+                                                ent_v_dev_->engram_slots, nullptr);
+            } else {
+                static constexpr int32_t inicios_arvore[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+                int64_t contextos_arvore[2 * ADAPT_T8]{};
+                for (int j = 0; j < ADAPT_T8; ++j) {
+                    const int p1 = topologia.pai[size_t(j)];
+                    const int64_t prev1 = (p1 < 0) ? contexto_engram[1] : tokens[size_t(p1)];
+                    int64_t prev2 = contexto_engram[0];
+                    if (p1 >= 0) {
+                        const int p2 = topologia.pai[size_t(p1)];
+                        prev2 = (p2 < 0) ? contexto_engram[1] : tokens[size_t(p2)];
+                    }
+                    contextos_arvore[2 * j] = prev2;
+                    contextos_arvore[2 * j + 1] = prev1;
+                }
+                engram::preparar_passo_no_fluxo(tabela_engram_, quente_engram_, tokens.data(), uint32_t(ADAPT_T8),
+                                                inicios_arvore, uint32_t(ADAPT_T8), contextos_arvore, eos_,
+                                                ids_engram_dev_, ent_v_dev_->engram_slots, nullptr);
+            }
 
-            // 3) Resto do verify T = 8 + publicar PLE (1..8) + publicar cauda GDN (>=6).
+            // 3) Resto do verify T = 8 + publicação PLE/GDN + compactação pós-verify da árvore.
             exigir_hip_verify_m16(hipGraphLaunch(logits_inteiros ? grafo_v8_stoch_exec_ : grafo_v8_exec_, nullptr),
                                   logits_inteiros ? "adapt v8 stoch launch" : "adapt v8 launch");
             exigir_hip_verify_m16(hipMemcpyAsync(sai_v_host_, sai_v_dev_, sizeof(SaidasVerifyAdaptativoB1),
                                                  hipMemcpyDeviceToHost, nullptr),
                                   "adapt v8 sai D2H");
-            exigir_hip_verify_m16(hipStreamSynchronize(nullptr), "adapt v8 sync");
+            exigir_hip_verify_m16(hipEventRecord(ev_verify_, nullptr), "adapt v8 event record");
+
+            // Encadeia na GPU a injeção SWA-2048 + próximo DFlash2 antes da espera CPU (`0,00 ms` de vão host-GPU).
+            if (dflash2_encadear != nullptr) {
+                encadeou_df2 = dflash2_encadear->encadear_pos_verify_gpu(posicao, sai_v_dev_);
+                prefill_denso::enviar_fluxo_sem_espera(nullptr);
+            }
+
+            exigir_hip_verify_m16(hipEventSynchronize(ev_verify_), "adapt v8 event sync");
         } catch (...) {
             tri_sujo_ = true;
+            if (encadeou_df2 && dflash2_encadear) dflash2_encadear->descartar_proposta_encadeada();
             throw;
         }
 
@@ -389,32 +498,38 @@ public:
         for (int j = 0; j < ADAPT_T8; ++j) {
             res.greedy[size_t(j)] = sai_v_host_->argmax[j];
             res.saidas[size_t(j)] = sai_v_host_->mtp_tokens[j];
+            res.caminho_vencedor[size_t(j)] = sai_v_host_->caminho_vencedor[j];
         }
         res.bonus = sai_v_host_->num_bonus;
         res.comprometidos = sai_v_host_->comprometidos;
+        res.dflash2_encadeado = encadeou_df2;
 
-        // Falha antes do re-draft e da cópia da âncora se a GPU marcou um logit não finito (-1).
         for (int j = 0; j < ADAPT_T8; ++j) {
             if (res.greedy[size_t(j)] < 0) {
+                if (encadeou_df2 && dflash2_encadear) dflash2_encadear->descartar_proposta_encadeada();
                 throw std::runtime_error("adaptive verify B1: non-finite logits at position " +
-                                         std::to_string(posicao + j));
+                                         std::to_string(posicao + topologia.profundidade[size_t(j)]));
             }
         }
 
-        // 4) Atualiza o KV causal do draft com as (comprometidos - 1) linhas aceitas e copia linha (n-1) para a4_.hidden[0].
         const int32_t n = res.comprometidos;
         if (n < 1 || n > limite_n) {
+            if (encadeou_df2 && dflash2_encadear) dflash2_encadear->descartar_proposta_encadeada();
             throw std::runtime_error("adaptive verify B1 returned committed count outside 1.." +
                                      std::to_string(limite_n) + ": " + std::to_string(n));
         }
-        if (n > 1) {
-            int32_t rtoks[7] = {};
-            int32_t rcomps[7] = {};
-            for (int32_t j = 0; j < n - 1; ++j) {
-                rtoks[j] = int32_t(tokens[size_t(j + 1)]);
+
+        // 4) Atualiza o KV causal do MTP (`R = n` em passos DFlash2 para continuidade B1 <-> B2..B4; `R = n - 1` nos demais)
+        //    usando `hyper_t8_dev_[0..R-1]` (já compactado ao longo de `caminho_vencedor`) e copia `hyper_t8_dev_[n-1]`.
+        const int32_t n_rd = redraft_ancora_completa ? n : (n - 1);
+        if (n_rd >= 1) {
+            int32_t rtoks[8] = {};
+            int32_t rcomps[8] = {};
+            for (int32_t j = 0; j < n_rd; ++j) {
+                rtoks[j] = res.saidas[size_t(j)];
                 rcomps[j] = posicao + j;
             }
-            enfileirar_redraft(ent_r_host_[1], rtoks, rcomps, n - 1, reinterpret_cast<uint64_t>(hyper_t8_dev_));
+            enfileirar_redraft(ent_r_host_[1], rtoks, rcomps, n_rd, reinterpret_cast<uint64_t>(hyper_t8_dev_));
         }
         const size_t bytes_linha = size_t(dimensoes_modelo::HC_LARGURA) * sizeof(float);
         exigir_hip_verify_m16(
@@ -459,7 +574,7 @@ private:
      */
     void enfileirar_redraft(EntradasRedraftAdaptativoB1& espelho, const int32_t* tokens, const int32_t* comprimentos,
                             int32_t n_redraft, uint64_t hidden_gpu) {
-        if (n_redraft < 1 || n_redraft > 7 || !tokens || !comprimentos || !hidden_gpu)
+        if (n_redraft < 1 || n_redraft > 8 || !tokens || !comprimentos || !hidden_gpu)
             throw std::runtime_error("adaptive B1: invalid parameters in the re-draft");
         std::memcpy(espelho.tokens, tokens, size_t(n_redraft) * sizeof(int32_t));
         std::memcpy(espelho.comprimentos, comprimentos, size_t(n_redraft) * sizeof(int32_t));
@@ -473,12 +588,14 @@ private:
             case 4: lancar_redraft<4>(nullptr, reinterpret_cast<const float*>(hidden_gpu)); break;
             case 5: lancar_redraft<5>(nullptr, reinterpret_cast<const float*>(hidden_gpu)); break;
             case 6: lancar_redraft<6>(nullptr, reinterpret_cast<const float*>(hidden_gpu)); break;
-            default: lancar_redraft<7>(nullptr, reinterpret_cast<const float*>(hidden_gpu)); break;
+            case 7: lancar_redraft<7>(nullptr, reinterpret_cast<const float*>(hidden_gpu)); break;
+            default: lancar_redraft<8>(nullptr, reinterpret_cast<const float*>(hidden_gpu)); break;
         }
     }
 
     /**
-     * Captura o verify T = 8 (VALU δ = 0) do PLE em diante, com a publicação PLE e a cauda GDN.
+     * Captura o verify T = 8 (VALU no corpo, `δ = 0` sobre a avaliação da cabeça do alvo com triagem `8σ` de 2 bits) do
+     * PLE em diante, com a publicação PLE/GDN e a compactação pós-verify da árvore.
      *
      * @return void
      * @throws std::runtime_error erro HIP na captura ou na instanciação
@@ -537,7 +654,7 @@ private:
             exigir_hip_verify_m16(hipMalloc(reinterpret_cast<void**>(&estado_sorteio_dev_), bytes), "adapt alloc estado_sorteio_dev");
             exigir_hip_verify_m16(hipMemset(estado_sorteio_dev_, 0, bytes), "adapt zero estado_sorteio_dev");
         }
-        const uint64_t off = (arena_v_.bytes_usados + 255u) & ~uint64_t(255u);
+        const uint64_t off = (off_pos_verify_ + 255u) & ~uint64_t(255u);
         const uint64_t need = uint64_t(ADAPT_T8) * uint64_t(dimensoes_modelo::VOCABULARIO) * (sizeof(float) + sizeof(uint32_t));
         if (off + need > arena_bytes_ && !logits_stoch_own_dev_) {
             exigir_hip_verify_m16(
@@ -577,10 +694,15 @@ private:
         exigir_hip_verify_m16(hipStreamDestroy(cap), "adapt destroy stream v8 stoch");
     }
 
-    /** @return megakernel::amostragem::LinhasSorteio dono das 8 linhas do verify, com os parâmetros da GPU */
+    /**
+     * Monta o descritor dos donos dos 4 pares `(2*i, 2*i+1)` do verify em árvore `M = 8`.
+     *
+     * @return megakernel::amostragem::LinhasSorteio donos dos 4 pares `(2*i, 2*i+1)`
+     * @llmdoc Cada par aponta para `param_amostragem_dev_[i]` com posição RNG ajustada pela profundidade na árvore.
+     */
     megakernel::amostragem::LinhasSorteio linhas_sorteio_() const {
         megakernel::amostragem::LinhasSorteio linhas{};
-        linhas.acrescentar(param_amostragem_dev_, uint32_t(megakernel::lote_real_m16::ADAPT_T8));
+        for (int i = 0; i < 4; ++i) linhas.acrescentar(param_amostragem_dev_ + i, 2u);
         return linhas;
     }
 
@@ -603,7 +725,7 @@ private:
      */
     void enfileirar_cadeia_verify_t8(hipStream_t fluxo, ParteVerifyT8 parte, bool estocastico = false) {
         using namespace megakernel::lote_real_m16;
-        constexpr int V_EQ = 2;  // M = 4 * 2 = 8 (reutiliza densas VALU sem LDS, HC, QSA, MoE e triagem lm_head δ = 0)
+        constexpr int V_EQ = 2;  // M = 4 * 2 = 8 (reutiliza densas VALU sem LDS, HC, QSA, MoE e triagem 8σ + refino INT8 da lm_head)
         constexpr int M = ADAPT_T8;
         constexpr int R_DENSA = 2;
         auto blocos_densa = [](int N) -> uint32_t {
@@ -626,9 +748,13 @@ private:
                                      uint16_t* tap_dst, const char* tag) {
             const dim3 gr(blocos_hc_cima_valu_m16<V_EQ>());
             if (com_tap) {
-                hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ, true>), gr, dim3(256), 0, fluxo, hc.up_peso, hc.up_escala, arena_v_.hc_silu, arena_v_.hc_norm, arena_v_.hc_mix, tap_res, tap_dst, M);
+                BancoTapsVerifyM16<V_EQ> taps_t8{{tap_dst, tap_dst + 4u * size_t(dflash2::DIM_CONTEXTO_DF2)}};
+                hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ, true>), gr, dim3(256), 0, fluxo, hc.up_peso,
+                                   hc.up_escala, arena_v_.hc_silu, arena_v_.hc_norm, arena_v_.hc_mix, tap_res,
+                                   taps_t8);
             } else {
-                hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ, false>), gr, dim3(256), 0, fluxo, hc.up_peso, hc.up_escala, arena_v_.hc_silu, arena_v_.hc_norm, arena_v_.hc_mix);
+                hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ, false>), gr, dim3(256), 0, fluxo, hc.up_peso,
+                                   hc.up_escala, arena_v_.hc_silu, arena_v_.hc_norm, arena_v_.hc_mix);
             }
             checar(tag);
         };
@@ -836,14 +962,15 @@ private:
                                    banco_v_, iq, cam.qsa_pesos, arena_v_.qsa_entrada, arena_v_.qsa_q, arena_v_.qsa_iq);
                 checar("adapt_qsa_prep");
 
-                hipLaunchKernelGGL((qsa_pontuar_lote_m16<V_EQ>),
-                                   dim3(qsa_blocos_pontuacao_m16<V_EQ>(), uint32_t(V_EQ)), dim3(256), 0, fluxo,
-                                   banco2_, iq, arena_v_.qsa_iq, arena_v_.qsa_escores);
+                hipLaunchKernelGGL(qsa_pontuar_adaptativo_b1,
+                                   dim3(qsa_blocos_pontuacao_atual_m16<V_EQ>(), uint32_t(V_EQ)), dim3(256), 0, fluxo,
+                                   banco_v_, iq, cam.qsa_pesos.w_iknorm, cam.qsa_pesos.frequencias, arena_v_.qsa_iq,
+                                   arena_v_.qsa_escores);
                 checar("adapt_qsa_pontuar");
 
-                hipLaunchKernelGGL((qsa_selecionar_lote_m16<V_EQ>),
+                hipLaunchKernelGGL(qsa_selecionar_adaptativo_b1,
                                    dim3(uint32_t(TOKENS_POR_VAGA), uint32_t(V_EQ)), dim3(32 * ONDAS_SELECAO_M16), 0, fluxo,
-                                   banco2_, arena_v_.qsa_escores, arena_v_.qsa_ids, arena_v_.qsa_contagem);
+                                   banco_v_, arena_v_.qsa_escores, arena_v_.qsa_ids, arena_v_.qsa_contagem);
                 checar("adapt_qsa_sel");
 
                 const dim3 grade_partes{uint32_t(M), uint32_t(f3_qsahc::CAB_KV), uint32_t(QSA_BLOCOS_M16)};
@@ -896,15 +1023,10 @@ private:
             lancar_hc_baixo_t8(cam.hc_mlp, f3_qsahc::LINHAS_HC_BAIXO, arena_v_.hc_inject, "adapt_hc_mlp_down");
             lancar_hc_cima_t8(cam.hc_mlp, false, nullptr, nullptr, "adapt_hc_mlp_up");
 
-            // MoE W4A16 (roteador+topk fundido via ticket, VALU δ = 0 puro contra verify-m4)
-            hipLaunchKernelGGL((moe_roteador_topk_fundido_lote_m16<V_EQ>),
-                               dim3(uint32_t(f3moe::N_EXPERTS / 8 + 1)), dim3(256), 0, fluxo,
-                               arena_v_.hc_mix, cam.moe_router, cam.moe_shared_gate, arena_v_.moe_logits,
-                               moe_ticket_dev_, arena_v_.moe_tabela, arena_v_.moe_custos,
-                               arena_v_.moe_x_fp16);
-            checar("adapt_moe_rot_topk_fundido");
-
-            lancar_experts_moe_m16<V_EQ>(fluxo, cam.moe_banco, arena_v_, checar);
+            // MoE W4A16 com co-lançamento OrdemM16::JUNTO do shared_expert INT8 (VALU δ = 0 puro contra verify-m4)
+            lancar_roteador_moe_m16<V_EQ>(
+                fluxo, cam.moe_router, cam.moe_shared_gate, moe_ticket_dev_, arena_v_, checar, cam.moe_shared_int8);
+            lancar_experts_moe_m16<V_EQ>(fluxo, cam.moe_banco, arena_v_, checar, cam.moe_shared_int8);
 
             // Fusão pos-MoE + HC_combine + RMSNorm em (4, M) × 256 (layer 47 grava em hyper_t8_dev_ via banco2_)
             if (c == 0) {
@@ -940,7 +1062,7 @@ private:
         const bool bp_lm_t8 = (pesos_v_.lm_head_bitpack != nullptr);
         const uint8_t* w_lm_t8 = bp_lm_t8 ? pesos_v_.lm_head_bitpack : pesos_v_.lm_head_peso;
         if (estocastico) {
-            const uint64_t off = (arena_v_.bytes_usados + 255u) & ~uint64_t(255u);
+            const uint64_t off = (off_pos_verify_ + 255u) & ~uint64_t(255u);
             const uint64_t n_logits = uint64_t(ADAPT_T8) * uint64_t(dimensoes_modelo::VOCABULARIO);
             const uint64_t need = n_logits * (sizeof(float) + sizeof(uint32_t));
             float* logits_dev = (off + need <= arena_bytes_)
@@ -962,45 +1084,63 @@ private:
                 logits_dev, linhas_sorteio_(), estado_sorteio_dev_, reinterpret_cast<uint32_t*>(logits_dev + n_logits), stoch_tokens_dev_,
                 fluxo, checar);
 
-            hipLaunchKernelGGL(consolidar_verificar_estocastico_adaptativo_b1, dim3(1u), dim3(32), 0, fluxo,
+            hipLaunchKernelGGL(consolidar_verificar_arvore_estocastico_adaptativo_b1, dim3(1u), dim3(32), 0, fluxo,
                                banco_v_, stoch_tokens_dev_);
             checar("adapt_consolidar_stoch_t8");
         } else {
-            hipLaunchKernelGGL((cabeca_triagem_wmma_lote_m16<V_EQ>), dim3(CABECA_GRUPOS_WMMA), dim3(256), 0, fluxo,
+            const uint32_t grupos_cabeca = cabeca_grupos_atual_m16();
+            hipLaunchKernelGGL((cabeca_triagem_wmma_lote_m16<V_EQ>), dim3(cabeca_grupos_wmma_atual_m16()), dim3(256), 0, fluxo,
                                pesos_v_.lm_head_plano->plano, pesos_v_.lm_head_plano->par, pesos_v_.lm_head_plano->colunas,
                                arena_v_.hc_mix, CABECA_Z_ALVO, linhas_sorteio_(), tri_cotas_dev_, tri_melhor_dev_,
                                arena_v_.cabeca_x_f16);
             checar("adapt_cabeca_triagem_wmma");
 
             if (bp_lm_t8) {
-                hipLaunchKernelGGL((cabeca_refino_valu_lote_m16<V_EQ, true>), dim3(CABECA_GRUPOS), dim3(256), 0, fluxo,
+                hipLaunchKernelGGL((cabeca_refino_valu_lote_m16<V_EQ, true>), dim3(grupos_cabeca), dim3(256), 0, fluxo,
                                    w_lm_t8, pesos_v_.lm_head_escala, arena_v_.cabeca_x_f16, linhas_sorteio_(),
                                    tri_cotas_dev_, tri_melhor_dev_, tri_parcial_dev_, tri_ticket_dev_, tri_saida_dev_);
             } else {
-                hipLaunchKernelGGL((cabeca_refino_valu_lote_m16<V_EQ, false>), dim3(CABECA_GRUPOS), dim3(256), 0, fluxo,
+                hipLaunchKernelGGL((cabeca_refino_valu_lote_m16<V_EQ, false>), dim3(grupos_cabeca), dim3(256), 0, fluxo,
                                    w_lm_t8, pesos_v_.lm_head_escala, arena_v_.cabeca_x_f16, linhas_sorteio_(),
                                    tri_cotas_dev_, tri_melhor_dev_, tri_parcial_dev_, tri_ticket_dev_, tri_saida_dev_);
             }
             checar("adapt_cabeca_refino_valu");
 
-            hipLaunchKernelGGL(argmax_verificar_mtp_triagem_adaptativo_b1, dim3(1u), dim3(32), 0, fluxo,
+            hipLaunchKernelGGL(argmax_verificar_arvore_adaptativo_b1, dim3(1u), dim3(32), 0, fluxo,
                                banco_v_, tri_saida_dev_);
-            checar("adapt_argmax_mtp_triagem");
+            checar("adapt_argmax_arvore_triagem");
         }
 
-        // 6) Publicação imediata PLE (1..8) e cauda do anel GDN (se comprometidos >= 6) no mesmo grafo!
+        // 6) Publicação imediata PLE (1..8) + anel GDN + compactação pós-verify da árvore (GDN, QSA, hyper_t8 e taps_dflash2)!
         hipLaunchKernelGGL(publicar_ple_adaptativo_b1, dim3(uint32_t(dimensoes_modelo::HC_LARGURA / 256)), dim3(256), 0, fluxo, banco_v_);
         checar("adapt_publicar_ple");
 
-        // Junto da publicação PLE: as duas só leem `sai` e `ent`; uma grava ple_conv_estado e a outra, gdn_anel.
         exigir_hip_verify_m16(lancar_kernel_m16(OrdemM16::JUNTO, publicar_gdn_anel_adaptativo_b1,
                                                 dim3(uint32_t(dimensoes_modelo::GDN_CANAIS_CONV / 256),
                                                      uint32_t(CAMADAS_GDN)),
                                                 dim3(256), fluxo, banco_v_),
                               "adapt_publicar_gdn_anel");
+
+        hipLaunchKernelGGL(compactar_gdn_arvore_adaptativo_b1,
+                           dim3(uint32_t(dimensoes_modelo::GDN_CABECAS_V), uint32_t(CAMADAS_GDN)), dim3(128), 0,
+                           fluxo, banco_v_);
+        checar("adapt_compactar_gdn_arvore");
+
+        exigir_hip_verify_m16(lancar_kernel_m16(OrdemM16::JUNTO, compactar_qsa_arvore_adaptativo_b1, dim3(64u),
+                                                dim3(256), fluxo, banco_v_, pesos_qsa_comp_),
+                              "adapt_compactar_qsa_arvore");
     }
 
-    /** Enfileira re-draft de R ∈ {1..7} linhas para a vaga usando os kernels de draft_m16.h (δ = 0). */
+    /**
+     * Enfileira re-draft de `R ∈ {1..8}` linhas para a vaga usando os kernels de `draft_m16.h`.
+     *
+     * @tparam R número de linhas de re-draft (`1..8`)
+     * @param fluxo stream HIP
+     * @param hidden_gpu estados `hyper_input_t8` compactados `[R][HC_LARGURA]`
+     * @return void
+     * @llmdoc Usa VALU sem LDS em `HC_down` para `R == 1` e em `HC_up` para `R <= 4`, e WMMA em `HC_down` para `R >= 2`
+     *   e em `HC_up` para `R >= 5` (além de `fc_hidden` INT8 por LDS até 4 linhas e WMMA acima disso).
+     */
     template <int R>
     void lancar_redraft(hipStream_t fluxo, const float* hidden_gpu) {
         using namespace megakernel::lote_real_m16;
@@ -1054,7 +1194,7 @@ private:
             checar("adapt_rd_hc_down");
         }
 
-        if constexpr (MR <= 4 && f3_qsahc::LOWRANK / 16 != 16) {
+        if constexpr (MR <= 4) {
             hipLaunchKernelGGL((draft_hc_cima_valu_sem_lds_m16<MR>), dim3(uint32_t(dimensoes_modelo::OCULTO / 8)),
                                dim3(256), 0, fluxo, pesos_d_.hc_attn.up_peso, pesos_d_.hc_attn.up_escala,
                                arena_d_.hc_silu, arena_d_.hc_norm, arena_d_.hc_mix);
@@ -1102,6 +1242,7 @@ private:
      * @param res_prox_out destino do resíduo pós-MoE para o passo seguinte (`arena_d_.fc_hid` quando `GRAVAR_RES`)
      * @param b_seguinte banco de ponteiros do passo `p + 1` (não nulo quando `GRAVAR_RES`)
      * @return void
+     * @llmdoc Nos passos especulativos (`M = 1`), `HC_down` e `HC_up` rodam sempre em VALU sem LDS.
      */
     template <bool PRIMEIRO_PASSO, bool GRAVAR_RES>
     void enfileirar_um_passo_draft(hipStream_t fluxo, const lote_real_m16::BancoVagasDraftM16<1>& b,
@@ -1150,13 +1291,9 @@ private:
             checar(tag_d);
         };
         auto lancar_hc_cima_draft_m1 = [&](const PesosHCVerifyM16& hc, const char* tag_u) {
-            if constexpr (f3_qsahc::LOWRANK / 16 != 16) {
-                hipLaunchKernelGGL((draft_hc_cima_valu_sem_lds_m16<M>), dim3(uint32_t(dimensoes_modelo::OCULTO / 8)),
-                                   dim3(256), 0, fluxo, hc.up_peso, hc.up_escala, arena_d_.hc_silu, arena_d_.hc_norm, arena_d_.hc_mix);
-            } else {
-                hipLaunchKernelGGL((draft_hc_cima_wmma_m16<M>), dim3(uint32_t(f3_qsahc::LINHAS_HC_CIMA / 128)), dim3(256), 0, fluxo,
-                                   hc.up_peso, hc.up_escala, arena_d_.hc_silu, arena_d_.hc_norm, arena_d_.hc_mix);
-            }
+            hipLaunchKernelGGL((draft_hc_cima_valu_sem_lds_m16<M>), dim3(uint32_t(dimensoes_modelo::OCULTO / 8)),
+                               dim3(256), 0, fluxo, hc.up_peso, hc.up_escala, arena_d_.hc_silu, arena_d_.hc_norm,
+                               arena_d_.hc_mix);
             checar(tag_u);
         };
 
@@ -1187,7 +1324,7 @@ private:
                            b, pesos_d_.qsa_pesos, arena_d_.qsa_entrada, arena_d_.qsa_q, arena_d_.qsa_iq);
         checar("adapt_d_qsa_prep");
 
-        hipLaunchKernelGGL((draft_qsa_pontuar_lote_m16<1, 0>), dim3(40u, 1u), dim3(256), 0, fluxo,
+        hipLaunchKernelGGL((draft_qsa_pontuar_lote_m16<1, 0>), dim3(qsa_blocos_pontuacao_atual_m16<1>(), 1u), dim3(256), 0, fluxo,
                            b, arena_d_.qsa_iq, arena_d_.qsa_escores);
         checar("adapt_d_qsa_pontuar");
 
@@ -1242,21 +1379,30 @@ private:
         lancar_hc_draft_m1(pesos_d_.hc_mlp, dimensoes_modelo::HC_LINHAS_BAIXO, arena_d_.hc_inject, "adapt_d_hc_mlp_down_sem_lds", "adapt_d_hc_mlp_up");
         lancar_hc_cima_draft_m1(pesos_d_.hc_mlp, "adapt_d_hc_mlp_up");
 
-        hipLaunchKernelGGL((draft_moe_rotear_topk_fundido_lote_m16<1>),
-                           dim3(uint32_t(f3moe::N_EXPERTS / 8 + 1)), dim3(256), 0, fluxo,
-                           arena_d_.hc_mix, pesos_d_.moe_router, pesos_d_.moe_shared_gate, arena_d_.moe_logits,
-                           moe_ticket_dev_, arena_d_.moe_tabela);
-        checar("adapt_d_moe_rot_topk_fundido");
+        if (pesos_d_.moe_mxfp4) {
+            lancar_roteador_moe_puro_m16<1, 1>(
+                fluxo, arena_d_.hc_mix, pesos_d_.moe_router, pesos_d_.moe_shared_gate, arena_d_.moe_logits,
+                moe_ticket_dev_, arena_d_.moe_tabela, arena_d_.moe_custos, arena_d_.moe_x_fp16, nullptr, checar);
+            lancar_experts_moe_puro_m16<1, 1>(
+                fluxo, pesos_d_.moe_banco, arena_d_.moe_tabela, arena_d_.moe_custos, arena_d_.moe_x_fp16,
+                arena_d_.moe_h, arena_d_.moe_y_slot, nullptr, checar);
+        } else {
+            hipLaunchKernelGGL((draft_moe_rotear_topk_fundido_lote_m16<1>),
+                               dim3(uint32_t(f3moe::N_EXPERTS / 8 + 1)), dim3(256), 0, fluxo,
+                               arena_d_.hc_mix, pesos_d_.moe_router, pesos_d_.moe_shared_gate, arena_d_.moe_logits,
+                               moe_ticket_dev_, arena_d_.moe_tabela);
+            checar("adapt_d_moe_rot_topk_fundido");
 
-        hipLaunchKernelGGL((draft_moe_gate_up_w8_lote_m16<1>), dim3(grupos_gate_up_draft_m16<1>()), dim3(128), 0, fluxo,
-                           arena_d_.hc_mix, arena_d_.moe_tabela, pesos_d_.moe_gate_peso, pesos_d_.moe_gate_escala,
-                           pesos_d_.moe_up_peso, pesos_d_.moe_up_escala, arena_d_.moe_h);
-        checar("adapt_d_moe_gu");
+            hipLaunchKernelGGL((draft_moe_gate_up_w8_lote_m16<1>), dim3(grupos_gate_up_draft_m16<1>()), dim3(128), 0, fluxo,
+                               arena_d_.hc_mix, arena_d_.moe_tabela, pesos_d_.moe_gate_peso, pesos_d_.moe_gate_escala,
+                               pesos_d_.moe_up_peso, pesos_d_.moe_up_escala, reinterpret_cast<uint16_t*>(arena_d_.moe_h));
+            checar("adapt_d_moe_gu");
 
-        hipLaunchKernelGGL((draft_moe_down_w8_lote_m16<1>), dim3(grupos_down_draft_m16<1>()), dim3(128), 0, fluxo,
-                           arena_d_.moe_tabela, arena_d_.moe_h, pesos_d_.moe_down_peso, pesos_d_.moe_down_escala,
-                           arena_d_.moe_y_slot);
-        checar("adapt_d_moe_down");
+            hipLaunchKernelGGL((draft_moe_down_w8_lote_m16<1>), dim3(grupos_down_draft_m16<1>()), dim3(128), 0, fluxo,
+                               arena_d_.moe_tabela, reinterpret_cast<const uint16_t*>(arena_d_.moe_h), pesos_d_.moe_down_peso,
+                               pesos_d_.moe_down_escala, arena_d_.moe_y_slot);
+            checar("adapt_d_moe_down");
+        }
 
         hipLaunchKernelGGL((draft_hc_combinar_normar_pos_moe_m16<GRAVAR_RES>), dim3(uint32_t(f3_qsahc::HC), 1u),
                            dim3(256), 0, fluxo, arena_d_.moe_tabela, arena_d_.moe_y_slot, arena_d_.residuo_b,
@@ -1283,9 +1429,9 @@ private:
             GRAVAR_RES ? OrdemM16::JUNTO : OrdemM16::DEPOIS, fluxo, *pesos_d_.cabeca_base_mxfp4, triagem_d_,
             arena_d_.hc_mix, b.partes_podadas, arena_d_.argmax_val, arena_d_.argmax_idx, [&] {
                 exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_cabeca_cauda_valu_sem_lds_lote_m16<1>,
-                                                       dim3(uint32_t(DRAFT_CAUDA_PARTES_VALU), 1u), dim3(128), fluxo, b,
-                                                       arena_d_.hc_mix, DRAFT_PODADA_CAUDA, arena_d_.argmax_val,
-                                                       arena_d_.argmax_idx),
+                                                       dim3(uint32_t(b.partes_podadas - b.partes_comuns), 1u), dim3(128),
+                                                       fluxo, b, arena_d_.hc_mix, DRAFT_PODADA_CAUDA,
+                                                       arena_d_.argmax_val, arena_d_.argmax_idx),
                                      "adapt_d_cab_cauda_valu_sem_lds");
             });
 
@@ -1350,7 +1496,13 @@ private:
         exigir_hip_draft_m16(hipStreamDestroy(cap), "adapt destroy stream dk");
     }
 
-    /** Restaura tickets/limiares device após execução interrompida por exceção. */
+    /**
+     * Restaura tickets/limiares device após execução interrompida por exceção.
+     *
+     * @return void
+     * @throws std::runtime_error erro HIP ao zerar contadores ou limiares
+     * @llmdoc Garante que os estados auto-reiniciados da triagem e do MoE voltem limpos antes do próximo grafo.
+     */
     void garantir_triagem_limpa_() {
         if (moe_ticket_dev_) {
             exigir_hip_verify_m16(hipMemset(moe_ticket_dev_, 0, sizeof(unsigned int)), "adapt reset moe_ticket");
@@ -1368,7 +1520,12 @@ private:
         tri_sujo_ = false;
     }
 
-    /** Espera o fluxo nulo e libera grafos e todos os buffers próprios alocados pelo executor adaptativo. */
+    /**
+     * Espera o fluxo nulo e libera grafos e todos os buffers próprios alocados pelo executor adaptativo.
+     *
+     * @return void
+     * @llmdoc Idempotente e `noexcept` para uso seguro tanto no destrutor quanto em falha parcial do construtor.
+     */
     void liberar_recursos_() noexcept {
         (void)hipStreamSynchronize(nullptr);
         auto destruir_grafo = [](hipGraph_t& g, hipGraphExec_t& ge) noexcept {
@@ -1380,6 +1537,7 @@ private:
         destruir_grafo(grafo_v8_, grafo_v8_exec_);
         destruir_grafo(grafo_v8_stoch_, grafo_v8_stoch_exec_);
         for (size_t i = 0; i < QUANTIDADES_DRAFT.size(); ++i) destruir_grafo(grafos_dk_[i], grafos_dk_exec_[i]);
+        if (ev_verify_) { (void)hipEventDestroy(ev_verify_); ev_verify_ = nullptr; }
         if (ent_v_host_) { (void)hipHostFree(ent_v_host_); ent_v_host_ = nullptr; }
         if (sai_v_host_) { (void)hipHostFree(sai_v_host_); sai_v_host_ = nullptr; }
         if (ent_d_host_) { (void)hipHostFree(ent_d_host_); ent_d_host_ = nullptr; }
@@ -1390,11 +1548,15 @@ private:
         if (ple_ent_t8_dev_) { (void)hipFree(ple_ent_t8_dev_); ple_ent_t8_dev_ = nullptr; }
         if (hyper_t8_dev_) { (void)hipFree(hyper_t8_dev_); hyper_t8_dev_ = nullptr; }
         if (gdn_cauda_dev_) { (void)hipFree(gdn_cauda_dev_); gdn_cauda_dev_ = nullptr; }
+        if (gdn_pilha_own_dev_) { (void)hipFree(gdn_pilha_own_dev_); gdn_pilha_own_dev_ = nullptr; }
+        if (qsa_raw_t8_own_dev_) { (void)hipFree(qsa_raw_t8_own_dev_); qsa_raw_t8_own_dev_ = nullptr; }
+        gdn_pilha_dev_ = nullptr;
+        qsa_raw_t8_dev_ = nullptr;
         if (ent_d_dev_) { (void)hipFree(ent_d_dev_); ent_d_dev_ = nullptr; }
         if (ent_r_dev_) { (void)hipFree(ent_r_dev_); ent_r_dev_ = nullptr; }
         if (hyper_ancora_d_dev_) { (void)hipFree(hyper_ancora_d_dev_); hyper_ancora_d_dev_ = nullptr; }
         if (moe_ticket_dev_) { (void)hipFree(moe_ticket_dev_); moe_ticket_dev_ = nullptr; }
-        if (tri_cotas_dev_) { (void)hipFree(tri_cotas_dev_); tri_cotas_dev_ = nullptr; }
+        tri_cotas_dev_ = nullptr;
         if (tri_melhor_dev_) { (void)hipFree(tri_melhor_dev_); tri_melhor_dev_ = nullptr; }
         if (tri_parcial_dev_) { (void)hipFree(tri_parcial_dev_); tri_parcial_dev_ = nullptr; }
         if (tri_ticket_dev_) { (void)hipFree(tri_ticket_dev_); tri_ticket_dev_ = nullptr; }
@@ -1417,6 +1579,8 @@ private:
     lote_real_m16::ArenaDraftM16 arena_d_;
     lote_real_m16::BancoAdaptativoB1 banco_v_{};
     lote_real_m16::BancoVagasVerifyM16<2> banco2_{};
+    lote_real_m16::PesosCompactarQSAAdaptativoB1 pesos_qsa_comp_{};
+    uint64_t off_pos_verify_ = 0;
 
     lote_real_m16::EntradasVerifyAdaptativoB1* ent_v_dev_ = nullptr;
     lote_real_m16::SaidasVerifyAdaptativoB1* sai_v_dev_ = nullptr;
@@ -1424,10 +1588,15 @@ private:
     float* ple_ent_t8_dev_ = nullptr;
     float* hyper_t8_dev_ = nullptr;
     float* gdn_cauda_dev_ = nullptr;
+    float* gdn_pilha_dev_ = nullptr;
+    float* gdn_pilha_own_dev_ = nullptr;
+    uint16_t* qsa_raw_t8_dev_ = nullptr;
+    uint16_t* qsa_raw_t8_own_dev_ = nullptr;
     EntradasDraftAdaptativoB1* ent_d_dev_ = nullptr;
     EntradasRedraftAdaptativoB1* ent_r_dev_ = nullptr;
     float* hyper_ancora_d_dev_ = nullptr;
     unsigned int* moe_ticket_dev_ = nullptr;
+    hipEvent_t ev_verify_ = nullptr;
 
     TriagemDraftHIP triagem_d_;            ///< base da cabeça podada nos passos especulativos
     float* tri_cotas_dev_ = nullptr;       ///< [CABECA_UNIDADES][8] maior cota de cada par de linhas
@@ -1448,7 +1617,7 @@ private:
     hipGraph_t grafo_v8_stoch_ = nullptr;
     hipGraphExec_t grafo_v8_stoch_exec_ = nullptr;
     megakernel::amostragem::ParamAmostragemDev* param_amostragem_dev_ = nullptr;
-    megakernel::amostragem::ParamAmostragemDev param_na_gpu_{};  ///< cópia do que está em `param_amostragem_dev_`
+    std::array<megakernel::amostragem::ParamAmostragemDev, 4> param_na_gpu_{};  ///< 4 pares `(2*i, 2*i+1)` do verify
     int32_t* stoch_tokens_dev_ = nullptr;
     megakernel::amostragem::EstadoSorteio* estado_sorteio_dev_ = nullptr;  ///< [8] redução do sorteio, zerada entre passos
     float* logits_stoch_own_dev_ = nullptr;

@@ -38,6 +38,7 @@ from __future__ import annotations
 import csv
 import ctypes
 import re
+import struct
 import subprocess
 import sys
 import threading
@@ -53,6 +54,95 @@ SENSOR_TEMPERATURA_ADL = 28
 SENSOR_POTENCIA_ADL = 23
 SENSOR_RELOGIO_GFX_ADL = 1
 ADL_MAX_SENSORES = 256
+ADL_MAX_PATH = 256
+
+_CHAVE_REGISTRO_VIDEO = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+_MARCADORES_APU_RDNA35_PCI = ("VEN_1002&DEV_1586", "VEN_1002&DEV_150E", "VEN_1002&DEV_1114",
+                              "1002:1586", "1002:150E", "1002:1114")
+_MARCADORES_APU_RDNA35_NOME = ("8060S", "8050S", "8040S", "890M", "880M", "860M", "840M")
+_MARCADORES_IGPU_AMD_OUTRAS = ("780M", "760M", "740M", "680M", "660M", "610M")
+
+
+def _prioridade_identidade_amd(nome: str, pnp: str, provedor: str = "") -> int:
+    """Classifica um adaptador gráfico Windows para priorizar APUs RDNA 3.5 / iGPUs AMD sobre dGPUs discretas.
+
+    @param nome Nome comercial do adaptador (`DriverDesc` ou `strAdapterName`).
+    @param pnp Identificador PCI/PNP (`MatchingDeviceId`, `strPNPString` ou `strUDID`).
+    @param provedor Nome opcional do fornecedor (`ProviderName`).
+    @return int `3` para APU RDNA 3.5 (`gfx1151`/`gfx1150`/`gfx1152`), `2` para outra iGPU integrada AMD Radeon,
+            `1` para adaptador AMD discreto/desconhecido, `0` para não-AMD.
+    """
+    nome_u = (nome or "").upper()
+    pnp_u = (pnp or "").upper()
+    prov_u = (provedor or "").upper()
+    if any(m in pnp_u for m in _MARCADORES_APU_RDNA35_PCI) or any(m in nome_u for m in _MARCADORES_APU_RDNA35_NOME):
+        return 3
+    eh_amd = ("VEN_1002" in pnp_u or "1002:" in pnp_u or "AMD" in prov_u or "ADVANCED MICRO" in prov_u
+              or "RADEON" in nome_u or "AMD" in nome_u)
+    if not eh_amd:
+        return 0
+    eh_discreta = (" RADEON RX " in f" {nome_u} " or "RADEON PRO " in nome_u or "FIREPRO" in nome_u)
+    if not eh_discreta and (
+        any(m in nome_u for m in _MARCADORES_IGPU_AMD_OUTRAS)
+        or "RADEON(TM) GRAPHICS" in nome_u
+        or "RADEON GRAPHICS" in nome_u
+    ):
+        return 2
+    return 1
+
+
+def consultar_luids_amd_windows() -> tuple[set[str], set[str]]:
+    """Lê do registro WDDM os LUIDs PDH (`0xhhhhhhhh_0xllllllll`) de APUs RDNA 3.5 e demais iGPUs integradas AMD.
+
+    @return tuple[set[str], set[str]] `(luids_apu_rdna35, luids_igpu_amd)` em minúsculas; vazios fora do Windows ou sem chave.
+    @llmdoc Consulta somente leitura via `winreg` em `< 1 ms` (sem subprocessos), permitindo que `classificar_adaptadores`
+            prefira sempre a APU integrada RDNA 3.5 quando o notebook possui também uma dGPU NVIDIA ou Radeon discreta.
+    """
+    luids_rdna35: set[str] = set()
+    luids_igpu: set[str] = set()
+    if not NO_WINDOWS:
+        return luids_rdna35, luids_igpu
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _CHAVE_REGISTRO_VIDEO) as raiz:
+             indice = 0
+             while True:
+                 try:
+                     sub_nome = winreg.EnumKey(raiz, indice)
+                 except OSError:
+                     break
+                 indice += 1
+                 if not (len(sub_nome) == 4 and sub_nome.isdigit()):
+                     continue
+                 try:
+                     with winreg.OpenKey(raiz, sub_nome) as sub:
+                         luid_raw, _ = winreg.QueryValueEx(sub, "AdapterLuid")
+                         if not isinstance(luid_raw, (bytes, bytearray)) or len(luid_raw) < 8:
+                             continue
+                         low, high = struct.unpack("<II", bytes(luid_raw[:8]))
+                         luid_txt = f"0x{high:08x}_0x{low:08x}"
+
+                         def _ler_str(chave_val: str) -> str:
+                             try:
+                                 v, _ = winreg.QueryValueEx(sub, chave_val)
+                                 return str(v) if v is not None else ""
+                             except OSError:
+                                 return ""
+
+                         prio = _prioridade_identidade_amd(
+                             _ler_str("DriverDesc"),
+                             _ler_str("MatchingDeviceId"),
+                             _ler_str("ProviderName"),
+                         )
+                         if prio >= 3:
+                             luids_rdna35.add(luid_txt)
+                         elif prio == 2:
+                             luids_igpu.add(luid_txt)
+                 except OSError:
+                     continue
+    except OSError:
+        pass
+    return luids_rdna35, luids_igpu
 
 CONTADORES_TYPEPERF = [
     r"\GPU Engine(*)\Utilization Percentage",
@@ -161,25 +251,48 @@ def interpretar_cabecalho(campos: list[str], traducao: Optional[dict] = None) ->
     return descritores
 
 
-def classificar_adaptadores(descritores: list[Optional[dict]]) -> dict:
-    """Escolhe o LUID da GPU AMD e o da NPU pela topologia de motores do cabeçalho.
+def classificar_adaptadores(
+    descritores: list[Optional[dict]],
+    *,
+    luids_apu_rdna35: Optional[set[str]] = None,
+    luids_igpu_amd: Optional[set[str]] = None,
+) -> dict:
+    """Escolhe o LUID da GPU AMD (priorizando APU RDNA 3.5 / iGPU integrada sobre dGPUs discretas) e o da NPU.
 
     @param descritores saída de `interpretar_cabecalho`.
+    @param luids_apu_rdna35 conjunto opcional de LUIDs (`0xhhhhhhhh_0xllllllll`) identificados como APU RDNA 3.5.
+    @param luids_igpu_amd conjunto opcional de LUIDs identificados como iGPU integrada AMD.
     @return dict com `gpu` e `npu` (LUID ou None) e `motivo_gpu`/`motivo_npu` (texto quando None).
-    @llmdoc GPU = adaptador com famílias 3D, Copy e Compute (o de mais tipos de motor, se houver mais de um);
-            NPU = adaptador cujo único tipo de motor é exatamente `Compute`. Ambiguidade vira None com motivo,
-            nunca um palpite.
+    @llmdoc GPU = adaptador com famílias 3D, Copy e Compute, ordenando por: (1) LUID de APU RDNA 3.5, (2) LUID de iGPU
+            integrada AMD, (3) assinatura de motores WDDM AMD (`Compute N` com espaço / `High Priority *`, evitando
+            escolher dGPU NVIDIA `Compute_0` em notebooks híbridos), e (4) quantidade de tipos de motor. NPU = adaptador
+            cujo único tipo de motor é exatamente `Compute`. Ambiguidade real no topo vira None com motivo.
     """
+    rdna35 = {l.lower() for l in (luids_apu_rdna35 or set())}
+    igpu_amd = {l.lower() for l in (luids_igpu_amd or set())}
     tipos: dict[str, set] = {}
     for d in descritores:
         if d and d.get("tipo_motor") and d["contador"] == "Utilization Percentage":
             tipos.setdefault(d["luid"], set()).add(d["tipo_motor"])
     resultado = {"gpu": None, "npu": None, "motivo_gpu": "", "motivo_npu": ""}
     candidatas = [l for l, t in tipos.items() if {"3D", "Copy"} <= t and any(x.startswith("Compute") for x in t)]
-    candidatas.sort(key=lambda l: len(tipos[l]), reverse=True)
+
+    def _chave_gpu(luid: str) -> tuple[int, int, int, int]:
+        motores_luid = tipos[luid]
+        assinatura_wddm_amd = int(
+            any(x.startswith("Compute ") or x.startswith("High Priority ") for x in motores_luid)
+        )
+        return (
+            int(luid in rdna35),
+            int(luid in igpu_amd),
+            assinatura_wddm_amd,
+            len(motores_luid),
+        )
+
+    candidatas.sort(key=_chave_gpu, reverse=True)
     if not candidatas:
         resultado["motivo_gpu"] = "no adapter with 3D, Copy and Compute engines in PDH"
-    elif len(candidatas) > 1 and len(tipos[candidatas[0]]) == len(tipos[candidatas[1]]):
+    elif len(candidatas) > 1 and _chave_gpu(candidatas[0]) == _chave_gpu(candidatas[1]):
         resultado["motivo_gpu"] = f"adapters tied as the GPU: {candidatas}"
     else:
         resultado["gpu"] = candidatas[0]
@@ -487,7 +600,12 @@ class LeitorTypeperf:
                 campos = next(csv.reader([linha]))
                 if campos and campos[0].startswith("(PDH-CSV"):
                     descritores = interpretar_cabecalho(campos, self.traducao)
-                    adaptadores = classificar_adaptadores(descritores)
+                    luids_rdna35, luids_igpu = consultar_luids_amd_windows()
+                    adaptadores = classificar_adaptadores(
+                        descritores,
+                        luids_apu_rdna35=luids_rdna35,
+                        luids_igpu_amd=luids_igpu,
+                    )
                     with self._trava:
                         self.adaptadores = adaptadores
                     continue
@@ -533,19 +651,44 @@ class SaidaPMLogADL(ctypes.Structure):
     _fields_ = [("tamanho", ctypes.c_int), ("sensores", SensorADL * ADL_MAX_SENSORES)]
 
 
-class TermometroADL:
-    """Temperatura e potência da GPU pelos sensores PMLog do ADL (`atiadlxx.dll`).
+class AdapterInfoADL(ctypes.Structure):
+    """`AdapterInfo` do `adl_structures.h` (Windows), preenchida por `ADL2_Adapter_AdapterInfo_Get`."""
 
-    @llmdoc Fica com o primeiro adaptador cuja consulta PMLog dá o relógio da GPU; lê o sensor 28 (temperatura GFX, °C)
-            e o 23 (potência do ASIC, W). Só leitura.
+    _fields_ = [
+        ("iSize", ctypes.c_int),
+        ("iAdapterIndex", ctypes.c_int),
+        ("strUDID", ctypes.c_char * ADL_MAX_PATH),
+        ("iBusNumber", ctypes.c_int),
+        ("iDeviceNumber", ctypes.c_int),
+        ("iFunctionNumber", ctypes.c_int),
+        ("iVendorID", ctypes.c_int),
+        ("strAdapterName", ctypes.c_char * ADL_MAX_PATH),
+        ("strDisplayName", ctypes.c_char * ADL_MAX_PATH),
+        ("iPresent", ctypes.c_int),
+        ("iExist", ctypes.c_int),
+        ("strDriverPath", ctypes.c_char * ADL_MAX_PATH),
+        ("strDriverPathExt", ctypes.c_char * ADL_MAX_PATH),
+        ("strPNPString", ctypes.c_char * ADL_MAX_PATH),
+        ("iOSDisplayIndex", ctypes.c_int),
+    ]
+
+
+class TermometroADL:
+    """Temperatura e potência da GPU pelos sensores PMLog do ADL (`atiadlxx.dll`), priorizando APU RDNA 3.5 / iGPU AMD.
+
+    @llmdoc Ordena os adaptadores ADL priorizando APUs RDNA 3.5 (`VEN_1002&DEV_1586`/`150E`/`1114` e Radeon
+            `8060S`/`8050S`/`8040S`/`890M`/`880M`/`860M`/`840M`) e demais iGPUs integradas sobre dGPUs discretas antes
+            de escolher o adaptador com PMLog (relógio GFX + sensor 28 de temperatura e/ou sensor 23 de potência).
     """
 
     def __init__(self):
-        """Cria o contexto ADL2 e acha o adaptador com PMLog.
+        """Cria o contexto ADL2 e escolhe o adaptador com PMLog priorizando a APU integrada RDNA 3.5.
 
         @return None
-        @throws OSError DLL ausente; RuntimeError ADL sem PMLog ou sem os sensores 23 e 28.
+        @throws OSError DLL ausente; RuntimeError ADL sem PMLog ou sem nenhum dos sensores 23 e 28.
         @llmdoc A memória pedida pelo ADL vem do malloc do msvcrt (o ADL não devolve; poucas chamadas na subida).
+                Aceita adaptadores OEM de APU que exponham apenas temperatura (sensor 28) sem potência (sensor 23), ou
+                vice-versa, e degrada sem erro caso `ADL2_Adapter_AdapterInfo_Get` não esteja presente (ex.: mocks).
         """
         self._dll = ctypes.CDLL("atiadlxx.dll")
         malloc = ctypes.CDLL("msvcrt").malloc
@@ -559,17 +702,62 @@ class TermometroADL:
         quantos = ctypes.c_int(0)
         self._dll.ADL2_Adapter_NumberOfAdapters_Get(self._contexto, ctypes.byref(quantos))
         self._saida = SaidaPMLogADL()
-        self._adaptador = 0
+        ordem = self._ordenar_candidatos_adl(quantos.value)
         sensores = self._saida.sensores
-        while self._adaptador < quantos.value and not (self._consultar() and sensores[SENSOR_RELOGIO_GFX_ADL].suportado):
-            self._adaptador += 1
-        if self._adaptador == quantos.value:
+        escolhido_pmlog: Optional[int] = None
+        escolhido_completo: Optional[int] = None
+        for idx in ordem:
+            self._adaptador = idx
+            if not (self._consultar() and sensores[SENSOR_RELOGIO_GFX_ADL].suportado):
+                continue
+            if escolhido_pmlog is None:
+                escolhido_pmlog = idx
+            if sensores[SENSOR_TEMPERATURA_ADL].suportado or sensores[SENSOR_POTENCIA_ADL].suportado:
+                escolhido_completo = idx
+                break
+        if escolhido_pmlog is None:
             self.encerrar()
             raise RuntimeError(f"no adapter with PMLog ({quantos.value} adapters)")
-        if not (sensores[SENSOR_TEMPERATURA_ADL].suportado and sensores[SENSOR_POTENCIA_ADL].suportado):
+        if escolhido_completo is None:
             self.encerrar()
-            raise RuntimeError("ADL without sensors 23 (power) and 28 (GFX temperature)")
+            raise RuntimeError("ADL without sensors 23 (power) or 28 (GFX temperature)")
+        self._adaptador = escolhido_completo
+        self._consultar()
+        self.tem_temperatura = bool(sensores[SENSOR_TEMPERATURA_ADL].suportado)
+        self.tem_potencia = bool(sensores[SENSOR_POTENCIA_ADL].suportado)
         self.descricao = f"ADL PMLog (atiadlxx.dll), adapter {self._adaptador}, sensor {{}}"
+
+    def _ordenar_candidatos_adl(self, total: int) -> list[int]:
+        """Ordena os índices `0 .. total - 1` do ADL priorizando APUs RDNA 3.5 e iGPUs integradas sobre dGPUs discretas.
+
+        @param total Quantidade de adaptadores reportada por `ADL2_Adapter_NumberOfAdapters_Get`.
+        @return list[int] Índices de adaptador em ordem decrescente de prioridade.
+        """
+        if total <= 0:
+            return []
+        prioridades = {i: 0 for i in range(total)}
+        fn_info = getattr(self._dll, "ADL2_Adapter_AdapterInfo_Get", None)
+        if fn_info is not None:
+            try:
+                arr = (AdapterInfoADL * total)()
+                for i in range(total):
+                    arr[i].iSize = ctypes.sizeof(AdapterInfoADL)
+                if fn_info(self._contexto, ctypes.byref(arr), ctypes.sizeof(arr)) == 0:
+                    for item in arr:
+                        idx = int(item.iAdapterIndex)
+                        if 0 <= idx < total:
+                            nome = item.strAdapterName.decode("utf-8", errors="ignore")
+                            pnp = (
+                                item.strPNPString.decode("utf-8", errors="ignore")
+                                + " "
+                                + item.strUDID.decode("utf-8", errors="ignore")
+                            )
+                            prio = _prioridade_identidade_amd(nome, pnp)
+                            if prio > prioridades[idx]:
+                                prioridades[idx] = prio
+            except Exception:
+                pass
+        return sorted(range(total), key=lambda i: (-prioridades[i], i))
 
     def _consultar(self) -> bool:
         """Lê os sensores PMLog do adaptador corrente em `_saida`.
@@ -696,8 +884,16 @@ class LeitorWindows:
             "disk_write_mb_s": (f"{tp} \\PhysicalDisk(_Total)\\Disk Write Bytes/sec", ""),
         }
         if self._descricao_adl:
-            origem["gpu_temp_c"] = (self._descricao_adl.format(SENSOR_TEMPERATURA_ADL), self._erro_adl)
-            origem["power_w"] = (self._descricao_adl.format(SENSOR_POTENCIA_ADL), self._erro_adl)
+            motivo_temp = self._erro_adl or (
+                "" if (self._termometro and self._termometro.tem_temperatura)
+                else f"ADL PMLog sensor {SENSOR_TEMPERATURA_ADL} (GFX temperature) not supported by driver"
+            )
+            motivo_pot = self._erro_adl or (
+                "" if (self._termometro and self._termometro.tem_potencia)
+                else f"ADL PMLog sensor {SENSOR_POTENCIA_ADL} (ASIC power) not supported by driver"
+            )
+            origem["gpu_temp_c"] = (self._descricao_adl.format(SENSOR_TEMPERATURA_ADL), motivo_temp)
+            origem["power_w"] = (self._descricao_adl.format(SENSOR_POTENCIA_ADL), motivo_pot)
         else:
             origem["gpu_temp_c"] = (f"ADL PMLog sensor {SENSOR_TEMPERATURA_ADL} (GFX temperature)", self._erro_adl)
             origem["power_w"] = (f"ADL PMLog sensor {SENSOR_POTENCIA_ADL} (ASIC power)", self._erro_adl)

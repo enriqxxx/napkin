@@ -230,9 +230,14 @@ def montar_release(modelo_id: str, origem: Path, pasta_build: Path, saida: Path,
     if saida.exists():
         raise SystemExit(f"{saida} already exists: choose a new folder")
     requisitos = {}
+    alvos_recibo = next((v for ch, v in _campos_recibo(pasta_build) if ch == "alvos_gpu"), "")
+    lista_alvos = [a.strip() for a in alvos_recibo.split(",") if a.strip()]
     if not eh_windows():
         from .requisitos_linux import ler_requisitos
-        requisitos = {"requisitos": ler_requisitos([pasta_build / n for n in nomes_artefatos_build()])}
+        req_lnx = dict(ler_requisitos([pasta_build / n for n in nomes_artefatos_build()]))
+        if lista_alvos:
+            req_lnx["alvos_gpu"] = lista_alvos
+        requisitos = {"requisitos": req_lnx}
     saida.mkdir(parents=True)
     prefixo = f"napkin-{modelo_id}-engine{'' if eh_windows() else '-linux'}.tar"
     binarios = {n: pacote.sha256_arquivo(pasta_build / n) for n in BINARIOS_BUILD}
@@ -256,6 +261,8 @@ def montar_release(modelo_id: str, origem: Path, pasta_build: Path, saida: Path,
     escritor.close()
     print(flush=True)
     secao = {"tag": tag, "partes": escritor.partes, "binarios": binarios, **requisitos}
+    if lista_alvos:
+        secao["alvos_gpu"] = lista_alvos
     (saida / f"{prefixo}.json").write_text(json.dumps({"modelo": modelo_id, "sistema": sistema_atual(), **secao},
                                                       indent=2) + "\n", encoding="utf-8")
     molde["release"] = dict(sorted({**molde.get("release", {}), sistema_atual(): secao}.items()))
@@ -278,23 +285,49 @@ def baixar_parte(url: str, destino: Path, esperado: dict) -> None:
     @param esperado `{nome, bytes, sha256}` do molde.
     @return None
     @throws SystemExit Falha HTTP, tamanho final diferente ou SHA-256 diferente (o arquivo parcial é apagado).
-    @llmdoc Parte já completa e conferida não é baixada de novo. O parcial (`<destino>.parcial`) continua pelo
-            cabeçalho `Range`; servidor que ignora o `Range` (200 em vez de 206) recomeça do zero.
+    @llmdoc Parte já completa e conferida não é baixada de novo. Se `<destino>.parcial` já tiver `esperado["bytes"]`,
+            confere o SHA-256 imediatamente e promove com `replace` (ou apaga e recomeça do zero se divergir). Se o
+            parcial for maior que `esperado["bytes"]` ou o servidor responder HTTP 416 ao cabeçalho `Range`, apaga o
+            parcial e refaz o download limpo uma única vez.
     """
     if destino.is_file() and destino.stat().st_size == esperado["bytes"] \
             and pacote.sha256_arquivo(destino) == esperado["sha256"]:
         return
+    destino.parent.mkdir(parents=True, exist_ok=True)
     parcial = destino.with_name(destino.name + ".parcial")
-    ja = parcial.stat().st_size if parcial.is_file() else 0
-    pedido = urllib.request.Request(url, headers={"User-Agent": "napkin", **({"Range": f"bytes={ja}-"} if ja else {})})
-    try:
-        resposta = urllib.request.urlopen(pedido, timeout=60)
-    except urllib.error.HTTPError as erro:
-        raise SystemExit(f"download of {url} failed: HTTP {erro.code}") from None
-    except urllib.error.URLError as erro:
-        raise SystemExit(f"download of {url} failed: {erro.reason}") from None
+    ja = parcial.stat().st_size if parcial.exists() and parcial.is_file() else 0
+    if ja == esperado["bytes"]:
+        if pacote.sha256_arquivo(parcial) == esperado["sha256"]:
+            parcial.replace(destino)
+            return
+        parcial.unlink(missing_ok=True)
+        ja = 0
+    elif ja > esperado["bytes"]:
+        parcial.unlink(missing_ok=True)
+        ja = 0
+
+    resposta = None
+    for tentativa in range(2):
+        pedido = urllib.request.Request(
+            url,
+            headers={"User-Agent": "napkin", **({"Range": f"bytes={ja}-"} if ja > 0 else {})},
+        )
+        try:
+            resposta = urllib.request.urlopen(pedido, timeout=60)
+            break
+        except urllib.error.HTTPError as erro:
+            if erro.code == 416 and ja > 0 and tentativa == 0:
+                parcial.unlink(missing_ok=True)
+                ja = 0
+                continue
+            raise SystemExit(f"download of {url} failed: HTTP {erro.code}") from None
+        except urllib.error.URLError as erro:
+            raise SystemExit(f"download of {url} failed: {erro.reason}") from None
+
+    assert resposta is not None
     with resposta:
-        modo = "ab" if ja and resposta.status == 206 else "wb"
+        status_resp = getattr(resposta, "status", None) or getattr(resposta, "code", None)
+        modo = "ab" if ja > 0 and status_resp == 206 else "wb"
         feito = ja if modo == "ab" else 0
         inicio, ultimo = time.monotonic(), 0.0
         with open(parcial, modo) as arq:
@@ -309,9 +342,9 @@ def baixar_parte(url: str, destino: Path, esperado: dict) -> None:
                     ultimo = agora
     print(flush=True)
     if parcial.stat().st_size != esperado["bytes"] or pacote.sha256_arquivo(parcial) != esperado["sha256"]:
-        parcial.unlink()
+        parcial.unlink(missing_ok=True)
         raise SystemExit(f"{esperado['nome']} does not match its SHA-256: run 'napkin pull' again")
-    os.replace(parcial, destino)
+    parcial.replace(destino)
 
 
 def _campos_recibo(pasta: Path) -> list[list[str]]:
@@ -529,7 +562,7 @@ def situacao_do_motor(modelo_id: str) -> str:
     @return str Em inglês: o tamanho, ou por que os binários publicados não servem e o que fazer.
     """
     release = (pacote.carregar_molde(modelo_id).get("release") or {}).get(sistema_atual())
-    recusa = _recusa_binarios(release)
+    recusa = _recusa_binarios(release, modelo_id=modelo_id)
     if recusa:
         return f"not installed. The prebuilt one cannot be used ({recusa}): build it with 'napkin build {modelo_id}'"
     return f"not installed, {sum(p['bytes'] for p in release['partes']) / 1e6:,.0f} MB to download"
@@ -576,7 +609,7 @@ def garantir_pacote(modelo_id: str, pasta_pacote: Path, pasta_pesos: Path, pasta
               f"and install it with 'napkin package {modelo_id} --source <folder>'", flush=True)
         return
     release = releases.get(sistema_atual())
-    recusa = _recusa_binarios(release)
+    recusa = _recusa_binarios(release, modelo_id=modelo_id)
     if recusa:
         _instalar_sem_binarios(modelo_id, molde, release or next(iter(releases.values())), recusa, faltas,
                                pasta_pacote, pasta_pesos, pasta_downloads, com_visao)
@@ -615,14 +648,96 @@ def garantir_pacote(modelo_id: str, pasta_pacote: Path, pasta_pesos: Path, pasta
     shutil.rmtree(extraido)
 
 
-def _recusa_binarios(release: dict | None) -> str | None:
+def _normalizar_alvos_release(release: dict) -> list[str]:
+    """Extrai a lista `alvos_gpu` declarada na seção de plataforma do `release` ou em `release['requisitos']`.
+
+    @param release Seção `release[sistema]` do molde.
+    @return list[str] Alvos HIP declarados (ex.: `['gfx1151']`), ou lista vazia quando o pacote não os lista.
+    @llmdoc Aceita tanto `list[str]` quanto string separada por vírgulas para compatibilidade com `build-receipt.tsv`.
+    """
+    bruto = release.get("alvos_gpu")
+    if bruto is None and isinstance(release.get("requisitos"), dict):
+        bruto = release["requisitos"].get("alvos_gpu")
+    if isinstance(bruto, str):
+        return [a.strip() for a in bruto.split(",") if a.strip()]
+    if isinstance(bruto, (list, tuple)):
+        return [str(a).strip() for a in bruto if str(a).strip()]
+    return []
+
+
+def detectar_alvos_gpu_maquina() -> list[str]:
+    """Detecta os alvos HIP (`gfx*`) da(s) GPU(s) AMD presente(s) nesta máquina via KFD (Linux) ou WMI (Windows).
+
+    @return list[str] Lista de alvos detectados (ex.: `['gfx1150']`), ou vazia quando nenhuma GPU AMD/KFD é detectável.
+    @llmdoc No Linux converte `gfx_target_version` (`110500` -> `gfx1150`, `110501` -> `gfx1151`, `110502` -> `gfx1152`)
+            em `/sys/class/kfd/kfd/topology/nodes/*/properties`. No Windows consulta `Name` e `PNPDeviceID` em
+            `Win32_VideoController`, priorizando PCI ID (`VEN_1002&DEV_1586` -> `gfx1151`, `VEN_1002&DEV_150E` ->
+            `gfx1150`, `VEN_1002&DEV_1114` -> `gfx1152`) antes do fallback por substring do nome comercial (tratando
+            notebooks OEM que reportam apenas `"AMD Radeon(TM) Graphics"`). Em ambientes sem KFD/WMI, devolve `[]`.
+    """
+    detectados: list[str] = []
+    if not eh_windows():
+        if not Path("/dev/kfd").exists():
+            return []
+        for prop in sorted(Path("/sys/class/kfd/kfd/topology/nodes").glob("*/properties")):
+            try:
+                texto = prop.read_text(encoding="ascii", errors="replace")
+            except OSError:
+                continue
+            for linha in texto.splitlines():
+                if linha.startswith("gfx_target_version "):
+                    partes = linha.split()
+                    if len(partes) >= 2 and partes[1].isdigit() and int(partes[1]) > 0:
+                        ver = int(partes[1])
+                        alvo = f"gfx{ver // 10000}{(ver // 100) % 100:x}{ver % 100:x}"
+                        if alvo not in detectados:
+                            detectados.append(alvo)
+        return detectados
+
+    from . import cli
+    try:
+        adaptadores = cli.como_lista(
+            cli.powershell_json("Get-CimInstance Win32_VideoController | Select-Object Name, PNPDeviceID")
+        )
+    except Exception:
+        return []
+    outros_amd: list[str] = []
+    for item in adaptadores:
+        registro = item or {}
+        mapeado = cli.alvo_gpu_windows_item(registro)
+        if mapeado is not None:
+            if mapeado not in detectados:
+                detectados.append(mapeado)
+            continue
+        nome = str(registro.get("Name") or "").strip()
+        pnp = str(registro.get("PNPDeviceID") or "").strip().upper()
+        if (any(m in nome.upper() for m in ("AMD", "RADEON")) or "VEN_1002" in pnp):
+            etiqueta = nome or pnp
+            if etiqueta and etiqueta not in outros_amd:
+                outros_amd.append(etiqueta)
+    return detectados or outros_amd
+
+
+def _recusa_binarios(release: dict | None, modelo_id: str | None = None) -> str | None:
     """Diz por que os binários publicados não servem nesta máquina, antes de baixar.
 
     @param release Seção do sistema atual, ou None quando o sistema não foi publicado.
+    @param modelo_id Identificador opcional do modelo para instrução precisa de `napkin build <modelo>`.
     @return str | None Motivo em inglês, ou None quando servem.
+    @llmdoc Verifica presença dos binários da plataforma, compatibilidade de `alvos_gpu` (em `release` ou em
+            `release['requisitos']`) com a GPU KFD/Windows detectada na máquina e, no Linux, `glibc`/`glibcxx`/`hip`.
     """
-    if release is None or not set(nomes_artefatos_build()).issubset(release["binarios"]):
+    if release is None or not set(nomes_artefatos_build()).issubset(release.get("binarios", {})):
         return f"this release has no {sistema_atual().capitalize()} binaries"
+    alvos_release = _normalizar_alvos_release(release) or ["gfx1151"]
+    if alvos_release:
+        alvos_maquina = detectar_alvos_gpu_maquina()
+        if alvos_maquina and not (set(alvos_maquina) & set(alvos_release)):
+            alvo_cmd = f"napkin build {modelo_id}" if modelo_id else "napkin build <model>"
+            return (
+                f"prebuilt binaries target {', '.join(alvos_release)}, while this machine has "
+                f"{', '.join(alvos_maquina)}; compile locally with '{alvo_cmd}'"
+            )
     if eh_windows():
         return None
     from .requisitos_linux import impedimentos

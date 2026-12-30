@@ -31,10 +31,13 @@
 #include <stdexcept>
 #include <string>
 #include "contrato_prefill.h"
+#include "../f3_gdn/gdn_w8a16.h"
 #include "../f3_qsahc/qsahc_device.h"
 #include "../f4_moe_grande/roteamento.h"
 #include "../f4_moe_grande/reducao.h"
 #include "../dimensoes_modelo.h"
+#include "../topologia_wgp.h"
+#include "../int8_6b_patch_lossless.h"
 
 namespace megakernel::prefill_grande {
 
@@ -331,7 +334,12 @@ inline void exigir_intervalos_disjuntos(const IntervaloFusaoHC* intervalos, size
  *   uma única vez por CTA em VGPRs, difunde os 4 fatores de injeção por `readlane` sem LDS intermediária (`δ = 0` frente à
  *   expansão VALU) e empacota pares BF16 vizinhos em escritas coalescidas `uint32_t` (`global_store_b32`) em `normado`.
  */
-static __global__ void __launch_bounds__(256, 12) hc_normar_adiando_residuo_4ramos(
+#if defined(__gfx1151__)
+constexpr int ONDAS_SIMD_HC_NORMAR_4RAMOS = 12;
+#else
+constexpr int ONDAS_SIMD_HC_NORMAR_4RAMOS = 8;
+#endif
+static __global__ void __launch_bounds__(256, ONDAS_SIMD_HC_NORMAR_4RAMOS) hc_normar_adiando_residuo_4ramos(
     const f3_qsahc::ParamHCNorma p, float* __restrict__ fatoresAtencao,
     uint32_t* contadores, uint32_t quantidadeContadores, uint32_t tokens) {
     using f3_qsahc::HIDDEN;
@@ -454,7 +462,9 @@ inline void enfileirar_norma_adiando_residuo(const f3_qsahc::ParamHCNorma& param
         {parametros.normado, multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2)}, {fatoresAtencao, injecao},
         {contadoresHCBaixo, uint64_t(quantidadeContadores) * sizeof(uint32_t)}};
     exigir_intervalos_disjuntos(intervalos, std::size(intervalos), "deferred prefill norm");
-    const uint32_t ctas = std::min<uint32_t>(tokens, 40u);
+    const uint32_t wgps = megakernel::topologia_wgp::wgps_dispositivo_atual();
+    const uint32_t tetoCTAs = (wgps < 20u) ? std::max(1u, 2u * wgps) : 40u;
+    const uint32_t ctas = std::min<uint32_t>(tokens, tetoCTAs);
     hipLaunchKernelGGL(hc_normar_adiando_residuo_4ramos, dim3(ctas), dim3(256), 0, stream,
                        parametros, fatoresAtencao, contadoresHCBaixo, quantidadeContadores, tokens);
     const hipError_t erroHIP = hipGetLastError();
@@ -777,7 +787,9 @@ inline void enfileirar_norma_adiando_residuo_com_saida_npu(
         {contadoresHCBaixo, uint64_t(quantidadeContadores) * sizeof(uint32_t)}};
     exigir_intervalos_disjuntos(intervalos, std::size(intervalos), "fused NPU output + deferred prefill norm");
     const uint32_t blocosM8 = (tokens + 7u) >> 3;
-    const uint32_t ctas = std::min<uint32_t>(blocosM8, 60u);
+    const uint32_t wgps = megakernel::topologia_wgp::wgps_dispositivo_atual();
+    const uint32_t tetoCTAs = (wgps < 20u) ? std::max(1u, 3u * wgps) : 60u;
+    const uint32_t ctas = std::min<uint32_t>(blocosM8, tetoCTAs);
     hipLaunchKernelGGL(hc_normar_adiando_residuo_4ramos_com_saida_npu, dim3(ctas), dim3(256), 0, stream,
                        parametros, fatoresAtencao, contadoresHCBaixo, quantidadeContadores, tokens, saidaNPU);
     const hipError_t erroHIP = hipGetLastError();
@@ -813,7 +825,11 @@ constexpr uint32_t THREADS_COMBINACAO_FUNDIDA = 256;
  *   para o cache de 7 fatias de shared.C_dn + 4 escalares uint32_t da 8ª fatia + `w_reg[4][8]` em ~95 VGPRs, 0 B/lane
  *   de spill e rajada contínua de 40 cargas não-temporais em RESIDUO_A).
  */
+#if defined(__gfx1151__)
 constexpr int ONDAS_SIMD_COMBINACAO_FUNDIDA = propriedades_modelo::FLASH_NEXT ? 6 : 8;
+#else
+constexpr int ONDAS_SIMD_COMBINACAO_FUNDIDA = 4;
+#endif
 /**
  * @llmdoc CTAs de combinar_residuo_adiado_normar_HC: uma por WGP, 160 das 1.280 vagas de onda da placa. A combinação é
  *   limitada pela banda e já enche o barramento com elas; as vagas que sobram recebem o GEMM que o executor M8B lança ao
@@ -826,6 +842,30 @@ constexpr uint32_t CTAS_COMBINACAO_FUNDIDA = 20;
  *   para `HCAtencao.baixo` invertido).
  */
 constexpr uint32_t CTAS_COMBINACAO_FUNDIDA_DIRETA = 40;
+
+/**
+ * CTAs padrão de `combinar_residuo_adiado_normar_HC` dimensionadas aos WGPs ativos (`1` CTA por WGP).
+ * @return uint32_t `CTAS_COMBINACAO_FUNDIDA` (`20`) quando `wgps >= 20`, ou `wgps` quando `wgps < 20`
+ * @throws std::invalid_argument se `NAPKIN_SIMULAR_WGPS` for inválida
+ * @throws std::runtime_error se a consulta HIP falhar
+ * @llmdoc Mantém `20` CTAs idênticas no `gfx1151` (`wgps == 20`) e evita ondas ociosas em `gfx1150` (`8`) e `gfx1152` (`2`).
+ */
+inline uint32_t ctas_combinacao_fundida_atual() {
+    const uint32_t wgps = megakernel::topologia_wgp::wgps_dispositivo_atual();
+    return (wgps < 20u) ? std::max(1u, wgps) : CTAS_COMBINACAO_FUNDIDA;
+}
+
+/**
+ * CTAs diretas de `combinar_residuo_adiado_normar_HC` dimensionadas aos WGPs ativos (`2` CTAs por WGP).
+ * @return uint32_t `CTAS_COMBINACAO_FUNDIDA_DIRETA` (`40`) quando `wgps >= 20`, ou `2 * wgps` quando `wgps < 20`
+ * @throws std::invalid_argument se `NAPKIN_SIMULAR_WGPS` for inválida
+ * @throws std::runtime_error se a consulta HIP falhar
+ * @llmdoc Usada em conjunto por `vincular_combinacao_direta_shared_onda` e `combinar_MoE` para manter `ctas_esperadas_macro` consistente.
+ */
+inline uint32_t ctas_combinacao_fundida_direta_atual() {
+    const uint32_t wgps = megakernel::topologia_wgp::wgps_dispositivo_atual();
+    return (wgps < 20u) ? std::max(1u, 2u * wgps) : CTAS_COMBINACAO_FUNDIDA_DIRETA;
+}
 
 /** @llmdoc Vista POD de 64 B idêntica a `cadeia_NPU_E3::CaixaSinalSharedE3` (compilável em ELF e COFF sem cabeçalhos XRT). */
 struct alignas(64) CaixaSharedDiretaVista {
@@ -851,6 +891,7 @@ struct ParcelaMoENPUCombinacao {
     const uint32_t* contadores_gpu = nullptr;
     const uint16_t* c_dn_shared_8x8 = nullptr;   ///< ponteiro GPU mapeado de `shared.C_dn[slot]` (ladrilhos `8x8` BF16)
     const float* compartilhado_shared = nullptr; ///< `sigmoid(logit_shared)` calculado por `projetar_roteador`
+    const float* escala_down_shared = nullptr;   ///< escala por canal FP32 `[OCULTO]` de `shared_down_proj` (v2 INT8) ou `nullptr` (v1 MXFP4)
     void* caixa_shared = nullptr;                ///< `CaixaSinalSharedE3*` do `slot`
     uint64_t seq_shared = 0ull;                  ///< sequência monotônica esperada em `seq_vram_pronto`
     uint64_t prazo_ciclos_shared = 0ull;         ///< prazo em ciclos `__builtin_readsteadycounter`
@@ -1030,7 +1071,11 @@ combinar_residuo_adiado_normar_HC(
                         const uint32_t par = (sub & 4u) ? par23 : par01;
                         raw_sh = (sub & 1u) ? (par >> 16) : (par & 0xFFFFu);
                     }
-                    y_e = fmaf(__uint_as_float(raw_sh << 16), w_sh_m, y_e);
+                    float val_sh = __uint_as_float(raw_sh << 16);
+                    if (moeNPU.escala_down_shared != nullptr) {
+                        val_sh *= moeNPU.escala_down_shared[col];
+                    }
+                    y_e = fmaf(val_sh, w_sh_m, y_e);
                 } else if (moeNPU.y_bf16) {
                     y_e += __uint_as_float(uint32_t(moeNPU.y_bf16[size_t(m) * HIDDEN + col]) << 16);
                 }
@@ -1107,7 +1152,7 @@ combinar_residuo_adiado_normar_HC(
 inline void enfileirar_combinacao_residuo_adiado_normar_HC(const f3_qsahc::ParamHCNorma& parametros,
     const float* fatoresAtencao, uint32_t tokens, const CapacidadesHC& capacidades, const float* parcelas,
     uint32_t* erro, uint32_t* contadoresHCBaixo, uint32_t quantidadeContadores, hipStream_t stream,
-    ParcelaMoENPUCombinacao moeNPU = {}, uint32_t maxCTAs = CTAS_COMBINACAO_FUNDIDA) {
+    ParcelaMoENPUCombinacao moeNPU = {}, uint32_t maxCTAs = ctas_combinacao_fundida_atual()) {
     conferir_quantidade_prefill(tokens);
     const uint64_t residuo = multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 4);
     const uint64_t injecao = multiplicar_bytes(tokens, dimensoes_modelo::HC_RAMOS * 4);
@@ -1121,7 +1166,7 @@ inline void enfileirar_combinacao_residuo_adiado_normar_HC(const f3_qsahc::Param
     const bool usaMoENPU = (moeNPU.y_bf16 != nullptr || moeNPU.c_dn_shared_8x8 != nullptr);
     const uint64_t bytesParcelasConferidas = usaMoENPU
         ? multiplicar_bytes(tokens, uint64_t(moe_grande::PASSO_ACUMULADOR) * sizeof(float))
-        : multiplicar_bytes(multiplicar_bytes(tokens, moe_grande::PARCELAS), uint64_t(moe_grande::OCULTO) * 4);
+        : multiplicar_bytes(multiplicar_bytes(tokens, moe_grande::LINHAS_ARENA_PARCELAS), uint64_t(moe_grande::OCULTO) * 4);
     IntervaloFusaoHC intervalos[12] = {
         {parametros.x, residuo}, {parametros.y_bloco, multiplicar_bytes(tokens, dimensoes_modelo::OCULTO * 4)},
         {fatoresAtencao, injecao}, {parametros.inject, injecao},
@@ -1179,6 +1224,344 @@ inline void enfileirar_combinacao(const f3_qsahc::ParamHCNorma& parametros, uint
     const hipError_t erro = hipGetLastError();
     if (erro != hipSuccess)
         throw std::runtime_error(std::string("prefill HC combination: ") + hipGetErrorString(erro));
+}
+
+/**
+ * Calcula `shared_gate_proj` e `shared_up_proj` em INT8 W8A16 via WMMA `16×16×16` BF16→FP32 para `qtd_tok` tokens do
+ * prefill, aplica `SwiGLU` em FP32 e grava a decomposição exata em 2 BF16 (`sw_hi`, `sw_lo`) sem spill.
+ *
+ * @param gate_peso banco INT8 `[MOE_INTERMEDIARIO, OCULTO]` contíguo
+ * @param gate_escala banco FP32 `[MOE_INTERMEDIARIO]`
+ * @param up_peso banco INT8 `[MOE_INTERMEDIARIO, OCULTO]` contíguo
+ * @param up_escala banco FP32 `[MOE_INTERMEDIARIO]`
+ * @param x ativação BF16 `[qtd_tok, OCULTO]` com passo `OCULTO`
+ * @param qtd_tok quantidade de tokens (`>= 1`)
+ * @param sw_hi destino BF16 `[qtd_tok, MOE_INTERMEDIARIO]` da parte alta do `SwiGLU`
+ * @param sw_lo destino BF16 `[qtd_tok, MOE_INTERMEDIARIO]` do resíduo `sw - bf16(sw_hi)`
+ * @return void
+ * @llmdoc Grade `(MOE_INTERMEDIARIO / 32, ceil(qtd_tok / 32)) × 128` (`4` ondas wave32: ladrilho `32×32` por CTA).
+ *   Converte `INT8 -> BF16` sem perda (`|int8| <= 127`) e preserva ~16 bits de mantissa do `SwiGLU` FP32 no par
+ *   `(sw_hi, sw_lo)` para consumo em WMMA pela redução.
+ */
+static __global__ void __launch_bounds__(128) shared_porta_expansao_wmma_prefill_w8a16(
+    const int8_t* __restrict__ gate_peso, const float* __restrict__ gate_escala,
+    const int8_t* __restrict__ up_peso, const float* __restrict__ up_escala,
+    const uint16_t* __restrict__ x, uint32_t qtd_tok,
+    uint16_t* __restrict__ sw_hi, uint16_t* __restrict__ sw_lo) {
+    constexpr int K = int(dimensoes_modelo::OCULTO);
+    constexpr int N = int(dimensoes_modelo::MOE_INTERMEDIARIO);
+    static_assert(K % 64 == 0 && N % 32 == 0, "prefill shared_expert gate/up requires K % 64 == 0 and INTER % 32 == 0");
+
+    alignas(16) __shared__ uint16_t s_x[32][72];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t onda = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t l16 = lane & 15u;
+    const uint32_t metade = lane >> 4;
+    const uint32_t onda_m = onda >> 1;
+    const uint32_t onda_n = onda & 1u;
+
+    const uint32_t base_m = blockIdx.y * 32u;
+    const uint32_t base_n = blockIdx.x * 32u + onda_n * 16u;
+    const uint32_t col_n = base_n + l16;
+
+    const int8_t* const pg_linha = gate_peso + size_t(col_n) * size_t(K) + size_t(metade) * 32u;
+    const int8_t* const pu_linha = up_peso + size_t(col_n) * size_t(K) + size_t(metade) * 32u;
+
+    f3_gdn::v8f32 acc_g = {0, 0, 0, 0, 0, 0, 0, 0};
+    f3_gdn::v8f32 acc_u = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    auto perm_c = [](const f3_gdn::v4i32& v) __attribute__((always_inline)) {
+        f3_gdn::v4i32 o;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            o[i] = __builtin_amdgcn_permlanex16(v[i], v[i], 0x76543210u, 0xfedcba98u, false, false);
+        return o;
+    };
+
+    for (int k0 = 0; k0 < K; k0 += 64) {
+#pragma unroll
+        for (uint32_t c = 0u; c < 2u; ++c) {
+            const uint32_t idx_u4 = tid + c * 128u;
+            const uint32_t r_loc = idx_u4 >> 3;
+            const uint32_t k_u4 = idx_u4 & 7u;
+            const uint32_t tok = base_m + r_loc;
+            const uint4 val = (tok < qtd_tok)
+                ? *reinterpret_cast<const uint4*>(x + size_t(tok) * size_t(K) + size_t(k0) + size_t(k_u4) * 8u)
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&s_x[r_loc][k_u4 * 8u]) = val;
+        }
+        __syncthreads();
+
+        const auto* pg64 = reinterpret_cast<const f3_gdn::v4i32*>(pg_linha + k0);
+        const auto* pu64 = reinterpret_cast<const f3_gdn::v4i32*>(pu_linha + k0);
+        const f3_gdn::v4i32 g0 = f3_gdn::carregar_peso<false>(pg64 + 0);
+        const f3_gdn::v4i32 g1 = f3_gdn::carregar_peso<false>(pg64 + 1);
+        const f3_gdn::v4i32 u0 = f3_gdn::carregar_peso<false>(pu64 + 0);
+        const f3_gdn::v4i32 u1 = f3_gdn::carregar_peso<false>(pu64 + 1);
+        const f3_gdn::v4i32 go0 = perm_c(g0), go1 = perm_c(g1);
+        const f3_gdn::v4i32 uo0 = perm_c(u0), uo1 = perm_c(u1);
+
+        const uint16_t* const pa = &s_x[onda_m * 16u + l16][0];
+        const auto a0 = f3_gdn::ler_fragmento(pa + 0);
+        const auto a1 = f3_gdn::ler_fragmento(pa + 16);
+        const auto a2 = f3_gdn::ler_fragmento(pa + 32);
+        const auto a3 = f3_gdn::ler_fragmento(pa + 48);
+
+        acc_g = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, f3_gdn::int8_para_bf16(metade ? go0 : g0), acc_g);
+        acc_u = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, f3_gdn::int8_para_bf16(metade ? uo0 : u0), acc_u);
+        acc_g = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, f3_gdn::int8_para_bf16(metade ? go1 : g1), acc_g);
+        acc_u = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, f3_gdn::int8_para_bf16(metade ? uo1 : u1), acc_u);
+        acc_g = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a2, f3_gdn::int8_para_bf16(metade ? g0 : go0), acc_g);
+        acc_u = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a2, f3_gdn::int8_para_bf16(metade ? u0 : uo0), acc_u);
+        acc_g = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a3, f3_gdn::int8_para_bf16(metade ? g1 : go1), acc_g);
+        acc_u = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a3, f3_gdn::int8_para_bf16(metade ? u1 : uo1), acc_u);
+        __syncthreads();
+    }
+
+    const float esc_g = gate_escala[col_n];
+    const float esc_u = up_escala[col_n];
+#pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t tok = base_m + onda_m * 16u + 2u * i + metade;
+        if (tok < qtd_tok) {
+            const float g = acc_g[i] * esc_g;
+            const float u = acc_u[i] * esc_u;
+            const float sw = (g / (1.0f + expf(-g))) * u;
+            const uint16_t hi = f3_qsahc::f32_para_bf16(sw);
+            const float rem = isfinite(sw) ? (sw - f3_qsahc::bf16_para_f32(hi)) : 0.0f;
+            const uint16_t lo = (fabsf(rem) > 0.0f) ? f3_qsahc::f32_para_bf16(rem) : uint16_t(0u);
+            const size_t pos = size_t(tok) * size_t(N) + size_t(col_n);
+            sw_hi[pos] = hi;
+            sw_lo[pos] = lo;
+        }
+    }
+}
+
+/**
+ * Calcula `shared_down_proj` em INT8 W8A16 via WMMA `16×16×16` BF16→FP32 sobre `(sw_hi, sw_lo)` e soma a parcela
+ * ponderada por `compartilhado[tok_ini + t]` diretamente no acumulador do MoE (`parcelas` ou `saida`).
+ *
+ * @param down_peso banco INT8 `[OCULTO, MOE_INTERMEDIARIO]` contíguo
+ * @param down_escala banco FP32 `[OCULTO]`
+ * @param sw_hi parte alta BF16 `[qtd_tok, MOE_INTERMEDIARIO]` do `SwiGLU`
+ * @param sw_lo resíduo BF16 `[qtd_tok, MOE_INTERMEDIARIO]` do `SwiGLU`
+ * @param compartilhado pesos `sigmoid(portaCompartilhada · x)` da fatia completa
+ * @param tok_ini primeiro token da subfaixa GPU na fatia
+ * @param qtd_tok quantidade de tokens da subfaixa GPU (`>= 1`)
+ * @param dst_acum acumulador FP32 da fatia completa (`parcelas` ou `saida`)
+ * @param passo_acum passo em floats entre linhas de `dst_acum` (`PASSO_ACUMULADOR` ou `OCULTO`)
+ * @param contadores contadores GPU opcionais `[tokens_fatia, BLOCOS_ACUMULADOR]` (somente leitura)
+ * @return void
+ * @llmdoc Carrega `down_peso` uma única vez da VRAM e acumula `WMMA(sw_hi, W) + WMMA(sw_lo, W)` em FP32. Quando
+ *   `contadores` indica `0` parcelas GPU anteriores no bloco de 64 canais (todos os roteados cedidos ao RoTi NPU),
+ *   inicializa `dst_acum = parcela` sem ler lixo anterior; caso contrário soma `dst_acum += parcela`.
+ */
+static __global__ void __launch_bounds__(128) shared_reducao_wmma_prefill_w8a16(
+    const int8_t* __restrict__ down_peso, const float* __restrict__ down_escala,
+    const uint16_t* __restrict__ sw_hi, const uint16_t* __restrict__ sw_lo,
+    const float* __restrict__ compartilhado, uint32_t tok_ini, uint32_t qtd_tok,
+    float* __restrict__ dst_acum, uint32_t passo_acum, const uint32_t* __restrict__ contadores) {
+    constexpr int K = int(dimensoes_modelo::MOE_INTERMEDIARIO);
+    constexpr int N = int(dimensoes_modelo::OCULTO);
+    static_assert(K % 64 == 0 && N % 32 == 0, "prefill shared_expert down requires INTER % 64 == 0 and OCULTO % 32 == 0");
+
+    alignas(16) __shared__ uint16_t s_hi[32][72];
+    alignas(16) __shared__ uint16_t s_lo[32][72];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t onda = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t l16 = lane & 15u;
+    const uint32_t metade = lane >> 4;
+    const uint32_t onda_m = onda >> 1;
+    const uint32_t onda_n = onda & 1u;
+
+    const uint32_t base_m = blockIdx.y * 32u;
+    const uint32_t base_n = blockIdx.x * 32u + onda_n * 16u;
+    const uint32_t col_n = base_n + l16;
+
+    const int8_t* const pd_linha = down_peso + size_t(col_n) * size_t(K) + size_t(metade) * 32u;
+    f3_gdn::v8f32 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    auto perm_c = [](const f3_gdn::v4i32& v) __attribute__((always_inline)) {
+        f3_gdn::v4i32 o;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            o[i] = __builtin_amdgcn_permlanex16(v[i], v[i], 0x76543210u, 0xfedcba98u, false, false);
+        return o;
+    };
+
+    for (int k0 = 0; k0 < K; k0 += 64) {
+#pragma unroll
+        for (uint32_t c = 0u; c < 2u; ++c) {
+            const uint32_t idx_u4 = tid + c * 128u;
+            const uint32_t r_loc = idx_u4 >> 3;
+            const uint32_t k_u4 = idx_u4 & 7u;
+            const uint32_t tok = base_m + r_loc;
+            const size_t off = size_t(tok) * size_t(K) + size_t(k0) + size_t(k_u4) * 8u;
+            const uint4 v_hi = (tok < qtd_tok) ? *reinterpret_cast<const uint4*>(sw_hi + off) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 v_lo = (tok < qtd_tok) ? *reinterpret_cast<const uint4*>(sw_lo + off) : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&s_hi[r_loc][k_u4 * 8u]) = v_hi;
+            *reinterpret_cast<uint4*>(&s_lo[r_loc][k_u4 * 8u]) = v_lo;
+        }
+        __syncthreads();
+
+        const auto* pd64 = reinterpret_cast<const f3_gdn::v4i32*>(pd_linha + k0);
+        const f3_gdn::v4i32 d0 = f3_gdn::carregar_peso<false>(pd64 + 0);
+        const f3_gdn::v4i32 d1 = f3_gdn::carregar_peso<false>(pd64 + 1);
+        const f3_gdn::v4i32 do0 = perm_c(d0), do1 = perm_c(d1);
+        const auto b0 = f3_gdn::int8_para_bf16(metade ? do0 : d0);
+        const auto b1 = f3_gdn::int8_para_bf16(metade ? do1 : d1);
+        const auto b2 = f3_gdn::int8_para_bf16(metade ? d0 : do0);
+        const auto b3 = f3_gdn::int8_para_bf16(metade ? d1 : do1);
+
+        const uint16_t* const p_hi = &s_hi[onda_m * 16u + l16][0];
+        const uint16_t* const p_lo = &s_lo[onda_m * 16u + l16][0];
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(f3_gdn::ler_fragmento(p_hi + 0), b0, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(f3_gdn::ler_fragmento(p_lo + 0), b0, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(f3_gdn::ler_fragmento(p_hi + 16), b1, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(f3_gdn::ler_fragmento(p_lo + 16), b1, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(f3_gdn::ler_fragmento(p_hi + 32), b2, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(f3_gdn::ler_fragmento(p_lo + 32), b2, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(f3_gdn::ler_fragmento(p_hi + 48), b3, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(f3_gdn::ler_fragmento(p_lo + 48), b3, acc);
+        __syncthreads();
+    }
+
+    const float esc_d = down_escala[col_n];
+    const uint32_t bloco_c = col_n / moe_grande::CANAIS_ITEM_REDUCAO;
+#pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t t_loc = base_m + onda_m * 16u + 2u * i + metade;
+        if (t_loc < qtd_tok) {
+            const uint32_t tok_global = tok_ini + t_loc;
+            const float w_sh = compartilhado[tok_global];
+            const float parcela = (acc[i] * esc_d) * w_sh;
+            const bool tem_ant = (contadores == nullptr) ||
+                (contadores[size_t(tok_global) * moe_grande::BLOCOS_ACUMULADOR + bloco_c] != 0u);
+            float& cel = dst_acum[size_t(tok_global) * size_t(passo_acum) + size_t(col_n)];
+            cel = tem_ant ? (cel + parcela) : parcela;
+        }
+    }
+}
+
+/**
+ * Soma `+1` em `contadores_gpu` nos tokens `[tok_ini, tok_ini + qtd_tok)` após a redução INT8 do `shared_expert` na GPU,
+ * preservando o invariante `contadores_gpu == k_roti_gpu + 1` consumido por `acumular_roti_esparso_em_parcelas_E3`,
+ * `acumular_moe_npu_camada_E3` e `combinar_residuo_adiado_normar_HC`.
+ *
+ * @param contadores contadores `[tokens_fatia, BLOCOS_ACUMULADOR]`
+ * @param tok_ini primeiro token coberto pelo `shared_expert` INT8 na GPU
+ * @param qtd_tok quantidade de tokens cobertos
+ * @return void
+ * @llmdoc Lançado em sequência após `shared_reducao_wmma_prefill_w8a16`, sem corrida entre CTAs.
+ */
+static __global__ void __launch_bounds__(256) somar_contadores_shared_int8_prefill(
+    uint32_t* __restrict__ contadores, uint32_t tok_ini, uint32_t qtd_tok) {
+    const size_t total = size_t(qtd_tok) * size_t(moe_grande::BLOCOS_ACUMULADOR);
+    const size_t base = size_t(tok_ini) * size_t(moe_grande::BLOCOS_ACUMULADOR);
+    for (size_t idx = size_t(blockIdx.x) * 256u + size_t(threadIdx.x); idx < total; idx += size_t(gridDim.x) * 256u) {
+        contadores[base + idx] += 1u;
+    }
+}
+
+/**
+ * Enfileira a execução W8A16 INT8 do `shared_expert` para os tokens `[tok_ini, tok_ini + qtd_tok)` do prefill GPU.
+ *
+ * @param gate_peso `shared_gate_proj.peso` INT8 `[MOE_INTERMEDIARIO, OCULTO]`
+ * @param gate_escala `shared_gate_proj.escala` FP32 `[MOE_INTERMEDIARIO]`
+ * @param up_peso `shared_up_proj.peso` INT8 `[MOE_INTERMEDIARIO, OCULTO]`
+ * @param up_escala `shared_up_proj.escala` FP32 `[MOE_INTERMEDIARIO]`
+ * @param down_peso `shared_down_proj.peso` INT8 `[OCULTO, MOE_INTERMEDIARIO]`
+ * @param down_escala `shared_down_proj.escala` FP32 `[OCULTO]`
+ * @param x_fatia ativação BF16 `[tokens_fatia, OCULTO]` da fatia MoE
+ * @param compartilhado_fatia coeficientes `sigmoid(portaCompartilhada · x)` `[tokens_fatia]`
+ * @param tok_ini primeiro token a processar na GPU (`tokensSharedNPU`)
+ * @param qtd_tok quantidade de tokens a processar (`tokens_fatia - tok_ini`)
+ * @param rascunho_intermediario área `trabalho.saidas.intermediario` já livre após `calcular_reducao` (`>= 4 * qtd_tok * INTER` B)
+ * @param dst_acum acumulador FP32 da fatia (`trabalho.saidas.parcelas` ou `trabalho.saidas.saida`)
+ * @param passo_acum passo em floats de `dst_acum` (`PASSO_ACUMULADOR` ou `OCULTO`)
+ * @param contadores_gpu contadores `[tokens_fatia, BLOCOS_ACUMULADOR]` de `s.parcelas`
+ * @param fluxo stream ordenado do prefill
+ * @param scratch_p6b scratch opcional para descompactar `Int8-6b-Patch`
+ * @param bytes_scratch_p6b capacidade em bytes de `scratch_p6b`
+ * @param somar_contadores verdadeiro somente quando há lotes roteados cedidos à NPU que leem `contadores_gpu` depois
+ * @return void
+ * @throws std::runtime_error falha imediata de lançamento HIP
+ * @llmdoc Reutiliza `trabalho.saidas.intermediario` (ocioso após a redução dos roteados) com `0` bytes extras de arena,
+ *   e só incrementa `contadores_gpu` em `+1` quando `somar_contadores` é verdadeiro (`lotesRoTi > 0`).
+ */
+inline void enfileirar_shared_int8_prefill(
+    const int8_t* gate_peso, const float* gate_escala,
+    const int8_t* up_peso, const float* up_escala,
+    const int8_t* down_peso, const float* down_escala,
+    const uint16_t* x_fatia, const float* compartilhado_fatia,
+    uint32_t tok_ini, uint32_t qtd_tok,
+    uint16_t* rascunho_intermediario,
+    float* dst_acum, uint32_t passo_acum,
+    uint32_t* contadores_gpu,
+    hipStream_t fluxo,
+    int8_t* scratch_p6b = nullptr,
+    size_t bytes_scratch_p6b = 0,
+    bool somar_contadores = true) {
+    if (qtd_tok == 0u) return;
+    constexpr uint32_t INTER = uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO);
+    constexpr uint32_t OCULTO = uint32_t(dimensoes_modelo::OCULTO);
+    constexpr size_t BYTES_MAT_SH =
+        int8_6b_patch_lossless::alinhar_bytes_p6b(size_t(INTER) * size_t(OCULTO), 256u);
+    const uint32_t blocos_m = (qtd_tok + 31u) / 32u;
+    uint16_t* const sw_hi = rascunho_intermediario;
+    uint16_t* const sw_lo = rascunho_intermediario + size_t(qtd_tok) * size_t(INTER);
+    const uint16_t* const x_sub = x_fatia + size_t(tok_ini) * size_t(OCULTO);
+
+    int8_t* base_p6b = scratch_p6b;
+    size_t cap_p6b = bytes_scratch_p6b;
+    if (!base_p6b && (int8_6b_patch_lossless::eh_banco_int8_6b_patch(gate_peso) ||
+                      int8_6b_patch_lossless::eh_banco_int8_6b_patch(up_peso) ||
+                      int8_6b_patch_lossless::eh_banco_int8_6b_patch(down_peso))) {
+        const uintptr_t apos_sw = reinterpret_cast<uintptr_t>(sw_lo + size_t(qtd_tok) * size_t(INTER));
+        const uintptr_t ini_alinhado = (apos_sw + 255u) & ~uintptr_t(255u);
+        const size_t total_inter = 16u * size_t(qtd_tok) * size_t(INTER);
+        const uintptr_t lim_inter = reinterpret_cast<uintptr_t>(rascunho_intermediario) + total_inter;
+        if (ini_alinhado < lim_inter) {
+            base_p6b = reinterpret_cast<int8_t*>(ini_alinhado);
+            cap_p6b = size_t(lim_inter - ini_alinhado);
+        }
+    }
+    const int8_t* const gate_mat = int8_6b_patch_lossless::materializar_int8_6b_patch_se_comprimido(
+        gate_peso, base_p6b, cap_p6b, INTER, OCULTO, OCULTO, fluxo);
+    int8_t* const base_up = (base_p6b && cap_p6b > BYTES_MAT_SH) ? (base_p6b + BYTES_MAT_SH) : nullptr;
+    const size_t cap_up = (base_p6b && cap_p6b > BYTES_MAT_SH) ? (cap_p6b - BYTES_MAT_SH) : 0u;
+    const int8_t* const up_mat = int8_6b_patch_lossless::materializar_int8_6b_patch_se_comprimido(
+        up_peso, base_up, cap_up, INTER, OCULTO, OCULTO, fluxo);
+
+    hipLaunchKernelGGL(shared_porta_expansao_wmma_prefill_w8a16, dim3(INTER / 32u, blocos_m), dim3(128), 0, fluxo,
+                       gate_mat, gate_escala, up_mat, up_escala, x_sub, qtd_tok, sw_hi, sw_lo);
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess)
+        throw std::runtime_error(std::string("prefill INT8 shared_expert gate/up: ") + hipGetErrorString(err));
+
+    const int8_t* const down_mat = int8_6b_patch_lossless::materializar_int8_6b_patch_se_comprimido(
+        down_peso, base_p6b, cap_p6b, OCULTO, INTER, INTER, fluxo);
+
+    hipLaunchKernelGGL(shared_reducao_wmma_prefill_w8a16, dim3(OCULTO / 32u, blocos_m), dim3(128), 0, fluxo,
+                       down_mat, down_escala, sw_hi, sw_lo, compartilhado_fatia, tok_ini, qtd_tok,
+                       dst_acum, passo_acum, contadores_gpu);
+    err = hipGetLastError();
+    if (err != hipSuccess)
+        throw std::runtime_error(std::string("prefill INT8 shared_expert down: ") + hipGetErrorString(err));
+
+    if (contadores_gpu != nullptr && somar_contadores) {
+        const uint32_t total_cnt = qtd_tok * moe_grande::BLOCOS_ACUMULADOR;
+        const uint32_t ctas_cnt = std::min<uint32_t>((total_cnt + 255u) / 256u, 64u);
+        hipLaunchKernelGGL(somar_contadores_shared_int8_prefill, dim3(std::max(1u, ctas_cnt)), dim3(256), 0, fluxo,
+                           contadores_gpu, tok_ini, qtd_tok);
+        err = hipGetLastError();
+        if (err != hipSuccess)
+            throw std::runtime_error(std::string("prefill INT8 shared_expert counters: ") + hipGetErrorString(err));
+    }
 }
 
 }  // namespace megakernel::prefill_grande

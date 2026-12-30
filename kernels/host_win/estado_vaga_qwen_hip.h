@@ -94,8 +94,8 @@ inline std::vector<Ligacao> ligar_programa(const Plano& p, const std::vector<Buf
             l.banco = banco_do_binding(b.nome);
             const uint32_t i = p.exigir(l.banco);
             const auto& x = p.bancos[i];
-            const bool mxfp4_densa_peso = p.gdn_mxfp4 && b.dtype == "fp8" && x.dtype == "U8_MXFP4_DENSA";
-            const bool mxfp4_densa_escala = p.gdn_mxfp4 && b.dtype == "f32" && x.dtype == "E8M0_DENSA";
+            const bool mxfp4_densa_peso = b.dtype == "fp8" && x.dtype == "U8_MXFP4_DENSA";
+            const bool mxfp4_densa_escala = b.dtype == "f32" && x.dtype == "E8M0_DENSA";
             const bool dtype_ok = mxfp4_densa_peso || mxfp4_densa_escala ||
                 (b.dtype == "fp8" && (x.dtype == "I8" || x.dtype == TIPO_PESO_MOE || x.dtype == "E8M0")) ||
                 (b.dtype == "f32" && (x.dtype == "F32" || x.dtype == "F32_ESCALA")) || (b.dtype == "bf16" && x.dtype == "BF16") ||
@@ -424,16 +424,16 @@ inline void anexar_pesos_mtp_manifesto(std::vector<BufferManifesto>& man,
     adicionar_buf_manifesto(man, "mtp.qsa.o_proj.escala", "f32", "peso", OCULTO);
     anexar_pesos_hc_manifesto(man, "mtp.hc_mlp", HC_LINHAS_BAIXO);
     anexar_pesos_hc_manifesto(man, "mtp.hc_final", HC_POSTO);
-    const uint64_t n_exp = uint64_t(EXPERTS + 1);
-    const uint64_t banco_w = n_exp * MOE_INTERMEDIARIO * OCULTO;
+    constexpr uint64_t MOE_BANCO_W = uint64_t(MOE_LINHAS_ROTEADOR) * MOE_INTERMEDIARIO * OCULTO / 2u;
+    constexpr uint64_t MOE_BANCO_S = uint64_t(MOE_LINHAS_ROTEADOR) * MOE_INTERMEDIARIO * OCULTO / 32u;
     adicionar_buf_manifesto(man, "mtp.moe.router", "bf16", "peso", uint64_t(EXPERTS) * OCULTO);
     adicionar_buf_manifesto(man, "mtp.moe.shared_gate", "bf16", "peso", OCULTO);
-    adicionar_buf_manifesto(man, "mtp.moe.gate.peso", "fp8", "peso", banco_w);
-    adicionar_buf_manifesto(man, "mtp.moe.gate.escala", "f32", "peso", n_exp * MOE_INTERMEDIARIO);
-    adicionar_buf_manifesto(man, "mtp.moe.up.peso", "fp8", "peso", banco_w);
-    adicionar_buf_manifesto(man, "mtp.moe.up.escala", "f32", "peso", n_exp * MOE_INTERMEDIARIO);
-    adicionar_buf_manifesto(man, "mtp.moe.down.peso", "fp8", "peso", banco_w);
-    adicionar_buf_manifesto(man, "mtp.moe.down.escala", "f32", "peso", n_exp * OCULTO);
+    adicionar_buf_manifesto(man, "mtp.moe.gw", "fp8", "peso", MOE_BANCO_W);
+    adicionar_buf_manifesto(man, "mtp.moe.gs", "fp8", "peso", MOE_BANCO_S);
+    adicionar_buf_manifesto(man, "mtp.moe.uw", "fp8", "peso", MOE_BANCO_W);
+    adicionar_buf_manifesto(man, "mtp.moe.us", "fp8", "peso", MOE_BANCO_S);
+    adicionar_buf_manifesto(man, "mtp.moe.dw", "fp8", "peso", MOE_BANCO_W);
+    adicionar_buf_manifesto(man, "mtp.moe.ds", "fp8", "peso", MOE_BANCO_S);
 }
 
 /**
@@ -492,7 +492,9 @@ inline std::vector<Ligacao> sintetizar_forma_alvo_qwen(const Plano& plano,
     adicionar_buf_manifesto(man, "L01.ple.norm_conv", "bf16", "peso", HC_LARGURA);
     adicionar_buf_manifesto(man, "L01.ple.conv1d", "bf16", "peso", uint64_t(HC_LARGURA) * 4u);
 
-    constexpr uint64_t MOE_BANCO_W = uint64_t(MOE_LINHAS_ROTEADOR) * MOE_INTERMEDIARIO * OCULTO / 2u;
+    const bool tem_sh_tronco_i8 = (plano.indice.count("L00.moe.shared_gate_proj.peso") != 0u);
+    const uint64_t moe_blocos_w_tronco = tem_sh_tronco_i8 ? uint64_t(EXPERTS) : uint64_t(MOE_LINHAS_ROTEADOR);
+    const uint64_t MOE_BANCO_W = moe_blocos_w_tronco * MOE_INTERMEDIARIO * OCULTO / 2u;
     constexpr uint64_t MOE_BANCO_S = uint64_t(MOE_LINHAS_ROTEADOR) * MOE_INTERMEDIARIO * OCULTO / 32u;
 
     const bool mxfp4_seletivo = propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && plano.gdn_mxfp4;
@@ -550,6 +552,17 @@ inline std::vector<Ligacao> sintetizar_forma_alvo_qwen(const Plano& plano,
         adicionar_buf_manifesto(man, L + ".moe.us", "fp8", "peso", MOE_BANCO_S);
         adicionar_buf_manifesto(man, L + ".moe.dw", "fp8", "peso", MOE_BANCO_W);
         adicionar_buf_manifesto(man, L + ".moe.ds", "fp8", "peso", MOE_BANCO_S);
+        if (plano.indice.count(L + ".moe.shared_gate_proj.peso") != 0u) {
+            adicionar_buf_manifesto(man, L + ".moe.shared_gate_proj.peso", "fp8", "peso",
+                                    uint64_t(MOE_INTERMEDIARIO) * OCULTO);
+            adicionar_buf_manifesto(man, L + ".moe.shared_gate_proj.escala", "f32", "peso", MOE_INTERMEDIARIO);
+            adicionar_buf_manifesto(man, L + ".moe.shared_up_proj.peso", "fp8", "peso",
+                                    uint64_t(MOE_INTERMEDIARIO) * OCULTO);
+            adicionar_buf_manifesto(man, L + ".moe.shared_up_proj.escala", "f32", "peso", MOE_INTERMEDIARIO);
+            adicionar_buf_manifesto(man, L + ".moe.shared_down_proj.peso", "fp8", "peso",
+                                    uint64_t(OCULTO) * MOE_INTERMEDIARIO);
+            adicionar_buf_manifesto(man, L + ".moe.shared_down_proj.escala", "f32", "peso", OCULTO);
+        }
     }
 
     anexar_pesos_hc_manifesto(man, "global.hc_final", HC_POSTO);

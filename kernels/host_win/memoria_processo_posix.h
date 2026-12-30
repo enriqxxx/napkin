@@ -20,6 +20,8 @@
 
 #include <hip/hip_runtime_api.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -27,6 +29,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace megakernel::host_win {
 
@@ -69,26 +72,57 @@ inline bool ler_u64_sysfs(const std::filesystem::path& caminho,uint64_t& saida) 
 }
 
 /**
- * Localiza o primeiro diretório `device/` DRM de GPU AMD (vendor 0x1002) com `mem_info_vram_total`.
+ * Localiza o diretório `device/` DRM da GPU AMD (vendor `0x1002`) correspondente ao dispositivo HIP 0, com fallback
+ * determinístico para o primeiro adaptador `0x1002` com `mem_info_vram_total`.
  *
+ * @param dev_hip índice do dispositivo HIP a casar por BDF PCI (`0` por padrão)
  * @return std::filesystem::path caminho do dispositivo ou vazio se indisponível
- * @llmdoc Só leitura; no WSL sem /dev/kfd ou /sys/class/drm devolve vazio sem erro.
+ * @llmdoc Casa primeiro `pciDomainID:pciBusID:pciDeviceID` em `PCI_SLOT_NAME` do `uevent` para evitar ler a VRAM de
+ *   uma dGPU discreta em notebooks híbridos APU + dGPU. No WSL sem `/sys/class/drm` devolve vazio sem erro.
  */
-inline std::filesystem::path localizar_device_amdgpu() {
+inline std::filesystem::path localizar_device_amdgpu(int dev_hip=0) {
     std::error_code ec;
     const std::filesystem::path raiz("/sys/class/drm");
     if(!std::filesystem::is_directory(raiz,ec)) return {};
+    hipDeviceProp_t prop{};
+    const bool tem_prop=(hipGetDeviceProperties(&prop,dev_hip)==hipSuccess);
+    if(!tem_prop) (void)hipGetLastError();
+    char pci_alvo[32]{};
+    if(tem_prop) {
+        std::snprintf(pci_alvo,sizeof(pci_alvo),"%04x:%02x:%02x.",
+                      unsigned(prop.pciDomainID)&0xFFFFu,
+                      unsigned(prop.pciBusID)&0xFFu,
+                      unsigned(prop.pciDeviceID)&0xFFu);
+    }
+    std::vector<std::filesystem::path> cartoes;
     for(const auto& ent:std::filesystem::directory_iterator(raiz,ec)) {
+        if(ec) break;
         const std::string nome=ent.path().filename().string();
         if(nome.rfind("card",0)!=0 || nome.find('-')!=std::string::npos) continue;
-        const auto dev=ent.path()/"device";
+        cartoes.push_back(ent.path());
+    }
+    std::sort(cartoes.begin(),cartoes.end());
+    std::filesystem::path primeiro_amd;
+    for(const auto& cartao:cartoes) {
+        const auto dev=cartao/"device";
         std::ifstream fv(dev/"vendor");
         std::string vendor;
         if(!(fv>>vendor)) continue;
         if(vendor!="0x1002" && vendor!="0X1002") continue;
-        if(std::filesystem::is_regular_file(dev/"mem_info_vram_total",ec)) return dev;
+        if(!std::filesystem::is_regular_file(dev/"mem_info_vram_total",ec)) continue;
+        if(primeiro_amd.empty()) primeiro_amd=dev;
+        if(tem_prop) {
+            std::ifstream fue(dev/"uevent");
+            std::string linha;
+            while(std::getline(fue,linha)) {
+                if(linha.rfind("PCI_SLOT_NAME=",0)!=0) continue;
+                std::string slot=linha.substr(14);
+                for(char& ch:slot) ch=char(std::tolower(static_cast<unsigned char>(ch)));
+                if(slot.rfind(pci_alvo,0)==0) return dev;
+            }
+        }
     }
-    return {};
+    return primeiro_amd;
 }
 
 }  // namespace detalhe_mem_posix

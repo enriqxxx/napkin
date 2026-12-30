@@ -1,14 +1,17 @@
 /**
  * Executor dedicado HIP + hipGraph_t para o draft MTP unido (com ou sem re-draft R ∈ {0, 1, 2, 3}) em lote real
- * V ∈ {1, 2, 3, 4}. Não é δ = 0 entre composições: o
- * fc_hidden troca de kernel com o número de linhas (enfileirar_fc_draft_m16); no ExecutorDraftLoteHIP as projeções HC rodam
- * em VALU sem LDS em d1..d3 e no re-draft fundido (HC_up em WMMA no Qwen4, LOWRANK = 256), enquanto no ExecutorRedraftAvulsoHIP (V = 1) o HC usa VALU sem LDS em R == 1 (HC_up WMMA no Qwen4) e WMMA em
- * R >= 2 (e no ExecutorAdaptativoB1HIP usa WMMA em todo R). Muda só a proposta do draft e a taxa de aceite; a saída é
- * o argmax do alvo, conferido no verify.
+ * V ∈ {1, 2, 3, 4}. Não é δ = 0 entre composições: o `fc_hidden` INT8 troca de kernel com o número de linhas
+ * (`enfileirar_fc_draft_m16`); no `ExecutorDraftLoteHIP` tanto `HC_down` (`draft_densa_w8a16_valu_sem_lds_m16`) quanto
+ * `HC_up` (`draft_hc_cima_valu_sem_lds_m16`) rodam sempre em VALU sem LDS em `d1..d3` e no re-draft fundido (inclusive
+ * no Qwen4, `LOWRANK = 256`), enquanto no `ExecutorRedraftAvulsoHIP` (`V = 1`) `HC_down` e `HC_up` usam VALU sem LDS em
+ * `R == 1` e WMMA em `R >= 2`, e no `ExecutorAdaptativoB1HIP` os passos de draft usam VALU sem LDS, com `lancar_redraft`
+ * usando VALU sem LDS em `HC_down` para `R == 1` e em `HC_up` para `R <= 4`, e WMMA em `HC_down` a partir de `R >= 2` e
+ * em `HC_up` para `R >= 5`. Muda só a proposta do draft e a taxa de aceite; a saída é decidida pela cabeça do alvo no
+ * verify.
  *
  * Responsabilidades:
  * - resolver todos os pesos compartilhados da camada única MTP (embedding, pre_fc_norm, fc_embedding/hidden, HC
- *   attn/mlp/final, QSA, MoE W8A16) a partir do manifesto B1 `draft-passo-m1x3-podada`;
+ *   attn/mlp/final, QSA, MoE MXFP4 + Delta-E8M0 ou fallback W8A16) a partir do manifesto B1 `draft-passo-m1x3-podada`;
  * - resolver os ponteiros de entrada, caches QSA, cabeça podada e saída de cada vaga ativa (BancoVagasDraftM16<V>);
  * - fatiar a ArenaDraftM16 dentro da ArenaM8B já residente (0 B de VRAM extra);
  * - capturar a cadeia completa (re-draft opcional R·V + 3 passos especulativos d1..d3 em V vagas com leitura única de
@@ -59,7 +62,11 @@ struct BaseCabecaDraftMXFP4HIP {
     BaseCabecaDraftMXFP4HIP(const BaseCabecaDraftMXFP4HIP&) = delete;
     BaseCabecaDraftMXFP4HIP& operator=(const BaseCabecaDraftMXFP4HIP&) = delete;
 
-    /** Libera os três buffers da base MXFP4 da cabeça podada. */
+    /**
+     * Libera os três buffers da base MXFP4 da cabeça podada.
+     *
+     * @llmdoc Destrutor RAII; `plano` libera seus próprios buffers via `std::shared_ptr`.
+     */
     ~BaseCabecaDraftMXFP4HIP() {
         if (mapa_mx) (void)hipFree(mapa_mx);
         if (escala_mx) (void)hipFree(escala_mx);
@@ -81,7 +88,11 @@ struct TriagemDraftHIP {
     TriagemDraftHIP(const TriagemDraftHIP&) = delete;
     TriagemDraftHIP& operator=(const TriagemDraftHIP&) = delete;
 
-    /** Libera os três buffers. */
+    /**
+     * Libera os três buffers de estado da triagem do draft.
+     *
+     * @llmdoc Destrutor RAII sem exceções.
+     */
     ~TriagemDraftHIP() {
         if (ticket) (void)hipFree(ticket);
         if (melhor) (void)hipFree(melhor);
@@ -94,6 +105,7 @@ struct TriagemDraftHIP {
      * @param vagas tokens de cada lançamento (1..VAGAS_MAXIMAS)
      * @return void
      * @throws std::runtime_error erro HIP de alocação ou cópia
+     * @llmdoc Aloca cotas, melhores linhas e ticket na GPU e inicializa o estado vazio via `limpar()`.
      */
     void alocar(int vagas) {
         auto pegar = [](void** p, size_t bytes, const char* nome) {
@@ -113,6 +125,7 @@ struct TriagemDraftHIP {
      *
      * @return void
      * @throws std::runtime_error erro HIP de cópia
+     * @llmdoc Preenche `melhor` com `INT32_MIN` nas duas metades e zera `ticket`.
      */
     void limpar() {
         std::array<int32_t, 4 * lote_real_m16::VAGAS_MAXIMAS> vazio;
@@ -125,37 +138,39 @@ struct TriagemDraftHIP {
 
 /** Pesos imutáveis compartilhados da camada única do draft MTP. */
 struct PesosModeloDraftM16 {
-    bool mxfp4_densas = false;                ///< FC e QSA (entrada+o_proj) do MTP em MXFP4 (Qwen4 e Flash-Next em --fast)
-    const int8_t* embed_peso;
-    const float* embed_escala;
-    const void* pre_fc_norm_emb;
-    bool pre_fc_norm_emb_f32;
-    const void* pre_fc_norm_hid;
-    bool pre_fc_norm_hid_f32;
-    const uint8_t* fc_emb_peso;
-    const float* fc_emb_escala;
+    bool mxfp4_densas = false;                ///< FC e QSA (entrada+o_proj) do MTP em MXFP4 + Delta-E8M0
+    bool moe_mxfp4 = false;                   ///< MoE do MTP em MXFP4 + Delta-E8M0 (mtp.moe.{gw,gs,uw,us,dw,ds})
+    const int8_t* embed_peso = nullptr;
+    const float* embed_escala = nullptr;
+    const void* pre_fc_norm_emb = nullptr;
+    bool pre_fc_norm_emb_f32 = false;
+    const void* pre_fc_norm_hid = nullptr;
+    bool pre_fc_norm_hid_f32 = false;
+    const uint8_t* fc_emb_peso = nullptr;
+    const float* fc_emb_escala = nullptr;
     const uint8_t* fc_emb_escala_e8m0 = nullptr;
-    const uint8_t* fc_hid_peso;
-    const float* fc_hid_escala;
+    const uint8_t* fc_hid_peso = nullptr;
+    const float* fc_hid_escala = nullptr;
     const uint8_t* fc_hid_escala_e8m0 = nullptr;
-    PesosHCVerifyM16 hc_attn;
-    PesosHCVerifyM16 hc_mlp;
-    PesosHCVerifyM16 hc_final;
-    const int8_t* qsa_ent_peso;
-    const float* qsa_ent_escala;
+    PesosHCVerifyM16 hc_attn{};
+    PesosHCVerifyM16 hc_mlp{};
+    PesosHCVerifyM16 hc_final{};
+    const int8_t* qsa_ent_peso = nullptr;
+    const float* qsa_ent_escala = nullptr;
     const uint8_t* qsa_ent_escala_e8m0 = nullptr;
-    const int8_t* qsa_sai_peso;
-    const float* qsa_sai_escala;
+    const int8_t* qsa_sai_peso = nullptr;
+    const float* qsa_sai_escala = nullptr;
     const uint8_t* qsa_sai_escala_e8m0 = nullptr;
-    f3_qsahc::ParamPreparar qsa_pesos;
-    const uint16_t* moe_router;
-    const uint16_t* moe_shared_gate;
-    const int8_t* moe_gate_peso;
-    const float* moe_gate_escala;
-    const int8_t* moe_up_peso;
-    const float* moe_up_escala;
-    const int8_t* moe_down_peso;
-    const float* moe_down_escala;
+    f3_qsahc::ParamPreparar qsa_pesos{};
+    const uint16_t* moe_router = nullptr;
+    const uint16_t* moe_shared_gate = nullptr;
+    f3moe::BancoExperts moe_banco{};
+    const int8_t* moe_gate_peso = nullptr;
+    const float* moe_gate_escala = nullptr;
+    const int8_t* moe_up_peso = nullptr;
+    const float* moe_up_escala = nullptr;
+    const int8_t* moe_down_peso = nullptr;
+    const float* moe_down_escala = nullptr;
     std::shared_ptr<BaseCabecaDraftMXFP4HIP> cabeca_base_mxfp4;  ///< base MXFP4 da cabeça podada
 };
 
@@ -166,6 +181,7 @@ struct PesosModeloDraftM16 {
  * @param contexto descrição curta da chamada
  * @return void
  * @throws std::runtime_error quando err != hipSuccess
+ * @llmdoc Verificador fail-loud comum aos executores de draft, re-draft e publicação M16.
  */
 inline void exigir_hip_draft_m16(hipError_t err, const char* contexto) {
     if (err != hipSuccess)
@@ -266,8 +282,11 @@ inline PesosModeloDraftM16 resolver_pesos_draft_m16(const std::vector<Ligacao>& 
         return h;
     };
 
+    (void)plano;
     PesosModeloDraftM16 p{};
-    p.mxfp4_densas = propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4 && plano.gdn_mxfp4_modo != 0;
+    p.mxfp4_densas = propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4 &&
+                     (idx.count("mtp.fc_embedding.escala") != 0u &&
+                      ls[idx.at("mtp.fc_embedding.escala")].tipo == 3u);
     p.embed_peso = reinterpret_cast<const int8_t*>(
         ptr("global.embed_tokens.peso", 3u, uint64_t(dimensoes_modelo::VOCABULARIO) * dimensoes_modelo::OCULTO));
     p.embed_escala = reinterpret_cast<const float*>(
@@ -327,16 +346,28 @@ inline PesosModeloDraftM16 resolver_pesos_draft_m16(const std::vector<Ligacao>& 
     p.qsa_pesos.frequencias = reinterpret_cast<const float*>(ptr("mtp.qsa.freq", 1u, 32u));
 
     const uint64_t n_exp = uint64_t(f3moe::N_EXPERTS + 1);
-    const uint64_t banco_w = n_exp * f3moe::INTER * f3moe::OCULTO;
     p.moe_router = reinterpret_cast<const uint16_t*>(
         ptr("mtp.moe.router", 2u, uint64_t(f3moe::N_EXPERTS) * f3moe::OCULTO));
     p.moe_shared_gate = reinterpret_cast<const uint16_t*>(ptr("mtp.moe.shared_gate", 2u, f3moe::OCULTO));
-    p.moe_gate_peso = reinterpret_cast<const int8_t*>(ptr("mtp.moe.gate.peso", 3u, banco_w));
-    p.moe_gate_escala = reinterpret_cast<const float*>(ptr("mtp.moe.gate.escala", 1u, n_exp * f3moe::INTER));
-    p.moe_up_peso = reinterpret_cast<const int8_t*>(ptr("mtp.moe.up.peso", 3u, banco_w));
-    p.moe_up_escala = reinterpret_cast<const float*>(ptr("mtp.moe.up.escala", 1u, n_exp * f3moe::INTER));
-    p.moe_down_peso = reinterpret_cast<const int8_t*>(ptr("mtp.moe.down.peso", 3u, banco_w));
-    p.moe_down_escala = reinterpret_cast<const float*>(ptr("mtp.moe.down.escala", 1u, n_exp * f3moe::OCULTO));
+    p.moe_mxfp4 = (idx.count("mtp.moe.gw") != 0u);
+    if (p.moe_mxfp4) {
+        const uint64_t banco_w_mx = n_exp * f3moe::BYTES_PESO;
+        const uint64_t banco_s_mx = n_exp * f3moe::BYTES_ESCALA;
+        p.moe_banco.gate_w = reinterpret_cast<const uint8_t*>(ptr("mtp.moe.gw", 3u, banco_w_mx));
+        p.moe_banco.gate_s = reinterpret_cast<const uint8_t*>(ptr("mtp.moe.gs", 3u, banco_s_mx));
+        p.moe_banco.up_w = reinterpret_cast<const uint8_t*>(ptr("mtp.moe.uw", 3u, banco_w_mx));
+        p.moe_banco.up_s = reinterpret_cast<const uint8_t*>(ptr("mtp.moe.us", 3u, banco_s_mx));
+        p.moe_banco.down_w = reinterpret_cast<const uint8_t*>(ptr("mtp.moe.dw", 3u, banco_w_mx));
+        p.moe_banco.down_s = reinterpret_cast<const uint8_t*>(ptr("mtp.moe.ds", 3u, banco_s_mx));
+    } else {
+        const uint64_t banco_w = n_exp * f3moe::INTER * f3moe::OCULTO;
+        p.moe_gate_peso = reinterpret_cast<const int8_t*>(ptr("mtp.moe.gate.peso", 3u, banco_w));
+        p.moe_gate_escala = reinterpret_cast<const float*>(ptr("mtp.moe.gate.escala", 1u, n_exp * f3moe::INTER));
+        p.moe_up_peso = reinterpret_cast<const int8_t*>(ptr("mtp.moe.up.peso", 3u, banco_w));
+        p.moe_up_escala = reinterpret_cast<const float*>(ptr("mtp.moe.up.escala", 1u, n_exp * f3moe::INTER));
+        p.moe_down_peso = reinterpret_cast<const int8_t*>(ptr("mtp.moe.down.peso", 3u, banco_w));
+        p.moe_down_escala = reinterpret_cast<const float*>(ptr("mtp.moe.down.escala", 1u, n_exp * f3moe::OCULTO));
+    }
 
     p.cabeca_base_mxfp4 = construir_base_cabeca_draft_mxfp4(cabeca_peso, cabeca_escala, selecao);
     return p;
@@ -351,6 +382,7 @@ inline PesosModeloDraftM16 resolver_pesos_draft_m16(const std::vector<Ligacao>& 
  * @param paginas_pool_fp8 páginas do pool FP8 (0 = BF16)
  * @return lote_real_m16::PonteirosVagaDraftM16 ponteiros validados
  * @throws std::runtime_error ligação ausente, tipo/tamanho divergente ou cabeça podada ausente
+ * @llmdoc Resolve também os deslocamentos de escala FP8 quando `paginas_pool_fp8 > 0`.
  */
 template <int R>
 inline lote_real_m16::PonteirosVagaDraftM16 resolver_vaga_draft_m16(const std::vector<Ligacao>& ls,
@@ -473,6 +505,7 @@ inline void enfileirar_fc_draft_m16(lote_real_m16::OrdemM16 ordem, hipStream_t f
  * @param cauda enfileira a cauda privada, que roda junto do primeiro kernel da triagem
  * @return void
  * @throws std::runtime_error erro HIP de lançamento
+ * @llmdoc Usa triagem de 1+2 bits (`DRAFT_DOIS_ESTAGIOS<V>`) ou 2 bits diretos antes de `draft_cabeca_refino_mxfp4_lote_m16<V>`.
  */
 template <int V, class Cauda>
 inline void enfileirar_base_cabeca_draft_m16(megakernel::lote_real_m16::OrdemM16 ordem, hipStream_t fluxo,
@@ -481,7 +514,8 @@ inline void enfileirar_base_cabeca_draft_m16(megakernel::lote_real_m16::OrdemM16
     using namespace megakernel::lote_real_m16;
     constexpr int BITS = DRAFT_DOIS_ESTAGIOS<V> ? 1 : 2;
     long long* const melhor_primeira = DRAFT_DOIS_ESTAGIOS<V> ? triagem.melhor + VAGAS_MAXIMAS : triagem.melhor;
-    exigir_hip_draft_m16(lancar_kernel_m16(ordem, cabeca_triagem_valu_m16<V, BITS>, dim3(GRUPOS_TRIAGEM_VALU<V, BITS>), dim3(256), fluxo,
+    exigir_hip_draft_m16(lancar_kernel_m16(ordem, cabeca_triagem_valu_m16<V, BITS>,
+                                           dim3(grupos_triagem_valu_atual_m16<V, BITS>()), dim3(256), fluxo,
                                            BITS == 1 ? base.plano->sinais : base.plano->plano,
                                            BITS == 1 ? base.plano->par_sinais : base.plano->par, base.plano->colunas, x, int(base.n_base),
                                            CABECA_Z_RASCUNHO, megakernel::amostragem::LinhasSorteio{}, triagem.cotas, melhor_primeira,
@@ -489,13 +523,13 @@ inline void enfileirar_base_cabeca_draft_m16(megakernel::lote_real_m16::OrdemM16
                          "draft_cabeca_triagem_valu");
     cauda();
     if constexpr (DRAFT_DOIS_ESTAGIOS<V>) {
-        hipLaunchKernelGGL((cabeca_triagem_vivas_m16<V, LinhasMXFP4M16>), dim3(CABECA_GRUPOS), dim3(256), 0, fluxo,
+        hipLaunchKernelGGL((cabeca_triagem_vivas_m16<V, LinhasMXFP4M16>), dim3(cabeca_grupos_atual_m16()), dim3(256), 0, fluxo,
                            LinhasMXFP4M16{base.peso_mx, base.escala_mx}, base.plano->plano, base.plano->par, base.plano->colunas, x,
                            int(base.n_base), CABECA_Z_RASCUNHO, megakernel::amostragem::LinhasSorteio{}, triagem.cotas, melhor_primeira,
                            triagem.melhor, triagem.ticket);
         exigir_hip_draft_m16(hipGetLastError(), "draft_cabeca_triagem_vivas");
     }
-    hipLaunchKernelGGL((draft_cabeca_refino_mxfp4_lote_m16<V>), dim3(uint32_t(DRAFT_REFINO_GRUPOS)), dim3(256), 0, fluxo, x,
+    hipLaunchKernelGGL((draft_cabeca_refino_mxfp4_lote_m16<V>), dim3(draft_refino_grupos_atual_m16()), dim3(256), 0, fluxo, x,
                        base.peso_mx, base.escala_mx, base.mapa_mx, int(base.n_base), int(partes), triagem.cotas, triagem.melhor,
                        triagem.ticket, argmax_val, argmax_idx);
     exigir_hip_draft_m16(hipGetLastError(), "draft_cabeca_refino_mxfp4");
@@ -526,6 +560,7 @@ public:
      * @param arena_base endereço base da ArenaM8B (alinhado a 256 B)
      * @param arena_bytes capacidade total da ArenaM8B em bytes
      * @throws std::runtime_error arena insuficiente
+     * @llmdoc Valida a consistência dos ponteiros de escala FP8/BF16 entre todas as `V` vagas do conjunto.
      */
     ExecutorDraftLoteHIP(const std::vector<Ligacao>& ls_conjunto,
                          const std::vector<uint64_t>& end_conjunto,
@@ -549,8 +584,8 @@ public:
                 }
             }
         }
-        banco_.partes_comuns = lote_real_m16::DRAFT_REFINO_GRUPOS;
-        banco_.partes_podadas = banco_.partes_comuns + lote_real_m16::DRAFT_CAUDA_PARTES_VALU;
+        banco_.partes_comuns = int32_t(lote_real_m16::draft_refino_grupos_atual_m16());
+        banco_.partes_podadas = banco_.partes_comuns + int32_t(lote_real_m16::draft_cauda_partes_atual_m16());
         try {
             exigir_hip_draft_m16(hipMalloc(reinterpret_cast<void**>(&moe_ticket_dev_), sizeof(unsigned int)),
                                  "draft alloc moe_ticket");
@@ -565,14 +600,23 @@ public:
     ExecutorDraftLoteHIP(const ExecutorDraftLoteHIP&) = delete;
     ExecutorDraftLoteHIP& operator=(const ExecutorDraftLoteHIP&) = delete;
 
-    /** Libera o grafo HIP e os estados próprios; nunca libera VRAM da sessão. */
+    /**
+     * Libera o grafo HIP e os estados próprios; nunca libera VRAM da sessão.
+     *
+     * @llmdoc Destrutor RAII sem exceções.
+     */
     ~ExecutorDraftLoteHIP() override {
         if (grafo_exec_) (void)hipGraphExecDestroy(grafo_exec_);
         if (grafo_) (void)hipGraphDestroy(grafo_);
         if (moe_ticket_dev_) (void)hipFree(moe_ticket_dev_);
     }
 
-    /** Bytes da ArenaM8B fatiados por este executor (0 B de VRAM extra). */
+    /**
+     * Bytes da ArenaM8B fatiados por este executor (0 B de VRAM extra).
+     *
+     * @return uint64_t bytes consumidos dentro da `ArenaM8B`
+     * @llmdoc Usado apenas para registro de telemetria na subida do lote.
+     */
     uint64_t bytes_arena_usados() const { return arena_.bytes_usados; }
 
     /**
@@ -580,6 +624,7 @@ public:
      *
      * @return void
      * @throws std::runtime_error em qualquer erro HIP de captura ou instanciação
+     * @llmdoc Idempotente: retorna imediatamente se `grafo_exec_` já foi instanciado.
      */
     void capturar() {
         if (grafo_exec_) return;
@@ -806,13 +851,8 @@ private:
             checar(tag);
         };
         auto lancar_hc_cima_passo = [&](const PesosHCVerifyM16& hc, const char* tag) {
-            if constexpr (f3_qsahc::LOWRANK / 16 != 16) {
-                hipLaunchKernelGGL((draft_hc_cima_valu_sem_lds_m16<M>), dim3(uint32_t(dimensoes_modelo::OCULTO / 8)),
-                                   dim3(256), 0, fluxo, hc.up_peso, hc.up_escala, arena_.hc_silu, arena_.hc_norm, arena_.hc_mix);
-            } else {
-                hipLaunchKernelGGL((draft_hc_cima_wmma_m16<M>), dim3(uint32_t(f3_qsahc::LINHAS_HC_CIMA / 128)),
-                                   dim3(256), 0, fluxo, hc.up_peso, hc.up_escala, arena_.hc_silu, arena_.hc_norm, arena_.hc_mix);
-            }
+            hipLaunchKernelGGL((draft_hc_cima_valu_sem_lds_m16<M>), dim3(uint32_t(dimensoes_modelo::OCULTO / 8)),
+                               dim3(256), 0, fluxo, hc.up_peso, hc.up_escala, arena_.hc_silu, arena_.hc_norm, arena_.hc_mix);
             checar(tag);
         };
         lancar_hc_baixo_passo(pesos_.hc_attn, dimensoes_modelo::HC_LINHAS_BAIXO, arena_.hc_inject, "draft_hc_attn_down_sem_lds");
@@ -846,7 +886,8 @@ private:
                                banco, pesos_.qsa_pesos, arena_.qsa_entrada, arena_.qsa_q, arena_.qsa_iq);
             checar("draft_qsa_preparar");
 
-            hipLaunchKernelGGL((draft_qsa_pontuar_lote_m16<V, 0>), dim3(40u, uint32_t(M)), dim3(256), 0,
+            hipLaunchKernelGGL((draft_qsa_pontuar_lote_m16<V, 0>),
+                               dim3(draft_cauda_partes_atual_m16(), uint32_t(M)), dim3(256), 0,
                                fluxo, banco, arena_.qsa_iq, arena_.qsa_escores);
             checar("draft_qsa_pontuar");
 
@@ -897,7 +938,7 @@ private:
             }
         }
 
-        // D) HC_mlp (combinar QSA + normar -> down 324 WMMA S=8 -> up+misturar WMMA K=320 LDS)
+        // D) HC_mlp (combinar QSA + normar -> down e up+misturar em VALU sem LDS)
         {
             f3_qsahc::ParamHCNorma p_comb{};
             p_comb.x = arena_.residuo_a;
@@ -913,24 +954,31 @@ private:
             lancar_hc_cima_passo(pesos_.hc_mlp, "draft_hc_mlp_up");
         }
 
-        // E) MoE do draft (roteador+topk fundido via ticket com cargas NT; experts W8A16)
-        {
+        // E) MoE do draft (MXFP4 + Delta-E8M0 com TOKENS_POR_VAGA_MOE = 1, ou fallback W8A16)
+        if (pesos_.moe_mxfp4) {
+            lancar_roteador_moe_puro_m16<V, 1>(
+                fluxo, arena_.hc_mix, pesos_.moe_router, pesos_.moe_shared_gate, arena_.moe_logits,
+                moe_ticket_dev_, arena_.moe_tabela, arena_.moe_custos, arena_.moe_x_fp16, nullptr, checar);
+            lancar_experts_moe_puro_m16<V, 1>(
+                fluxo, pesos_.moe_banco, arena_.moe_tabela, arena_.moe_custos, arena_.moe_x_fp16,
+                arena_.moe_h, arena_.moe_y_slot, nullptr, checar);
+        } else {
             hipLaunchKernelGGL((draft_moe_rotear_topk_fundido_lote_m16<V>),
                                dim3(uint32_t(f3moe::N_EXPERTS / 8 + 1)), dim3(256), 0, fluxo,
                                arena_.hc_mix, pesos_.moe_router, pesos_.moe_shared_gate, arena_.moe_logits,
                                moe_ticket_dev_, arena_.moe_tabela);
             checar("draft_moe_rotear_topk_fundido");
+
+            hipLaunchKernelGGL((draft_moe_gate_up_w8_lote_m16<V>), dim3(grupos_gate_up_draft_m16<V>()), dim3(128), 0, fluxo,
+                               arena_.hc_mix, arena_.moe_tabela, pesos_.moe_gate_peso, pesos_.moe_gate_escala,
+                               pesos_.moe_up_peso, pesos_.moe_up_escala, reinterpret_cast<uint16_t*>(arena_.moe_h));
+            checar("draft_moe_gate_up_w8");
+
+            hipLaunchKernelGGL((draft_moe_down_w8_lote_m16<V>), dim3(grupos_down_draft_m16<V>()), dim3(128), 0, fluxo,
+                               arena_.moe_tabela, reinterpret_cast<const uint16_t*>(arena_.moe_h), pesos_.moe_down_peso,
+                               pesos_.moe_down_escala, arena_.moe_y_slot);
+            checar("draft_moe_down_w8");
         }
-
-        hipLaunchKernelGGL((draft_moe_gate_up_w8_lote_m16<V>), dim3(grupos_gate_up_draft_m16<V>()), dim3(128), 0, fluxo,
-                           arena_.hc_mix, arena_.moe_tabela, pesos_.moe_gate_peso, pesos_.moe_gate_escala,
-                           pesos_.moe_up_peso, pesos_.moe_up_escala, arena_.moe_h);
-        checar("draft_moe_gate_up_w8");
-
-        hipLaunchKernelGGL((draft_moe_down_w8_lote_m16<V>), dim3(grupos_down_draft_m16<V>()), dim3(128), 0, fluxo,
-                           arena_.moe_tabela, arena_.moe_h, pesos_.moe_down_peso, pesos_.moe_down_escala,
-                           arena_.moe_y_slot);
-        checar("draft_moe_down_w8");
 
         // F) Fusão L2 pos-MoE (4, M) × 256 + HC_final, com a norma do hidden do token seguinte ao lado
         constexpr bool TEM_SEGUINTE = PASSO + 1 < DRAFT_PASSOS_MTP;
@@ -960,8 +1008,8 @@ private:
                 TEM_SEGUINTE ? OrdemM16::JUNTO : OrdemM16::DEPOIS, fluxo, *pesos_.cabeca_base_mxfp4, triagem_, arena_.hc_mix,
                 banco_.partes_podadas, arena_.argmax_val, arena_.argmax_idx, [&] {
                     exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_cabeca_cauda_valu_sem_lds_lote_m16<V>,
-                                                           dim3(uint32_t(DRAFT_CAUDA_PARTES_VALU), uint32_t(V)), dim3(128),
-                                                           fluxo, banco_, arena_.hc_mix, DRAFT_PODADA_CAUDA,
+                                                           dim3(uint32_t(banco_.partes_podadas - banco_.partes_comuns), uint32_t(V)),
+                                                           dim3(128), fluxo, banco_, arena_.hc_mix, DRAFT_PODADA_CAUDA,
                                                            arena_.argmax_val, arena_.argmax_idx),
                                          "draft_cabeca_cauda_valu_sem_lds");
                 });
@@ -977,6 +1025,7 @@ private:
      *
      * @param fluxo stream HIP
      * @return void
+     * @llmdoc Tanto o re-draft fundido (`R ∈ {1, 2, 3}`) quanto os passos `d1..d3` usam VALU sem LDS em `HC_down` e `HC_up`.
      */
     void enfileirar_cadeia(hipStream_t fluxo) {
         using namespace megakernel::lote_real_m16;
@@ -1016,17 +1065,10 @@ private:
                     dimensoes_modelo::HC_LINHAS_BAIXO, arena_.hc_inject, arena_.hc_silu);
                 checar("redraft_hc_attn_down_sem_lds");
 
-                if constexpr (f3_qsahc::LOWRANK / 16 != 16) {
-                    hipLaunchKernelGGL((draft_hc_cima_valu_sem_lds_m16<MR>),
-                                       dim3(uint32_t(dimensoes_modelo::OCULTO / 8)), dim3(256), 0, fluxo,
-                                       pesos_.hc_attn.up_peso, pesos_.hc_attn.up_escala, arena_.hc_silu, arena_.hc_norm, arena_.hc_mix);
-                    checar("redraft_hc_attn_up_sem_lds");
-                } else {
-                    hipLaunchKernelGGL((draft_hc_cima_wmma_m16<MR>),
-                                       dim3(uint32_t(f3_qsahc::LINHAS_HC_CIMA / 128)), dim3(256), 0, fluxo,
-                                       pesos_.hc_attn.up_peso, pesos_.hc_attn.up_escala, arena_.hc_silu, arena_.hc_norm, arena_.hc_mix);
-                    checar("redraft_hc_attn_up_wmma");
-                }
+                hipLaunchKernelGGL((draft_hc_cima_valu_sem_lds_m16<MR>),
+                                   dim3(uint32_t(dimensoes_modelo::OCULTO / 8)), dim3(256), 0, fluxo,
+                                   pesos_.hc_attn.up_peso, pesos_.hc_attn.up_escala, arena_.hc_silu, arena_.hc_norm, arena_.hc_mix);
+                checar("redraft_hc_attn_up_sem_lds");
 
                 if (pesos_.mxfp4_densas) {
                     if constexpr (propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4) {
@@ -1064,7 +1106,13 @@ private:
         enfileirar_passo_draft<2>(fluxo);
     }
 
-    /** Restaura moe_ticket_dev_ e a triagem após execução interrompida por exceção. */
+    /**
+     * Restaura `moe_ticket_dev_` e a triagem após execução interrompida por exceção.
+     *
+     * @return void
+     * @throws std::runtime_error erro HIP ao zerar estados
+     * @llmdoc Evita contador residual na execução seguinte do grafo capturado.
+     */
     void limpar_estados_() {
         exigir_hip_draft_m16(hipMemset(moe_ticket_dev_, 0, sizeof(unsigned int)), "draft reset moe_ticket");
         triagem_.limpar();
@@ -1089,8 +1137,10 @@ private:
  * @tparam R linhas de re-draft (1, 2 ou 3)
  * @param ls ligações do manifesto B1 `redraft-m<R>`
  * @param end endereços de dispositivo vinculados da vaga (mesma ordem de ls)
+ * @param paginas_pool_fp8 páginas do pool FP8 (0 = BF16)
  * @return lote_real_m16::PonteirosVagaDraftM16 ponteiros de entrada e caches QSA validados
  * @throws std::runtime_error ligação ausente, tipo ou tamanho fora do contrato
+ * @llmdoc Não exige cabeça podada porque o re-draft apenas atualiza os caches QSA do MTP.
  */
 template <int R>
 inline lote_real_m16::PonteirosVagaDraftM16 resolver_vaga_redraft_m16(const std::vector<Ligacao>& ls,
@@ -1133,9 +1183,10 @@ inline lote_real_m16::PonteirosVagaDraftM16 resolver_vaga_redraft_m16(const std:
 
 /**
  * Executor dedicado HIP + hipGraph_t para `redraft-m<R>` avulso (1 vaga, R ∈ {1, 2, 3}),
- * fatiado na ArenaM8B (0 B de VRAM extra). Em R == 1 o HC roda em VALU sem LDS (HC_up em WMMA no Qwen4, LOWRANK = 256),
- * e com R ≥ 2 tanto o fc_hidden (4·R linhas) quanto o HC usam WMMA, então o re-draft não é δ = 0 contra o
- * re-draft fundido de ExecutorDraftLoteHIP em R = 2..3.
+ * fatiado na ArenaM8B (0 B de VRAM extra). Em `R == 1` tanto `HC_down` (`draft_densa_w8a16_valu_sem_lds_m16`) quanto
+ * `HC_up` (`draft_hc_cima_valu_sem_lds_m16`) rodam em VALU sem LDS (em Flash-Next e no Qwen4), e com `R >= 2` tanto o
+ * `fc_hidden` INT8 (`4·R` linhas) quanto `HC_down`/`HC_up` usam WMMA, então o re-draft avulso não é δ = 0 contra o
+ * re-draft fundido de `ExecutorDraftLoteHIP` em `R = 2..3`.
  *
  * @tparam R linhas de re-draft (1, 2 ou 3)
  * @llmdoc Roda em ~0,3–0,4 ms no stream nulo, permitindo que todas as vagas
@@ -1156,7 +1207,9 @@ public:
      * @param grupos_max_qsa contexto / 4
      * @param arena_base endereço base da ArenaM8B (alinhado a 256 B)
      * @param arena_bytes capacidade total da ArenaM8B em bytes
+     * @param mscale_yarn fator de atenção YaRN aplicado em cos/sin rotacionados
      * @throws std::runtime_error arena insuficiente
+     * @llmdoc Verifica paridade entre os ponteiros de escala FP8 `qsa_k_escala` e `qsa_v_escala`.
      */
     ExecutorRedraftAvulsoHIP(const std::vector<Ligacao>& ls,
                              const std::vector<uint64_t>& end,
@@ -1181,13 +1234,23 @@ public:
     ExecutorRedraftAvulsoHIP(const ExecutorRedraftAvulsoHIP&) = delete;
     ExecutorRedraftAvulsoHIP& operator=(const ExecutorRedraftAvulsoHIP&) = delete;
 
-    /** Libera apenas o grafo HIP; nunca libera VRAM da sessão. */
+    /**
+     * Libera apenas o grafo HIP; nunca libera VRAM da sessão.
+     *
+     * @llmdoc Destrutor RAII sem exceções.
+     */
     ~ExecutorRedraftAvulsoHIP() override {
         if (grafo_exec_) (void)hipGraphExecDestroy(grafo_exec_);
         if (grafo_) (void)hipGraphDestroy(grafo_);
     }
 
-    /** Captura os 10 kernels do re-draft em um único hipGraphExec_t. */
+    /**
+     * Captura os 10 kernels do re-draft em um único `hipGraphExec_t`.
+     *
+     * @return void
+     * @throws std::runtime_error falha HIP na captura ou na instanciação
+     * @llmdoc Idempotente: não recaptura se `grafo_exec_` já existir.
+     */
     void capturar() {
         if (grafo_exec_) return;
         hipStream_t fluxo_cap = nullptr;
@@ -1301,16 +1364,10 @@ private:
                 dimensoes_modelo::HC_LINHAS_BAIXO, arena_.hc_inject, arena_.hc_silu);
             checar("redraft_av_hc_down_sem_lds");
 
-            if constexpr (f3_qsahc::LOWRANK / 16 != 16) {
-                hipLaunchKernelGGL((draft_hc_cima_valu_sem_lds_m16<MR>), dim3(uint32_t(dimensoes_modelo::OCULTO / 8)),
-                                   dim3(256), 0, fluxo, pesos_.hc_attn.up_peso, pesos_.hc_attn.up_escala,
-                                   arena_.hc_silu, arena_.hc_norm, arena_.hc_mix);
-                checar("redraft_av_hc_up_sem_lds");
-            } else {
-                hipLaunchKernelGGL((draft_hc_cima_wmma_m16<MR>), dim3(uint32_t(f3_qsahc::LINHAS_HC_CIMA / 128)), dim3(256),
-                                   0, fluxo, pesos_.hc_attn.up_peso, pesos_.hc_attn.up_escala, arena_.hc_silu, arena_.hc_norm, arena_.hc_mix);
-                checar("redraft_av_hc_up_wmma");
-            }
+            hipLaunchKernelGGL((draft_hc_cima_valu_sem_lds_m16<MR>), dim3(uint32_t(dimensoes_modelo::OCULTO / 8)),
+                               dim3(256), 0, fluxo, pesos_.hc_attn.up_peso, pesos_.hc_attn.up_escala,
+                               arena_.hc_silu, arena_.hc_norm, arena_.hc_mix);
+            checar("redraft_av_hc_up_sem_lds");
         } else {
             hipLaunchKernelGGL((draft_hc_baixo_wmma_s8_m16<MR>),
                                dim3(uint32_t((dimensoes_modelo::HC_LINHAS_BAIXO + 15) / 16)), dim3(256), 0, fluxo,
@@ -1369,6 +1426,7 @@ private:
  * @param num_bonus saída: mtp.num_bonus I32 [1]
  * @return void
  * @throws std::runtime_error ligação ausente ou fora do contrato
+ * @llmdoc Exige os três vínculos não nulos e com dimensões exatas do modelo compilado.
  */
 inline void resolver_vaga_publicar_m16(const std::vector<Ligacao>& ls,
                                        const std::vector<uint64_t>& end,
@@ -1413,6 +1471,7 @@ public:
      * @param ls ligações do programa (B1 `publicar-m4` ou conjunto)
      * @param end endereços de dispositivo das ligações (mesma ordem de ls)
      * @param banco conv_entrada, ple_conv_state e num_bonus de cada vaga
+     * @llmdoc Armazena `banco` por valor para despacho direto em um único lançamento `publicar_ple_lote_m16<V>`.
      */
     ExecutorPublicarLoteHIP(const std::vector<Ligacao>& ls,
                             const std::vector<uint64_t>& end,
@@ -1440,6 +1499,13 @@ public:
     }
 
 private:
+    /**
+     * Lança `publicar_ple_lote_m16<V>` no fluxo padrão.
+     *
+     * @return void
+     * @throws std::runtime_error erro HIP de lançamento
+     * @llmdoc Um único lançamento `(ceil(HC_LARGURA / 256), V) × 256` para todas as vagas do conjunto.
+     */
     void lancar_kernel() {
         constexpr uint32_t BLOCOS = uint32_t((dimensoes_modelo::HC_LARGURA + 255) / 256);
         hipLaunchKernelGGL((lote_real_m16::publicar_ple_lote_m16<V>), dim3(BLOCOS, uint32_t(V)), dim3(256), 0, nullptr,

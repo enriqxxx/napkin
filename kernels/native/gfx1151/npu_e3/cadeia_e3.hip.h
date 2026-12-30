@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include "controle_f4_e3.h"
 #include "../leiaute_densas.h"
+#include "../int8_6b_patch_lossless.h"
 
 namespace cadeia_NPU_E3 {
 
@@ -230,14 +231,22 @@ __device__ __forceinline__ uint32_t codificar_faixa_X_onda576_E3(
 __global__ void preparar_B_W8_E3(const int8_t *pesos, uint8_t *B, Forma forma) {
   const size_t total = static_cast<size_t>(forma.colunas) * (forma.reducao / 8);
   const size_t passo_peso = leiaute_densas::passo_linha_int8(static_cast<uint64_t>(forma.reducao));
+  const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(pesos);
+  int8_6b_patch_lossless::VisaoInt8Fixo6bPatch visao_p6b{};
+  if (eh_p6b) visao_p6b = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(pesos);
   for (size_t grupo = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
        grupo < total; grupo += static_cast<size_t>(gridDim.x) * blockDim.x) {
     const int coluna = static_cast<int>(grupo / (forma.reducao / 8));
     const int grupo_K = static_cast<int>(grupo % (forma.reducao / 8));
+    int8_t linha[8];
+    int8_6b_patch_lossless::ler_oito_hibrido_int8_6b_patch(
+        pesos, eh_p6b, visao_p6b, passo_peso,
+        static_cast<size_t>(DESL_CANAL_NPU_E3 + coluna),
+        static_cast<size_t>(grupo_K) * 8u, linha);
     uint16_t valores[8];
     unsigned expoente = 0;
     for (int elemento = 0; elemento < 8; ++elemento) {
-      const float valor = pesos[static_cast<size_t>(DESL_CANAL_NPU_E3 + coluna) * passo_peso + grupo_K * 8 + elemento];
+      const float valor = static_cast<float>(linha[elemento]);
       valores[elemento] = static_cast<uint16_t>(__float_as_uint(valor) >> 16);
       const unsigned atual = (valores[elemento] >> 7) & 255u;
       expoente = expoente > atual ? expoente : atual;

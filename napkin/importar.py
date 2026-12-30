@@ -48,11 +48,13 @@ BYTES_NO_GGUF = {b: 256 + i for i, b in enumerate([*range(33), *range(127, 161),
 """Bytes que o GGUF guarda no texto de um token com outro caractere, na tabela do GPT-2; os demais são os do Latin-1."""
 PARAMETROS_DO_MOTOR = ("num_experts_per_tok", "rope_theta", "partial_rotary_factor", "mrope_section", "rope_type", "rms_norm_eps",
                        "norm_eps", "hidden_act", "routed_scale", "renorm_strategy", "output_gate_type", "indexer_budget",
-                       "indexer_compress_ratio", "topk")
+                       "indexer_compress_ratio", "topk", "router_bias_space", "lower_bound", "max_forget",
+                       "squared_relu_tanh_clamp_scale")
 """Parâmetros fixos no motor que um treino pode mudar sem mudar a forma dos pesos."""
 PARAMETROS_GGUF = {
     "nemochonk": {"expert_used_count": "moe.num_experts_per_tok", "rope.freq_base": "rope_theta",
-                  "attention.layer_norm_rms_epsilon": "norm_eps", "expert_weights_scale": "moe.routed_scale"},
+                  "attention.layer_norm_rms_epsilon": "norm_eps", "expert_weights_scale": "moe.routed_scale",
+                  "router_bias_space": "moe.router_bias_space"},
     "qwen": {"expert_used_count": "num_experts_per_tok", "rope.freq_base": "rope_parameters.rope_theta",
              "attention.layer_norm_rms_epsilon": "rms_norm_eps"},
 }
@@ -100,6 +102,7 @@ def grupos_gguf(fonte) -> dict[str, list[str]]:
 
     @param fonte Fonte aberta.
     @return dict[str, list[str]] Primeira parte de cada modelo -> todas as partes, do melhor formato para o pior.
+    @llmdoc No mesmo formato, ou sem formato conhecido no nome, o maior vem antes: tem mais bits nos mesmos tensores.
     """
     from .converters.fontes import RE_PARTE_GGUF, partes_do_gguf
     grupos: dict[str, list[str]] = {}
@@ -113,7 +116,12 @@ def grupos_gguf(fonte) -> dict[str, list[str]]:
         folha = nome.rsplit("/", 1)[-1].upper()
         return next((i for i, f in enumerate(ORDEM_GGUF) if re.search(rf"(?<![A-Z0-9]){f}", folha)), len(ORDEM_GGUF))
 
-    return dict(sorted(grupos.items(), key=lambda g: (posicao(g[0]), g[0])))
+    return dict(sorted(grupos.items(), key=lambda g: (posicao(g[0]), -_bytes_das_partes(fonte, g[1]), g[0])))
+
+
+def _bytes_das_partes(fonte, partes: list[str]) -> int:
+    """Tamanho de um GGUF dividido. @param fonte Fonte aberta. @param partes Partes. @return int Bytes das que a fonte tem."""
+    return sum(fonte.arquivos[p].tamanho for p in partes if p in fonte.arquivos)
 
 
 def _acompanhante(fonte, tipo: str) -> str | None:
@@ -204,7 +212,7 @@ def ler_origem(texto: str, arquivo_pedido: str | None) -> Origem:
         escolhido = next(iter(grupos))
         if len(grupos) > 1:
             print("GGUF files in the source, best first:\n  " + "\n  ".join(
-                f"{sum(fonte.arquivos[p].tamanho for p in partes if p in fonte.arquivos) / 1e9:7.1f} GB  {g}"
+                f"{_bytes_das_partes(fonte, partes) / 1e9:7.1f} GB  {g}"
                 for g, partes in grupos.items()) + "\nUse --file to choose another one.\n", flush=True)
     else:
         raise SystemExit(f"no model weights found in {fonte.rotulo}")
@@ -247,9 +255,10 @@ def _ler_lora(fonte) -> Origem:
     config = ler_config(fonte, "adapter_config.json")
     treinado = str(config.get("base_model_name_or_path") or "")
     folha = treinado.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
-    modelo = next((m for m in cli.carregar_catalogo() if m["official"]["huggingface"].split("/")[1].lower() == folha), None)
+    importaveis = [m for m in cli.carregar_catalogo() if "experts" in m.get("dimensions", {})]
+    modelo = next((m for m in importaveis if m["official"]["huggingface"].split("/")[1].lower() == folha), None)
     if modelo is None:
-        oficiais = ", ".join(m["official"]["huggingface"] for m in cli.carregar_catalogo())
+        oficiais = ", ".join(m["official"]["huggingface"] for m in importaveis)
         raise SystemExit(f"this LoRA was trained on {treinado or 'an unnamed model'}. Only the ones trained on {oficiais} can be "
                          "imported: merge it into its model and import the result")
     oficial = FonteHuggingFace(modelo["official"]["huggingface"], modelo["official"]["revision"])
@@ -286,7 +295,8 @@ def reconhecer_modelo(origem: Origem) -> dict:
                 oculto = bruto.forma[-1]
         achado = {"layers": len(numeros), "hidden": oculto, "experts": experts}
     juntas = origem.formato == "gguf" or eh_mlx(origem.brutos)
-    for modelo in cli.carregar_catalogo():
+    importaveis = [m for m in cli.carregar_catalogo() if "experts" in m.get("dimensions", {})]
+    for modelo in importaveis:
         d = modelo["dimensions"]
         medidas = {"hidden": d["hidden"], "experts": d["experts"]}
         if achado == {"layers": d.get("gguf_layers", d["layers"]) if juntas else d["layers"], **medidas}:
@@ -294,7 +304,7 @@ def reconhecer_modelo(origem: Origem) -> dict:
         if achado == {"layers": d.get("gguf_layers"), **medidas}:
             raise SystemExit(f"this is {modelo['name']} with tensor names this import does not know. In MLX, it reads the ones "
                              "of mlx-vlm, used by mlx-community")
-    suportados = "\n  ".join(f"{m['name']}: {_dimensoes(m['dimensions'])}" for m in cli.carregar_catalogo())
+    suportados = "\n  ".join(f"{m['name']}: {_dimensoes(m['dimensions'])}" for m in importaveis)
     raise SystemExit(f"this model has {_dimensoes(achado)}. The engines of NAPKIN are compiled for these sizes only:\n  "
                      f"{suportados}\nA model with another architecture, another size or pruned experts needs its own engine.")
 

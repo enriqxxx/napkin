@@ -50,6 +50,38 @@ __device__ __forceinline__ uint16_t f32_para_bf16(float v) {
 }
 
 /**
+ * Arredonda um F32 ao BF16 mais próximo, sem sair do registrador F32.
+ *
+ * @param v valor F32
+ * @return float o valor BF16, em F32
+ */
+__device__ __forceinline__ float arredondar_bf16_m5(float v) {
+    return bf16_para_f32(f32_para_bf16(v));
+}
+
+/**
+ * Peso de leitura de um stream residual: `bf16(sigmoid(logit))`.
+ *
+ * @param logit logit de leitura BF16
+ * @return float peso BF16, em F32
+ */
+__device__ __forceinline__ float peso_leitura_m5(uint16_t logit) {
+    return arredondar_bf16_m5(1.0f / (1.0f + expf(-bf16_para_f32(logit))));
+}
+
+/**
+ * Mistura dos três streams residuais que entra na RMSNorm: `bf16(sum_s peso[s] * x[s])`.
+ *
+ * @param p0,p1,p2 pesos de `peso_leitura_m5`
+ * @param x0,x1,x2 valores dos streams
+ * @return float mistura BF16, em F32
+ * @llmdoc Soma em F32 do stream 0 ao 2, na ordem da referência da Mistral, com um só arredondamento no fim.
+ */
+__device__ __forceinline__ float misturar_streams_m5(float p0, float x0, float p1, float x1, float p2, float x2) {
+    return arredondar_bf16_m5(fmaf(p2, x2, fmaf(p1, x1, p0 * x0)));
+}
+
+/**
  * Combina 3 streams residuais (`[M, 3, OCULTO]`) via `sigmoid(read_logit[3])` e aplica `RMSNorm` fundida em 1 passe.
  *
  * @param estado_res [M, 3, OCULTO] BF16 dos 3 streams residuais
@@ -61,7 +93,7 @@ __device__ __forceinline__ uint16_t f32_para_bf16(float v) {
  * @return void
  * @llmdoc Grid: `(tokens)`, Block: `(256)` (8 waves32). Cada thread processa `OCULTO / 256 = 12` elementos em
  *   registradores (`12 VGPRs` + 3 pesos escalares em SGPRs), 0 B/lane spill. Equação oficial Mistral Large 5:
- *   `mix = sum_s bf16(sigmoid(read_logit[s])) * stream[s]`.
+ *   `mix = bf16(sum_s bf16(sigmoid(read_logit[s])) * stream[s])`.
  */
 __global__ __launch_bounds__(256, 8)
 void wide_residual_ler_rmsnorm_m16(
@@ -79,9 +111,9 @@ void wide_residual_ler_rmsnorm_m16(
     const uint32_t onda = tid >> 5;
 
     // Pesos de leitura oficiais ML5: sigmoid independente por trilha (não softmax)
-    const float a0 = 1.0f / (1.0f + expf(-bf16_para_f32(read_logit[0])));
-    const float a1 = 1.0f / (1.0f + expf(-bf16_para_f32(read_logit[1])));
-    const float a2 = 1.0f / (1.0f + expf(-bf16_para_f32(read_logit[2])));
+    const float a0 = peso_leitura_m5(read_logit[0]);
+    const float a1 = peso_leitura_m5(read_logit[1]);
+    const float a2 = peso_leitura_m5(read_logit[2]);
 
     constexpr int OC = dimensoes_mistral5::OCULTO;
     constexpr int PASSOS = OC / 256;
@@ -104,8 +136,8 @@ void wide_residual_ler_rmsnorm_m16(
     #pragma unroll
     for (int p = 0; p < PASSOS; ++p) {
         const uint32_t col = tid + uint32_t(p * 256);
-        const float v = fmaf(a0, metade_bf16_m5(cru[p][0], r0, col),
-                        fmaf(a1, metade_bf16_m5(cru[p][1], r1, col), a2 * metade_bf16_m5(cru[p][2], r2, col)));
+        const float v = misturar_streams_m5(a0, metade_bf16_m5(cru[p][0], r0, col), a1, metade_bf16_m5(cru[p][1], r1, col),
+                                            a2, metade_bf16_m5(cru[p][2], r2, col));
         vals[p] = v;
         soma2 = fmaf(v, v, soma2);
     }
@@ -168,12 +200,12 @@ void wide_residual_ler_duplo_rmsnorm_m16(
     const uint32_t lane = tid & 31u;
     const uint32_t onda = tid >> 5;
 
-    const float a0 = 1.0f / (1.0f + expf(-bf16_para_f32(read_logit_a[0])));
-    const float a1 = 1.0f / (1.0f + expf(-bf16_para_f32(read_logit_a[1])));
-    const float a2 = 1.0f / (1.0f + expf(-bf16_para_f32(read_logit_a[2])));
-    const float b0 = 1.0f / (1.0f + expf(-bf16_para_f32(read_logit_b[0])));
-    const float b1 = 1.0f / (1.0f + expf(-bf16_para_f32(read_logit_b[1])));
-    const float b2 = 1.0f / (1.0f + expf(-bf16_para_f32(read_logit_b[2])));
+    const float a0 = peso_leitura_m5(read_logit_a[0]);
+    const float a1 = peso_leitura_m5(read_logit_a[1]);
+    const float a2 = peso_leitura_m5(read_logit_a[2]);
+    const float b0 = peso_leitura_m5(read_logit_b[0]);
+    const float b1 = peso_leitura_m5(read_logit_b[1]);
+    const float b2 = peso_leitura_m5(read_logit_b[2]);
 
     constexpr int OC = dimensoes_mistral5::OCULTO;
     constexpr int PASSOS = OC / 256;
@@ -201,8 +233,8 @@ void wide_residual_ler_duplo_rmsnorm_m16(
         const float x0 = metade_bf16_m5(cru[p][0], r0, col);
         const float x1 = metade_bf16_m5(cru[p][1], r1, col);
         const float x2 = metade_bf16_m5(cru[p][2], r2, col);
-        const float v1 = fmaf(a0, x0, fmaf(a1, x1, a2 * x2));
-        const float v2 = fmaf(b0, x0, fmaf(b1, x1, b2 * x2));
+        const float v1 = misturar_streams_m5(a0, x0, a1, x1, a2, x2);
+        const float v2 = misturar_streams_m5(b0, x0, b1, x1, b2, x2);
         va[p] = v1;
         vb[p] = v2;
         s2a = fmaf(v1, v1, s2a);
@@ -251,7 +283,7 @@ void wide_residual_ler_duplo_rmsnorm_m16(
 /**
  * Escreve a saída de um sub-bloco nos 3 streams residuais e já faz a leitura com `RMSNorm` do sub-bloco seguinte:
  * `write_s = 2 * sigmoid(write_logit[s])`, `retention_s = 1 - max_forget * sigmoid(-retention_logit[s])`,
- * `stream_s = retention_s * stream_s + write_s * delta`, `mix = sum_s sigmoid(read_logit[s]) * stream_s`.
+ * `stream_s = retention_s * stream_s + write_s * delta`, `mix = bf16(sum_s bf16(sigmoid(read_logit[s])) * stream_s)`.
  *
  * @tparam DUPLO true = duas leituras (`A` e `B`) com pesos próprios; false = só a leitura `A`
  * @param estado_res [M, 3, OCULTO] BF16 atualizado in-place
@@ -316,8 +348,8 @@ void wide_residual_escrever_ler_m5(
     for (uint32_t s = 0u; s < 3u; ++s) {
         rho[s] = 1.0f - max_forget * (1.0f / (1.0f + expf(bf16_para_f32(retention_logit[s]))));
         wr[s] = 2.0f / (1.0f + expf(-bf16_para_f32(write_logit[s])));
-        la[s] = 1.0f / (1.0f + expf(-bf16_para_f32(read_logit_a[s])));
-        if constexpr (DUPLO) lb[s] = 1.0f / (1.0f + expf(-bf16_para_f32(read_logit_b[s])));
+        la[s] = peso_leitura_m5(read_logit_a[s]);
+        if constexpr (DUPLO) lb[s] = peso_leitura_m5(read_logit_b[s]);
     }
 
     // Coluna `e` (0..3) de um grupo de 4 BF16.
@@ -340,10 +372,10 @@ void wide_residual_escrever_ler_m5(
                 novo[s][e] = f32_para_bf16(fmaf(rho[s], coluna(x[p][s], e), wr[s] * dd));
                 v[s] = __uint_as_float(novo[s][e] << 16);
             }
-            va[p][e] = fmaf(la[0], v[0], fmaf(la[1], v[1], la[2] * v[2]));
+            va[p][e] = misturar_streams_m5(la[0], v[0], la[1], v[1], la[2], v[2]);
             s2a = fmaf(va[p][e], va[p][e], s2a);
             if constexpr (DUPLO) {
-                vb[p][e] = fmaf(lb[0], v[0], fmaf(lb[1], v[1], lb[2] * v[2]));
+                vb[p][e] = misturar_streams_m5(lb[0], v[0], lb[1], v[1], lb[2], v[2]);
                 s2b = fmaf(vb[p][e], vb[p][e], s2b);
             }
         }

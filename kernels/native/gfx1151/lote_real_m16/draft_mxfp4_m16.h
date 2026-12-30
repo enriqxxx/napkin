@@ -61,10 +61,17 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) draft_densa_w4a16_wmma_m16(con
     const size_t no_ladrilho = size_t(metade) * 16u + size_t(l16);
     const uint8_t* pw = W + size_t(tile) * leiaute_densas::passo_ladrilho_mxfp4(K) + no_ladrilho * 16u;
     const uint8_t* pe = escala_e8m0 + size_t(tile) * GRUPOS_K * 16u + no_ladrilho;
+    const uint32_t w32_base = uint32_t(size_t(tile) * (GRUPOS_K >> 1));
     const uint16_t* pa = x + size_t(m_linha) * K;
 
+    const bool eh_delta = (*reinterpret_cast<const uint32_t*>(escala_e8m0) == mxfp4_delta_e8m0::MAGICA_DELTA_E8M0);
+    const auto vis_delta = eh_delta ? mxfp4_delta_e8m0::abrir_visao_delta_e8m0(escala_e8m0)
+                                    : mxfp4_delta_e8m0::VisaoDeltaE8M0{};
+
     uint4 w_meu = f3moe::carregar_peso<true>(pw);
-    uint32_t e_meu = f3moe::carregar_escala<false>(pe);
+    uint32_t e_meu = eh_delta
+                         ? mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(vis_delta, w32_base, uint32_t(lane))
+                         : f3moe::carregar_escala<false>(pe);
     f3_gdn::v16i16 a0 = f3_gdn::ler_fragmento(pa + 0);
     f3_gdn::v16i16 a1 = f3_gdn::ler_fragmento(pa + 16);
     f3_gdn::v16i16 a2 = f3_gdn::ler_fragmento(pa + 32);
@@ -82,7 +89,10 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) draft_densa_w4a16_wmma_m16(con
         if (g64 + 1 < NBLOCOS64) {
             const size_t off_g = size_t(g64 + 1) * 32u;
             w_meu = f3moe::carregar_peso<true>(pw + off_g * 16u);
-            e_meu = f3moe::carregar_escala<false>(pe + off_g);
+            e_meu = eh_delta
+                        ? mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(
+                              vis_delta, w32_base + uint32_t(g64 + 1), uint32_t(lane))
+                        : f3moe::carregar_escala<false>(pe + off_g);
             const int kf = (g64 + 1) * 64;
             a0 = f3_gdn::ler_fragmento(pa + kf + 0);
             a1 = f3_gdn::ler_fragmento(pa + kf + 16);
@@ -160,10 +170,17 @@ __global__ void __launch_bounds__(128) draft_densa_w4a16_wmma_splitk4_m16(const 
     const size_t no_ladrilho = size_t(onda * 2 + metade) * 16u + size_t(l16);
     const uint8_t* pw = W + ladrilho * leiaute_densas::passo_ladrilho_mxfp4(K) + no_ladrilho * 16u;
     const uint8_t* pe = escala_e8m0 + ladrilho * GRUPOS_K * 16u + no_ladrilho;
+    const uint32_t w32_base = uint32_t(ladrilho * (GRUPOS_K >> 1) + size_t(onda));
     const uint16_t* pa = x + size_t(m_linha) * K + onda * 64;
 
+    const bool eh_delta = (*reinterpret_cast<const uint32_t*>(escala_e8m0) == mxfp4_delta_e8m0::MAGICA_DELTA_E8M0);
+    const auto vis_delta = eh_delta ? mxfp4_delta_e8m0::abrir_visao_delta_e8m0(escala_e8m0)
+                                    : mxfp4_delta_e8m0::VisaoDeltaE8M0{};
+
     uint4 w_meu = f3moe::carregar_peso<true>(pw);
-    uint32_t e_meu = f3moe::carregar_escala<false>(pe);
+    uint32_t e_meu = eh_delta
+                         ? mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(vis_delta, w32_base, uint32_t(lane))
+                         : f3moe::carregar_escala<false>(pe);
     f3_gdn::v16i16 a0 = f3_gdn::ler_fragmento(pa + 0);
     f3_gdn::v16i16 a1 = f3_gdn::ler_fragmento(pa + 16);
     f3_gdn::v16i16 a2 = f3_gdn::ler_fragmento(pa + 32);
@@ -181,7 +198,10 @@ __global__ void __launch_bounds__(128) draft_densa_w4a16_wmma_splitk4_m16(const 
         if (f + 1 < NFATIAS) {
             const size_t off_g = size_t((f + 1) * 8) * 16u;
             w_meu = f3moe::carregar_peso<true>(pw + off_g * 16u);
-            e_meu = f3moe::carregar_escala<false>(pe + off_g);
+            e_meu = eh_delta
+                        ? mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(
+                              vis_delta, w32_base + uint32_t((f + 1) * 4), uint32_t(lane))
+                        : f3moe::carregar_escala<false>(pe + off_g);
             const int kf = (f + 1) * KT;
             a0 = f3_gdn::ler_fragmento(pa + kf + 0);
             a1 = f3_gdn::ler_fragmento(pa + kf + 16);
@@ -379,6 +399,9 @@ __global__ void __launch_bounds__(256) draft_cabeca_refino_mxfp4_lote_m16(const 
     const int ladrilhos = n_base >> 4;
     const CodigoAquecido<2> codigo;
     const uint16_t* pa = x + size_t(min(l16, V - 1)) * K;
+    const bool eh_delta = (*reinterpret_cast<const uint32_t*>(escala_mx) == mxfp4_delta_e8m0::MAGICA_DELTA_E8M0);
+    const auto vis_delta = eh_delta ? mxfp4_delta_e8m0::abrir_visao_delta_e8m0(escala_mx)
+                                    : mxfp4_delta_e8m0::VisaoDeltaE8M0{};
 
     int32_t chv[M_PARES];
     uint32_t ids[M_PARES];
@@ -395,15 +418,21 @@ __global__ void __launch_bounds__(256) draft_cabeca_refino_mxfp4_lote_m16(const 
         const size_t no_ladrilho = size_t(metade) * 16u + size_t(l16);
         const uint8_t* pw = peso_mx + size_t(ladrilho) * PASSO_LADRILHO_CABECA + no_ladrilho * 16u;
         const uint8_t* pe = escala_mx + size_t(ladrilho) * GRUPOS_K * 16u + no_ladrilho;
+        const uint32_t w32_base = uint32_t(size_t(ladrilho) * (GRUPOS_K >> 1));
         constexpr int TRAZIDAS = K / 512;                    // linhas de cache dos pesos por via; as escalas cabem em mais uma
         uint32_t trazida[TRAZIDAS + 1];
 #pragma unroll
         for (int i = 0; i < TRAZIDAS; ++i)
             trazida[i] = *reinterpret_cast<const uint32_t*>(peso_mx + size_t(ladrilho) * PASSO_LADRILHO_CABECA + size_t(i * 32 + lane) * 128u);
-        trazida[TRAZIDAS] = *reinterpret_cast<const uint32_t*>(escala_mx + size_t(ladrilho) * GRUPOS_K * 16u + size_t(min(lane, K / 256 - 1)) * 128u);
+        trazida[TRAZIDAS] = eh_delta
+                                ? 0u
+                                : *reinterpret_cast<const uint32_t*>(
+                                      escala_mx + size_t(ladrilho) * GRUPOS_K * 16u + size_t(min(lane, K / 256 - 1)) * 128u);
         f3_gdn::v8f32 acc = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
         uint4 w_meu = f3moe::carregar_peso<true>(pw);
-        uint32_t e_meu = f3moe::carregar_escala<false>(pe);
+        uint32_t e_meu = eh_delta
+                             ? mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(vis_delta, w32_base, uint32_t(lane))
+                             : f3moe::carregar_escala<false>(pe);
 #pragma unroll 1
         for (int g64 = 0; g64 < NBLOCOS64; ++g64) {
             const uint4 wc = w_meu;
@@ -411,7 +440,10 @@ __global__ void __launch_bounds__(256) draft_cabeca_refino_mxfp4_lote_m16(const 
             if (g64 + 1 < NBLOCOS64) {
                 const size_t off_g = size_t(g64 + 1) * 32u;
                 w_meu = f3moe::carregar_peso<true>(pw + off_g * 16u);
-                e_meu = f3moe::carregar_escala<false>(pe + off_g);
+                e_meu = eh_delta
+                            ? mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(
+                                  vis_delta, w32_base + uint32_t(g64 + 1), uint32_t(lane))
+                            : f3moe::carregar_escala<false>(pe + off_g);
             }
             const uint16_t* pk = pa + g64 * 64;
             const uint4 w_outro = make_uint4(

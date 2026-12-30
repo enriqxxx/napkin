@@ -3,8 +3,8 @@
  *
  * Responsabilidades:
  * - pré-formatar sem perda (`δ_W = 0`) na montagem da sessão E3 até `3` fatias `[4096, 2048]` por camada GDN
- *   (`q|k` INT8, `v` MXFP4 e `z` MXFP4) e até `2` fatias `[4096, 2048]` por camada QSA (`Q_0..15` INT8 e
- *   `gate_0..15` MXFP4) em BOs XRT `host_only` (`0 B` de VRAM permanente retida);
+ *   (`q|k`, `v` e `z`, tanto em MXFP4 seletivo quanto em INT8 monolítico `gdn_mxfp4 == 0`) e até `4` fatias por camada
+ *   QSA (`Q_0..15`, `gate_0..15`, `k|v` e `indexer`) em BOs XRT `host_only` (`0 B` de VRAM permanente retida);
  * - codificar na GPU as ativações `entrada_k` (`[2048, 2048]` BF16) no anel `A[slot]` (`bfp16ebs8`) para todos os
  *   sub-blocos cheios no início da camada e publicar `seq_a_pronto` em escopo de sistema (`__MEMORY_SCOPE_SYSTEM`)
  *   sem `hipEventSynchronize` no host;
@@ -26,6 +26,8 @@
 #include "metadados_e3.hip.h"
 #include "recursos_e3.hip.h"
 #include "../leiaute_densas.h"
+#include "../mxfp4_delta_e8m0.h"
+#include "../int8_6b_patch_lossless.h"
 #include "../f4_moe_grande/roteamento.h"
 #include "api_xrt_e3.h"
 #include <array>
@@ -161,10 +163,13 @@ constexpr uint32_t fatias_lookahead_denso_E3(
   return (k >= 1u && k + 1u < subblocos_cheios && (k % 3u) != 0u) ? 3u : 2u;
 }
 
-/** Bytes totais dos BOs XRT do pipeline lookahead denso zero-drain (`16` slots `A`, `3 × 16` slots `C` e bancos `B`).
+/** Bytes totais dos BOs XRT do pipeline lookahead denso zero-drain (`slots_anel` slots `A`/`C` e bancos `B`).
  * @param forma forma validada de `densa_M2048_K2048_N4096.e3`
- * @return size_t bytes arredondados a 64 KiB */
-inline size_t bytes_BO_lookahead_denso_E3(const Forma &forma) {
+ * @param slots_anel quantidade ativa de slots do anel coerente (`8` em 64/48 GB, `16` em 128 GB)
+ * @return size_t bytes arredondados a 64 KiB
+ * @llmdoc Soma apenas os slots `A` e `C` efetivamente montados para o orçamento ativo da sessão. */
+inline size_t bytes_BO_lookahead_denso_E3(const Forma &forma,
+                                          uint32_t slots_anel = SLOTS_ANEL_LOOKAHEAD_DENSO_E3) {
   const auto arredondar = [](size_t bytes) { return ((bytes + 65535u) / 65536u) * 65536u; };
   const size_t cap_A = arredondar(static_cast<size_t>(forma.linhas) * forma.reducao / 8u * 9u);
   const size_t cap_B = arredondar(static_cast<size_t>(forma.colunas) * forma.reducao / 8u * 9u);
@@ -175,7 +180,7 @@ inline size_t bytes_BO_lookahead_denso_E3(const Forma &forma) {
     const size_t cap_B_gdn3 = arredondar(static_cast<size_t>(N_FATIA3_GDN_MX_E3) * forma.reducao / 8u * 9u);
     const size_t cap_B_qsa3 = arredondar(static_cast<size_t>(N_FATIA3_QSA_MX_E3) * forma.reducao / 8u * 9u);
     const size_t cap_C_fat2 = arredondar(static_cast<size_t>(forma.linhas) * size_t(N_FATIA3_GDN_MX_E3) * 2u);
-    return size_t(SLOTS_ANEL_LOOKAHEAD_DENSO_E3) * (cap_A + 2u * cap_C + cap_C_fat2) +
+    return size_t(slots_anel) * (cap_A + 2u * cap_C + cap_C_fat2) +
            2u * (camadas_gdn + camadas_qsa) * cap_B + camadas_gdn * cap_B_gdn3 + camadas_qsa * cap_B_qsa3;
   }
   const size_t cap_B_qsa3_sel = TEM_FATIA3_QSA_SELETIVO_E3
@@ -186,7 +191,7 @@ inline size_t bytes_BO_lookahead_denso_E3(const Forma &forma) {
       : 0u;
   const size_t total_b = 3u * camadas_gdn + 2u * camadas_qsa;
   const size_t mult_qsa_extra = (TEM_FATIA3_QSA_SELETIVO_E3 ? 1u : 0u) + (TEM_FATIA4_QSA_SELETIVO_E3 ? 1u : 0u);
-  return size_t(SLOTS_ANEL_LOOKAHEAD_DENSO_E3) * (cap_A + 3u * cap_C + cap_C_qsa3_sel) +
+  return size_t(slots_anel) * (cap_A + 3u * cap_C + cap_C_qsa3_sel) +
          total_b * cap_B + mult_qsa_extra * camadas_qsa * cap_B_qsa3_sel;
 }
 
@@ -239,6 +244,9 @@ __global__ __launch_bounds__(256) inline void preparar_B_denso_W8_E3(
   const size_t grupos_k8 = static_cast<size_t>(forma.reducao / 8);
   const size_t total = static_cast<size_t>(forma.colunas) * grupos_k8;
   const size_t passo_peso = leiaute_densas::passo_linha_int8(static_cast<uint64_t>(forma.reducao));
+  const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(pesos);
+  int8_6b_patch_lossless::VisaoInt8Fixo6bPatch visao_p6b{};
+  if (eh_p6b) visao_p6b = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(pesos);
   for (size_t item = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        item < total;
        item += static_cast<size_t>(gridDim.x) * blockDim.x) {
@@ -251,7 +259,10 @@ __global__ __launch_bounds__(256) inline void preparar_B_denso_W8_E3(
       for (int i = 0; i < 9; ++i) destino[i] = 0u;
       continue;
     }
-    const int8_t *linha = pesos + static_cast<size_t>(desl_linha + col) * passo_peso + static_cast<size_t>(gk8) * 8u;
+    int8_t linha[8];
+    int8_6b_patch_lossless::ler_oito_hibrido_int8_6b_patch(
+        pesos, eh_p6b, visao_p6b, passo_peso, static_cast<size_t>(desl_linha + col), static_cast<size_t>(gk8) * 8u,
+        linha);
     uint16_t valores[8];
     unsigned expoente = 0u;
     #pragma unroll
@@ -268,6 +279,73 @@ __global__ __launch_bounds__(256) inline void preparar_B_denso_W8_E3(
       destino[e + 1] = static_cast<uint8_t>(static_cast<int8_t>(mantissa_BF16(valores[e], expoente)));
     }
   }
+}
+
+/**
+ * Extrai sem perda (`δ_W = 0`) a fatia desintercalada `Q_0..15` (`eh_porta = false`, `h * 512 + [0..256)`) ou
+ * `gate_0..15` (`eh_porta = true`, `h * 512 + [256..512)`) de um banco INT8 monolítico `L<cc>.qsa.entrada.peso`
+ * (`gdn_mxfp4 == 0`, onde `self_attn.q_proj` permanece intercalado por cabeça em `[0, 8192)`) para `bfp16ebs8`
+ * na ordem física `indice_B` da NPU E3.
+ *
+ * @param pesos banco INT8 monolítico `qsa.entrada.peso` com passo `leiaute_densas::passo_linha_int8(forma.reducao)`
+ * @param B_out buffer `bfp16ebs8` de saída (`forma.colunas * (forma.reducao / 8) * 9` bytes)
+ * @param eh_porta falso para `Q_0..15` (fatia 0), verdadeiro para `gate_0..15` (fatia 1)
+ * @param forma forma validada do artefato `densa_M2048_K2048_N4096`
+ * @return void
+ * @llmdoc Desintercala os pares `[DIM_CAB Q, DIM_CAB Gate]` por cabeça `h = 0..15` com `δ_W = 0`, preservando o mesmo
+ *   leiaute lógico consumido por `consumir_fatias_lookahead_denso_E3`.
+ */
+__global__ __launch_bounds__(256) inline void preparar_B_qsa_q_porta_int8_monolitico_E3(
+    const int8_t *pesos, uint8_t *B_out, bool eh_porta, Forma forma) {
+  constexpr uint32_t DIM_CAB = uint32_t(dimensoes_modelo::ATENCAO_DIM_CABECA);
+  const size_t grupos_k8 = static_cast<size_t>(forma.reducao / 8);
+  const size_t total = static_cast<size_t>(forma.colunas) * grupos_k8;
+  const size_t passo_peso = leiaute_densas::passo_linha_int8(static_cast<uint64_t>(forma.reducao));
+  const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(pesos);
+  int8_6b_patch_lossless::VisaoInt8Fixo6bPatch visao_p6b{};
+  if (eh_p6b) visao_p6b = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(pesos);
+  for (size_t item = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       item < total;
+       item += static_cast<size_t>(gridDim.x) * blockDim.x) {
+    const uint32_t col = static_cast<uint32_t>(item / grupos_k8);
+    const uint32_t gk8 = static_cast<uint32_t>(item % grupos_k8);
+    const uint32_t h = col / DIM_CAB;
+    const uint32_t dentro = col % DIM_CAB;
+    const uint32_t lin_src = h * (2u * DIM_CAB) + (eh_porta ? DIM_CAB : 0u) + dentro;
+    uint8_t *destino = B_out + indice_B(static_cast<int>(col), static_cast<int>(gk8),
+                                        forma.reducao, forma.colunas_unidade) * 9u;
+    int8_t linha[8];
+    int8_6b_patch_lossless::ler_oito_hibrido_int8_6b_patch(
+        pesos, eh_p6b, visao_p6b, passo_peso, static_cast<size_t>(lin_src), static_cast<size_t>(gk8) * 8u, linha);
+    uint16_t valores[8];
+    unsigned expoente = 0u;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const float v = static_cast<float>(linha[e]);
+      const uint16_t bits = static_cast<uint16_t>(__float_as_uint(v) >> 16);
+      valores[e] = bits;
+      const unsigned exp_e = (bits >> 7) & 255u;
+      if (exp_e > expoente) expoente = exp_e;
+    }
+    destino[0] = static_cast<uint8_t>(expoente);
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      destino[e + 1] = static_cast<uint8_t>(static_cast<int8_t>(mantissa_BF16(valores[e], expoente)));
+    }
+  }
+}
+
+/**
+ * Converte FP32 em BF16 round-to-nearest-even preservando NaN canônico nas saídas BF16 compactas de `lookahead_denso`.
+ *
+ * @param valor escalar FP32 já multiplicado pela escala por canal INT8
+ * @return uint16_t representação BF16 arredondada por RNE
+ * @llmdoc Usado nos canais compactos `v|z` da GDN e `gate`/`v` da QSA no modo Normal (`gdn_mxfp4 == 0`).
+ */
+__device__ __forceinline__ uint16_t f32_para_bf16_rne_lookahead_E3(float valor) noexcept {
+  const uint32_t bits = __float_as_uint(valor);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+  return static_cast<uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
 /**
@@ -291,6 +369,9 @@ __global__ __launch_bounds__(256) inline void preparar_B_denso_MXFP4_E3(
   const size_t grupos_k32 = static_cast<size_t>(forma.reducao / 32);
   const size_t passo_ladrilho = leiaute_densas::passo_ladrilho_mxfp4(static_cast<uint64_t>(forma.reducao));
   const size_t total = static_cast<size_t>(forma.colunas) * grupos_k8;
+  const bool eh_delta = (*reinterpret_cast<const uint32_t *>(escala_e8m0) == mxfp4_delta_e8m0::MAGICA_DELTA_E8M0);
+  mxfp4_delta_e8m0::VisaoDeltaE8M0 visao_s{};
+  if (eh_delta) visao_s = mxfp4_delta_e8m0::abrir_visao_delta_e8m0(escala_e8m0);
 
   for (size_t item = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        item < total;
@@ -310,7 +391,9 @@ __global__ __launch_bounds__(256) inline void preparar_B_denso_MXFP4_E3(
     const size_t g32 = static_cast<size_t>(gk8 >> 2);
     const size_t sub4 = static_cast<size_t>(gk8 & 3u) << 2;
 
-    const uint32_t e8m0 = uint32_t(escala_e8m0[(tile_abs * grupos_k32 + g32) * 16u + l16_abs]);
+    const uint32_t idx_s = static_cast<uint32_t>((tile_abs * grupos_k32 + g32) * 16u + l16_abs);
+    const uint32_t e8m0 = eh_delta ? mxfp4_delta_e8m0::ler_escala_delta_e8m0(visao_s, idx_s)
+                                   : uint32_t(escala_e8m0[idx_s]);
     const float esc = e8m0 ? __uint_as_float(e8m0 << 23) : __uint_as_float(0x00400000u);
     const uint32_t empacotados = *reinterpret_cast<const uint32_t *>(
         peso_mxfp4 + tile_abs * passo_ladrilho + g32 * 256u + l16_abs * 16u + sub4);
@@ -384,8 +467,9 @@ __global__ __launch_bounds__(256) inline void preparar_X_denso_sinalizado_E3(
  * leiautes blocados/lineares exatos de `Y` (`PROJECAO`) e libera o slot via `seq_slot_livre`.
  *
  * @param c0 ponteiro GPU de `C[0][slot]` (`q|k` INT8 na GDN; `Q_0..15` INT8 na QSA)
- * @param c1 ponteiro GPU de `C[1][slot]` (`v` MXFP4 na GDN; `gate_0..15` MXFP4 na QSA)
- * @param c2 ponteiro GPU de `C[2][slot]` (`z` MXFP4 na GDN; nulo ou não usado na QSA)
+ * @param c1 ponteiro GPU de `C[1][slot]` (`v` na GDN; `gate_0..15` na QSA)
+ * @param c2 ponteiro GPU de `C[2][slot]` (`z` na GDN; `k|v` na QSA seletiva/monolítica)
+ * @param c3 ponteiro GPU de `C[3][slot]` (`index_qk_proj` na QSA seletiva/monolítica; nulo na GDN)
  * @param caixa caixa coerente do `slot`
  * @param seq sequência monotônica do sub-bloco
  * @param m_real quantidade de linhas úteis do sub-bloco (`1024 <= m_real <= 2048`)
@@ -398,6 +482,7 @@ __global__ __launch_bounds__(256) inline void preparar_X_denso_sinalizado_E3(
  * @param b_m16_ini bloco inicial de `16` linhas (`0` no caminho integral, `metade >> 4` na 2ª metade sobreposta da GDN)
  * @param b_m16_lim_override limite exclusivo de blocos de `16` linhas (`0` usa `ceil(m_real / 16)`)
  * @param ctas_esperados_override total de CTAs consumidores nas duas metades antes de liberar `seq_slot_livre` (`0` usa `gridDim.x * gridDim.y`)
+ * @param monolitico_int8 verdadeiro no modo Normal (`gdn_mxfp4 == 0`) do `Qwen4-35B-A3B`, onde todas as fatias vêm de bancos INT8 monolíticos
  * @return void
  * @llmdoc Nos ramos blocados (`F32_GDN_BLOCADA` e `Q_0..15` de `F32_QSA_BLOCADA`), a transposição escreve ladrilhos
  *   completos de `16` linhas (`blocos_m16_ativos = ceil(m_real / 16)`), exigindo que `Y` comporte o múltiplo de `16`
@@ -409,7 +494,8 @@ __global__ __launch_bounds__(256) inline void consumir_fatias_lookahead_denso_E3
     const uint16_t *c0, const uint16_t *c1, const uint16_t *c2, const uint16_t *c3,
     CaixaSinalLookaheadDensoE3 *caixa, uint64_t seq, uint32_t m_real, bool eh_qsa,
     const float *escala_int8, const float *escala_ab, float *Y, uint32_t *erro_moe, uint64_t prazo_ciclos,
-    uint32_t b_m16_ini = 0u, uint32_t b_m16_lim_override = 0u, uint32_t ctas_esperados_override = 0u) {
+    uint32_t b_m16_ini = 0u, uint32_t b_m16_lim_override = 0u, uint32_t ctas_esperados_override = 0u,
+    bool monolitico_int8 = false) {
   constexpr int GRUPOS_CANAIS = N_FAIXA_NPU_E3 / 8;     // 512 ou 768
   constexpr uint32_t ONDAS_CTA = 8u;                    // 8 ondas independentes (0 __syncthreads nos laços)
   const uint32_t blocos_m16_ativos = (m_real + 15u) >> 4;
@@ -474,10 +560,10 @@ __global__ __launch_bounds__(256) inline void consumir_fatias_lookahead_denso_E3
                     static_cast<size_t>(fatia + 1u) * static_cast<size_t>(N_FAIXA_NPU_E3))
                  : 0u);
       const bool usar_escala = propriedades_modelo::ENTRADAS_MXFP4_SELETIVO
-          ? (fatia == 0u)
+          ? (monolitico_int8 || (fatia == 0u))
           : (escala_int8 != nullptr);
       const bool compactar_vz_bf16 = propriedades_modelo::ENTRADAS_MXFP4_SELETIVO
-          ? ((c2 != nullptr) && !usar_escala)
+          ? ((c2 != nullptr) && (fatia >= 1u))
           : ((c1 != nullptr) && (fatia < 2u) && !usar_escala);
       const float *const escala_fatia = usar_escala ? (escala_int8 + desl_canal) : nullptr;
       using VecU4C = uint32_t __attribute__((ext_vector_type(4)));
@@ -511,23 +597,48 @@ __global__ __launch_bounds__(256) inline void consumir_fatias_lookahead_denso_E3
           const uint32_t b = b_m16_ini + static_cast<uint32_t>(quad / quad_grupos_fat);
           const uint32_t qg = static_cast<uint32_t>(quad % quad_grupos_fat);
 
-          lds.gdn_bf16[onda][c_base + 0u][pos0] = static_cast<uint16_t>(r0[0]);
-          lds.gdn_bf16[onda][c_base + 1u][pos0] = static_cast<uint16_t>(r0[0] >> 16);
-          lds.gdn_bf16[onda][c_base + 2u][pos0] = static_cast<uint16_t>(r0[1]);
-          lds.gdn_bf16[onda][c_base + 3u][pos0] = static_cast<uint16_t>(r0[1] >> 16);
-          lds.gdn_bf16[onda][c_base + 4u][pos0] = static_cast<uint16_t>(r0[2]);
-          lds.gdn_bf16[onda][c_base + 5u][pos0] = static_cast<uint16_t>(r0[2] >> 16);
-          lds.gdn_bf16[onda][c_base + 6u][pos0] = static_cast<uint16_t>(r0[3]);
-          lds.gdn_bf16[onda][c_base + 7u][pos0] = static_cast<uint16_t>(r0[3] >> 16);
+          if (usar_escala) {
+            const auto *e = reinterpret_cast<const float4 *>(escala_fatia + (qg * 4u + g_sub) * 8u);
+            const float4 e0 = e[0], e1 = e[1];
+            float v0[8], v1[8];
+            desempacotar_C_u4_em_f32(make_uint4(r0[0], r0[1], r0[2], r0[3]), v0);
+            desempacotar_C_u4_em_f32(make_uint4(r1[0], r1[1], r1[2], r1[3]), v1);
+            lds.gdn_bf16[onda][c_base + 0u][pos0] = f32_para_bf16_rne_lookahead_E3(v0[0] * e0.x);
+            lds.gdn_bf16[onda][c_base + 1u][pos0] = f32_para_bf16_rne_lookahead_E3(v0[1] * e0.y);
+            lds.gdn_bf16[onda][c_base + 2u][pos0] = f32_para_bf16_rne_lookahead_E3(v0[2] * e0.z);
+            lds.gdn_bf16[onda][c_base + 3u][pos0] = f32_para_bf16_rne_lookahead_E3(v0[3] * e0.w);
+            lds.gdn_bf16[onda][c_base + 4u][pos0] = f32_para_bf16_rne_lookahead_E3(v0[4] * e1.x);
+            lds.gdn_bf16[onda][c_base + 5u][pos0] = f32_para_bf16_rne_lookahead_E3(v0[5] * e1.y);
+            lds.gdn_bf16[onda][c_base + 6u][pos0] = f32_para_bf16_rne_lookahead_E3(v0[6] * e1.z);
+            lds.gdn_bf16[onda][c_base + 7u][pos0] = f32_para_bf16_rne_lookahead_E3(v0[7] * e1.w);
 
-          lds.gdn_bf16[onda][c_base + 0u][pos1] = static_cast<uint16_t>(r1[0]);
-          lds.gdn_bf16[onda][c_base + 1u][pos1] = static_cast<uint16_t>(r1[0] >> 16);
-          lds.gdn_bf16[onda][c_base + 2u][pos1] = static_cast<uint16_t>(r1[1]);
-          lds.gdn_bf16[onda][c_base + 3u][pos1] = static_cast<uint16_t>(r1[1] >> 16);
-          lds.gdn_bf16[onda][c_base + 4u][pos1] = static_cast<uint16_t>(r1[2]);
-          lds.gdn_bf16[onda][c_base + 5u][pos1] = static_cast<uint16_t>(r1[2] >> 16);
-          lds.gdn_bf16[onda][c_base + 6u][pos1] = static_cast<uint16_t>(r1[3]);
-          lds.gdn_bf16[onda][c_base + 7u][pos1] = static_cast<uint16_t>(r1[3] >> 16);
+            lds.gdn_bf16[onda][c_base + 0u][pos1] = f32_para_bf16_rne_lookahead_E3(v1[0] * e0.x);
+            lds.gdn_bf16[onda][c_base + 1u][pos1] = f32_para_bf16_rne_lookahead_E3(v1[1] * e0.y);
+            lds.gdn_bf16[onda][c_base + 2u][pos1] = f32_para_bf16_rne_lookahead_E3(v1[2] * e0.z);
+            lds.gdn_bf16[onda][c_base + 3u][pos1] = f32_para_bf16_rne_lookahead_E3(v1[3] * e0.w);
+            lds.gdn_bf16[onda][c_base + 4u][pos1] = f32_para_bf16_rne_lookahead_E3(v1[4] * e1.x);
+            lds.gdn_bf16[onda][c_base + 5u][pos1] = f32_para_bf16_rne_lookahead_E3(v1[5] * e1.y);
+            lds.gdn_bf16[onda][c_base + 6u][pos1] = f32_para_bf16_rne_lookahead_E3(v1[6] * e1.z);
+            lds.gdn_bf16[onda][c_base + 7u][pos1] = f32_para_bf16_rne_lookahead_E3(v1[7] * e1.w);
+          } else {
+            lds.gdn_bf16[onda][c_base + 0u][pos0] = static_cast<uint16_t>(r0[0]);
+            lds.gdn_bf16[onda][c_base + 1u][pos0] = static_cast<uint16_t>(r0[0] >> 16);
+            lds.gdn_bf16[onda][c_base + 2u][pos0] = static_cast<uint16_t>(r0[1]);
+            lds.gdn_bf16[onda][c_base + 3u][pos0] = static_cast<uint16_t>(r0[1] >> 16);
+            lds.gdn_bf16[onda][c_base + 4u][pos0] = static_cast<uint16_t>(r0[2]);
+            lds.gdn_bf16[onda][c_base + 5u][pos0] = static_cast<uint16_t>(r0[2] >> 16);
+            lds.gdn_bf16[onda][c_base + 6u][pos0] = static_cast<uint16_t>(r0[3]);
+            lds.gdn_bf16[onda][c_base + 7u][pos0] = static_cast<uint16_t>(r0[3] >> 16);
+
+            lds.gdn_bf16[onda][c_base + 0u][pos1] = static_cast<uint16_t>(r1[0]);
+            lds.gdn_bf16[onda][c_base + 1u][pos1] = static_cast<uint16_t>(r1[0] >> 16);
+            lds.gdn_bf16[onda][c_base + 2u][pos1] = static_cast<uint16_t>(r1[1]);
+            lds.gdn_bf16[onda][c_base + 3u][pos1] = static_cast<uint16_t>(r1[1] >> 16);
+            lds.gdn_bf16[onda][c_base + 4u][pos1] = static_cast<uint16_t>(r1[2]);
+            lds.gdn_bf16[onda][c_base + 5u][pos1] = static_cast<uint16_t>(r1[2] >> 16);
+            lds.gdn_bf16[onda][c_base + 6u][pos1] = static_cast<uint16_t>(r1[3]);
+            lds.gdn_bf16[onda][c_base + 7u][pos1] = static_cast<uint16_t>(r1[3] >> 16);
+          }
           r0 = r0_prox;
           r1 = r1_prox;
           sincronizar_onda_lds_E3();
@@ -728,12 +839,17 @@ __global__ __launch_bounds__(256) inline void consumir_fatias_lookahead_denso_E3
         if (quad + passo_q_qsa < total_quads_q) carregar_par_qsa0(quad + passo_q_qsa, r0_prox, r1_prox);
         const uint32_t b = static_cast<uint32_t>(quad / QUAD_GRUPOS_Q);
         const uint32_t qg = static_cast<uint32_t>(quad % QUAD_GRUPOS_Q);
+        const uint32_t h = qg / QUADS_CABECA_Q;
+        const uint32_t dentro = (qg % QUADS_CABECA_Q) * 32u;
         float v0[8], v1[8];
         desempacotar_C_u4_em_f32(make_uint4(r0[0], r0[1], r0[2], r0[3]), v0);
         desempacotar_C_u4_em_f32(make_uint4(r1[0], r1[1], r1[2], r1[3]), v1);
         r0 = r0_prox;
         r1 = r1_prox;
-        const auto *e = reinterpret_cast<const float4 *>(escala_int8 + (qg * 4u + g_sub) * 8u);
+        const size_t desl_esc_q = monolitico_int8
+            ? static_cast<size_t>(h * PASSO_CABECA_Q_PORTA + dentro + g_sub * 8u)
+            : static_cast<size_t>((qg * 4u + g_sub) * 8u);
+        const auto *e = reinterpret_cast<const float4 *>(escala_int8 + desl_esc_q);
         const float4 e0 = e[0], e1 = e[1];
 
         lds.qsa_f32[onda][0u + paridade][col0] = v0[0] * e0.x;
@@ -755,8 +871,6 @@ __global__ __launch_bounds__(256) inline void consumir_fatias_lookahead_denso_E3
         lds.qsa_f32[onda][14u + paridade][col1] = v1[7] * e1.w;
         sincronizar_onda_lds_E3();
 
-        const uint32_t h = qg / QUADS_CABECA_Q;
-        const uint32_t dentro = (qg % QUADS_CABECA_Q) * 32u;
         const size_t canal_base = static_cast<size_t>(h * PASSO_CABECA_Q_PORTA + dentro + c8_out);
         const float *p0 = &lds.qsa_f32[onda][t_out0][c8_out];
         const float *p1 = &lds.qsa_f32[onda][t_out1][c8_out];
@@ -796,8 +910,28 @@ __global__ __launch_bounds__(256) inline void consumir_fatias_lookahead_denso_E3
           const uint32_t dentro = (grupo % GRUPOS_CABECA_Q) * 8u;
           const size_t base_porta = static_cast<size_t>(h * (2u * DIM_CAB) + DIM_CAB);
           const VecU4C vc = __builtin_nontemporal_load(reinterpret_cast<const VecU4C *>(C + bloco_c * 64u + r * 8u));
+          VecU4C vc_out = vc;
+          if (monolitico_int8) {
+            float vals[8];
+            desempacotar_C_u4_em_f32(make_uint4(vc[0], vc[1], vc[2], vc[3]), vals);
+            const auto *e = reinterpret_cast<const float4 *>(escala_int8 + base_porta + dentro);
+            const float4 e0 = e[0], e1 = e[1];
+            const uint16_t b0 = f32_para_bf16_rne_lookahead_E3(vals[0] * e0.x);
+            const uint16_t b1 = f32_para_bf16_rne_lookahead_E3(vals[1] * e0.y);
+            const uint16_t b2 = f32_para_bf16_rne_lookahead_E3(vals[2] * e0.z);
+            const uint16_t b3 = f32_para_bf16_rne_lookahead_E3(vals[3] * e0.w);
+            const uint16_t b4 = f32_para_bf16_rne_lookahead_E3(vals[4] * e1.x);
+            const uint16_t b5 = f32_para_bf16_rne_lookahead_E3(vals[5] * e1.y);
+            const uint16_t b6 = f32_para_bf16_rne_lookahead_E3(vals[6] * e1.z);
+            const uint16_t b7 = f32_para_bf16_rne_lookahead_E3(vals[7] * e1.w);
+            vc_out = VecU4C{
+                uint32_t(b0) | (uint32_t(b1) << 16),
+                uint32_t(b2) | (uint32_t(b3) << 16),
+                uint32_t(b4) | (uint32_t(b5) << 16),
+                uint32_t(b6) | (uint32_t(b7) << 16)};
+          }
           __builtin_nontemporal_store(
-              vc,
+              vc_out,
               reinterpret_cast<VecU4C *>(
                   reinterpret_cast<uint16_t *>(Y + static_cast<size_t>(linha) * PASSO_QSA + base_porta) + dentro));
         }
@@ -819,7 +953,8 @@ __global__ __launch_bounds__(256) inline void consumir_fatias_lookahead_denso_E3
       const uint32_t t_out0 = lane >> 2;
       const uint32_t t_out1 = t_out0 + 8u;
       const uint32_t c8_out = (lane & 3u) << 3;
-      const float *const esc_k = escala_int8 + dimensoes_modelo::ATENCAO_DIM;
+      const float *const esc_k = escala_int8 +
+          (monolitico_int8 ? dimensoes_modelo::ATENCAO_LINHAS_Q_PORTA : dimensoes_modelo::ATENCAO_DIM);
       using VecU4C = uint32_t __attribute__((ext_vector_type(4)));
 
       for (size_t quad = static_cast<size_t>(blockIdx.x) * ONDAS_CTA + onda_cta;
@@ -887,12 +1022,32 @@ __global__ __launch_bounds__(256) inline void consumir_fatias_lookahead_denso_E3
         if (linha < m_real) {
           const size_t bloco_c = static_cast<size_t>(b) * GRUPOS_QSA3 + (GRUPOS_KV + grupo_v);
           const VecU4C vc = __builtin_nontemporal_load(reinterpret_cast<const VecU4C *>(C + bloco_c * 64u + r * 8u));
+          uint4 vc_v_out = make_uint4(vc[0], vc[1], vc[2], vc[3]);
+          if (monolitico_int8) {
+            float vals[8];
+            desempacotar_C_u4_em_f32(vc_v_out, vals);
+            const auto *e = reinterpret_cast<const float4 *>(
+                escala_int8 + dimensoes_modelo::ATENCAO_DESLOCAMENTO_V + static_cast<size_t>(grupo_v) * 8u);
+            const float4 e0 = e[0], e1 = e[1];
+            const uint16_t b0 = f32_para_bf16_rne_lookahead_E3(vals[0] * e0.x);
+            const uint16_t b1 = f32_para_bf16_rne_lookahead_E3(vals[1] * e0.y);
+            const uint16_t b2 = f32_para_bf16_rne_lookahead_E3(vals[2] * e0.z);
+            const uint16_t b3 = f32_para_bf16_rne_lookahead_E3(vals[3] * e0.w);
+            const uint16_t b4 = f32_para_bf16_rne_lookahead_E3(vals[4] * e1.x);
+            const uint16_t b5 = f32_para_bf16_rne_lookahead_E3(vals[5] * e1.y);
+            const uint16_t b6 = f32_para_bf16_rne_lookahead_E3(vals[6] * e1.z);
+            const uint16_t b7 = f32_para_bf16_rne_lookahead_E3(vals[7] * e1.w);
+            vc_v_out = make_uint4(
+                uint32_t(b0) | (uint32_t(b1) << 16),
+                uint32_t(b2) | (uint32_t(b3) << 16),
+                uint32_t(b4) | (uint32_t(b5) << 16),
+                uint32_t(b6) | (uint32_t(b7) << 16));
+          }
           *reinterpret_cast<uint4 *>(
               reinterpret_cast<uint16_t *>(
                   Y + static_cast<size_t>(linha) * PASSO_QSA +
                   static_cast<size_t>(dimensoes_modelo::ATENCAO_DESLOCAMENTO_V)) +
-              static_cast<size_t>(grupo_v) * 8u) =
-              make_uint4(vc[0], vc[1], vc[2], vc[3]);
+              static_cast<size_t>(grupo_v) * 8u) = vc_v_out;
         }
       }
     } else if constexpr (TEM_FATIA4_QSA_SELETIVO_E3) {
@@ -906,8 +1061,10 @@ __global__ __launch_bounds__(256) inline void consumir_fatias_lookahead_denso_E3
       const uint32_t lane = threadIdx.x & 31u;
       const uint32_t r = lane >> 2;
       const uint32_t g_sub = lane & 3u;
-      const float *const esc_idx =
-          escala_int8 + dimensoes_modelo::ATENCAO_DIM + dimensoes_modelo::ATENCAO_DIM_KV;
+      const float *const esc_idx = escala_int8 +
+          (monolitico_int8
+               ? dimensoes_modelo::ATENCAO_DESLOCAMENTO_INDEXADOR
+               : (dimensoes_modelo::ATENCAO_DIM + dimensoes_modelo::ATENCAO_DIM_KV));
 
       #pragma unroll 4
       for (size_t quad = static_cast<size_t>(blockIdx.x) * 8u + onda_cta;

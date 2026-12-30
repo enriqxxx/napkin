@@ -1,15 +1,15 @@
 /**
- * Bancos de escala MoE do modelo alvo em `Delta-E8M0` (sem perda, δ = 0), adotados do residente.
+ * Bancos de escala MoE (`0 .. CAMADA_MTP`) e densos (`E8M0_DENSA`) em `Delta-E8M0` (sem perda, δ = 0), adotados do residente.
  *
  * Responsabilidades:
- * - conferir que os `3 * CAMADAS` bancos MoE `E8M0` do plano vieram comprimidos em `Delta-E8M0` pelo residente
- *   (`mxfp4_delta_e8m0=1`), sem cópia nem memória extra na sessão;
- * - entregar os ponteiros comprimidos aos pesos do verify (`mapear_escala_moe`) e ao prefill grande
- *   (`OverlayDeltaE8M0Prefill`).
+ * - conferir que os `3 * (CAMADAS + 1)` bancos MoE `E8M0` (alvo + MTP) vieram comprimidos em `Delta-E8M0` pelo residente
+ *   (`mxfp4_delta_e8m0=1`), além de validar e indexar todos os bancos `E8M0_DENSA` entregues com `MAGICA_DELTA_E8M0`;
+ * - entregar os ponteiros comprimidos aos pesos MoE do verify/draft (`mapear_escala_moe`), às densas MXFP4 opcionais
+ *   (`mapear_escala_opcional`) e ao prefill grande (`OverlayDeltaE8M0Prefill`).
  *
  * @package megakernel.host_win
- * @llmdoc A compressão e a conferência de ida e volta são do residente (`mxfp4_delta_e8m0.h`,
- *   `comprimir_um_banco_moe_delta_e8m0_hip`). Banco que não veio comprimido é erro.
+ * @llmdoc A compressão e a conferência de ida e volta são do residente (`mxfp4_delta_e8m0.h`). Bancos MoE `E8M0`
+ *   precisam vir obrigatoriamente comprimidos; bancos `E8M0_DENSA` podem ficar brutos caso não tenham reduzido bytes.
  */
 #pragma once
 
@@ -59,51 +59,88 @@ public:
         mxfp4_delta_e8m0::contar_superblocos_delta_e8m0(uint32_t(BYTES_BRUTOS_MOE_ESPERADOS));
 
     /**
-     * Confere e indexa os bancos MoE comprimidos do plano.
+     * Confere e indexa os `(CAMADAS + 1) * 3` bancos MoE `E8M0` e todos os bancos `E8M0_DENSA` comprimidos do plano.
      *
      * @param plano plano da sessão, com os bancos do residente já adotados
-     * @throws std::runtime_error quantidade ou geometria inesperada, banco que não veio comprimido, cabeçalho inválido
+     * @throws std::runtime_error quantidade ou geometria inesperada, banco MoE que não veio comprimido, cabeçalho inválido
      *   ou falha HIP
-     * @llmdoc Lê só o cabeçalho de cada banco. Não aloca memória do dispositivo.
+     * @llmdoc Lê só o cabeçalho de 16 B de cada banco elegível. Não aloca memória do dispositivo.
      */
     explicit BancoDeltaE8M0SessaoHIP(const Plano& plano) {
-        size_t bancos = 0u;
+        size_t bancos_moe = 0u, bancos_densos = 0u;
         uint64_t bytes_brutos = 0u, bytes_comp = 0u;
         for (const auto& b : plano.bancos) {
-            if (b.classe != "peso" || b.dtype != "E8M0" ||
-                b.camada < 0 || b.camada >= int(dimensoes_modelo::CAMADAS)) {
-                continue;
+            if (b.classe != "peso") continue;
+            const bool eh_moe = (b.dtype == "E8M0" &&
+                                 b.camada >= 0 && b.camada <= int(dimensoes_modelo::CAMADA_MTP));
+            const bool eh_densa = (b.dtype == "E8M0_DENSA");
+            if (!eh_moe && !eh_densa) continue;
+
+            if (eh_moe) {
+                if (!b.endereco || b.bytes != BYTES_BRUTOS_MOE_ESPERADOS) {
+                    throw std::runtime_error("BancoDeltaE8M0: MoE scale bank outside the expected geometry in the Plan: " +
+                                             b.nome);
+                }
+                if (!b.bytes_delta_e8m0 || b.bytes_delta_e8m0 > UINT32_MAX) {
+                    throw std::runtime_error("BancoDeltaE8M0: bank not delivered in Delta-E8M0 by the resident: " + b.nome);
+                }
+                const auto* ptr = reinterpret_cast<const uint8_t*>(b.endereco);
+                mxfp4_delta_e8m0::CabecalhoBancoDeltaE8M0 hdr{};
+                exigir_hip_banco_delta_e8m0(hipMemcpy(&hdr, ptr, sizeof(hdr), hipMemcpyDeviceToHost), "D2H header");
+                if (hdr.magica != mxfp4_delta_e8m0::MAGICA_DELTA_E8M0 ||
+                    hdr.bytes_brutos != b.bytes ||
+                    hdr.num_superblocos != NUM_SB_MOE_ESPERADO ||
+                    mxfp4_delta_e8m0::calcular_bytes_banco_delta_e8m0(hdr.num_superblocos, hdr.bytes_fluxo_exc) !=
+                        size_t(b.bytes_delta_e8m0)) {
+                    throw std::runtime_error("BancoDeltaE8M0: invalid Delta-E8M0 header at " + b.nome);
+                }
+                const FatiaDeltaE8M0Prefill fatia{ptr, uint32_t(b.bytes_delta_e8m0)};
+                por_nome_.emplace(b.nome, fatia);
+                por_endereco_.emplace(ptr, fatia);
+                ++bancos_moe;
+                bytes_brutos += b.bytes;
+                bytes_comp += b.bytes_delta_e8m0;
+            } else {
+                if (!b.endereco || b.bytes < sizeof(mxfp4_delta_e8m0::CabecalhoBancoDeltaE8M0) || b.bytes > UINT32_MAX) {
+                    continue;
+                }
+                const auto* ptr = reinterpret_cast<const uint8_t*>(b.endereco);
+                mxfp4_delta_e8m0::CabecalhoBancoDeltaE8M0 hdr{};
+                exigir_hip_banco_delta_e8m0(hipMemcpy(&hdr, ptr, sizeof(hdr), hipMemcpyDeviceToHost), "D2H dense header");
+                if (hdr.magica != mxfp4_delta_e8m0::MAGICA_DELTA_E8M0) {
+                    if (b.bytes_delta_e8m0 != 0u) {
+                        throw std::runtime_error("BancoDeltaE8M0: dense bank flagged compressed without magic: " + b.nome);
+                    }
+                    continue;
+                }
+                const uint32_t sb_esp = mxfp4_delta_e8m0::contar_superblocos_delta_e8m0(uint32_t(b.bytes));
+                const size_t bytes_c =
+                    mxfp4_delta_e8m0::calcular_bytes_banco_delta_e8m0(hdr.num_superblocos, hdr.bytes_fluxo_exc);
+                if (hdr.bytes_brutos != b.bytes ||
+                    hdr.num_superblocos != sb_esp ||
+                    bytes_c > UINT32_MAX ||
+                    (b.bytes_delta_e8m0 != 0u && bytes_c != size_t(b.bytes_delta_e8m0))) {
+                    throw std::runtime_error("BancoDeltaE8M0: invalid dense Delta-E8M0 header at " + b.nome);
+                }
+                const FatiaDeltaE8M0Prefill fatia{ptr, uint32_t(bytes_c)};
+                por_nome_.emplace(b.nome, fatia);
+                por_endereco_.emplace(ptr, fatia);
+                ++bancos_densos;
+                bytes_brutos += b.bytes;
+                bytes_comp += uint64_t(bytes_c);
             }
-            if (!b.endereco || b.bytes != BYTES_BRUTOS_MOE_ESPERADOS) {
-                throw std::runtime_error("BancoDeltaE8M0: MoE scale bank outside the expected geometry in the Plan: " +
-                                         b.nome);
-            }
-            if (!b.bytes_delta_e8m0 || b.bytes_delta_e8m0 > UINT32_MAX) {
-                throw std::runtime_error("BancoDeltaE8M0: bank not delivered in Delta-E8M0 by the resident: " + b.nome);
-            }
-            const auto* ptr = reinterpret_cast<const uint8_t*>(b.endereco);
-            mxfp4_delta_e8m0::CabecalhoBancoDeltaE8M0 hdr{};
-            exigir_hip_banco_delta_e8m0(hipMemcpy(&hdr, ptr, sizeof(hdr), hipMemcpyDeviceToHost), "D2H header");
-            if (hdr.magica != mxfp4_delta_e8m0::MAGICA_DELTA_E8M0 ||
-                hdr.bytes_brutos != b.bytes ||
-                hdr.num_superblocos != NUM_SB_MOE_ESPERADO ||
-                mxfp4_delta_e8m0::calcular_bytes_banco_delta_e8m0(hdr.num_superblocos, hdr.bytes_fluxo_exc) !=
-                    size_t(b.bytes_delta_e8m0)) {
-                throw std::runtime_error("BancoDeltaE8M0: invalid Delta-E8M0 header at " + b.nome);
-            }
-            const FatiaDeltaE8M0Prefill fatia{ptr, uint32_t(b.bytes_delta_e8m0)};
-            por_nome_.emplace(b.nome, fatia);
-            por_endereco_.emplace(ptr, fatia);
-            ++bancos;
-            bytes_brutos += b.bytes;
-            bytes_comp += b.bytes_delta_e8m0;
         }
-        if (bancos != size_t(dimensoes_modelo::CAMADAS) * 3u) {
+        const size_t moe_esperados =
+            (plano.indice.count("mtp.moe.gs") != 0u)
+                ? (size_t(dimensoes_modelo::CAMADAS) + 1u) * 3u
+                : size_t(dimensoes_modelo::CAMADAS) * 3u;
+        if (bancos_moe != moe_esperados) {
             throw std::runtime_error("BancoDeltaE8M0: unexpected number of MoE E8M0 banks in the Plan: " +
-                                     std::to_string(bancos));
+                                     std::to_string(bancos_moe));
         }
         montar_overlay_prefill_();
-        std::printf("serve mxfp4_delta_e8m0=sim scope=moe_target bancos=%zu raw_bytes=%llu comp_bytes=%llu\n", bancos,
+        std::printf("serve mxfp4_delta_e8m0=sim scope=moe_mtp_densa bancos_moe=%zu bancos_densos=%zu raw_bytes=%llu comp_bytes=%llu\n",
+                    bancos_moe, bancos_densos,
                     (unsigned long long)bytes_brutos, (unsigned long long)bytes_comp);
         std::fflush(stdout);
     }
@@ -134,6 +171,19 @@ public:
         }
         return it->second.ptr;
     }
+
+    /**
+     * Devolve o ponteiro `Delta-E8M0` validado caso `ptr` tenha vindo comprimido pelo residente, ou o próprio `ptr`
+     * quando o banco `E8M0_DENSA` permaneceu bruto.
+     *
+     * @param ptr endereço device da escala (`E8M0` ou `E8M0_DENSA`)
+     * @return const uint8_t* ponteiro mapeado se presente no índice, ou `ptr` inalterado
+     */
+    const uint8_t* mapear_escala_opcional(const uint8_t* ptr) const noexcept {
+        if (!ptr) return nullptr;
+        const auto it = por_endereco_.find(ptr);
+        return (it != por_endereco_.end()) ? it->second.ptr : ptr;
+    }
 private:
     /**
      * Busca uma fatia comprimida pelo nome lógico do banco no `Plano`.
@@ -148,7 +198,8 @@ private:
     }
 
     /**
-     * Preenche `overlay_prefill_` para todas as `CAMADAS` do modelo alvo validando presença de `gs`, `us` e `ds`.
+     * Preenche `overlay_prefill_` para todas as `CAMADAS` do modelo alvo validando presença de `gs`, `us` e `ds` e
+     * anexando opcionalmente `entrada_escala` e `saida_escala` quando entregues em `Delta-E8M0`.
      *
      * @return void
      * @throws std::runtime_error caso algum banco MoE de escala não tenha fatia comprimida correspondente
@@ -157,12 +208,17 @@ private:
     void montar_overlay_prefill_() {
         for (uint32_t i = 0; i < dimensoes_modelo::CAMADAS; ++i) {
             const std::string pre = prefixo_prefill_grande(i);
+            const bool eh_qsa = ((i + 1u) % dimensoes_modelo::INTERVALO_ATENCAO) == 0u;
             overlay_prefill_.moe_gs[i] = buscar_por_nome_opcional_(banco_do_binding(pre + ".moe.gs"));
             overlay_prefill_.moe_us[i] = buscar_por_nome_opcional_(banco_do_binding(pre + ".moe.us"));
             overlay_prefill_.moe_ds[i] = buscar_por_nome_opcional_(banco_do_binding(pre + ".moe.ds"));
             if (!overlay_prefill_.moe_gs[i].ptr || !overlay_prefill_.moe_us[i].ptr || !overlay_prefill_.moe_ds[i].ptr) {
                 throw std::runtime_error("BancoDeltaE8M0: compressed MoE bank missing for prefill at layer " + pre);
             }
+            overlay_prefill_.entrada_escala[i] = buscar_por_nome_opcional_(
+                banco_do_binding(pre + (eh_qsa ? ".qsa.entrada.escala" : ".gdn.in_proj.escala")));
+            overlay_prefill_.saida_escala[i] = buscar_por_nome_opcional_(
+                banco_do_binding(pre + (eh_qsa ? ".qsa.o_proj.escala" : ".gdn.out_proj.escala")));
         }
     }
 

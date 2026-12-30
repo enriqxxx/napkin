@@ -10,8 +10,8 @@ Responsabilidades:
 - gravar a saída já com os nomes públicos em `kernels/<id>`, com o recibo (`build-receipt.tsv`) e os logs.
 
 @package napkin
-@llmdoc Todos os kernels gfx1151 do NAPKIN residem diretamente na biblioteca compartilhada do motor e no residente
-        (nenhum `.hsaco` é compilado ou exigido).
+@llmdoc Todos os kernels RDNA 3.5 (`gfx1150`/`gfx1151`/`gfx1152` conforme `gpu_targets` do catálogo) do NAPKIN residem
+        diretamente na biblioteca compartilhada do motor e no residente (nenhum `.hsaco` é compilado ou exigido).
         O build é reproduzível em qualquer pasta, com o mesmo ROCm e as mesmas ferramentas: `/Brepro` no Windows e fontes
         relativas com `-cuid` fixo nos dois sistemas (`argv_fonte`). Só com as duas saídas prontas os arquivos vão para `kernels/<id>` com os nomes públicos, substituindo os anteriores, e a
         pasta de preparo é apagada. Textos para a pessoa em inglês; identificadores em português.
@@ -36,13 +36,36 @@ from .cli import (NOME_DLL_MOTOR, NOME_EXECUTAVEL_RESIDENTE, PASTA_DADOS_RESIDEN
                   modelo_do_catalogo)
 from . import rocm
 from .plataforma import eh_windows
-from .residente import NOME_REGISTRO, gravar_texto_atomico, residente_registrado_vivo
+from .residente import NOME_REGISTRO, caminho_registro_modelo, gravar_texto_atomico, residente_registrado_vivo
 
 FONTES = RAIZ / "kernels"
 """Raiz das fontes do motor (`host_win`, `native/gfx1151`, `referencias`)."""
 
 ALVO_GPU = "gfx1151"
-"""Arquitetura da GPU (Radeon 8060S)."""
+"""Arquitetura padrão de fallback da GPU (Strix Halo, Radeon 8060S/8050S) quando o catálogo não declara `gpu_targets`."""
+
+
+def alvos_gpu_modelo(modelo_id: str) -> tuple[str, ...]:
+    """Lê os alvos `--offload-arch` (`gpu_targets`) declarados para `modelo_id` em `models/catalog.json`.
+
+    @param modelo_id Identificador do modelo no catálogo.
+    @return tuple[str, ...] Tupla não vazia de arquiteturas HIP (ex.: `('gfx1150', 'gfx1151', 'gfx1152')`), com
+            fallback `(ALVO_GPU,)` quando `gpu_targets` não estiver definido.
+    @throws SystemExit Se `modelo_id` não existir no catálogo ou `gpu_targets` contiver entradas inválidas.
+    @llmdoc Fonte única de verdade para compilação fatbin multi-arch no Windows e no Linux.
+    """
+    modelo = modelo_do_catalogo(modelo_id)
+    brutos = modelo.get("gpu_targets")
+    if brutos is None:
+        return (ALVO_GPU,)
+    if not isinstance(brutos, list) or not brutos or not all(isinstance(a, str) and a.strip() for a in brutos):
+        raise SystemExit(f"{modelo['id']}: 'gpu_targets' must be a non-empty list of GPU target strings in models/catalog.json")
+    vistos: list[str] = []
+    for alvo in brutos:
+        limpo = alvo.strip()
+        if limpo not in vistos:
+            vistos.append(limpo)
+    return tuple(vistos)
 
 MACROS_FIXAS = ("_ENABLE_EXTENDED_ALIGNED_STORAGE=1",)
 """Macros de todo build da DLL e do residente."""
@@ -384,21 +407,27 @@ def preparar_sdk_linux(sdk: Path, preparo: Path) -> Path:
     return shim
 
 
-def argv_comum_host(f: Ferramentas, sdk_hip: Path | None = None) -> list[str]:
+def argv_comum_host(
+    f: Ferramentas,
+    sdk_hip: Path | None = None,
+    alvos_gpu: tuple[str, ...] = (ALVO_GPU,),
+) -> list[str]:
     """Início comum do argv do compilador host+HIP para a biblioteca do motor e o residente.
 
     @param f Ferramentas.
     @param sdk_hip Raiz opcional de shim para `--hip-path`/`--rocm-path` no Linux (padrão `f.sdk`).
-    @return list[str] Driver, alvo, caminhos do SDK, otimização e avisos.
+    @param alvos_gpu Arquiteturas HIP empacotadas no fatbin via `--offload-arch=<alvo>`.
+    @return list[str] Driver, alvos `--offload-arch`, caminhos do SDK, otimização e avisos.
     @llmdoc Windows usa `clang.exe --driver-mode=g++`; Linux usa `clang++ -x hip`.
     """
+    flags_alvos = [f"--offload-arch={alvo}" for alvo in (alvos_gpu or (ALVO_GPU,))]
     if eh_windows():
-        return [str(f.sdk / "lib" / "llvm" / "bin" / "clang.exe"), "--driver-mode=g++", f"--offload-arch={ALVO_GPU}",
+        return [str(f.sdk / "lib" / "llvm" / "bin" / "clang.exe"), "--driver-mode=g++", *flags_alvos,
                 f"--hip-path={f.sdk}", f"--rocm-path={f.sdk}",
                 f"--rocm-device-lib-path={f.sdk / 'lib' / 'llvm' / 'amdgcn' / 'bitcode'}",
                 "-O3", "-Rpass-analysis=kernel-resource-usage", "-std=c++20", "-Wno-unused-command-line-argument"]
     raiz_hip = sdk_hip or f.sdk
-    return [str(f.sdk / "lib" / "llvm" / "bin" / "clang++"), "-x", "hip", f"--offload-arch={ALVO_GPU}",
+    return [str(f.sdk / "lib" / "llvm" / "bin" / "clang++"), "-x", "hip", *flags_alvos,
             f"--hip-path={raiz_hip}", f"--rocm-path={raiz_hip}",
             f"--rocm-device-lib-path={f.sdk / 'lib' / 'llvm' / 'amdgcn' / 'bitcode'}",
             "-O3", "-Rpass-analysis=kernel-resource-usage", "-std=c++20", "-Wno-unused-command-line-argument"]
@@ -423,10 +452,11 @@ def argv_ligacao(f: Ferramentas, sdk_hip: Path | None = None) -> list[str]:
 
 
 def argv_transbordo() -> list[str]:
-    """`-include` que faz o hipMalloc do motor transbordar para a RAM no Linux.
+    """`-include` que faz o `hipMalloc` do motor e do residente transbordarem para GTT/RAM mapeada no Linux.
 
     @return list[str] Argumentos com o caminho relativo à pasta de preparo, como em `argv_fonte`.
-    @llmdoc No Windows o próprio driver transborda, então só as linhas de build do Linux usam isto.
+    @llmdoc No Windows o próprio driver WDDM transborda para `NonLocal`; no Linux tanto `libnapkin-engine.so` quanto
+            `napkin-resident` incluem `memoria_transbordo_linux.h` para suportar carveouts UMA de `512 MB..16 GB`.
     """
     return ["-include", str(Path("..") / "host_win" / "memoria_transbordo_linux.h")]
 
@@ -443,7 +473,7 @@ def argv_fonte(fonte: Path) -> list[str]:
 
 
 def argv_objeto_dll(f: Ferramentas, macros: list[str], fonte: Path, objeto: Path,
-                    sdk_hip: Path | None = None) -> list[str]:
+                    sdk_hip: Path | None = None, alvos_gpu: tuple[str, ...] = (ALVO_GPU,)) -> list[str]:
     """Argv do compilador para gerar um objeto relocável (`.obj`/`.o`) de uma TU `.hip` da DLL do motor.
 
     @param f Ferramentas.
@@ -451,38 +481,41 @@ def argv_objeto_dll(f: Ferramentas, macros: list[str], fonte: Path, objeto: Path
     @param fonte Arquivo `.hip` da unidade de tradução.
     @param objeto Caminho do objeto `.obj` (Windows) ou `.o` (Linux) de saída.
     @param sdk_hip Raiz opcional de shim para `--hip-path`/`--rocm-path` no Linux (padrão `f.sdk`).
+    @param alvos_gpu Arquiteturas HIP empacotadas no fatbin de cada TU.
     @return list[str] Argv completo da compilação `-c`.
-    @llmdoc Cada TU embute seu próprio fatbin gfx1151 sem `-fgpu-rdc` e é ligada depois em `argv_ligar_dll`.
+    @llmdoc Cada TU embute seu próprio fatbin multi-arch sem `-fgpu-rdc` e é ligada depois em `argv_ligar_dll`.
     """
     if eh_windows():
-        return [*argv_comum_host(f), *(f"-D{m}" for m in MACROS_FIXAS),
+        return [*argv_comum_host(f, alvos_gpu=alvos_gpu), *(f"-D{m}" for m in MACROS_FIXAS),
                 f"-I{FONTES}", f"-I{f.sdk / 'include' / 'hipccl'}", "-idirafter", str(f.xrt / "include"),
                 *macros, "-c", *argv_fonte(fonte), "-o", str(objeto)]
-    return [*argv_comum_host(f, sdk_hip), f"-I{FONTES}", f"-I{f.sdk / 'include'}", *argv_transbordo(),
+    return [*argv_comum_host(f, sdk_hip, alvos_gpu=alvos_gpu), f"-I{FONTES}", f"-I{f.sdk / 'include'}", *argv_transbordo(),
             "-fPIC", "-fvisibility=hidden", *macros, "-c", *argv_fonte(fonte), "-o", str(objeto)]
 
 
 def argv_ligar_dll(f: Ferramentas, objetos: list[Path], saida: Path,
-                   sdk_hip: Path | None = None) -> list[str]:
+                   sdk_hip: Path | None = None, alvos_gpu: tuple[str, ...] = (ALVO_GPU,)) -> list[str]:
     """Argv do linker (`--hip-link -shared`) juntando os objetos `.obj`/`.o` na biblioteca compartilhada do motor.
 
     @param f Ferramentas.
     @param objetos Objetos compilados por `argv_objeto_dll`.
     @param saida Caminho da biblioteca compartilhada (`mk395_motor.dll` ou `libnapkin-engine.so`).
     @param sdk_hip Raiz opcional de shim para `--hip-path`/`--rocm-path` no Linux (padrão `f.sdk`).
+    @param alvos_gpu Arquiteturas HIP propagadas ao driver `--hip-link`.
     @return list[str] Argv completo da ligação.
     @llmdoc Mantém `/DELAYLOAD:xrt_coreutil.dll` e `/Brepro` no Windows e `-Wl,-rpath` para `f.sdk / 'lib'` no Linux.
             Omite `-x hip` na ligação Linux para que os arquivos `.o` sejam passados direto ao linker.
     """
+    flags_alvos = [f"--offload-arch={alvo}" for alvo in (alvos_gpu or (ALVO_GPU,))]
     if eh_windows():
         return [str(f.sdk / "lib" / "llvm" / "bin" / "clang.exe"), "--driver-mode=g++",
-                f"--offload-arch={ALVO_GPU}", f"--hip-path={f.sdk}", f"--rocm-path={f.sdk}",
+                *flags_alvos, f"--hip-path={f.sdk}", f"--rocm-path={f.sdk}",
                 *argv_ligacao(f), "-shared", *(str(obj) for obj in objetos),
                 "-Wl,/DELAYLOAD:xrt_coreutil.dll",
                 str(f.kit_um / "dxcore.lib"), str(f.kit_um / "Gdi32.Lib"),
                 str(f.xrt / "lib" / "xrt_coreutil.lib"), str(f.msvc / "delayimp.lib"), "-o", str(saida)]
     raiz_hip = sdk_hip or f.sdk
-    return [str(f.sdk / "lib" / "llvm" / "bin" / "clang++"), f"--offload-arch={ALVO_GPU}",
+    return [str(f.sdk / "lib" / "llvm" / "bin" / "clang++"), *flags_alvos,
             f"--hip-path={raiz_hip}", f"--rocm-path={raiz_hip}",
             *argv_ligacao(f, sdk_hip), "-shared", "-fPIC", "-fvisibility=hidden",
             *(str(obj) for obj in objetos), "-lrt", "-ldl", "-pthread", "-o", str(saida)]
@@ -492,50 +525,65 @@ def usa_build_paralelo_tu(macros: list[str]) -> bool:
     """Indica se o modelo compila a biblioteca do motor fatiada em TUs `.hip` paralelas.
 
     @param macros Macros de compilação do modelo (`build_macros` do catálogo).
-    @return bool Verdadeiro para modelos Qwen (`TUS_DLL_QWEN`); falso para Mistral 5 Nano (TU única leve).
+    @return bool Verdadeiro para modelos Qwen (`TUS_DLL_QWEN`); falso para Mistral 5 Nano e Muse Glimmer 1.5 (TU única).
     """
-    return not any("MK395_MODELO_MISTRAL5_NANO" in m for m in macros)
+    return not any(
+        ("MK395_MODELO_MISTRAL5_NANO" in m or "MK395_MODELO_MUSE_GLIMMER_1_5" in m)
+        for m in macros
+    )
 
 
-def argv_dll(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path | None = None) -> list[str]:
+def argv_dll(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path | None = None,
+             alvos_gpu: tuple[str, ...] = (ALVO_GPU,)) -> list[str]:
     """Argv do compilador que gera a biblioteca compartilhada do motor (`napkin-engine.dll` ou `libnapkin-engine.so`).
 
     @param f Ferramentas.
     @param macros Macros do modelo.
     @param saida Caminho da biblioteca compartilhada.
     @param sdk_hip Raiz opcional de shim para ligação Linux (padrão `f.sdk`).
+    @param alvos_gpu Arquiteturas HIP empacotadas no fatbin.
     @return list[str] Argv completo.
     @llmdoc Windows liga `xrt_coreutil.lib` com `/DELAYLOAD:xrt_coreutil.dll` e `delayimp.lib`. Linux compila com
             `-shared -fPIC -fvisibility=hidden` sem o SDK XRT e com `-lrt` (Clang não emite
             `STB_GNU_UNIQUE`, dispensando a flag GCC-only `-fno-gnu-unique`).
     """
+    fonte_dll = (
+        FONTES / "host_win" / "tu_glimmer15.hip"
+        if any("MK395_MODELO_MUSE_GLIMMER_1_5" in m for m in macros)
+        else (FONTES / "host_win" / "mk395_motor_hip.hip")
+    )
     if eh_windows():
-        return [*argv_comum_host(f), *(f"-D{m}" for m in MACROS_FIXAS), *argv_ligacao(f), "-shared", *macros,
+        return [*argv_comum_host(f, alvos_gpu=alvos_gpu), *(f"-D{m}" for m in MACROS_FIXAS), *argv_ligacao(f),
+                "-shared", *macros,
                 "-Wl,/DELAYLOAD:xrt_coreutil.dll",
                 str(f.kit_um / "dxcore.lib"), str(f.kit_um / "Gdi32.Lib"),
-                *argv_fonte(FONTES / "host_win" / "mk395_motor_hip.hip"), str(f.xrt / "lib" / "xrt_coreutil.lib"),
+                *argv_fonte(fonte_dll), str(f.xrt / "lib" / "xrt_coreutil.lib"),
                 str(f.msvc / "delayimp.lib"), "-o", str(saida)]
-    return [*argv_comum_host(f, sdk_hip), *argv_ligacao(f, sdk_hip), *argv_transbordo(), "-shared", "-fPIC",
-            "-fvisibility=hidden",
-            *macros, *argv_fonte(FONTES / "host_win" / "mk395_motor_hip.hip"),
+    return [*argv_comum_host(f, sdk_hip, alvos_gpu=alvos_gpu), *argv_ligacao(f, sdk_hip), *argv_transbordo(),
+            "-shared", "-fPIC", "-fvisibility=hidden",
+            *macros, *argv_fonte(fonte_dll),
             "-lrt", "-ldl", "-pthread", "-o", str(saida)]
 
 
-def argv_residente(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path | None = None) -> list[str]:
+def argv_residente(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path | None = None,
+                   alvos_gpu: tuple[str, ...] = (ALVO_GPU,)) -> list[str]:
     """Argv do compilador que gera o executável do residente dos pesos (`napkin-resident.exe` ou `napkin-resident`).
 
     @param f Ferramentas.
     @param macros Macros do modelo.
     @param saida Caminho do executável.
     @param sdk_hip Raiz opcional de shim para ligação Linux (padrão `f.sdk`).
+    @param alvos_gpu Arquiteturas HIP empacotadas no fatbin.
     @return list[str] Argv completo.
-    @llmdoc Não liga `xrt_coreutil` em nenhuma plataforma (carga opcional em runtime).
+    @llmdoc Não liga `xrt_coreutil` em nenhuma plataforma (carga opcional em runtime). No Linux inclui
+            `memoria_transbordo_linux.h` (`*argv_transbordo()`) para que os `~19..23 GiB` de pesos transbordem para GTT
+            via `hipHostMallocNonCoherent` em laptops com carveout UMA pequeno (`512 MB..16 GB`).
     """
     if eh_windows():
-        return [*argv_comum_host(f), *(f"-D{m}" for m in MACROS_FIXAS), *macros, *argv_ligacao(f),
+        return [*argv_comum_host(f, alvos_gpu=alvos_gpu), *(f"-D{m}" for m in MACROS_FIXAS), *macros, *argv_ligacao(f),
                 str(f.kit_um / "dxcore.lib"), str(f.kit_um / "Gdi32.Lib"),
                 *argv_fonte(FONTES / "host_win" / "residente_pesos.hip"), "-o", str(saida)]
-    return [*argv_comum_host(f, sdk_hip), *macros, *argv_ligacao(f, sdk_hip),
+    return [*argv_comum_host(f, sdk_hip, alvos_gpu=alvos_gpu), *macros, *argv_ligacao(f, sdk_hip), *argv_transbordo(),
             *argv_fonte(FONTES / "host_win" / "residente_pesos.hip"),
             "-ldl", "-pthread", "-o", str(saida)]
 
@@ -699,16 +747,31 @@ def exigir_sem_residente_em_uso(modelo_id: str, destino: Path, *, acao: str = "b
     @param destino Pasta pública de saída (`kernels/<id>`).
     @param acao Verbo em inglês para a mensagem de erro (`"build"` ou `"update"`).
     @return None
-    @throws SystemExit Se `dados/residente/compartilhado.json` registrar um residente vivo usando este modelo/destino
-            ou, no Linux/POSIX, se algum processo em `/proc` estiver executando ou mapeando os binários de `destino`.
-    @llmdoc Evita desperdiçar minutos de compilação ou download e impede que o motor novo seja pareado com um
-            residente antigo no Windows ou no Linux (inclusive durante a carga inicial antes de `compartilhado.json`
-            ser gravado).
+    @throws SystemExit Se `dados/residente/<modelo_id>.json`, qualquer outro `*.json` em `PASTA_DADOS_RESIDENTE` ou
+            `compartilhado.json` registrar um residente vivo usando este modelo/destino ou, no Linux/POSIX, se algum
+            processo em `/proc` estiver executando ou mapeando os binários de `destino`.
+    @llmdoc Evita desperdiçar minutos de compilação ou download em co-residência (quando `compartilhado.json` espelha
+            outro modelo subido depois) e impede que o motor novo seja pareado com um residente antigo no Windows ou no
+            Linux (inclusive durante a carga inicial antes do registro ser gravado).
     """
     alvos_destino = {(destino / publico).resolve() for _, publico in SAIDAS}
-    registro = PASTA_DADOS_RESIDENTE / NOME_REGISTRO
-    vivo = residente_registrado_vivo(registro)
-    if vivo is not None:
+    candidatos: list[Path] = []
+    try:
+        candidatos.append(caminho_registro_modelo(PASTA_DADOS_RESIDENTE, modelo_id))
+    except ValueError:
+        pass
+    if PASTA_DADOS_RESIDENTE.is_dir():
+        for arq in sorted(PASTA_DADOS_RESIDENTE.glob("*.json")):
+            if arq.is_file() and not arq.name.startswith(".") and arq.name != NOME_REGISTRO and arq not in candidatos:
+                candidatos.append(arq)
+    legado = PASTA_DADOS_RESIDENTE / NOME_REGISTRO
+    if legado not in candidatos:
+        candidatos.append(legado)
+
+    for registro in candidatos:
+        vivo = residente_registrado_vivo(registro)
+        if vivo is None:
+            continue
         try:
             dados = json.loads(registro.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -852,6 +915,17 @@ def build(modelo_id: str, ensaio: bool, sem_perguntar: bool = False) -> int:
     macros = modelo.get("build_macros")
     if not isinstance(macros, list) or not all(isinstance(m, str) for m in macros):
         raise SystemExit(f"{modelo['id']}: 'build_macros' missing or invalid in models/catalog.json")
+    alvos_gpu = alvos_gpu_modelo(modelo["id"])
+    if not ensaio:
+        from . import release as modulo_release
+        alvos_maquina = [
+            a.strip() for a in modulo_release.detectar_alvos_gpu_maquina() if isinstance(a, str) and a.strip()
+        ]
+        if alvos_maquina and not (set(alvos_maquina) & set(alvos_gpu)):
+            raise SystemExit(
+                f"{modelo['id']} only supports GPU target(s) {', '.join(alvos_gpu)}, "
+                f"while this machine has {', '.join(alvos_maquina)}"
+            )
     f = localizar_ferramentas(modelo["id"], ensaio, sem_perguntar)
     destino = PASTA_KERNELS_PADRAO / modelo["id"]
     preparo = PASTA_KERNELS_PADRAO / f"{modelo['id']}.compilando"
@@ -861,16 +935,16 @@ def build(modelo_id: str, ensaio: bool, sem_perguntar: bool = False) -> int:
     def montar_passos(sdk_hip_ativo: Path | None) -> tuple[list[tuple[str, list[str]]], tuple[str, list[str]] | None]:
         """Monta os passos paralelos (compilações `-c` + `resident`) e o passo opcional de ligação final `dll-link`."""
         if not paralelo_tu:
-            return ([("dll", argv_dll(f, macros, preparo / SAIDAS[0][0], sdk_hip_ativo)),
-                     ("resident", argv_residente(f, macros, preparo / SAIDAS[1][0], sdk_hip_ativo))], None)
+            return ([("dll", argv_dll(f, macros, preparo / SAIDAS[0][0], sdk_hip_ativo, alvos_gpu=alvos_gpu)),
+                     ("resident", argv_residente(f, macros, preparo / SAIDAS[1][0], sdk_hip_ativo, alvos_gpu=alvos_gpu))], None)
         objetos: list[Path] = []
         passos_comp: list[tuple[str, list[str]]] = []
         for nome_tu, fonte_tu in TUS_DLL_QWEN:
             obj = preparo / f"{nome_tu}{ext_obj}"
             objetos.append(obj)
-            passos_comp.append((nome_tu, argv_objeto_dll(f, macros, fonte_tu, obj, sdk_hip_ativo)))
-        passos_comp.append(("resident", argv_residente(f, macros, preparo / SAIDAS[1][0], sdk_hip_ativo)))
-        passo_link = ("dll-link", argv_ligar_dll(f, objetos, preparo / SAIDAS[0][0], sdk_hip_ativo))
+            passos_comp.append((nome_tu, argv_objeto_dll(f, macros, fonte_tu, obj, sdk_hip_ativo, alvos_gpu=alvos_gpu)))
+        passos_comp.append(("resident", argv_residente(f, macros, preparo / SAIDAS[1][0], sdk_hip_ativo, alvos_gpu=alvos_gpu)))
+        passo_link = ("dll-link", argv_ligar_dll(f, objetos, preparo / SAIDAS[0][0], sdk_hip_ativo, alvos_gpu=alvos_gpu))
         return passos_comp, passo_link
 
     if ensaio:
@@ -927,7 +1001,8 @@ def build(modelo_id: str, ensaio: bool, sem_perguntar: bool = False) -> int:
                         if arq_ver.is_file() else anonimizar(str(f.sdk)))
         formatar_argv = shlex.join
     linhas = [f"data\t{datetime.datetime.now().astimezone().isoformat(timespec='seconds')}",
-              f"modelo\t{modelo['id']}", f"commit\t{commit_repositorio()}", f"origem\t{origem_build()}",
+              f"modelo\t{modelo['id']}", f"alvos_gpu\t{','.join(alvos_gpu)}",
+              f"commit\t{commit_repositorio()}", f"origem\t{origem_build()}",
               f"rocm_sdk\t{rocm_sdk_ver}", f"clang\t{versao_clang(f)}",
               f"msvc\t{anonimizar(str(f.msvc)) if f.msvc else 'n/a'}",
               f"windows_sdk\t{anonimizar(str(f.kit_um)) if f.kit_um else 'n/a'}",

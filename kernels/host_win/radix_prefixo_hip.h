@@ -3,7 +3,8 @@
  *
  * Responsabilidades:
  * - manter uma árvore de prefixos, cada um terminado no fim de uma página da QSA, compartilhada entre as vagas do lote;
- * - guardar em cada nó, num slot de um pool pré-alocado com despejo LRU de folhas, os estados recorrentes (GDN S_h,
+ * - guardar em cada nó, num slot de um pool pré-alocado (sem slot livre, um nó intermediário se funde ao filho único
+ *   dele ou, sem nenhum, sai a folha de uso mais antigo), os estados recorrentes (GDN S_h,
  *   conv, PLE) e os metadados HOST (LacoServeMTP), e reter no pool de páginas as páginas da QSA (alvo e draft) que o nó
  *   acrescenta ao pai;
  * - restaurar qualquer nó em qualquer vaga livre: as páginas da QSA vão por referência, sem cópia, e os estados
@@ -25,6 +26,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -138,7 +140,7 @@ public:
      * @return size_t lugares alocados, que podem ser menos que os pedidos (0 sem memória)
      * @throws Não lança.
      * @llmdoc Vai na linha de prontidão (`radix_lugares`): o espelho do servidor tem o mesmo tamanho e repete a regra de
-     *   despejo de `guardar`, `restaurar` e `despejar_folha_lru`. Mudar a regra aqui exige mudar `ArvorePrefixoRadix`.
+     *   despejo de `guardar`, `restaurar` e `ceder_lugar`. Mudar a regra aqui exige mudar `ArvorePrefixoRadix`.
      */
     size_t lugares() const noexcept { return slotsLivres_.size() + nos_.size(); }
 
@@ -152,12 +154,14 @@ public:
      * @param endAlvo endereços vinculados do alvo M1.
      * @param enderecoGuardado endereço, no banco do prefixo da vaga, da cópia de um estado recorrente pelo nome.
      * @return void
+     * @throws std::invalid_argument vaga acima de 31
      * @throws std::runtime_error estado sem endereço, vaga sem estado recorrente ou estados que não cabem num slot
      * @llmdoc Deve ser chamado uma vez por vaga antes do início do protocolo. Os caches da QSA ficam no pool de páginas.
      */
     template <class LigacaoT>
     void registrar_vaga(uint32_t vaga, const std::vector<LigacaoT>& lsAlvo, const std::vector<uint64_t>& endAlvo,
                         const std::function<uint64_t(const std::string&)>& enderecoGuardado) {
+        if (vaga >= 32u) throw std::invalid_argument("radix: the tree serves at most 32 slots");
         if (vaga >= vagas_.size()) vagas_.resize(vaga + 1);
         auto& vb = vagas_[vaga];
         vb.recorrentes.clear();
@@ -181,19 +185,22 @@ public:
      * Fixa o nó (posicao, fnv), se existir, para que nenhuma guarda o despeje até ser solto.
      * @param posicao G em tokens (múltiplo de 16).
      * @param fnv hash FNV-1a de 64 bits dos ids [0, G).
-     * @return bool verdadeiro se o nó existe (e ficou fixado); falso sem tocar nada.
+     * @return bool verdadeiro se o nó existe e dá para retomar (e ficou fixado); falso sem tocar nada.
      * @throws Não lança.
      * @llmdoc Usado pelo atender_entrar quando a própria vaga não possui esse prefixo: o `entrar` aceito pela árvore
      *   segura o nó até a primeira linha da vaga restaurá-lo (ou até a recusa que zera a vaga), porque entre as duas
      *   linhas a guarda de outra vaga pode precisar de um slot. Cada fixação soma um no contador do nó; o despejo pula
-     *   nó com contador positivo, e os ancestrais dele já ficam protegidos por terem filho. Não mexe no relógio LRU:
+     *   nó com contador positivo, e um ancestral dele só sai fundido ao filho, sem mudar a cadeia restaurada. Não mexe no relógio LRU:
      *   o restaurar atualiza a cadeia inteira logo depois. Nó com a chave colidida (guardar viu outros ids sob o
      *   mesmo (posicao, fnv)) devolve falso: o `entrar` é recusado e o servidor esquece a chave, porque a chave sozinha
-     *   já não diz qual dos dois prefixos o pedido quer.
+     *   já não diz qual dos dois prefixos o pedido quer. Nó com o draft pendente, nele ou num ancestral, também devolve
+     *   falso: a restauração lê o draft da cadeia inteira.
      */
     bool fixar(int32_t posicao, uint64_t fnv) noexcept {
         const auto it = nos_.find({posicao, fnv});
         if (it == nos_.end() || it->second->chaveColidida) return false;
+        for (const No* no = it->second.get(); no != nullptr; no = no->pai)
+            if (no->vagasDraftPendentes) return false;
         ++it->second->fixacoes;
         return true;
     }
@@ -232,12 +239,13 @@ public:
      * Guarda um nó na árvore Radix a partir do banco do prefixo e dos caches da QSA da vaga produtora.
      * @param vaga índice da vaga produtora.
      * @param meta metadados HOST do prefixo recém-guardado pelo LacoServeMTP.
-     * @param draftJaPronto verdadeiro se o draft-prefill de [0, meta.posicao) já rodou nesta vaga.
+     * @param draftJaPronto verdadeiro se o draft-prefill de [0, meta.posicao) já rodou nesta vaga; falso se ele ainda vai
+     *   rodar, e então finalizar_draft_vaga libera o nó. Requisição sem draft (logprobs) não chama guardar.
      * @return void
      * @throws std::runtime_error em falha HIP ou vaga inválida.
      * @llmdoc Deduplica contra o ancestral mais profundo já existente na árvore: o nó retém só as páginas da QSA de
-     *   [pai.pos, G). Sem slot livre, despeja a folha usada há mais tempo. Nó fixado (fixar) nunca é despejado: sem folha
-     *   despejável a guarda é pulada e, se havia nó fixado, a linha `prefix_KV_radix guard_skipped` vai ao stderr.
+     *   [pai.pos, G). Sem slot livre, ceder_lugar libera um. Nó fixado (fixar) nunca sai: sem nó que possa sair, a guarda
+     *   é pulada e, se havia nó fixado, a linha `prefix_KV_radix guard_skipped` vai ao stderr.
      *   Colisão do FNV-1a (a chave já existe com outros ids ou outra assinatura multimodal): a guarda é pulada com a
      *   linha `prefix_KV_radix guard_skipped ... reason=collision_fnv`, o nó antigo continua inteiro (slot, filhos e
      *   contadores) e fica marcado como colidido, e fixar passa a recusar essa chave. Sobrescrever o nó perderia o slot
@@ -258,10 +266,8 @@ public:
             auto& no = *itExistente->second;
             if (no.meta.ids == meta.ids && no.meta.assinatura == meta.assinatura) {
                 no.ultimoUso = ++relogioLRU_;
-                if (draftJaPronto) {
-                    no.draftPronto = true;
-                    no.vagaDraftPendente = -1;
-                }
+                // As páginas do nó são as da vaga que o criou: só o draft dela o completa.
+                if (draftJaPronto) no.vagasDraftPendentes &= ~bit_vaga(vaga);
                 return;
             }
             no.chaveColidida = true;
@@ -286,9 +292,8 @@ public:
         const auto& vb = vagas_[vaga];
         if (!poolBase_) return;
 
-        // Despeja folhas LRU (exceto ancestrais do novo nó) até haver slot no pool.
         while (slotsLivres_.empty()) {
-            if (!despejar_folha_lru(pai)) {
+            if (!ceder_lugar(pai)) {
                 const auto fixados = std::count_if(nos_.begin(), nos_.end(),
                                                    [](const auto& par) { return par.second->fixacoes != 0; });
                 if (fixados) {
@@ -312,7 +317,7 @@ public:
             novo->pai = pai;
             novo->inicioQSA = inicioQSA;
             novo->ultimoUso = ++relogioLRU_;
-            novo->vagaDraftPendente = draftJaPronto ? -1 : int(vaga);
+            novo->vagasDraftPendentes = draftJaPronto ? 0u : bit_vaga(vaga);
             novo->slot = slotsLivres_.back();
             slotsLivres_.pop_back();
             uint8_t* cursor = static_cast<uint8_t*>(novo->slot);
@@ -341,7 +346,6 @@ public:
             novo->paginasFisicas = std::move(paginasDelta);
             novo->paginaFronteiraPai = fronteiraPai;
             HIPW_RADIX(hipDeviceSynchronize());
-            novo->draftPronto = draftJaPronto;
         } catch (...) {
             if (novo) liberar_buffers_destrutor(*novo);
             nos_.erase(lugar);
@@ -475,25 +479,20 @@ public:
 
         const size_t alvo = poolPaginas_.paginas_livres() + paginasNecessarias;
         while (poolPaginas_.paginas_livres() < alvo) {
-            if (!despejar_folha_lru(nullptr, &nosUteis)) return false;
+            if (!despejar_folha_lru(nosUteis)) return false;
         }
         return true;
     }
 
     /**
-     * Marca como pronto o draft de todo nó pendente produzido pela vaga.
+     * Tira a vaga das pendências de draft de todos os nós; o nó sem nenhuma outra fica pronto.
      * @param vaga índice da vaga cujo draft-prefill acabou de concluir.
      * @return void
      * @throws Não lança.
      * @llmdoc Alvo e draft compartilham o mesmo `page_id`, então nenhum byte de GPU é copiado.
      */
     void finalizar_draft_vaga(uint32_t vaga) noexcept {
-        for (auto& [ch, ptr] : nos_) {
-            if (!ptr->draftPronto && ptr->vagaDraftPendente == int(vaga)) {
-                ptr->draftPronto = true;
-                ptr->vagaDraftPendente = -1;
-            }
-        }
+        for (auto& [ch, ptr] : nos_) ptr->vagasDraftPendentes &= ~bit_vaga(vaga);
     }
 
     /**
@@ -520,7 +519,7 @@ public:
         // Monta cadeia da raiz até o nó alvo.
         std::vector<No*> cadeia;
         for (No* cur = alvo; cur != nullptr; cur = cur->pai) {
-            if (!cur->draftPronto)
+            if (cur->vagasDraftPendentes)
                 throw std::runtime_error("radix: incomplete draft QSA snapshot for pos=" +
                                          std::to_string(cur->meta.posicao));
             cadeia.push_back(cur);
@@ -572,13 +571,19 @@ private:
         uint32_t fixacoes = 0;  ///< `entrar` aceitos pela árvore ainda sem restaurar; positivo = não despejável
         bool chaveColidida = false;  ///< outra guarda trouxe ids diferentes com a mesma chave; fixar recusa o nó
         uint64_t ultimoUso = 0;
-        bool draftPronto = false;
-        int vagaDraftPendente = -1;
+        uint32_t vagasDraftPendentes = 0;  ///< um bit por vaga cujo draft-prefill ainda falta às páginas do nó; 0 = pronto
         void* slot = nullptr;
         std::vector<void*> bufRecorrentes;
         std::vector<int32_t> paginasFisicas;  ///< page_ids retidos no pool compartilhado [inicioQSA/16, pos/16)
         int32_t paginaFronteiraPai = -1;      ///< page_id privado da fronteira (inicioQSA/16 - 1) em nó filho
     };
+
+    /**
+     * Bit de uma vaga em `No::vagasDraftPendentes`.
+     * @param vaga índice da vaga, menor que 32 (conferido em registrar_vaga)
+     * @return uint32_t
+     */
+    static constexpr uint32_t bit_vaga(uint32_t vaga) noexcept { return 1u << vaga; }
 
     /**
      * Arredonda para o múltiplo de 256 seguinte.
@@ -647,41 +652,99 @@ private:
         }
     }
 
+    using Nos = std::unordered_map<ChaveNo, std::unique_ptr<No>, HashChaveNo>;
+
     /**
-     * Diz se um nó está na cadeia ancestral de outro (inclusive o próprio).
-     * @param candidato nó procurado
-     * @param alvo nó de partida da subida pelos pais
-     * @return bool verdadeiro se candidato é alvo ou um ancestral dele
-     * @throws Não lança.
+     * Libera o slot de um nó para a guarda de um nó novo.
+     * @param pai pai do nó novo, que não pode sair; nulo sem pai
+     * @return bool falso se nenhum nó pode sair
+     * @throws std::bad_alloc na lista de páginas da fusão, sem mudar a árvore
+     * @throws std::runtime_error em inconsistência de `refcount` no pool ao soltar páginas
+     * @llmdoc Primeiro os nós com um filho só, que se fundem a ele (fundir_no_filho): sai o de menor trecho próprio e, no
+     *   empate, o de uso mais antigo, porque a conversa continua retomável do filho e perde só esse ponto de parada. Sem
+     *   nenhum, sai a folha de uso mais antigo. Pula os nós fixados (fixar), que uma vaga aceita no `entrar` ainda vai
+     *   restaurar. O servidor repete esta escolha em `ArvorePrefixoRadix._escolher_vitima`: as duas têm de tirar o mesmo
+     *   nó, e por isso ela não olha páginas nem draft, que o servidor não vê.
      */
-    bool eh_ancestral(const No* candidato, const No* alvo) const noexcept {
-        for (const No* cur = alvo; cur != nullptr; cur = cur->pai) {
-            if (cur == candidato) return true;
+    bool ceder_lugar(const No* pai) {
+        auto vitima = nos_.end();
+        const auto ordem = [](const No& no) {
+            return std::make_tuple(no.filhos == 0u, no.filhos ? no.meta.posicao - no.inicioQSA : 0, no.ultimoUso);
+        };
+        for (auto it = nos_.begin(); it != nos_.end(); ++it) {
+            const No& no = *it->second;
+            if (no.filhos > 1u || no.fixacoes != 0u || &no == pai) continue;
+            if (vitima == nos_.end() || ordem(no) < ordem(*vitima->second)) vitima = it;
         }
-        return false;
+        if (vitima == nos_.end()) return false;
+        if (vitima->second->filhos) fundir_no_filho(vitima);
+        else remover_folha(vitima);
+        return true;
     }
 
     /**
-     * Despeja a folha usada há mais tempo, fora da cadeia ancestral protegida e opcionalmente restrita a `permitidos`.
-     * @param protegerAncestrais nó cujos ancestrais (e ele mesmo) não podem sair; nulo = nenhum protegido
-     * @param permitidos conjunto opcional de nós elegíveis (quando não nulo, só despeja folhas presentes nele)
+     * Tira um nó com um filho só, passando ao filho as páginas dele.
+     * @param vitima nó com `filhos == 1` e sem fixação
+     * @return void
+     * @throws std::bad_alloc na lista de páginas, sem mudar a árvore
+     * @throws std::runtime_error filho ausente ou sem página de fronteira, ou inconsistência de `refcount` no pool
+     * @llmdoc O filho passa a cobrir [vitima.inicioQSA, filho.pos): as páginas do nó, com a última trocada pela página de
+     *   fronteira privada do filho (a mesma troca do restaurar), seguidas das dele. As referências mudam de dono sem mexer
+     *   no `refcount`; só a página trocada é solta. O filho herda a fronteira e o pai do nó, e o contador do avô não muda.
+     *   O draft do filho fica pendente das vagas que faltavam aos dois.
+     */
+    void fundir_no_filho(typename Nos::iterator vitima) {
+        No& no = *vitima->second;
+        No* filho = nullptr;
+        for (auto& [ch, ptr] : nos_)
+            if (ptr->pai == &no) filho = ptr.get();
+        if (!filho || filho->paginaFronteiraPai < 0 || filho->inicioQSA != no.meta.posicao || no.paginasFisicas.empty())
+            throw std::runtime_error("radix: inconsistent child in the merge of pos=" + std::to_string(no.meta.posicao));
+        std::vector<int32_t> paginas;
+        paginas.reserve(no.paginasFisicas.size() + filho->paginasFisicas.size());
+        paginas.insert(paginas.end(), no.paginasFisicas.begin(), no.paginasFisicas.end() - 1);
+        paginas.push_back(filho->paginaFronteiraPai);
+        paginas.insert(paginas.end(), filho->paginasFisicas.begin(), filho->paginasFisicas.end());
+        (void)poolPaginas_.soltar_paginas({no.paginasFisicas.back()});
+        filho->paginasFisicas = std::move(paginas);
+        filho->paginaFronteiraPai = no.paginaFronteiraPai;
+        filho->inicioQSA = no.inicioQSA;
+        filho->pai = no.pai;
+        filho->vagasDraftPendentes |= no.vagasDraftPendentes;
+        devolver_slot(no);
+        nos_.erase(vitima);
+    }
+
+    /**
+     * Tira uma folha da árvore, com o slot e as páginas dela.
+     * @param folha nó sem filhos
+     * @return void
+     * @throws std::runtime_error em inconsistência de `refcount` no pool ao soltar páginas
+     */
+    void remover_folha(typename Nos::iterator folha) {
+        No& no = *folha->second;
+        if (no.pai) --no.pai->filhos;
+        liberar_buffers(no);
+        nos_.erase(folha);
+    }
+
+    /**
+     * Despeja, entre os nós dados, a folha usada há mais tempo.
+     * @param permitidos nós elegíveis
      * @return bool falso se não há folha despejável
      * @throws std::runtime_error em inconsistência de `refcount` no pool ao soltar páginas
-     * @llmdoc Pula também os nós fixados (fixar), que uma vaga aceita no `entrar` ainda vai restaurar.
+     * @llmdoc Só para a falta de páginas (despejar_para_paginas): fundir um nó devolve no máximo uma página. Pula os nós
+     *   fixados (fixar), que uma vaga aceita no `entrar` ainda vai restaurar.
      */
-    bool despejar_folha_lru(const No* protegerAncestrais, const std::unordered_set<const No*>* permitidos = nullptr) {
+    bool despejar_folha_lru(const std::unordered_set<const No*>& permitidos) {
         auto vitima = nos_.end();
         for (auto it = nos_.begin(); it != nos_.end(); ++it) {
             if (it->second->filhos != 0 || it->second->fixacoes != 0) continue;
-            if (permitidos && permitidos->count(it->second.get()) == 0u) continue;
-            if (protegerAncestrais && eh_ancestral(it->second.get(), protegerAncestrais)) continue;
+            if (permitidos.count(it->second.get()) == 0u) continue;
             if (vitima == nos_.end() || it->second->ultimoUso < vitima->second->ultimoUso) vitima = it;
         }
         if (vitima == nos_.end()) return false;
-        No& no = *vitima->second;
-        if (no.pai) --no.pai->filhos;
-        liberar_buffers(no);
-        nos_.erase(vitima);
+        remover_folha(vitima);
         return true;
     }
 
@@ -692,7 +755,7 @@ private:
     GerenciadorPoolPaginasQSA& poolPaginas_;
     std::vector<void*> slotsLivres_;
     std::vector<VagaBancos> vagas_;
-    std::unordered_map<ChaveNo, std::unique_ptr<No>, HashChaveNo> nos_;
+    Nos nos_;
 };
 
 }  // namespace megakernel::host_win

@@ -1729,7 +1729,12 @@ __device__ __forceinline__ void zerar_controle_acumulador(uint32_t tokens, float
  *   pequena de cinco a oito tokens vai para porta_expansao_pequena_passada_unica. Os itens são tomados pelo
  *   bilhete dinâmico da porta (bilhete_porta). Cabe em 240 VGPRs, sem derrame (6 ondas por SIMD).
  */
-static __global__ __launch_bounds__(TAMANHO_BLOCO_PORTA) __attribute__((amdgpu_waves_per_eu(6)))
+#if defined(__gfx1151__)
+constexpr int ONDAS_SIMD_PORTA_EXPANSAO = 6;
+#else
+constexpr int ONDAS_SIMD_PORTA_EXPANSAO = 4;
+#endif
+static __global__ __launch_bounds__(TAMANHO_BLOCO_PORTA) __attribute__((amdgpu_waves_per_eu(ONDAS_SIMD_PORTA_EXPANSAO)))
 void calcular_porta_expansao(Entrada e, Agrupamento a, Bancos b, Saidas s) {
     __shared__ uint4 memoria[UINT4_LDS_PORTA];
     __shared__ uint32_t bilhete_lido;

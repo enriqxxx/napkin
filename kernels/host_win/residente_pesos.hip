@@ -57,9 +57,14 @@
 #include "../native/gfx1151/mxfp4_delta_e8m0.h"
 #if defined(MK395_MODELO_MISTRAL5_NANO)
 #include "interface_mistral5_abi.h"
+#elif defined(MK395_MODELO_MUSE_GLIMMER_1_5)
+#include "interface_glimmer15_abi.h"
+#include "carregador_pesos_glimmer15.h"
 #else
 #define MK395_INCLUIR_COMPRESSOR_BITPACK_INT8 1
+#define MK395_INCLUIR_COMPRESSOR_INT8_6B_PATCH 1
 #include "../native/gfx1151/bitpack_int8_lossless.h"
+#include "../native/gfx1151/int8_6b_patch_lossless.h"
 #include "../native/gfx1151/npu_e3/controle_f4_e3.h"
 #endif
 
@@ -143,6 +148,12 @@ void instalar_tratadores_sinais_posix(const std::string& caminho_sock) {
     sa.sa_flags=0;  // sem SA_RESTART para interromper accept4/read imediatamente
     (void)::sigaction(SIGTERM,&sa,nullptr);
     (void)::sigaction(SIGINT,&sa,nullptr);
+    // O motor roda neste processo e escreve no socket do protocolo: com o servidor morto, a escrita tem de voltar com
+    // EPIPE (erro da troca) em vez de matar o residente e perder os pesos.
+    struct sigaction ignorar{};
+    ignorar.sa_handler=SIG_IGN;
+    sigemptyset(&ignorar.sa_mask);
+    if(::sigaction(SIGPIPE,&ignorar,nullptr)!=0) falha_posix("sigaction(SIGPIPE)");
 }
 #endif
 
@@ -186,8 +197,8 @@ struct OpcoesResidente {
     bool manter_vivo=false;   ///< mantém os bancos entre sessões limpas; erros retêm o processo sem nova sessão
     /// 0 = normal; senão, o modo --fast do modelo (`fast_mode` de models/catalog.json): 3 no Qwen4, 6 nos outros
     int gdn_mxfp4=0;
-#if defined(MK395_MODELO_MISTRAL5_NANO)
-    bool mxfp4_delta_e8m0=true;   ///< obrigatório no Mistral 5 Nano (kernels MoE decodificam Delta-E8M0)
+#if defined(MK395_MODELO_MISTRAL5_NANO) || defined(MK395_MODELO_MUSE_GLIMMER_1_5)
+    bool mxfp4_delta_e8m0=true;   ///< padrão ativo em Mistral 5 Nano e Muse Glimmer 1.5
 #else
     bool mxfp4_delta_e8m0=false;  ///< comprime in-place os bancos MoE E8M0 em Delta-E8M0 e libera os brutos (-2,88 GiB VRAM)
 #endif
@@ -196,19 +207,17 @@ struct OpcoesResidente {
 /**
  * Lê as opções.
  *
- * @param argc número de argumentos
- * @param argv argumentos chave=valor
+ * @param argumentos argumentos chave=valor, em UTF-8 no Windows
  * @return OpcoesResidente opções
  * @throws std::runtime_error: argumento sem '=', chave desconhecida ou repetida, controle ou pesos ausentes,
  *   manter_vivo fora de 0/1, gdn_mxfp4 fora de 0, 3 e 6
  * @throws std::invalid_argument: mxfp4_delta_e8m0 fora de sim|nao|1|0
  * @llmdoc Sem as opções, cabecalhos = pesos e config = <pesos>/config.json.
  */
-OpcoesResidente ler_opcoes(int argc,char** argv) {
+OpcoesResidente ler_opcoes(const std::vector<std::string>& argumentos) {
     OpcoesResidente o;
     std::vector<std::string> vistas;
-    for(int i=1;i<argc;++i) {
-        const std::string a=argv[i];
+    for(const std::string& a:argumentos) {
         const auto p=a.find('=');
         if(p==std::string::npos || !p) throw std::runtime_error("argument without key=value: "+a);
         const std::string k=a.substr(0,p),v=a.substr(p+1);
@@ -247,6 +256,9 @@ struct Residente {
 #if defined(MK395_MODELO_MISTRAL5_NANO)
     std::unique_ptr<megakernel::host_win::mistral5::PesosMistral5GPU> pesos_mistral5;
     megakernel::host_win::mistral5::TabelaPesosMistral5ABI tabela_mistral5_abi{};
+#elif defined(MK395_MODELO_MUSE_GLIMMER_1_5)
+    std::unique_ptr<megakernel::host_win::glimmer15::PesosGlimmer15GPU> pesos_glimmer15;
+    megakernel::host_win::glimmer15::TabelaPesosGlimmer15ABI tabela_glimmer15_abi{};
 #endif
     /**
      * Marca o residente como contaminado (só aceita `encerrar` daqui em diante).
@@ -266,6 +278,9 @@ struct Residente {
 #if defined(MK395_MODELO_MISTRAL5_NANO)
         bancos.clear();
         pesos_mistral5.reset();
+#elif defined(MK395_MODELO_MUSE_GLIMMER_1_5)
+        bancos.clear();
+        pesos_glimmer15.reset();
 #else
         for(void* a:arenas) if(a) (void)hipFree(a);
         arenas.clear();
@@ -276,8 +291,99 @@ struct Residente {
     ~Residente() { liberar(); }
 };
 
+#if !defined(MK395_MODELO_MISTRAL5_NANO) && !defined(MK395_MODELO_MUSE_GLIMMER_1_5)
 /**
- * Carga única: plano, alocação, zeragem, carga dos pesos e compressão opcional Delta-E8M0.
+ * Comprime um banco `E8M0_DENSA` de tamanho arbitrário em `Delta-E8M0` na GPU e verifica roundtrip bit a bit (`δ = 0`).
+ * Se o tamanho comprimido alinhado a `256 B` não for estritamente menor que `bytes_fisicos_atuais`, libera o temporário
+ * e devolve `ptr_dev = nullptr` para preservar o banco bruto sem expansão.
+ *
+ * @param bruto_ptr ponteiro GPU para o banco `E8M0_DENSA` carregado
+ * @param bytes_brutos tamanho em bytes do banco bruto (`<= UINT32_MAX`)
+ * @param bytes_fisicos_atuais tamanho físico atual em VRAM (`alinhar256(b.bytes)`)
+ * @param nome_banco nome do banco para diagnóstico
+ * @return mxfp4_delta_e8m0::BancoComprimidoDeltaE8M0 buffer comprimido validado ou `ptr_dev = nullptr`
+ */
+mxfp4_delta_e8m0::BancoComprimidoDeltaE8M0 comprimir_um_banco_densa_delta_e8m0_hip(const uint8_t* bruto_ptr,
+                                                                                   uint32_t bytes_brutos,
+                                                                                   uint64_t bytes_fisicos_atuais,
+                                                                                   const std::string& nome_banco) {
+    using namespace mxfp4_delta_e8m0;
+    auto checar_hip=[&](hipError_t err,const char* etapa) {
+        if(err!=hipSuccess)
+            throw std::runtime_error("Delta-E8M0 ("+nome_banco+" / "+etapa+"): "+hipGetErrorString(err));
+    };
+    if(!bruto_ptr || bytes_brutos==0u)
+        throw std::runtime_error("Delta-E8M0: raw dense bank null or empty: "+nome_banco);
+    const uint32_t num_sb=contar_superblocos_delta_e8m0(bytes_brutos);
+    uint32_t* hi_dev=nullptr;
+    uint32_t* bexc_dev=nullptr;
+    uint32_t* off_dev=nullptr;
+    uint32_t* err_dev=nullptr;
+    uint8_t* dst_dev=nullptr;
+    auto limpar_temp=[&]() noexcept {
+        if(err_dev) { (void)hipFree(err_dev); err_dev=nullptr; }
+        if(off_dev) { (void)hipFree(off_dev); off_dev=nullptr; }
+        if(bexc_dev) { (void)hipFree(bexc_dev); bexc_dev=nullptr; }
+        if(hi_dev) { (void)hipFree(hi_dev); hi_dev=nullptr; }
+    };
+    try {
+        checar_hip(hipMalloc(reinterpret_cast<void**>(&hi_dev),size_t(num_sb)*sizeof(uint32_t)),"alloc hi");
+        checar_hip(hipMalloc(reinterpret_cast<void**>(&bexc_dev),size_t(num_sb)*sizeof(uint32_t)),"alloc bexc");
+        const uint32_t blocos=(num_sb+7u)/8u;
+        hipLaunchKernelGGL(analisar_superblocos_delta_e8m0_kernel,dim3(blocos),dim3(256u),0,nullptr,
+                           bruto_ptr,bytes_brutos,num_sb,hi_dev,bexc_dev);
+        checar_hip(hipGetLastError(),"analisar");
+
+        std::vector<uint32_t> bexc_host(num_sb,0u);
+        checar_hip(hipMemcpy(bexc_host.data(),bexc_dev,size_t(num_sb)*sizeof(uint32_t),hipMemcpyDeviceToHost),"D2H bexc");
+        std::vector<uint32_t> off_host(num_sb,0u);
+        uint64_t acum=0u;
+        for(uint32_t s=0u;s<num_sb;++s) {
+            off_host[s]=uint32_t(acum);
+            acum+=bexc_host[s];
+        }
+        if(acum>UINT32_MAX) throw std::runtime_error("Delta-E8M0: fluxo_exc exceeded 4 GiB in "+nome_banco);
+        const uint32_t bytes_fluxo_exc=uint32_t(acum);
+        const size_t bytes_c=calcular_bytes_banco_delta_e8m0(num_sb,bytes_fluxo_exc);
+        if(bytes_c>UINT32_MAX) throw std::runtime_error("Delta-E8M0: compressed bank exceeded 4 GiB in "+nome_banco);
+        const size_t bytes_alinhados=((bytes_c+255u)/256u)*256u;
+        if(uint64_t(bytes_alinhados)>=bytes_fisicos_atuais) {
+            limpar_temp();
+            return BancoComprimidoDeltaE8M0{nullptr,uint32_t(bytes_c),bytes_alinhados};
+        }
+
+        checar_hip(hipMalloc(reinterpret_cast<void**>(&off_dev),size_t(num_sb)*sizeof(uint32_t)),"alloc off");
+        checar_hip(hipMalloc(reinterpret_cast<void**>(&err_dev),sizeof(uint32_t)),"alloc err");
+        checar_hip(hipMemsetAsync(err_dev,0,sizeof(uint32_t),nullptr),"zero err");
+        checar_hip(hipMalloc(reinterpret_cast<void**>(&dst_dev),bytes_alinhados),"alloc dst");
+        checar_hip(hipMemsetAsync(dst_dev,0,bytes_alinhados,nullptr),"zero dst");
+        checar_hip(hipMemcpyAsync(off_dev,off_host.data(),size_t(num_sb)*sizeof(uint32_t),hipMemcpyHostToDevice,nullptr),"H2D off");
+
+        hipLaunchKernelGGL(empacotar_superblocos_delta_e8m0_kernel,dim3(blocos),dim3(256u),0,nullptr,
+                           bruto_ptr,bytes_brutos,num_sb,bytes_fluxo_exc,hi_dev,off_dev,dst_dev);
+        checar_hip(hipGetLastError(),"empacotar");
+
+        hipLaunchKernelGGL(verificar_roundtrip_delta_e8m0_kernel,dim3(num_sb),dim3(256u),0,nullptr,
+                           bruto_ptr,dst_dev,bytes_brutos,err_dev);
+        checar_hip(hipGetLastError(),"roundtrip view");
+
+        uint32_t erros=0u;
+        checar_hip(hipMemcpy(&erros,err_dev,sizeof(uint32_t),hipMemcpyDeviceToHost),"D2H err");
+        if(erros!=0u) {
+            throw std::runtime_error("Delta-E8M0: roundtrip failure ("+std::to_string(erros)+" mismatches) in "+nome_banco);
+        }
+        limpar_temp();
+        return BancoComprimidoDeltaE8M0{dst_dev,uint32_t(bytes_c),bytes_alinhados};
+    } catch(...) {
+        limpar_temp();
+        if(dst_dev) (void)hipFree(dst_dev);
+        throw;
+    }
+}
+#endif
+
+/**
+ * Carga única: plano, alocação, zeragem, carga dos pesos e compressão in-place `Int8-6b-Patch` + `Delta-E8M0`.
  *
  * @param r residente (opções preenchidas)
  * @return void
@@ -318,6 +424,28 @@ void carregar(Residente& r) {
         std::fflush(stdout);
         return;
     }
+#elif defined(MK395_MODELO_MUSE_GLIMMER_1_5)
+    {
+        using namespace megakernel::host_win::glimmer15;
+        const ModoCargaGlimmer15 modo_g15=(r.o.gdn_mxfp4!=0)
+            ? ModoCargaGlimmer15::FastMXFP4
+            : ModoCargaGlimmer15::NormalINT8;
+        r.pesos_glimmer15=std::make_unique<PesosGlimmer15GPU>(
+            carregar_pesos_glimmer15_gpu(std::filesystem::path(r.o.pesos),modo_g15,r.o.mxfp4_delta_e8m0,true));
+        r.tabela_glimmer15_abi=exportar_abi_glimmer15(*r.pesos_glimmer15);
+        r.bancos.clear();
+        r.bancos.push_back({reinterpret_cast<uint64_t>(&r.tabela_glimmer15_abi),
+                            uint64_t(sizeof(r.tabela_glimmer15_abi))});
+        const double seg=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+        std::printf("RESULTADO load modelo=muse-glimmer-1.5 modo=%s delta_e8m0=%d bancos_peso=1 "
+                    "bancos_bytes=%llu lossless_saved_bytes=%llu tempo_total=%.1fs\n",
+                    (modo_g15==ModoCargaGlimmer15::FastMXFP4) ? "fast_mxfp4" : "normal_int8",
+                    int(r.o.mxfp4_delta_e8m0),
+                    (unsigned long long)r.pesos_glimmer15->bytes_alocados_total,
+                    (unsigned long long)r.pesos_glimmer15->bytes_economizados_lossless,seg);
+        std::fflush(stdout);
+        return;
+    }
 #else
     const json::Valor cfg=ler_config(r.o.config);
     r.plano=montar_plano(r.o.cabecalhos,cfg,r.o.contexto,r.o.lote,r.o.m,r.o.gdn_mxfp4);
@@ -328,27 +456,62 @@ void carregar(Residente& r) {
     auto alinhar256=[](uint64_t n) -> uint64_t { return (n+255ull)&~255ull; };
     auto eh_moe_delta=[&](const Banco& b) -> bool {
         return r.o.mxfp4_delta_e8m0 && b.classe=="peso" && b.dtype=="E8M0" &&
-               b.camada>=0 && b.camada<int(dimensoes_modelo::CAMADAS);
+               b.camada>=0 && b.camada<=int(dimensoes_modelo::CAMADA_MTP);
+    };
+    auto eh_densa_delta=[&](const Banco& b) -> bool {
+#if defined(MK395_MODELO_QWEN4_35B_A3B)
+        // No Qwen4-35B-A3B, manter as escalas E8M0 das densas brutas (+17,2 MiB em --fast) evita o desvio/espera
+        // de decodificação Delta-E8M0 na pré-carga dos kernels densos e do MTP, preservando o Flash-Next intocado.
+        (void)b;
+        return false;
+#else
+        return r.o.mxfp4_delta_e8m0 && b.classe=="peso" && b.dtype=="E8M0_DENSA";
+#endif
+    };
+    auto eh_alvo_delta=[&](const Banco& b) -> bool {
+        return eh_moe_delta(b) || eh_densa_delta(b);
+    };
+    auto eh_i8_p6b=[](const Banco& b) -> bool {
+        uint32_t lin=0u,col=0u,passo=0u;
+        return descrever_banco_int8_6b_patch(b,lin,col,passo);
     };
     auto eh_bitpack_int8=[](const Banco& b) -> bool {
         return b.classe=="peso" && b.dtype=="U8_BITPACK_I8";
     };
-    uint64_t total_perm=0,total_moe_bruto=0,bytes=0;
+    uint64_t total_perm=0,total_moe_bruto=0,total_i8_bruto=0,bytes=0;
     for(const uint32_t i:indices) {
         const auto& b=r.plano.bancos[i];
         if(eh_bitpack_int8(b)) continue;
-        if(eh_moe_delta(b)) total_moe_bruto+=alinhar256(b.bytes);
+        if(eh_alvo_delta(b)) total_moe_bruto+=alinhar256(b.bytes);
+        else if(eh_i8_p6b(b)) total_i8_bruto+=alinhar256(b.bytes);
         else total_perm+=alinhar256(b.bytes);
         bytes+=b.bytes;
     }
     void* arena_perm=nullptr;
     void* arena_moe=nullptr;
+    void* arena_i8_bruta=nullptr;
     bool moe_no_host=false;
+    bool i8_no_host=false;
     auto alinhar4k=[](uint64_t n) -> uint64_t { return (n+4095ull)&~4095ull; };
     if(total_perm) {
         total_perm=alinhar4k(total_perm);
         HIPR(hipMalloc(&arena_perm,size_t(total_perm)));
         r.arenas.push_back(arena_perm);
+    }
+    if(total_i8_bruto) {
+        total_i8_bruto=alinhar4k(total_i8_bruto);
+        const hipError_t erro_i8=hipMalloc(&arena_i8_bruta,size_t(total_i8_bruto));
+#if !defined(_WIN32)
+        if(erro_i8==hipErrorOutOfMemory) {
+            (void)hipGetLastError();
+            arena_i8_bruta=nullptr;
+            HIPR(hipHostMalloc(&arena_i8_bruta,size_t(total_i8_bruto),hipHostMallocDefault));
+            i8_no_host=true;
+            std::printf("arena I8 bruta na RAM ate a compressao Int8-6b-Patch: %.2f GiB\n",total_i8_bruto/1073741824.0);
+        } else
+#endif
+        HIPR(erro_i8);
+        if(!i8_no_host) r.arenas.push_back(arena_i8_bruta);
     }
     if(total_moe_bruto) {
         total_moe_bruto=alinhar4k(total_moe_bruto);
@@ -361,13 +524,13 @@ void carregar(Residente& r) {
             arena_moe=nullptr;
             HIPR(hipHostMalloc(&arena_moe,size_t(total_moe_bruto),hipHostMallocDefault));
             moe_no_host=true;
-            std::printf("arena MoE bruta na RAM ate a compressao: %.2f GiB\n",total_moe_bruto/1073741824.0);
+            std::printf("arena MoE/densa E8M0 bruta na RAM ate a compressao: %.2f GiB\n",total_moe_bruto/1073741824.0);
         } else
 #endif
         HIPR(erro_moe);
         if(!moe_no_host) r.arenas.push_back(arena_moe);
     }
-    uint64_t off_perm=0,off_moe=0;
+    uint64_t off_perm=0,off_moe=0,off_i8=0;
     r.bancos.reserve(indices.size());
     for(const uint32_t i:indices) {
         auto& b=r.plano.bancos[i];
@@ -377,9 +540,12 @@ void carregar(Residente& r) {
             b.endereco=0;
             continue;
         }
-        if(eh_moe_delta(b)) {
+        if(eh_alvo_delta(b)) {
             end=reinterpret_cast<uint64_t>(arena_moe)+off_moe;
             off_moe+=alinhar256(b.bytes);
+        } else if(eh_i8_p6b(b)) {
+            end=reinterpret_cast<uint64_t>(arena_i8_bruta)+off_i8;
+            off_i8+=alinhar256(b.bytes);
         } else {
             end=reinterpret_cast<uint64_t>(arena_perm)+off_perm;
             off_perm+=alinhar256(b.bytes);
@@ -390,6 +556,10 @@ void carregar(Residente& r) {
     const auto a1=std::chrono::steady_clock::now();
     if(arena_perm) {
         HIPR(hipMemset(arena_perm,0,size_t(total_perm)));
+        HIPR(hipDeviceSynchronize());
+    }
+    if(arena_i8_bruta) {
+        HIPR(hipMemset(arena_i8_bruta,0,size_t(total_i8_bruto)));
         HIPR(hipDeviceSynchronize());
     }
     if(arena_moe) {
@@ -500,6 +670,87 @@ void carregar(Residente& r) {
             throw;
         }
     }
+    if(total_i8_bruto) {
+        struct ItemP6B {
+            size_t pos=0;
+            uint64_t bytes_comp=0;
+            uint64_t bytes_alinhados256=0;
+            void* tmp_dev=nullptr;
+            bool comprimido=false;
+        };
+        std::vector<ItemP6B> itens_p6b;
+        size_t qtd_p6b_comp=0u,qtd_p6b_bruto=0u;
+        uint64_t bruto_p6b=0u,comp_p6b=0u,aloc_p6b=0u;
+        try {
+            for(size_t pos=0;pos<indices.size();++pos) {
+                auto& b=r.plano.bancos[indices[pos]];
+                uint32_t lin=0u,col=0u,passo=0u;
+                if(!descrever_banco_int8_6b_patch(b,lin,col,passo)) continue;
+                const uint64_t fisicos_atuais=alinhar256(b.bytes);
+                auto comp=int8_6b_patch_lossless::comprimir_um_banco_int8_6b_patch_hip(
+                    reinterpret_cast<const int8_t*>(b.endereco),lin,col,passo,fisicos_atuais,b.nome);
+                bruto_p6b+=fisicos_atuais;
+                if(comp.ptr_dev!=nullptr) {
+                    itens_p6b.push_back({pos,comp.bytes_comp,comp.bytes_alinhados256,comp.ptr_dev,true});
+                    comp_p6b+=comp.bytes_comp;
+                    aloc_p6b+=comp.bytes_alinhados256;
+                    ++qtd_p6b_comp;
+                } else {
+                    itens_p6b.push_back({pos,b.bytes,fisicos_atuais,nullptr,false});
+                    comp_p6b+=b.bytes;
+                    aloc_p6b+=fisicos_atuais;
+                    ++qtd_p6b_bruto;
+                }
+            }
+            if(aloc_p6b) {
+                const uint64_t total_p6b_aloc=alinhar4k(aloc_p6b);
+                void* arena_i8_p6b=nullptr;
+                HIPR(hipMalloc(&arena_i8_p6b,size_t(total_p6b_aloc)));
+                r.arenas.push_back(arena_i8_p6b);
+                uint64_t off_p6b=0u;
+                for(auto& it:itens_p6b) {
+                    auto& b=r.plano.bancos[indices[it.pos]];
+                    const uint64_t novo_end=reinterpret_cast<uint64_t>(arena_i8_p6b)+off_p6b;
+                    if(it.comprimido) {
+                        HIPR(hipMemcpy(reinterpret_cast<void*>(novo_end),it.tmp_dev,size_t(it.bytes_alinhados256),
+                                       hipMemcpyDeviceToDevice));
+                        HIPR(hipFree(it.tmp_dev));
+                        it.tmp_dev=nullptr;
+                        r.bancos[it.pos]={novo_end,it.bytes_alinhados256};
+                        b.endereco=novo_end;
+                        b.bytes_int8_p6b=it.bytes_comp;
+                        bytes-=b.bytes;
+                        bytes+=it.bytes_alinhados256;
+                    } else {
+                        HIPR(hipMemcpy(reinterpret_cast<void*>(novo_end),reinterpret_cast<const void*>(b.endereco),
+                                       size_t(it.bytes_alinhados256),
+                                       i8_no_host ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice));
+                        r.bancos[it.pos]={novo_end,b.bytes};
+                        b.endereco=novo_end;
+                        b.bytes_int8_p6b=0u;
+                    }
+                    off_p6b+=it.bytes_alinhados256;
+                }
+                HIPR(hipDeviceSynchronize());
+            }
+            if(i8_no_host) {
+                HIPR(hipHostFree(arena_i8_bruta));
+                arena_i8_bruta=nullptr;
+            }
+            if(arena_i8_bruta) {
+                HIPR(hipFree(arena_i8_bruta));
+                r.arenas.erase(std::remove(r.arenas.begin(),r.arenas.end(),arena_i8_bruta),r.arenas.end());
+                arena_i8_bruta=nullptr;
+            }
+            std::printf("RESULTADO int8_6b_patch_residente bancos_comp=%zu bancos_brutos=%zu bruto_bytes=%llu "
+                        "comp_bytes=%llu alocado_bytes=%llu vram_liberada_mib=%.2f erros_roundtrip=0\n",
+                        qtd_p6b_comp,qtd_p6b_bruto,(unsigned long long)bruto_p6b,(unsigned long long)comp_p6b,
+                        (unsigned long long)aloc_p6b,(double(bruto_p6b)-double(aloc_p6b))/1048576.0);
+        } catch(...) {
+            for(auto& it:itens_p6b) if(it.tmp_dev) (void)hipFree(it.tmp_dev);
+            throw;
+        }
+    }
     if(r.o.mxfp4_delta_e8m0) {
         constexpr uint64_t BYTES_BRUTOS_MOE =
             uint64_t(dimensoes_modelo::MOE_LINHAS_ROTEADOR) *
@@ -511,46 +762,74 @@ void carregar(Residente& r) {
             uint32_t bytes_comp=0;
             uint64_t bytes_alinhados256=0;
             void* tmp_dev=nullptr;
+            bool comprimido=false;
         };
         std::vector<ItemComp> itens;
-        size_t qtd_moe=0u;
+        size_t qtd_moe=0u,qtd_densa_comp=0u,qtd_densa_bruta=0u;
         uint64_t bruto_moe=0u,comp_moe=0u,aloc_moe=0u;
         try {
             for(size_t pos=0;pos<indices.size();++pos) {
                 auto& b=r.plano.bancos[indices[pos]];
-                if(!eh_moe_delta(b)) continue;
-                auto comp=mxfp4_delta_e8m0::comprimir_um_banco_moe_delta_e8m0_hip<NUM_SB_MOE_ESPERADO>(
-                    reinterpret_cast<const uint8_t*>(b.endereco),uint32_t(b.bytes),b.nome);
-                if(comp.bytes_alinhados256>=b.bytes) {
-                    (void)hipFree(comp.ptr_dev);
-                    throw std::runtime_error("delta_e8m0_residente: MoE bank without a net byte reduction ("+
-                                             std::to_string(comp.bytes_alinhados256)+" >= "+std::to_string(b.bytes)+
-                                             "): "+b.nome);
+                if(eh_moe_delta(b)) {
+                    auto comp=mxfp4_delta_e8m0::comprimir_um_banco_moe_delta_e8m0_hip<NUM_SB_MOE_ESPERADO>(
+                        reinterpret_cast<const uint8_t*>(b.endereco),uint32_t(b.bytes),b.nome);
+                    if(comp.bytes_alinhados256>=b.bytes) {
+                        (void)hipFree(comp.ptr_dev);
+                        throw std::runtime_error("delta_e8m0_residente: MoE bank without a net byte reduction ("+
+                                                 std::to_string(comp.bytes_alinhados256)+" >= "+std::to_string(b.bytes)+
+                                                 "): "+b.nome);
+                    }
+                    itens.push_back({pos,comp.bytes_comp,comp.bytes_alinhados256,comp.ptr_dev,true});
+                    bruto_moe+=b.bytes;
+                    comp_moe+=comp.bytes_comp;
+                    aloc_moe+=comp.bytes_alinhados256;
+                    ++qtd_moe;
+                } else if(eh_densa_delta(b)) {
+                    const uint64_t fisicos_atuais=alinhar256(b.bytes);
+                    auto comp=comprimir_um_banco_densa_delta_e8m0_hip(
+                        reinterpret_cast<const uint8_t*>(b.endereco),uint32_t(b.bytes),fisicos_atuais,b.nome);
+                    bruto_moe+=fisicos_atuais;
+                    if(comp.ptr_dev!=nullptr) {
+                        itens.push_back({pos,comp.bytes_comp,comp.bytes_alinhados256,comp.ptr_dev,true});
+                        comp_moe+=comp.bytes_comp;
+                        aloc_moe+=comp.bytes_alinhados256;
+                        ++qtd_densa_comp;
+                    } else {
+                        itens.push_back({pos,uint32_t(b.bytes),fisicos_atuais,nullptr,false});
+                        comp_moe+=b.bytes;
+                        aloc_moe+=fisicos_atuais;
+                        ++qtd_densa_bruta;
+                    }
                 }
-                itens.push_back({pos,comp.bytes_comp,comp.bytes_alinhados256,comp.ptr_dev});
-                bruto_moe+=b.bytes;
-                comp_moe+=comp.bytes_comp;
-                aloc_moe+=comp.bytes_alinhados256;
-                ++qtd_moe;
             }
             void* arena_comp=nullptr;
             if(aloc_moe) {
-                HIPR(hipMalloc(&arena_comp,size_t(aloc_moe)));
+                HIPR(hipMalloc(&arena_comp,size_t(alinhar4k(aloc_moe))));
                 r.arenas.push_back(arena_comp);
                 uint64_t off_c=0;
                 for(auto& it:itens) {
                     auto& b=r.plano.bancos[indices[it.pos]];
                     const uint64_t novo_end=reinterpret_cast<uint64_t>(arena_comp)+off_c;
-                    HIPR(hipMemcpy(reinterpret_cast<void*>(novo_end),it.tmp_dev,size_t(it.bytes_alinhados256),hipMemcpyDeviceToDevice));
-                    HIPR(hipFree(it.tmp_dev));
-                    it.tmp_dev=nullptr;
-                    r.bancos[it.pos]={novo_end,it.bytes_alinhados256};
-                    b.endereco=novo_end;
-                    b.bytes_delta_e8m0=it.bytes_comp;
-                    bytes-=b.bytes;
-                    bytes+=it.bytes_alinhados256;
+                    if(it.comprimido) {
+                        HIPR(hipMemcpy(reinterpret_cast<void*>(novo_end),it.tmp_dev,size_t(it.bytes_alinhados256),hipMemcpyDeviceToDevice));
+                        HIPR(hipFree(it.tmp_dev));
+                        it.tmp_dev=nullptr;
+                        r.bancos[it.pos]={novo_end,it.bytes_alinhados256};
+                        b.endereco=novo_end;
+                        b.bytes_delta_e8m0=it.bytes_comp;
+                        bytes-=b.bytes;
+                        bytes+=it.bytes_alinhados256;
+                    } else {
+                        HIPR(hipMemcpy(reinterpret_cast<void*>(novo_end),reinterpret_cast<const void*>(b.endereco),
+                                       size_t(it.bytes_alinhados256),
+                                       moe_no_host ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice));
+                        r.bancos[it.pos]={novo_end,b.bytes};
+                        b.endereco=novo_end;
+                        b.bytes_delta_e8m0=0u;
+                    }
                     off_c+=it.bytes_alinhados256;
                 }
+                HIPR(hipDeviceSynchronize());
             }
             if(moe_no_host) {
                 HIPR(hipHostFree(arena_moe));
@@ -565,10 +844,10 @@ void carregar(Residente& r) {
             for(auto& it:itens) if(it.tmp_dev) (void)hipFree(it.tmp_dev);
             throw;
         }
-        std::printf("RESULTADO delta_e8m0_residente bancos=%zu bruto_bytes=%llu comp_bytes=%llu alocado_bytes=%llu "
-                    "vram_liberada_gib=%.3f erros_roundtrip=0\n",
-                    qtd_moe,(unsigned long long)bruto_moe,(unsigned long long)comp_moe,(unsigned long long)aloc_moe,
-                    (double(bruto_moe)-double(aloc_moe))/1073741824.0);
+        std::printf("RESULTADO delta_e8m0_residente bancos=%zu bancos_densos_comp=%zu bancos_densos_brutos=%zu "
+                    "bruto_bytes=%llu comp_bytes=%llu alocado_bytes=%llu vram_liberada_gib=%.3f erros_roundtrip=0\n",
+                    qtd_moe,qtd_densa_comp,qtd_densa_bruta,(unsigned long long)bruto_moe,(unsigned long long)comp_moe,
+                    (unsigned long long)aloc_moe,(double(bruto_moe)-double(aloc_moe))/1073741824.0);
     }
     std::printf("RESULTADO load bancos_peso=%zu bancos_bytes=%llu tempo_total=%.1fs\n",r.bancos.size(),
                 (unsigned long long)bytes,std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count());
@@ -745,7 +1024,13 @@ std::string estado_JSON(const Residente& r) {
  */
 int main(int argc,char** argv) {
     try {
-        const auto o=ler_opcoes(argc,argv);
+#if defined(_WIN32)
+        (void)argc;(void)argv;
+        if(!CRT_em_UTF8()) throw std::runtime_error("the C runtime does not support the UTF-8 locale");
+        const auto o=ler_opcoes(argumentos_UTF8());
+#else
+        const auto o=ler_opcoes({argv+1,argv+argc});
+#endif
         Residente r;
         r.o=o;
         std::printf("resident start pid=%lu controle=%s pesos=%s cabecalhos=%s gdn_mxfp4=%d mxfp4_delta_e8m0=%d\n",pid_processo_atual(),

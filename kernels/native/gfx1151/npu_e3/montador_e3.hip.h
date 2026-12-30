@@ -20,6 +20,7 @@
 #include "saida_densa_e3.hip.h"
 #include "../dimensoes_modelo.h"
 #include "energia_maxima_e3.hip.h"
+#include "arbitro_npu_multiprocesso.h"
 #include <hip/hip_ext.h>
 #include "api_xrt_e3.h"
 #include <algorithm>
@@ -84,7 +85,7 @@ inline void exigir_forma_shared_E3(const Forma &forma, int k_esp, int n_esp, con
 /** Indica se a camada `c` (`0 .. num_camadas - 1`) pode receber lotes `moe_roteado` na política ativa.
  * @param c índice da camada (`0 .. num_camadas - 1`)
  * @param num_camadas total de camadas do modelo
- * @param roti_so_qsa verdadeiro no `Flash-Next` em modo `auto` (`lotes_roti_cfg == -1`), onde apenas janelas QSA usam `moe_roteado`
+ * @param roti_so_qsa verdadeiro em modo `auto` (`lotes_roti_cfg == -1`) no `Flash-Next` ou em GPUs `>= 20` WGPs no `Qwen4`, onde apenas janelas QSA usam `moe_roteado`
  * @return bool verdadeiro nas camadas QSA e nas camadas GDN imediatamente anteriores a uma QSA (`Onda B` cruzada com `Onda A` da QSA) */
 constexpr bool camada_elegivel_b_pool_roti_E3(size_t c, size_t num_camadas, bool roti_so_qsa) noexcept {
   if (!roti_so_qsa) return true;
@@ -98,9 +99,12 @@ constexpr bool camada_elegivel_b_pool_roti_E3(size_t c, size_t num_camadas, bool
  * @param num_camadas camadas MoE do modelo (`40` no Qwen4, `48` no Flash-Next)
  * @param com_shared verdadeiro quando `shared_expert` `GU+DN` está ativo
  * @param com_roti verdadeiro quando lotes agrupados de especialistas roteados `moe_G8_*` estão ativos
- * @param roti_so_qsa verdadeiro quando `B_pool` é montado apenas nas camadas que alimentam janelas QSA (`Flash-Next` em `auto`)
- * @return size_t bytes arredondados a 64 KiB */
-inline size_t bytes_BO_moe_E3(size_t num_camadas, bool com_shared, bool com_roti, bool roti_so_qsa = false) {
+ * @param roti_so_qsa verdadeiro quando `B_pool` é montado apenas nas camadas que alimentam janelas QSA
+ * @param orc orçamento adaptativo de cache e anéis pela RAM física do host
+ * @return size_t bytes arredondados a 64 KiB
+ * @llmdoc Reflete exatamente a alocação real de `ProgramaSharedExpertE3::montar` em `128 GB`, `64 GB` e `48 GB`. */
+inline size_t bytes_BO_moe_E3(size_t num_camadas, bool com_shared, bool com_roti, bool roti_so_qsa = false,
+                              const OrcamentoBOE3 &orc = calcular_orcamento_bo_E3()) {
   const auto arredondar = [](size_t bytes) { return (bytes + 65535u) / 65536u * 65536u; };
   size_t total = 0u;
   if (com_shared) {
@@ -110,21 +114,21 @@ inline size_t bytes_BO_moe_E3(size_t num_camadas, bool com_shared, bool com_roti
     const size_t c_dn = arredondar(size_t(LINHAS_MACRO_SHARED_E3) * size_t(N_SHARED_DN_E3) * 2u);
     const size_t b_gu = arredondar(size_t(N_SHARED_GU_E3) * size_t(K_SHARED_GU_E3 / 8) * 9u);
     const size_t b_dn = arredondar(size_t(N_SHARED_DN_E3) * size_t(K_SHARED_DN_E3 / 8) * 9u);
-    total += size_t(SLOTS_ANEL_SHARED_E3) * (a_gu + c_gu + a_dn + c_dn) + num_camadas * (b_gu + b_dn);
+    total += size_t(orc.slots_shared) * (a_gu + c_gu + a_dn + c_dn) + num_camadas * (b_gu + b_dn);
   }
   if (com_roti) {
-    constexpr size_t m_tot = size_t(GRUPOS_MOE_ROTEADO_E3) * size_t(M_MAX_SLOT_MOE_ROTEADO_E3);
+    const size_t m_tot = size_t(GRUPOS_MOE_ROTEADO_E3) * size_t(orc.m_max_roti);
     const size_t a_gu = arredondar(m_tot * size_t(K_SHARED_GU_E3 / 8) * 9u);
     const size_t c_gu = arredondar(m_tot * size_t(N_SHARED_GU_E3) * 2u);
     const size_t a_dn = arredondar(m_tot * size_t(K_SHARED_DN_E3 / 8) * 9u);
     const size_t c_dn = arredondar(m_tot * size_t(N_SHARED_DN_E3) * 2u);
-    const size_t pool_b_gu = arredondar(size_t(E_CACHE_MOE_ROTEADO_E3) * size_t(N_SHARED_GU_E3) * size_t(K_SHARED_GU_E3 / 8) * 9u);
-    const size_t pool_b_dn = arredondar(size_t(E_CACHE_MOE_ROTEADO_E3) * size_t(N_SHARED_DN_E3) * size_t(K_SHARED_DN_E3 / 8) * 9u);
+    const size_t pool_b_gu = arredondar(size_t(orc.e_cache_roti) * size_t(N_SHARED_GU_E3) * size_t(K_SHARED_GU_E3 / 8) * 9u);
+    const size_t pool_b_dn = arredondar(size_t(orc.e_cache_roti) * size_t(N_SHARED_DN_E3) * size_t(K_SHARED_DN_E3 / 8) * 9u);
     size_t cam_roti = 0u;
     for (size_t c = 0u; c < num_camadas; ++c) {
       if (camada_elegivel_b_pool_roti_E3(c, num_camadas, roti_so_qsa)) ++cam_roti;
     }
-    total += size_t(SLOTS_ANEL_MOE_ROTEADO_E3) * (a_gu + c_gu + a_dn + c_dn) + cam_roti * (pool_b_gu + pool_b_dn);
+    total += size_t(orc.slots_roti) * (a_gu + c_gu + a_dn + c_dn) + cam_roti * (pool_b_gu + pool_b_dn);
   }
   return total;
 }
@@ -267,9 +271,8 @@ class SessaoE3 final : public ControleSessaoE3 {
       quantidade_argumentos = validar_assinatura_programa_E3(kernels[0]);
       dispositivo.register_xclbin(*binario);
       try {
-        contexto = std::make_unique<xrt::hw_context>(
-            dispositivo, binario->get_uuid(),
-            xrt::hw_context::cfg_param_type{{"gops", 50000u}});
+        const auto qos = selecionar_qos_hw_context_E3<xrt::hw_context::cfg_param_type>(false);
+        contexto = std::make_unique<xrt::hw_context>(dispositivo, binario->get_uuid(), qos);
       } catch (const std::exception &ex_qos) {
         std::fprintf(stderr, "NPU E3 notice: hw_context gops=50000 unavailable (%s); using default QoS context\n",
                      ex_qos.what());
@@ -400,7 +403,11 @@ class SessaoE3 final : public ControleSessaoE3 {
     bool ativo = false;
     bool ativo_shared = false;
     bool ativo_roti = false;
-    int32_t lotes_roti_cfg = -1; ///< `-1` = auto por `S`, `0` = desligado, `1..16` = `x256`, `101..116` = `x512`
+    int32_t lotes_roti_cfg = -1; ///< `-1` = auto por `S`, `-2` = eco, `0` = desligado, `1..16` = `x256`, `101..116` = `x512`
+    uint32_t slots_shared_ativos = SLOTS_ANEL_SHARED_E3;
+    uint32_t slots_roti_ativos = SLOTS_ANEL_MOE_ROTEADO_E3;
+    uint32_t m_max_roti_ativo = M_MAX_SLOT_MOE_ROTEADO_E3;
+    uint32_t e_cache_roti_ativo = E_CACHE_MOE_ROTEADO_E3;
 
     Forma forma_gu_2048{};
     std::array<std::unique_ptr<xrt::bo>, 3> inst_sh_gu; ///< `[0]=2048, [1]=4096, [2]=8192`
@@ -415,6 +422,9 @@ class SessaoE3 final : public ControleSessaoE3 {
     CaixaSinalSharedE3 *caixas = nullptr;
     std::vector<std::unique_ptr<xrt::bo>> B_gu;
     std::vector<std::unique_ptr<xrt::bo>> B_dn;
+    std::vector<std::vector<float>> esc_sh_gate_host;
+    std::vector<std::vector<float>> esc_sh_up_host;
+    std::vector<const float *> esc_sh_down_gpu;
     std::vector<EntradaCamadaSharedMontagemE3> bancos_moe_gpu;
 
     std::array<std::array<std::unique_ptr<xrt::bo>, 2>, 2> inst_roti_gu; ///< `[forma 256/512][ping 0/1]`
@@ -444,11 +454,11 @@ class SessaoE3 final : public ControleSessaoE3 {
     size_t bytes_B_roti_gu = 0, bytes_B_roti_dn = 0;
     uint64_t prazo_ciclos = 0;
 
-    /** Monta instruções `GU+DN` (`shared` `2k/4k/8k` e `moe_G8` `256/512`), anéis coerentes, streams auxiliares e BOs `B_gu/B_dn` (`0 B` VRAM). */
+    /** Monta instruções `GU+DN` (`shared` `2k/4k/8k` e `moe_G8` `256/512`), anéis coerentes adaptativos e BOs `B_gu/B_dn` (`0 B` VRAM). */
     void montar(xrt::device &dispositivo, ProgramaCarregado &base_denso, SessaoE3 &grafo, int dev_hip,
                 const std::filesystem::path &dir,
                 const std::vector<EntradaCamadaSharedMontagemE3> &entradas_shared,
-                bool habilitar_shared, int32_t lotes_moe_cfg) {
+                bool habilitar_shared, int32_t lotes_moe_cfg, const OrcamentoBOE3 &orc) {
       const auto *admissao = grafo.obter_admissao_normal();
       grafo.exigir_escopo();
       if constexpr (!MODELO_SUPORTA_SHARED_E3) {
@@ -457,10 +467,27 @@ class SessaoE3 final : public ControleSessaoE3 {
       if (entradas_shared.empty() || (!habilitar_shared && lotes_moe_cfg == 0)) return;
       if (entradas_shared.size() != size_t(dimensoes_modelo::CAMADAS))
         throw std::invalid_argument("MoE E3 assembly requires all model layers");
+      if (!orc.slots_shared || orc.slots_shared > SLOTS_ANEL_SHARED_E3 ||
+          !orc.slots_roti || orc.slots_roti > SLOTS_ANEL_MOE_ROTEADO_E3 ||
+          (orc.m_max_roti != 256u && orc.m_max_roti != 512u) || orc.m_max_roti > M_MAX_SLOT_MOE_ROTEADO_E3 ||
+          !orc.e_cache_roti || orc.e_cache_roti > E_CACHE_MOE_ROTEADO_E3)
+        throw std::invalid_argument("MoE E3 adaptive BO budget outside ring/cache bounds");
+      slots_shared_ativos = orc.slots_shared;
+      slots_roti_ativos = orc.slots_roti;
+      m_max_roti_ativo = orc.m_max_roti;
+      e_cache_roti_ativo = orc.e_cache_roti;
       bancos_moe_gpu = entradas_shared;
       for (size_t c = 0; c < entradas_shared.size(); ++c) {
         const auto &e = entradas_shared[c];
-        if (e.camada != uint32_t(c) || !e.gate_w || !e.gate_s || !e.up_w || !e.up_s || !e.down_w || !e.down_s ||
+        const bool tem_sh_i8 =
+            (e.shared_gate_i8 && e.shared_gate_esc && e.shared_up_i8 && e.shared_up_esc &&
+             e.shared_down_i8 && e.shared_down_esc);
+        const bool parcial_sh_i8 = !tem_sh_i8 &&
+            (e.shared_gate_i8 || e.shared_gate_esc || e.shared_up_i8 || e.shared_up_esc ||
+             e.shared_down_i8 || e.shared_down_esc);
+        const bool exige_mx = (lotes_moe_cfg != 0) || !tem_sh_i8;
+        if (e.camada != uint32_t(c) || parcial_sh_i8 ||
+            (exige_mx && (!e.gate_w || !e.gate_s || !e.up_w || !e.up_s || !e.down_w || !e.down_s)) ||
             (lotes_moe_cfg != 0 && !e.roteador_w))
           throw std::invalid_argument("MoE E3 assembly received incomplete or unsorted layer pointers");
       }
@@ -508,7 +535,7 @@ class SessaoE3 final : public ControleSessaoE3 {
               nome_metadados_densa_lr_urtp_E3(MS_SH[i], K_SHARED_DN_E3, N_SHARED_DN_E3),
               MS_SH[i], K_SHARED_DN_E3, N_SHARED_DN_E3, inst_sh_dn[i], ninstr_sh_dn[i]);
         }
-        for (uint32_t s = 0; s < SLOTS_ANEL_SHARED_E3; ++s) {
+        for (uint32_t s = 0; s < slots_shared_ativos; ++s) {
           A_gu[s].montar(dispositivo, grp_A, 4u * bytes_A_gu_2k, admissao);
           C_gu[s].montar(dispositivo, grp_C, 4u * bytes_C_gu_2k, admissao);
           A_dn[s].montar(dispositivo, grp_A, 4u * bytes_A_dn_2k, admissao);
@@ -519,8 +546,8 @@ class SessaoE3 final : public ControleSessaoE3 {
         }
         void *mem_cx = nullptr;
         verificar_orquestracao_HIP(
-            hipHostMalloc(&mem_cx, size_t(SLOTS_ANEL_SHARED_E3) * sizeof(CaixaSinalSharedE3), hipHostMallocCoherent));
-        std::memset(mem_cx, 0, size_t(SLOTS_ANEL_SHARED_E3) * sizeof(CaixaSinalSharedE3));
+            hipHostMalloc(&mem_cx, size_t(slots_shared_ativos) * sizeof(CaixaSinalSharedE3), hipHostMallocCoherent));
+        std::memset(mem_cx, 0, size_t(slots_shared_ativos) * sizeof(CaixaSinalSharedE3));
         caixas = static_cast<CaixaSinalSharedE3 *>(mem_cx);
 
         const size_t num_cam = entradas_shared.size();
@@ -530,35 +557,79 @@ class SessaoE3 final : public ControleSessaoE3 {
           throw std::logic_error("MoE E3 C_dn buffer smaller than B_gu + B_dn staging footprint");
         B_gu.resize(num_cam);
         B_dn.resize(num_cam);
+        esc_sh_gate_host.assign(num_cam, {});
+        esc_sh_up_host.assign(num_cam, {});
+        esc_sh_down_gpu.assign(num_cam, nullptr);
+        std::vector<float> tmp_esc_down(size_t(N_SHARED_DN_REAL_E3), 0.0f);
+        auto copiar_validar_escala_sh = [&](const float *ptr_gpu, size_t n, std::vector<float> &dst_host,
+                                            const char *rotulo, size_t camada_idx) {
+          dst_host.assign(n, 0.0f);
+          verificar_orquestracao_HIP(hipMemcpy(dst_host.data(), ptr_gpu, n * sizeof(float), hipMemcpyDeviceToHost));
+          for (size_t idx = 0; idx < n; ++idx) {
+            if (!std::isfinite(dst_host[idx])) {
+              throw std::runtime_error("non-finite INT8 shared_expert " + std::string(rotulo) +
+                                       " scale at layer " + std::to_string(camada_idx) +
+                                       ", row " + std::to_string(idx));
+            }
+          }
+        };
         for (size_t c = 0; c < num_cam; ++c) {
           B_gu[c] = std::make_unique<xrt::bo>(dispositivo, cap_B_gu, xrt::bo::flags::host_only, grp_B);
           B_dn[c] = std::make_unique<xrt::bo>(dispositivo, cap_B_dn, xrt::bo::flags::host_only, grp_B);
+          const auto &e = entradas_shared[c];
+          if (e.shared_gate_i8 != nullptr) {
+            copiar_validar_escala_sh(e.shared_gate_esc, size_t(dimensoes_modelo::MOE_INTERMEDIARIO),
+                                     esc_sh_gate_host[c], "gate", c);
+            copiar_validar_escala_sh(e.shared_up_esc, size_t(dimensoes_modelo::MOE_INTERMEDIARIO),
+                                     esc_sh_up_host[c], "up", c);
+            copiar_validar_escala_sh(e.shared_down_esc, size_t(N_SHARED_DN_REAL_E3),
+                                     tmp_esc_down, "down", c);
+            esc_sh_down_gpu[c] = e.shared_down_esc;
+          }
         }
 
-        // Formata os bancos B_gu e B_dn reusando C_dn[0..7] já mapeados e pré-zerados (`0 B` de `hipMalloc`!).
-        constexpr size_t LOTE_CAM = SLOTS_ANEL_SHARED_E3;
-        for (size_t ini = 0; ini < num_cam; ini += LOTE_CAM) {
-          const size_t fim = std::min(num_cam, ini + LOTE_CAM);
+        // Formata os bancos B_gu e B_dn reusando C_dn[0..slots_shared_ativos-1] já mapeados e pré-zerados (`0 B` de `hipMalloc`!).
+        const size_t lote_cam = size_t(slots_shared_ativos);
+        for (size_t ini = 0; ini < num_cam; ini += lote_cam) {
+          const size_t fim = std::min(num_cam, ini + lote_cam);
           grafo.iniciar_GPU(0);
           for (size_t c = ini; c < fim; ++c) {
             const auto &e = entradas_shared[c];
             uint8_t *dst_gu = static_cast<uint8_t *>(C_dn[c - ini].GPU);
             uint8_t *dst_dn = dst_gu + cap_B_gu;
-            hipLaunchKernelGGL(preparar_B_shared_MXFP4_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
-                               e.gate_w, e.gate_s, dst_gu,
-                               uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), uint32_t(K_SHARED_GU_E3), 8u, 0u,
-                               forma_gu_2048.colunas_unidade);
-            verificar_orquestracao_HIP(hipGetLastError());
-            hipLaunchKernelGGL(preparar_B_shared_MXFP4_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
-                               e.up_w, e.up_s, dst_gu,
-                               uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), uint32_t(K_SHARED_GU_E3), 8u,
-                               uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), forma_gu_2048.colunas_unidade);
-            verificar_orquestracao_HIP(hipGetLastError());
-            hipLaunchKernelGGL(preparar_B_shared_MXFP4_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
-                               e.down_w, e.down_s, dst_dn,
-                               uint32_t(N_SHARED_DN_REAL_E3), uint32_t(K_SHARED_DN_E3), 4u, 0u,
-                               forma_gu_2048.colunas_unidade);
-            verificar_orquestracao_HIP(hipGetLastError());
+            if (e.shared_gate_i8 != nullptr) {
+              hipLaunchKernelGGL(preparar_B_shared_INT8_bruto_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
+                                 e.shared_gate_i8, dst_gu,
+                                 uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), uint32_t(K_SHARED_GU_E3), 0u,
+                                 forma_gu_2048.colunas_unidade);
+              verificar_orquestracao_HIP(hipGetLastError());
+              hipLaunchKernelGGL(preparar_B_shared_INT8_bruto_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
+                                 e.shared_up_i8, dst_gu,
+                                 uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), uint32_t(K_SHARED_GU_E3),
+                                 uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), forma_gu_2048.colunas_unidade);
+              verificar_orquestracao_HIP(hipGetLastError());
+              hipLaunchKernelGGL(preparar_B_shared_INT8_bruto_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
+                                 e.shared_down_i8, dst_dn,
+                                 uint32_t(N_SHARED_DN_REAL_E3), uint32_t(K_SHARED_DN_E3), 0u,
+                                 forma_gu_2048.colunas_unidade);
+              verificar_orquestracao_HIP(hipGetLastError());
+            } else {
+              hipLaunchKernelGGL(preparar_B_shared_MXFP4_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
+                                 e.gate_w, e.gate_s, dst_gu,
+                                 uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), uint32_t(K_SHARED_GU_E3), 8u, 0u,
+                                 forma_gu_2048.colunas_unidade);
+              verificar_orquestracao_HIP(hipGetLastError());
+              hipLaunchKernelGGL(preparar_B_shared_MXFP4_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
+                                 e.up_w, e.up_s, dst_gu,
+                                 uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), uint32_t(K_SHARED_GU_E3), 8u,
+                                 uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), forma_gu_2048.colunas_unidade);
+              verificar_orquestracao_HIP(hipGetLastError());
+              hipLaunchKernelGGL(preparar_B_shared_MXFP4_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
+                                 e.down_w, e.down_s, dst_dn,
+                                 uint32_t(N_SHARED_DN_REAL_E3), uint32_t(K_SHARED_DN_E3), 4u, 0u,
+                                 forma_gu_2048.colunas_unidade);
+              verificar_orquestracao_HIP(hipGetLastError());
+            }
           }
           grafo.comprovar_fluxo0_montagem();
           for (size_t c = ini; c < fim; ++c) {
@@ -571,7 +642,7 @@ class SessaoE3 final : public ControleSessaoE3 {
           grafo.sincronizar(*B_gu[c], XCL_BO_SYNC_BO_TO_DEVICE, bytes_B_gu);
           grafo.sincronizar(*B_dn[c], XCL_BO_SYNC_BO_TO_DEVICE, bytes_B_dn);
         }
-        for (uint32_t s = 0; s < SLOTS_ANEL_SHARED_E3; ++s) {
+        for (uint32_t s = 0; s < slots_shared_ativos; ++s) {
           std::memset(C_dn[s].buffer->map<void *>(), 0, cap_B_gu + bytes_B_dn);
         }
         ativo_shared = true;
@@ -598,8 +669,8 @@ class SessaoE3 final : public ControleSessaoE3 {
           }
           ninstr_dst = static_cast<uint32_t>(art.instrucoes.size() / 4u);
         };
-        constexpr int NUM_FORMAS_RT = (M_MAX_SLOT_MOE_ROTEADO_E3 >= 512u) ? 2 : 1;
-        for (int i = 0; i < NUM_FORMAS_RT; ++i) {
+        const int num_formas_rt = (m_max_roti_ativo >= 512u) ? 2 : 1;
+        for (int i = 0; i < num_formas_rt; ++i) {
           carregar_inst_roti(
               nome_metadados_moe_lr_urtp_E3(MS_RT[i], K_SHARED_GU_E3, N_SHARED_GU_E3),
               MS_RT[i], K_SHARED_GU_E3, N_SHARED_GU_E3, inst_roti_gu[i], ninstr_roti_gu[i], patches_roti_gu[i]);
@@ -607,14 +678,14 @@ class SessaoE3 final : public ControleSessaoE3 {
               nome_metadados_moe_lr_urtp_E3(MS_RT[i], K_SHARED_DN_E3, N_SHARED_DN_E3),
               MS_RT[i], K_SHARED_DN_E3, N_SHARED_DN_E3, inst_roti_dn[i], ninstr_roti_dn[i], patches_roti_dn[i]);
         }
-        constexpr size_t m_cap = size_t(GRUPOS_MOE_ROTEADO_E3) * size_t(M_MAX_SLOT_MOE_ROTEADO_E3);
+        const size_t m_cap = size_t(GRUPOS_MOE_ROTEADO_E3) * size_t(m_max_roti_ativo);
         const size_t cap_a_gu = m_cap * size_t(K_SHARED_GU_E3 / 8) * 9u;
         const size_t cap_c_gu = m_cap * size_t(N_SHARED_GU_E3) * 2u;
         const size_t cap_a_dn = m_cap * size_t(K_SHARED_DN_E3 / 8) * 9u;
         const size_t cap_c_dn = m_cap * size_t(N_SHARED_DN_E3) * 2u;
-        bytes_B_roti_gu = size_t(E_CACHE_MOE_ROTEADO_E3) * bytes_B_gu;
-        bytes_B_roti_dn = size_t(E_CACHE_MOE_ROTEADO_E3) * bytes_B_dn;
-        for (uint32_t s = 0; s < SLOTS_ANEL_MOE_ROTEADO_E3; ++s) {
+        bytes_B_roti_gu = size_t(e_cache_roti_ativo) * bytes_B_gu;
+        bytes_B_roti_dn = size_t(e_cache_roti_ativo) * bytes_B_dn;
+        for (uint32_t s = 0; s < slots_roti_ativos; ++s) {
           A_roti_gu[s].montar(dispositivo, grp_A, cap_a_gu, admissao);
           C_roti_gu[s].montar(dispositivo, grp_C, cap_c_gu, admissao);
           A_roti_dn[s].montar(dispositivo, grp_A, cap_a_dn, admissao);
@@ -625,18 +696,18 @@ class SessaoE3 final : public ControleSessaoE3 {
           std::memset(C_roti_dn[s].host, 0, C_roti_dn[s].capacidade);
         }
 
-        // Seleciona os `E_CACHE_MOE_ROTEADO_E3` especialistas roteados de maior norma L2 do roteador por camada e
+        // Seleciona os `e_cache_roti_ativo` especialistas roteados de maior norma L2 do roteador por camada e
         // pré-formata `B_pool_gu[c]` e `B_pool_dn[c]` reusando `C_roti_dn` (`0 B` de `hipMalloc` extra!).
-        constexpr uint32_t EX_POR_SLOT_STAGING =
-            (M_MAX_SLOT_MOE_ROTEADO_E3 >= 512u) ? (propriedades_modelo::FLASH_NEXT ? 2u : 4u) : 1u;
-        static_assert((E_CACHE_MOE_ROTEADO_E3 % EX_POR_SLOT_STAGING) == 0u,
-                      "E_CACHE_MOE_ROTEADO_E3 must be divisible by EX_POR_SLOT_STAGING");
+        const uint32_t ex_por_slot_staging =
+            (m_max_roti_ativo >= 512u) ? (propriedades_modelo::FLASH_NEXT ? 2u : 4u) : 1u;
+        if ((e_cache_roti_ativo % ex_por_slot_staging) != 0u)
+          throw std::logic_error("MoE E3 active e_cache_roti must be divisible by ex_por_slot_staging");
         const size_t num_cam = entradas_shared.size();
         const size_t cap_pool_gu = arredondar(bytes_B_roti_gu);
         const size_t cap_pool_dn = arredondar(bytes_B_roti_dn);
-        if (cap_c_dn < size_t(EX_POR_SLOT_STAGING) * (bytes_B_gu + bytes_B_dn))
+        if (cap_c_dn < size_t(ex_por_slot_staging) * (bytes_B_gu + bytes_B_dn))
           throw std::logic_error("MoE E3 C_roti_dn buffer too small for B_pool staging");
-        const bool roti_so_qsa = propriedades_modelo::FLASH_NEXT && (lotes_moe_cfg == -1);
+        const bool roti_so_qsa = usar_roti_so_qsa_padrao_E3(lotes_moe_cfg, dev_hip);
         const auto camada_usa_roti = [&](size_t c) noexcept -> bool {
           return camada_elegivel_b_pool_roti_E3(c, num_cam, roti_so_qsa);
         };
@@ -661,17 +732,17 @@ class SessaoE3 final : public ControleSessaoE3 {
         grafo.comprovar_fluxo0_montagem();
 
         const float *normas_host = C_roti_dn[0].buffer->map<const float *>();
-        std::vector<std::array<uint32_t, E_CACHE_MOE_ROTEADO_E3>> ids_cache(num_cam);
+        std::vector<std::vector<uint32_t>> ids_cache(num_cam, std::vector<uint32_t>(e_cache_roti_ativo, 0u));
         for (size_t c = 0; c < num_cam; ++c) {
           if (!camada_usa_roti(c)) continue;
           std::array<uint32_t, dimensoes_modelo::EXPERTS> ord{};
           for (uint32_t e = 0u; e < uint32_t(dimensoes_modelo::EXPERTS); ++e) ord[e] = e;
           const float *nc = normas_host + c * size_t(dimensoes_modelo::EXPERTS);
-          std::partial_sort(ord.begin(), ord.begin() + E_CACHE_MOE_ROTEADO_E3, ord.end(),
+          std::partial_sort(ord.begin(), ord.begin() + e_cache_roti_ativo, ord.end(),
                             [&](uint32_t a, uint32_t b) {
                               return (nc[a] != nc[b]) ? (nc[a] > nc[b]) : (a < b);
                             });
-          std::copy(ord.begin(), ord.begin() + E_CACHE_MOE_ROTEADO_E3, ids_cache[c].begin());
+          std::copy(ord.begin(), ord.begin() + e_cache_roti_ativo, ids_cache[c].begin());
           std::sort(ids_cache[c].begin(), ids_cache[c].end());
           for (const uint32_t e_sel : ids_cache[c]) {
             mascaras_cache_roti[c][e_sel >> 5] |= (1u << (e_sel & 31u));
@@ -679,53 +750,54 @@ class SessaoE3 final : public ControleSessaoE3 {
         }
         std::memset(C_roti_dn[0].host, 0, num_cam * size_t(dimensoes_modelo::EXPERTS) * sizeof(float));
 
-        constexpr uint32_t GRUPOS_POR_PASSO = SLOTS_ANEL_MOE_ROTEADO_E3;
+        const uint32_t grupos_por_passo = slots_roti_ativos;
         for (size_t c = 0; c < num_cam; ++c) {
           if (!camada_usa_roti(c)) continue;
           const auto &e = entradas_shared[c];
           uint8_t *dst_pool_gu = B_pool_gu[c]->map<uint8_t *>();
           uint8_t *dst_pool_dn = B_pool_dn[c]->map<uint8_t *>();
-          for (uint32_t base_k = 0u; base_k < E_CACHE_MOE_ROTEADO_E3; base_k += GRUPOS_POR_PASSO * EX_POR_SLOT_STAGING) {
+          for (uint32_t base_k = 0u; base_k < e_cache_roti_ativo;
+               base_k += grupos_por_passo * ex_por_slot_staging) {
             const uint32_t n_g = std::min<uint32_t>(
-                GRUPOS_POR_PASSO, (E_CACHE_MOE_ROTEADO_E3 - base_k) / EX_POR_SLOT_STAGING);
+                grupos_por_passo, (e_cache_roti_ativo - base_k) / ex_por_slot_staging);
             grafo.iniciar_GPU(0);
             for (uint32_t g4 = 0u; g4 < n_g; ++g4) {
-              const uint32_t k0 = base_k + g4 * EX_POR_SLOT_STAGING;
+              const uint32_t k0 = base_k + g4 * ex_por_slot_staging;
               const uint4 ids4 = make_uint4(
                   ids_cache[c][k0],
-                  (EX_POR_SLOT_STAGING > 1u) ? ids_cache[c][k0 + 1u] : 0u,
-                  (EX_POR_SLOT_STAGING > 2u) ? ids_cache[c][k0 + 2u] : 0u,
-                  (EX_POR_SLOT_STAGING > 3u) ? ids_cache[c][k0 + 3u] : 0u);
-              hipLaunchKernelGGL(preparar_B_pool_grupo4_MXFP4_E3, dim3(64, EX_POR_SLOT_STAGING), dim3(256), 0,
+                  (ex_por_slot_staging > 1u) ? ids_cache[c][k0 + 1u] : 0u,
+                  (ex_por_slot_staging > 2u) ? ids_cache[c][k0 + 2u] : 0u,
+                  (ex_por_slot_staging > 3u) ? ids_cache[c][k0 + 3u] : 0u);
+              hipLaunchKernelGGL(preparar_B_pool_grupo4_MXFP4_E3, dim3(64, ex_por_slot_staging), dim3(256), 0,
                                  grafo.obter_fluxo(0), e.gate_w, e.gate_s, e.up_w, e.up_s, e.down_w, e.down_s,
-                                 ids4, EX_POR_SLOT_STAGING, static_cast<uint8_t *>(C_roti_dn[g4].GPU),
+                                 ids4, ex_por_slot_staging, static_cast<uint8_t *>(C_roti_dn[g4].GPU),
                                  bytes_B_gu, bytes_B_dn);
               verificar_orquestracao_HIP(hipGetLastError());
             }
             grafo.comprovar_fluxo0_montagem();
             for (uint32_t g4 = 0u; g4 < n_g; ++g4) {
-              const uint32_t k0 = base_k + g4 * EX_POR_SLOT_STAGING;
+              const uint32_t k0 = base_k + g4 * ex_por_slot_staging;
               const uint8_t *src_h = C_roti_dn[g4].buffer->map<const uint8_t *>();
               std::memcpy(dst_pool_gu + static_cast<size_t>(k0) * bytes_B_gu, src_h,
-                          size_t(EX_POR_SLOT_STAGING) * bytes_B_gu);
+                          size_t(ex_por_slot_staging) * bytes_B_gu);
               std::memcpy(dst_pool_dn + static_cast<size_t>(k0) * bytes_B_dn,
-                          src_h + size_t(EX_POR_SLOT_STAGING) * bytes_B_gu,
-                          size_t(EX_POR_SLOT_STAGING) * bytes_B_dn);
+                          src_h + size_t(ex_por_slot_staging) * bytes_B_gu,
+                          size_t(ex_por_slot_staging) * bytes_B_dn);
             }
           }
           grafo.sincronizar(*B_pool_gu[c], XCL_BO_SYNC_BO_TO_DEVICE, bytes_B_roti_gu);
           grafo.sincronizar(*B_pool_dn[c], XCL_BO_SYNC_BO_TO_DEVICE, bytes_B_roti_dn);
         }
-        for (uint32_t s = 0; s < SLOTS_ANEL_MOE_ROTEADO_E3; ++s) {
+        for (uint32_t s = 0; s < slots_roti_ativos; ++s) {
           std::memset(C_roti_dn[s].buffer->map<void *>(), 0,
-                      size_t(EX_POR_SLOT_STAGING) * (bytes_B_gu + bytes_B_dn));
+                      size_t(ex_por_slot_staging) * (bytes_B_gu + bytes_B_dn));
         }
 
         void *mem_cx_r = nullptr;
         verificar_orquestracao_HIP(
-            hipHostMalloc(&mem_cx_r, size_t(SLOTS_ANEL_MOE_ROTEADO_E3) * sizeof(CaixaSinalMoERoteadoE3),
+            hipHostMalloc(&mem_cx_r, size_t(slots_roti_ativos) * sizeof(CaixaSinalMoERoteadoE3),
                           hipHostMallocCoherent));
-        std::memset(mem_cx_r, 0, size_t(SLOTS_ANEL_MOE_ROTEADO_E3) * sizeof(CaixaSinalMoERoteadoE3));
+        std::memset(mem_cx_r, 0, size_t(slots_roti_ativos) * sizeof(CaixaSinalMoERoteadoE3));
         caixas_roti = static_cast<CaixaSinalMoERoteadoE3 *>(mem_cx_r);
         ativo_roti = true;
       }
@@ -813,9 +885,11 @@ class SessaoE3 final : public ControleSessaoE3 {
     std::array<BufferCompartilhado, SLOTS_ANEL_LOOKAHEAD_DENSO_E3> A;
     std::array<std::array<BufferCompartilhado, SLOTS_ANEL_LOOKAHEAD_DENSO_E3>, FATIAS_MAX_LOOKAHEAD_DENSO_E3> C;
     CaixaSinalLookaheadDensoE3 *caixas = nullptr;
+    uint32_t slots_ativos = SLOTS_ANEL_LOOKAHEAD_DENSO_E3;
     std::vector<std::array<std::unique_ptr<xrt::bo>, FATIAS_MAX_LOOKAHEAD_DENSO_E3>> B;
     std::vector<uint32_t> fatias_disponiveis;
     std::vector<uint8_t> eh_qsa_camada;
+    std::vector<uint8_t> monolitico_int8_camada;
     std::array<std::unique_ptr<xrt::run>, 4> runs;
     size_t quantidade_argumentos = 0;
     size_t bytes_A = 0, bytes_B = 0, bytes_C = 0;
@@ -823,10 +897,11 @@ class SessaoE3 final : public ControleSessaoE3 {
     uint64_t prazo_ciclos = 0;
     hipEvent_t evento_uso_gpu = nullptr;
 
-    /** Monta o anel coerente (`16` slots `A`, `3 × 16` slots `C`) e formata os BOs `host_only` de `B` de todas as camadas. */
+    /** Monta o anel coerente (`slots_look_cfg` slots `A`/`C`) e formata os BOs `host_only` de `B` de todas as camadas. */
     void montar(xrt::device &dispositivo, const std::filesystem::path &dir, ProgramaCarregado &base_denso,
                 SessaoE3 &grafo, int dev_hip, ModoLookaheadDensoE3 modo_cfg,
-                const std::vector<EntradaCamadaLookaheadDensoMontagemE3> &entradas) {
+                const std::vector<EntradaCamadaLookaheadDensoMontagemE3> &entradas,
+                uint32_t slots_look_cfg = SLOTS_ANEL_LOOKAHEAD_DENSO_E3) {
       const auto *admissao = grafo.obter_admissao_normal();
       grafo.exigir_escopo();
       if constexpr (!MODELO_SUPORTA_LOOKAHEAD_DENSO_E3) {
@@ -836,12 +911,17 @@ class SessaoE3 final : public ControleSessaoE3 {
       if (modo_cfg == ModoLookaheadDensoE3::DESLIGADO || entradas.empty()) return;
       if (entradas.size() != size_t(dimensoes_modelo::CAMADAS))
         throw std::invalid_argument("lookahead dense E3 assembly requires all model layers");
+      if (!slots_look_cfg || slots_look_cfg > SLOTS_ANEL_LOOKAHEAD_DENSO_E3)
+        throw std::invalid_argument("lookahead dense E3 active ring slots outside bounds");
+      slots_ativos = slots_look_cfg;
       for (size_t c = 0; c < entradas.size(); ++c) {
         const auto &e = entradas[c];
         const bool qsa_esp = (((c + 1u) % dimensoes_modelo::INTERVALO_ATENCAO) == 0u);
         bool ponteiros_ok = false;
         if constexpr (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO) {
-          ponteiros_ok = (e.peso_int8 && e.peso_mxfp4 && e.escala_e8m0);
+          const bool seletivo_mx = (e.peso_int8 != nullptr && e.peso_mxfp4 != nullptr && e.escala_e8m0 != nullptr);
+          const bool monolitico_i8 = (e.peso_int8 != nullptr && e.peso_mxfp4 == nullptr && e.escala_e8m0 == nullptr);
+          ponteiros_ok = seletivo_mx || monolitico_i8;
         } else {
           ponteiros_ok = (!e.eh_qsa && c == 0u)
               ? (e.peso_int8 != nullptr && !e.peso_mxfp4 && !e.escala_e8m0)
@@ -918,7 +998,7 @@ class SessaoE3 final : public ControleSessaoE3 {
           throw std::logic_error("lookahead dense E3 C[2] ring buffer smaller than selective QSA 3rd B slice");
       }
 
-      for (uint32_t s = 0; s < SLOTS_ANEL_LOOKAHEAD_DENSO_E3; ++s) {
+      for (uint32_t s = 0; s < slots_ativos; ++s) {
         A[s].montar(dispositivo, grp_A, bytes_A, admissao);
         for (uint32_t fat = 0; fat < FATIAS_MAX_LOOKAHEAD_DENSO_E3; ++fat) {
           C[fat][s].montar(
@@ -928,9 +1008,9 @@ class SessaoE3 final : public ControleSessaoE3 {
 
       void *mem_caixas = nullptr;
       verificar_orquestracao_HIP(
-          hipHostMalloc(&mem_caixas, size_t(SLOTS_ANEL_LOOKAHEAD_DENSO_E3) * sizeof(CaixaSinalLookaheadDensoE3),
+          hipHostMalloc(&mem_caixas, size_t(slots_ativos) * sizeof(CaixaSinalLookaheadDensoE3),
                         hipHostMallocCoherent));
-      std::memset(mem_caixas, 0, size_t(SLOTS_ANEL_LOOKAHEAD_DENSO_E3) * sizeof(CaixaSinalLookaheadDensoE3));
+      std::memset(mem_caixas, 0, size_t(slots_ativos) * sizeof(CaixaSinalLookaheadDensoE3));
       caixas = static_cast<CaixaSinalLookaheadDensoE3 *>(mem_caixas);
 
       for (size_t r = 0; r < runs.size(); ++r) {
@@ -945,10 +1025,13 @@ class SessaoE3 final : public ControleSessaoE3 {
       B.resize(num_cam);
       fatias_disponiveis.resize(num_cam, 0u);
       eh_qsa_camada.resize(num_cam, 0u);
+      monolitico_int8_camada.resize(num_cam, 0u);
       const size_t cap_B_gdn3 = ((bytes_B_gdn3 + 65535u) / 65536u) * 65536u;
       const size_t cap_B_qsa3 = ((bytes_B_qsa3 + 65535u) / 65536u) * 65536u;
       for (size_t c = 0; c < num_cam; ++c) {
         eh_qsa_camada[c] = entradas[c].eh_qsa ? 1u : 0u;
+        monolitico_int8_camada[c] =
+            (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && entradas[c].peso_mxfp4 == nullptr) ? 1u : 0u;
         const uint32_t n_fat = entradas[c].eh_qsa
             ? (TEM_FATIA4_QSA_SELETIVO_E3
                    ? 4u
@@ -968,48 +1051,91 @@ class SessaoE3 final : public ControleSessaoE3 {
 
       // Formata todos os BOs B diretamente sobre os BOs mapeados já montados `C[fat][slot].GPU` (`0 B` de `hipMalloc`
       // extra na abertura dedicada de 64 GiB, preservando os 62,74 GiB residentes do Qwen3.8-Flash-Next).
-      constexpr size_t LOTE_CAMADAS_TMP = size_t(SLOTS_ANEL_LOOKAHEAD_DENSO_E3);
-      for (size_t ini = 0; ini < num_cam; ini += LOTE_CAMADAS_TMP) {
-        const size_t fim = std::min(num_cam, ini + LOTE_CAMADAS_TMP);
+      const size_t lote_camadas_tmp = size_t(slots_ativos);
+      for (size_t ini = 0; ini < num_cam; ini += lote_camadas_tmp) {
+        const size_t fim = std::min(num_cam, ini + lote_camadas_tmp);
         grafo.iniciar_GPU(0);
         for (size_t c = ini; c < fim; ++c) {
           const auto &e = entradas[c];
           const size_t idx_local = c - ini;
           if constexpr (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO) {
-            if (!e.peso_b_preformatado) {
-              hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                 e.peso_int8, static_cast<uint8_t *>(C[0][idx_local].GPU), 0u, f);
-              verificar_orquestracao_HIP(hipGetLastError());
-            }
-            hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                               e.peso_mxfp4, e.escala_e8m0, static_cast<uint8_t *>(C[1][idx_local].GPU), 0u, f);
-            verificar_orquestracao_HIP(hipGetLastError());
-            if (!e.eh_qsa) {
-              hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                 e.peso_mxfp4, e.escala_e8m0, static_cast<uint8_t *>(C[2][idx_local].GPU),
-                                 uint32_t(N_FAIXA_NPU_E3), f);
-              verificar_orquestracao_HIP(hipGetLastError());
-            } else if constexpr (TEM_FATIA3_QSA_SELETIVO_E3) {
-              Forma f_qsa_meia = artefato_qsa3->forma;
-              f_qsa_meia.colunas = int(dimensoes_modelo::ATENCAO_DIM_KV);
-              const size_t off_v_b =
-                  size_t(dimensoes_modelo::ATENCAO_DIM_KV) * size_t(f_qsa_meia.reducao / 8) * 9u;
-              uint8_t *dst_qsa3 = static_cast<uint8_t *>(C[2][idx_local].GPU);
-              hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(64), dim3(256), 0, grafo.obter_fluxo(0),
-                                 e.peso_int8, dst_qsa3, uint32_t(dimensoes_modelo::ATENCAO_DIM), f_qsa_meia);
-              verificar_orquestracao_HIP(hipGetLastError());
-              hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(64), dim3(256), 0, grafo.obter_fluxo(0),
-                                 e.peso_mxfp4, e.escala_e8m0, dst_qsa3 + off_v_b,
-                                 uint32_t(dimensoes_modelo::ATENCAO_DIM), f_qsa_meia);
-              verificar_orquestracao_HIP(hipGetLastError());
-              if constexpr (TEM_FATIA4_QSA_SELETIVO_E3) {
-                uint8_t *dst_qsa4 = static_cast<uint8_t *>(C[3][idx_local].GPU);
-                hipLaunchKernelGGL(
-                    preparar_B_denso_W8_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
-                    e.peso_int8, dst_qsa4,
-                    uint32_t(dimensoes_modelo::ATENCAO_DIM + dimensoes_modelo::ATENCAO_DIM_KV),
-                    artefato_qsa3->forma, uint32_t(dimensoes_modelo::INDEXADOR_LINHAS));
+            if (e.peso_mxfp4 == nullptr) {
+              if (!e.eh_qsa) {
+                if (!e.peso_b_preformatado) {
+                  hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
+                                     e.peso_int8, static_cast<uint8_t *>(C[0][idx_local].GPU), 0u, f);
+                  verificar_orquestracao_HIP(hipGetLastError());
+                }
+                hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
+                                   e.peso_int8, static_cast<uint8_t *>(C[1][idx_local].GPU),
+                                   uint32_t(N_FAIXA_NPU_E3), f);
                 verificar_orquestracao_HIP(hipGetLastError());
+                hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
+                                   e.peso_int8, static_cast<uint8_t *>(C[2][idx_local].GPU),
+                                   uint32_t(2 * N_FAIXA_NPU_E3), f);
+                verificar_orquestracao_HIP(hipGetLastError());
+              } else {
+                hipLaunchKernelGGL(preparar_B_qsa_q_porta_int8_monolitico_E3, dim3(256), dim3(256), 0,
+                                   grafo.obter_fluxo(0), e.peso_int8, static_cast<uint8_t *>(C[0][idx_local].GPU),
+                                   false, f);
+                verificar_orquestracao_HIP(hipGetLastError());
+                hipLaunchKernelGGL(preparar_B_qsa_q_porta_int8_monolitico_E3, dim3(256), dim3(256), 0,
+                                   grafo.obter_fluxo(0), e.peso_int8, static_cast<uint8_t *>(C[1][idx_local].GPU),
+                                   true, f);
+                verificar_orquestracao_HIP(hipGetLastError());
+                if constexpr (TEM_FATIA3_QSA_SELETIVO_E3) {
+                  uint8_t *dst_qsa3 = static_cast<uint8_t *>(C[2][idx_local].GPU);
+                  hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
+                                     e.peso_int8, dst_qsa3,
+                                     uint32_t(dimensoes_modelo::ATENCAO_LINHAS_Q_PORTA), artefato_qsa3->forma);
+                  verificar_orquestracao_HIP(hipGetLastError());
+                  if constexpr (TEM_FATIA4_QSA_SELETIVO_E3) {
+                    uint8_t *dst_qsa4 = static_cast<uint8_t *>(C[3][idx_local].GPU);
+                    hipLaunchKernelGGL(
+                        preparar_B_denso_W8_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
+                        e.peso_int8, dst_qsa4,
+                        uint32_t(dimensoes_modelo::ATENCAO_DESLOCAMENTO_INDEXADOR),
+                        artefato_qsa3->forma, uint32_t(dimensoes_modelo::INDEXADOR_LINHAS));
+                    verificar_orquestracao_HIP(hipGetLastError());
+                  }
+                }
+              }
+            } else {
+              if (!e.peso_b_preformatado) {
+                hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
+                                   e.peso_int8, static_cast<uint8_t *>(C[0][idx_local].GPU), 0u, f);
+                verificar_orquestracao_HIP(hipGetLastError());
+              }
+              hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
+                                 e.peso_mxfp4, e.escala_e8m0, static_cast<uint8_t *>(C[1][idx_local].GPU), 0u, f);
+              verificar_orquestracao_HIP(hipGetLastError());
+              if (!e.eh_qsa) {
+                hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
+                                   e.peso_mxfp4, e.escala_e8m0, static_cast<uint8_t *>(C[2][idx_local].GPU),
+                                   uint32_t(N_FAIXA_NPU_E3), f);
+                verificar_orquestracao_HIP(hipGetLastError());
+              } else if constexpr (TEM_FATIA3_QSA_SELETIVO_E3) {
+                Forma f_qsa_meia = artefato_qsa3->forma;
+                f_qsa_meia.colunas = int(dimensoes_modelo::ATENCAO_DIM_KV);
+                const size_t off_v_b =
+                    size_t(dimensoes_modelo::ATENCAO_DIM_KV) * size_t(f_qsa_meia.reducao / 8) * 9u;
+                uint8_t *dst_qsa3 = static_cast<uint8_t *>(C[2][idx_local].GPU);
+                hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(64), dim3(256), 0, grafo.obter_fluxo(0),
+                                   e.peso_int8, dst_qsa3, uint32_t(dimensoes_modelo::ATENCAO_DIM), f_qsa_meia);
+                verificar_orquestracao_HIP(hipGetLastError());
+                hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(64), dim3(256), 0, grafo.obter_fluxo(0),
+                                   e.peso_mxfp4, e.escala_e8m0, dst_qsa3 + off_v_b,
+                                   uint32_t(dimensoes_modelo::ATENCAO_DIM), f_qsa_meia);
+                verificar_orquestracao_HIP(hipGetLastError());
+                if constexpr (TEM_FATIA4_QSA_SELETIVO_E3) {
+                  uint8_t *dst_qsa4 = static_cast<uint8_t *>(C[3][idx_local].GPU);
+                  hipLaunchKernelGGL(
+                      preparar_B_denso_W8_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
+                      e.peso_int8, dst_qsa4,
+                      uint32_t(dimensoes_modelo::ATENCAO_DIM + dimensoes_modelo::ATENCAO_DIM_KV),
+                      artefato_qsa3->forma, uint32_t(dimensoes_modelo::INDEXADOR_LINHAS));
+                  verificar_orquestracao_HIP(hipGetLastError());
+                }
               }
             }
           } else {
@@ -1131,6 +1257,7 @@ class SessaoE3 final : public ControleSessaoE3 {
       B.clear();
       fatias_disponiveis.clear();
       eh_qsa_camada.clear();
+      monolitico_int8_camada.clear();
       instrucoes_qsa3.reset();
       instrucoes_gdn3.reset();
       artefato_qsa3.reset();
@@ -1161,6 +1288,7 @@ class SessaoE3 final : public ControleSessaoE3 {
     std::array<std::array<BufferCompartilhado, SLOTS_ANEL_SAIDA_DENSA_E3>, METADES_K_SAIDA_DENSA_E3> A;
     std::array<std::array<BufferCompartilhado, SLOTS_ANEL_SAIDA_DENSA_E3>, METADES_K_SAIDA_DENSA_E3> C;
     CaixaSinalLookaheadDensoE3 *caixas = nullptr;
+    uint32_t slots_ativos = SLOTS_ANEL_SAIDA_DENSA_E3;
     std::vector<std::array<std::unique_ptr<xrt::bo>, METADES_K_SAIDA_DENSA_E3>> B;
     std::array<std::unique_ptr<xrt::run>, 4> runs;
     size_t quantidade_argumentos = 0;
@@ -1168,10 +1296,11 @@ class SessaoE3 final : public ControleSessaoE3 {
     uint64_t prazo_ciclos = 0;
     hipEvent_t evento_uso_gpu = nullptr;
 
-    /** Monta instruções `N=1024`/`N=2048` (`_lr_urtp`), anel `2 × 16` slots e `40 × 2` bancos `B` (`host_only`, `0 B` VRAM). */
+    /** Monta instruções `N=1024`/`N=2048` (`_lr_urtp`), anel `2 × slots_saida_cfg` slots e `40 × 2` bancos `B` (`host_only`, `0 B` VRAM). */
     void montar(xrt::device &dispositivo, ProgramaCarregado &base_denso, SessaoE3 &grafo, int dev_hip,
                 const std::filesystem::path &dir, ModoSaidaDensaE3 modo_cfg,
-                const std::vector<EntradaCamadaSaidaDensaMontagemE3> &entradas) {
+                const std::vector<EntradaCamadaSaidaDensaMontagemE3> &entradas,
+                uint32_t slots_saida_cfg = SLOTS_ANEL_SAIDA_DENSA_E3) {
       const auto *admissao = grafo.obter_admissao_normal();
       grafo.exigir_escopo();
       if constexpr (!MODELO_SUPORTA_SAIDA_DENSA_E3) {
@@ -1180,6 +1309,9 @@ class SessaoE3 final : public ControleSessaoE3 {
       if (modo_cfg == ModoSaidaDensaE3::DESLIGADO || entradas.empty()) return;
       if (entradas.size() != size_t(dimensoes_modelo::CAMADAS))
         throw std::invalid_argument("output dense E3 assembly requires all model layers");
+      if (!slots_saida_cfg || slots_saida_cfg > SLOTS_ANEL_SAIDA_DENSA_E3)
+        throw std::invalid_argument("output dense E3 active ring slots outside bounds");
+      slots_ativos = slots_saida_cfg;
       for (size_t c = 0; c < entradas.size(); ++c) {
         const auto &e = entradas[c];
         const bool qsa_esp = (((c + 1u) % dimensoes_modelo::INTERVALO_ATENCAO) == 0u);
@@ -1228,7 +1360,7 @@ class SessaoE3 final : public ControleSessaoE3 {
       const int grp_C = krn.group_id(5);
 
       for (uint32_t h = 0; h < METADES_K_SAIDA_DENSA_E3; ++h) {
-        for (uint32_t s = 0; s < SLOTS_ANEL_SAIDA_DENSA_E3; ++s) {
+        for (uint32_t s = 0; s < slots_ativos; ++s) {
           A[h][s].montar(dispositivo, grp_A, bytes_A, admissao);
           C[h][s].montar(dispositivo, grp_C, bytes_C_total, admissao);
         }
@@ -1236,9 +1368,9 @@ class SessaoE3 final : public ControleSessaoE3 {
 
       void *mem_caixas = nullptr;
       verificar_orquestracao_HIP(
-          hipHostMalloc(&mem_caixas, size_t(SLOTS_ANEL_SAIDA_DENSA_E3) * sizeof(CaixaSinalLookaheadDensoE3),
+          hipHostMalloc(&mem_caixas, size_t(slots_ativos) * sizeof(CaixaSinalLookaheadDensoE3),
                         hipHostMallocCoherent));
-      std::memset(mem_caixas, 0, size_t(SLOTS_ANEL_SAIDA_DENSA_E3) * sizeof(CaixaSinalLookaheadDensoE3));
+      std::memset(mem_caixas, 0, size_t(slots_ativos) * sizeof(CaixaSinalLookaheadDensoE3));
       caixas = static_cast<CaixaSinalLookaheadDensoE3 *>(mem_caixas);
 
       for (size_t r = 0; r < runs.size(); ++r) {
@@ -1257,9 +1389,9 @@ class SessaoE3 final : public ControleSessaoE3 {
 
       if (bytes_C_total < bytes_B)
         throw std::logic_error("output dense E3 C ring buffer smaller than B slice during zero-VRAM formatting");
-      constexpr size_t LOTE_CAMADAS_TMP = SLOTS_ANEL_SAIDA_DENSA_E3;
-      for (size_t ini = 0; ini < num_cam; ini += LOTE_CAMADAS_TMP) {
-        const size_t fim = std::min(num_cam, ini + LOTE_CAMADAS_TMP);
+      const size_t lote_camadas_tmp = size_t(slots_ativos);
+      for (size_t ini = 0; ini < num_cam; ini += lote_camadas_tmp) {
+        const size_t fim = std::min(num_cam, ini + lote_camadas_tmp);
         grafo.iniciar_GPU(0);
         for (size_t c = ini; c < fim; ++c) {
           const auto &e = entradas[c];
@@ -1286,7 +1418,7 @@ class SessaoE3 final : public ControleSessaoE3 {
         }
       }
       for (uint32_t h = 0; h < METADES_K_SAIDA_DENSA_E3; ++h) {
-        for (uint32_t s = 0; s < SLOTS_ANEL_SAIDA_DENSA_E3; ++s) {
+        for (uint32_t s = 0; s < slots_ativos; ++s) {
           std::memset(C[h][s].buffer->map<void *>(), 0, bytes_B);
         }
       }
@@ -1560,6 +1692,7 @@ class SessaoE3 final : public ControleSessaoE3 {
   ProgramaSaidaDensaE3 saida_densa;
   ProgramaHCBaixoE3 hc_baixo;
   ProgramaSharedExpertE3 shared;
+  OrcamentoBOE3 orcamento_bo_{};
   std::function<bool()> sonda_dn_moe_em_espera_;
 
   /** Cria somente controle host, sem dispositivo. */
@@ -1597,7 +1730,7 @@ class SessaoE3 final : public ControleSessaoE3 {
   /** Sinaliza erro e `seq_c_pronto = ~0ull` em todas as caixas do anel lookahead denso para liberar consumidores GPU. */
   void desbloquear_todas_caixas_lookahead_denso() noexcept {
     if (!lookahead_denso.caixas) return;
-    for (uint32_t s = 0; s < SLOTS_ANEL_LOOKAHEAD_DENSO_E3; ++s) {
+    for (uint32_t s = 0; s < lookahead_denso.slots_ativos; ++s) {
       __atomic_store_n(&lookahead_denso.caixas[s].erro_npu, 1u, __ATOMIC_RELAXED);
       __atomic_store_n(&lookahead_denso.caixas[s].seq_c_pronto, ~uint64_t(0), __ATOMIC_RELEASE);
     }
@@ -1656,19 +1789,19 @@ class SessaoE3 final : public ControleSessaoE3 {
       const auto &cx = shared.caixas[m0.slot];
       if (__atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) != 0u) return true;
       if (__atomic_load_n(&cx.seq_a_pronto, __ATOMIC_ACQUIRE) < m0.seq) return false;
-      if (m0.seq > SLOTS_ANEL_SHARED_E3 &&
-          __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) < m0.seq - SLOTS_ANEL_SHARED_E3)
+      if (m0.seq > shared.slots_shared_ativos &&
+          __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) < m0.seq - shared.slots_shared_ativos)
         return false;
       return true;
     }
     if (fr.moe.num_lotes_roti > 0u) {
       const uint64_t seq0 = fr.moe.seq_base_roti;
-      const uint32_t sl0 = static_cast<uint32_t>((seq0 - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+      const uint32_t sl0 = static_cast<uint32_t>((seq0 - 1ull) % shared.slots_roti_ativos);
       const auto &cx = shared.caixas_roti[sl0];
       if (__atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) != 0u) return true;
       if (__atomic_load_n(&cx.seq_ab_pronto, __ATOMIC_ACQUIRE) < seq0) return false;
-      if (seq0 > SLOTS_ANEL_MOE_ROTEADO_E3 &&
-          __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) < seq0 - SLOTS_ANEL_MOE_ROTEADO_E3)
+      if (seq0 > shared.slots_roti_ativos &&
+          __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) < seq0 - shared.slots_roti_ativos)
         return false;
       return true;
     }
@@ -1724,8 +1857,8 @@ class SessaoE3 final : public ControleSessaoE3 {
       const auto &cx = lookahead_denso.caixas[e.slot];
       if (__atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) != 0u) return true;
       if (__atomic_load_n(&cx.seq_a_pronto, __ATOMIC_ACQUIRE) < e.seq) return false;
-      if (e.seq > SLOTS_ANEL_LOOKAHEAD_DENSO_E3 &&
-          __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) < e.seq - SLOTS_ANEL_LOOKAHEAD_DENSO_E3)
+      if (e.seq > lookahead_denso.slots_ativos &&
+          __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) < e.seq - lookahead_denso.slots_ativos)
         return false;
       return true;
     }
@@ -1735,8 +1868,8 @@ class SessaoE3 final : public ControleSessaoE3 {
       const auto &cx = saida_densa.caixas[s.slot];
       if (__atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) != 0u) return true;
       if (__atomic_load_n(&cx.seq_a_pronto, __ATOMIC_ACQUIRE) < s.seq) return false;
-      if (s.seq > SLOTS_ANEL_SAIDA_DENSA_E3 &&
-          __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) < s.seq - SLOTS_ANEL_SAIDA_DENSA_E3)
+      if (s.seq > saida_densa.slots_ativos &&
+          __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) < s.seq - saida_densa.slots_ativos)
         return false;
       return true;
     }
@@ -1746,19 +1879,19 @@ class SessaoE3 final : public ControleSessaoE3 {
       const auto &cx = shared.caixas[m0.slot];
       if (__atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) != 0u) return true;
       if (__atomic_load_n(&cx.seq_a_pronto, __ATOMIC_ACQUIRE) < m0.seq) return false;
-      if (m0.seq > SLOTS_ANEL_SHARED_E3 &&
-          __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) < m0.seq - SLOTS_ANEL_SHARED_E3)
+      if (m0.seq > shared.slots_shared_ativos &&
+          __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) < m0.seq - shared.slots_shared_ativos)
         return false;
       return true;
     }
     if (fr.moe.num_lotes_roti > 0u) {
       const uint64_t seq0 = fr.moe.seq_base_roti;
-      const uint32_t sl0 = static_cast<uint32_t>((seq0 - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+      const uint32_t sl0 = static_cast<uint32_t>((seq0 - 1ull) % shared.slots_roti_ativos);
       const auto &cx = shared.caixas_roti[sl0];
       if (__atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) != 0u) return true;
       if (__atomic_load_n(&cx.seq_ab_pronto, __ATOMIC_ACQUIRE) < seq0) return false;
-      if (seq0 > SLOTS_ANEL_MOE_ROTEADO_E3 &&
-          __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) < seq0 - SLOTS_ANEL_MOE_ROTEADO_E3)
+      if (seq0 > shared.slots_roti_ativos &&
+          __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) < seq0 - shared.slots_roti_ativos)
         return false;
       return true;
     }
@@ -1783,8 +1916,8 @@ class SessaoE3 final : public ControleSessaoE3 {
         auto &cx = lookahead_denso.caixas[e.slot];
         const bool a_ok = __atomic_load_n(&cx.seq_a_pronto, __ATOMIC_ACQUIRE) >= e.seq &&
                           __atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) == 0u;
-        const bool sl_ok = e.seq <= SLOTS_ANEL_LOOKAHEAD_DENSO_E3 ||
-                           __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) >= e.seq - SLOTS_ANEL_LOOKAHEAD_DENSO_E3;
+        const bool sl_ok = e.seq <= lookahead_denso.slots_ativos ||
+                           __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) >= e.seq - lookahead_denso.slots_ativos;
         if (a_ok && sl_ok) {
           fr.a0_ja_sincronizado = true;
           acao = 1u;
@@ -1797,8 +1930,8 @@ class SessaoE3 final : public ControleSessaoE3 {
         auto &cx = saida_densa.caixas[s.slot];
         const bool a_ok = __atomic_load_n(&cx.seq_a_pronto, __ATOMIC_ACQUIRE) >= s.seq &&
                           __atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) == 0u;
-        const bool sl_ok = s.seq <= SLOTS_ANEL_SAIDA_DENSA_E3 ||
-                           __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) >= s.seq - SLOTS_ANEL_SAIDA_DENSA_E3;
+        const bool sl_ok = s.seq <= saida_densa.slots_ativos ||
+                           __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) >= s.seq - saida_densa.slots_ativos;
         if (a_ok && sl_ok) {
           fr.a0_ja_sincronizado = true;
           acao = 2u;
@@ -1812,8 +1945,8 @@ class SessaoE3 final : public ControleSessaoE3 {
         auto &cx = shared.caixas[m0.slot];
         const bool a_ok = __atomic_load_n(&cx.seq_a_pronto, __ATOMIC_ACQUIRE) >= m0.seq &&
                           __atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) == 0u;
-        const bool sl_ok = m0.seq <= SLOTS_ANEL_SHARED_E3 ||
-                           __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) >= m0.seq - SLOTS_ANEL_SHARED_E3;
+        const bool sl_ok = m0.seq <= shared.slots_shared_ativos ||
+                           __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) >= m0.seq - shared.slots_shared_ativos;
         if (a_ok && sl_ok) {
           fr.a0_ja_sincronizado = true;
           acao = 3u;
@@ -1879,8 +2012,8 @@ class SessaoE3 final : public ControleSessaoE3 {
               "erro_preparo_lookahead", false);
           return;
         }
-        if (item.seq > SLOTS_ANEL_LOOKAHEAD_DENSO_E3) {
-          const uint64_t min_livre = item.seq - SLOTS_ANEL_LOOKAHEAD_DENSO_E3;
+        if (item.seq > lookahead_denso.slots_ativos) {
+          const uint64_t min_livre = item.seq - lookahead_denso.slots_ativos;
           uint64_t livre = __atomic_load_n(&caixa.seq_slot_livre, __ATOMIC_ACQUIRE);
           while (livre < min_livre) {
             if (lookahead_denso_abortado_.load(std::memory_order_acquire)) {
@@ -1985,9 +2118,9 @@ class SessaoE3 final : public ControleSessaoE3 {
                                   __atomic_load_n(&cx_p.erro_preparo, __ATOMIC_RELAXED) == 0u;
                 const bool slot_ok =
                     frente.fat_ini > 0u ||
-                    frente.seq <= SLOTS_ANEL_LOOKAHEAD_DENSO_E3 ||
+                    frente.seq <= lookahead_denso.slots_ativos ||
                     __atomic_load_n(&cx_p.seq_slot_livre, __ATOMIC_ACQUIRE) >=
-                        frente.seq - SLOTS_ANEL_LOOKAHEAD_DENSO_E3;
+                        frente.seq - lookahead_denso.slots_ativos;
                 if (a_ok && slot_ok && frente.slot != item.slot) {
                   cand = frente;
                   cand_ja_sinc = fila_zero_drain_.front().a0_ja_sincronizado;
@@ -2118,7 +2251,7 @@ class SessaoE3 final : public ControleSessaoE3 {
   /** Sinaliza erro e `seq_c_pronto = ~0ull` em todas as caixas do anel de saída densa para liberar consumidores GPU. */
   void desbloquear_todas_caixas_saida_densa() noexcept {
     if (!saida_densa.caixas) return;
-    for (uint32_t s = 0; s < SLOTS_ANEL_SAIDA_DENSA_E3; ++s) {
+    for (uint32_t s = 0; s < saida_densa.slots_ativos; ++s) {
       __atomic_store_n(&saida_densa.caixas[s].ctas_preparo, 0u, __ATOMIC_RELAXED);
       __atomic_store_n(&saida_densa.caixas[s].ctas_consumo, 0u, __ATOMIC_RELAXED);
       __atomic_store_n(&saida_densa.caixas[s].erro_npu, 1u, __ATOMIC_RELAXED);
@@ -2227,8 +2360,8 @@ class SessaoE3 final : public ControleSessaoE3 {
               "erro_preparo_saida", false);
           return;
         }
-        if (item.seq > SLOTS_ANEL_SAIDA_DENSA_E3) {
-          const uint64_t min_livre = item.seq - SLOTS_ANEL_SAIDA_DENSA_E3;
+        if (item.seq > saida_densa.slots_ativos) {
+          const uint64_t min_livre = item.seq - saida_densa.slots_ativos;
           uint64_t livre = __atomic_load_n(&caixa.seq_slot_livre, __ATOMIC_ACQUIRE);
           while (livre < min_livre) {
             if (saida_densa_abortada_.load(std::memory_order_acquire)) {
@@ -2313,9 +2446,9 @@ class SessaoE3 final : public ControleSessaoE3 {
                 const bool a_ok = __atomic_load_n(&cx_p.seq_a_pronto, __ATOMIC_ACQUIRE) >= frente.seq &&
                                   __atomic_load_n(&cx_p.erro_preparo, __ATOMIC_RELAXED) == 0u;
                 const bool slot_ok =
-                    frente.seq <= SLOTS_ANEL_SAIDA_DENSA_E3 ||
+                    frente.seq <= saida_densa.slots_ativos ||
                     __atomic_load_n(&cx_p.seq_slot_livre, __ATOMIC_ACQUIRE) >=
-                        frente.seq - SLOTS_ANEL_SAIDA_DENSA_E3;
+                        frente.seq - saida_densa.slots_ativos;
                 if (a_ok && slot_ok && frente.slot != item.slot) {
                   cand = frente;
                   cand_ja_sinc = fila_zero_drain_.front().a0_ja_sincronizado;
@@ -2557,7 +2690,7 @@ class SessaoE3 final : public ControleSessaoE3 {
   /** Sinaliza erro e desbloqueia todas as sequências coerentes em `shared_expert` e `moe_roteado`. */
   void desbloquear_todas_caixas_shared() noexcept {
     if (shared.caixas) {
-      for (uint32_t s = 0; s < SLOTS_ANEL_SHARED_E3; ++s) {
+      for (uint32_t s = 0; s < shared.slots_shared_ativos; ++s) {
         __atomic_store_n(&shared.caixas[s].ctas_preparo, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&shared.caixas[s].ctas_ponte, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&shared.caixas[s].ctas_consumo, 0u, __ATOMIC_RELAXED);
@@ -2568,7 +2701,7 @@ class SessaoE3 final : public ControleSessaoE3 {
       }
     }
     if (shared.caixas_roti) {
-      for (uint32_t s = 0; s < SLOTS_ANEL_MOE_ROTEADO_E3; ++s) {
+      for (uint32_t s = 0; s < shared.slots_roti_ativos; ++s) {
         __atomic_store_n(&shared.caixas_roti[s].ctas_preparo, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&shared.caixas_roti[s].ctas_ponte, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&shared.caixas_roti[s].ctas_desemp, 0u, __ATOMIC_RELAXED);
@@ -2629,9 +2762,11 @@ class SessaoE3 final : public ControleSessaoE3 {
     const uint32_t n_rt = item.num_lotes_roti;
     const uint32_t total_jobs = n_sh + n_rt;
     if (total_jobs == 0u) return;
-    if (total_jobs > ProgramaSharedExpertE3::MAX_JOBS_MOE_CAMADA || n_rt > SLOTS_ANEL_MOE_ROTEADO_E3 ||
+    const size_t teto_jobs = size_t(shared.slots_shared_ativos) + size_t(shared.slots_roti_ativos);
+    if (total_jobs > teto_jobs || total_jobs > ProgramaSharedExpertE3::MAX_JOBS_MOE_CAMADA ||
+        n_rt > shared.slots_roti_ativos ||
         (n_rt > 0u && ((item.m_tile_roti != 256u && item.m_tile_roti != 512u) ||
-                       item.m_tile_roti > M_MAX_SLOT_MOE_ROTEADO_E3))) {
+                       item.m_tile_roti > shared.m_max_roti_ativo))) {
       marcar_erro_moe_camada(
           std::make_exception_ptr(std::out_of_range("MoE E3 layer jobs or m_tile_roti exceed ring capacity")),
           "overflow_jobs_moe", false);
@@ -2667,17 +2802,17 @@ class SessaoE3 final : public ControleSessaoE3 {
         const auto &cx = shared.caixas[m.slot];
         if (__atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) != 0u) return true;
         if (__atomic_load_n(&cx.seq_a_pronto, __ATOMIC_ACQUIRE) < m.seq) return false;
-        return m.seq <= SLOTS_ANEL_SHARED_E3 ||
-               __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) >= m.seq - SLOTS_ANEL_SHARED_E3;
+        return m.seq <= shared.slots_shared_ativos ||
+               __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) >= m.seq - shared.slots_shared_ativos;
       }
       const uint32_t b = j - n_sh;
       const uint64_t seq_b = item.seq_base_roti + uint64_t(b);
-      const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+      const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % shared.slots_roti_ativos);
       const auto &cx = shared.caixas_roti[sl];
       if (__atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) != 0u) return true;
       if (__atomic_load_n(&cx.seq_ab_pronto, __ATOMIC_ACQUIRE) < seq_b) return false;
-      return seq_b <= SLOTS_ANEL_MOE_ROTEADO_E3 ||
-             __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) >= seq_b - SLOTS_ANEL_MOE_ROTEADO_E3;
+      return seq_b <= shared.slots_roti_ativos ||
+             __atomic_load_n(&cx.seq_slot_livre, __ATOMIC_ACQUIRE) >= seq_b - shared.slots_roti_ativos;
     };
 
     auto job_dn_pronto_sem_espera = [&](uint32_t j) noexcept -> bool {
@@ -2690,7 +2825,7 @@ class SessaoE3 final : public ControleSessaoE3 {
       }
       const uint32_t b = j - n_sh;
       const uint64_t seq_b = item.seq_base_roti + uint64_t(b);
-      const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+      const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % shared.slots_roti_ativos);
       const auto &cx = shared.caixas_roti[sl];
       if (__atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) != 0u) return true;
       const uint64_t lido = __atomic_load_n(&cx.seq_a_dn_pronto, __ATOMIC_ACQUIRE);
@@ -2730,7 +2865,7 @@ class SessaoE3 final : public ControleSessaoE3 {
 
       const uint32_t b = j - n_sh;
       const uint64_t seq_b = item.seq_base_roti + uint64_t(b);
-      const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+      const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % shared.slots_roti_ativos);
       auto &cx = shared.caixas_roti[sl];
       if (__atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) != 0u) {
         etapa_inl = "erro_preparo_roti";
@@ -2746,7 +2881,7 @@ class SessaoE3 final : public ControleSessaoE3 {
       auto &bo_inst = *shared.inst_roti_gu[idx_rt_forma][r_idx];
       etapa_inl = "sync_inst_moe_gu";
       aplicar_patches_b_moe_E3(bo_inst.map<uint32_t *>(), shared.patches_roti_gu[idx_rt_forma],
-                               cx.idx_pool_slot, shared.bytes_B_gu);
+                               cx.idx_pool_slot, shared.bytes_B_gu, shared.e_cache_roti_ativo);
       bo_inst.sync(XCL_BO_SYNC_BO_TO_DEVICE, bo_inst.size(), 0);
       if (item.camada >= shared.B_pool_gu.size() || !shared.B_pool_gu[item.camada]) {
         etapa_inl = "b_pool_gu_ausente";
@@ -2799,7 +2934,7 @@ class SessaoE3 final : public ControleSessaoE3 {
       }
       const uint32_t b = j - n_sh;
       const uint64_t seq_b = item.seq_base_roti + uint64_t(b);
-      const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+      const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % shared.slots_roti_ativos);
       auto &cx = shared.caixas_roti[sl];
       if (__atomic_load_n(&cx.erro_preparo, __ATOMIC_RELAXED) != 0u ||
           __atomic_load_n(&cx.seq_a_dn_pronto, __ATOMIC_ACQUIRE) == ~uint64_t(0)) {
@@ -2811,7 +2946,7 @@ class SessaoE3 final : public ControleSessaoE3 {
       auto &bo_inst = *shared.inst_roti_dn[idx_rt_forma][r_idx];
       etapa_inl = "sync_inst_moe_dn";
       aplicar_patches_b_moe_E3(bo_inst.map<uint32_t *>(), shared.patches_roti_dn[idx_rt_forma],
-                               cx.idx_pool_slot, shared.bytes_B_dn);
+                               cx.idx_pool_slot, shared.bytes_B_dn, shared.e_cache_roti_ativo);
       bo_inst.sync(XCL_BO_SYNC_BO_TO_DEVICE, bo_inst.size(), 0);
       if (item.camada >= shared.B_pool_dn.size() || !shared.B_pool_dn[item.camada]) {
         etapa_inl = "b_pool_dn_ausente";
@@ -3018,7 +3153,7 @@ class SessaoE3 final : public ControleSessaoE3 {
           } else {
             const uint32_t b = atual.j - n_sh;
             const uint64_t seq_b = item.seq_base_roti + uint64_t(b);
-            const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+            const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % shared.slots_roti_ativos);
             enfileirar_sync_c(shared.C_roti_dn[sl].buffer.get(), bytes_c_dn_rt,
                               &shared.caixas_roti[sl].seq_vram_pronto, seq_b, nullptr, 2u);
           }
@@ -3031,15 +3166,23 @@ class SessaoE3 final : public ControleSessaoE3 {
             const uint32_t mult = m.linhas / uint32_t(LINHAS_BLOCO_E3);
             shared.C_gu[m.slot].buffer->sync(XCL_BO_SYNC_BO_FROM_DEVICE, mult * shared.bytes_C_gu_2k, 0);
             __atomic_store_n(&shared.caixas[m.slot].seq_c_gu_pronto, m.seq, __ATOMIC_RELEASE);
+            const float *esc_g =
+                (m.camada < shared.esc_sh_gate_host.size() && !shared.esc_sh_gate_host[m.camada].empty())
+                    ? shared.esc_sh_gate_host[m.camada].data()
+                    : nullptr;
+            const float *esc_u =
+                (m.camada < shared.esc_sh_up_host.size() && !shared.esc_sh_up_host[m.camada].empty())
+                    ? shared.esc_sh_up_host[m.camada].data()
+                    : nullptr;
             shared.ponte_cpu.submeter_shared(
                 static_cast<const uint16_t *>(shared.C_gu[m.slot].host),
                 static_cast<uint8_t *>(shared.A_dn[m.slot].host),
                 m.linhas, &shared.caixas[m.slot].erro_preparo,
-                &shared.caixas[m.slot].seq_a_dn_pronto, m.seq);
+                &shared.caixas[m.slot].seq_a_dn_pronto, m.seq, esc_g, esc_u);
           } else {
             const uint32_t b = atual.j - n_sh;
             const uint64_t seq_b = item.seq_base_roti + uint64_t(b);
-            const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+            const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % shared.slots_roti_ativos);
             auto &cx_rt = shared.caixas_roti[sl];
             shared.C_roti_gu[sl].buffer->sync(XCL_BO_SYNC_BO_FROM_DEVICE, bytes_c_gu_rt, 0);
             __atomic_store_n(&cx_rt.seq_c_gu_pronto, seq_b, __ATOMIC_RELEASE);
@@ -3238,8 +3381,11 @@ public:
       auto artefato = carregar_artefato_E3(diretorio / nome_ent);
       exigir_forma_entrada_E3(artefato.forma);
       verificar_orquestracao_HIP(hipGetDevice(&dispositivo_HIP));
+      orcamento_bo_ = calcular_orcamento_bo_E3(dispositivo_HIP);
       dispositivo = std::make_unique<xrt::device>(0);
-      exigir_energia_maxima_E3(*dispositivo);
+      if (lotes_moe_roti_cfg_ != -2 && !deve_pular_turbo_energia_E3()) {
+        exigir_energia_maxima_E3(*dispositivo);
+      }
       montar_controle();
       denso.base = std::make_unique<ProgramaCarregado>(std::move(artefato));
       denso.base->montar(*dispositivo, *this);
@@ -3277,18 +3423,18 @@ public:
       }
       if (!camadas_lookahead_B.empty() && modo_lookahead_cfg_ != ModoLookaheadDensoE3::DESLIGADO) {
         lookahead_denso.montar(*dispositivo, diretorio, *denso.base, *this, dispositivo_HIP, modo_lookahead_cfg_,
-                               camadas_lookahead_B);
+                               camadas_lookahead_B, orcamento_bo_.slots_lookahead);
       }
       if (!camadas_saida_B.empty() && modo_saida_cfg_ != ModoSaidaDensaE3::DESLIGADO) {
         saida_densa.montar(*dispositivo, *denso.base, *this, dispositivo_HIP, diretorio, modo_saida_cfg_,
-                           camadas_saida_B);
+                           camadas_saida_B, orcamento_bo_.slots_saida);
       }
       if (!camadas_hc_baixo_B.empty() && habilitar_hc_baixo_cfg_) {
         hc_baixo.montar(*dispositivo, *denso.base, *this, dispositivo_HIP, diretorio, camadas_hc_baixo_B, true);
       }
       if (!camadas_shared_B.empty() && (habilitar_shared_cfg_ || lotes_moe_roti_cfg_ != 0)) {
         shared.montar(*dispositivo, *denso.base, *this, dispositivo_HIP, diretorio, camadas_shared_B,
-                      habilitar_shared_cfg_, lotes_moe_roti_cfg_);
+                      habilitar_shared_cfg_, lotes_moe_roti_cfg_, orcamento_bo_);
       }
     });
   }
@@ -3342,16 +3488,41 @@ public:
     return shared.mascaras_cache_roti[camada];
   }
 
-  /** Resolve `(num_lotes, m_tile)` de especialistas roteados cedidos à NPU para `subblocos_cheios` (`S_onda`). */
+  /** Devolve o orçamento ativo de BOs e topologia da sessão montada.
+   * @return const OrcamentoBOE3& orçamento ativo calculado em `montar()`
+   * @llmdoc Mantém os limites efetivos de anéis, `B_pool` e `WGPs` usados pela sessão E3. */
+  const OrcamentoBOE3 &orcamento_bo() const noexcept { return orcamento_bo_; }
+
+  /** Slots ativos do anel `shared_expert` nesta sessão.
+   * @return uint32_t quantidade de macro-slots montados (`5` ou `8`)
+   * @llmdoc Limita a partição de macro-chamadas e a indexação modular de `shared`. */
+  uint32_t slots_anel_shared_ativos() const noexcept { return shared.slots_shared_ativos; }
+
+  /** Slots ativos do anel `lookahead_denso` nesta sessão.
+   * @return uint32_t quantidade de slots montados (`8` ou `16`)
+   * @llmdoc Define a janela máxima em voo de sub-blocos em `lookahead_denso`. */
+  uint32_t slots_anel_lookahead_ativos() const noexcept { return lookahead_denso.slots_ativos; }
+
+  /** Slots ativos do anel `saida_densa` nesta sessão.
+   * @return uint32_t quantidade de slots montados (`8` ou `16`)
+   * @llmdoc Define a janela máxima em voo de sub-blocos em `saida_densa`. */
+  uint32_t slots_anel_saida_ativos() const noexcept { return saida_densa.slots_ativos; }
+
+  /** Resolve `(num_lotes, m_tile)` de especialistas roteados cedidos à NPU para `subblocos_cheios` (`S_onda`).
+   * @param subblocos_cheios quantidade de sub-blocos cheios na onda MoE
+   * @param eh_qsa verdadeiro em onda associada a camada QSA
+   * @return std::pair<uint32_t, uint32_t> par `(num_lotes, m_tile)` limitado a `slots_roti_ativos` e `m_max_roti_ativo`
+   * @llmdoc Em GPUs `< 20` WGPs (`gfx1150`/`gfx1152`) em modo `auto`, ativa automaticamente a política NPU-heavy estilo `eco`. */
   std::pair<uint32_t, uint32_t> plano_lotes_moe_roteado(uint32_t subblocos_cheios, bool eh_qsa) const noexcept {
     if (!shared.ativo_roti || subblocos_cheios == 0u) return {0u, 256u};
-    const uint32_t teto_s = std::min<uint32_t>(moe_grande::MAX_LOTES_MOE_NPU, SLOTS_ANEL_MOE_ROTEADO_E3);
+    const uint32_t teto_s = std::min<uint32_t>(moe_grande::MAX_LOTES_MOE_NPU, shared.slots_roti_ativos);
+    const uint32_t m_max_rt = shared.m_max_roti_ativo;
     if (shared.lotes_roti_cfg > 0) {
-      const bool m512 = (M_MAX_SLOT_MOE_ROTEADO_E3 >= 512u) && (shared.lotes_roti_cfg > 100);
+      const bool m512 = (m_max_rt >= 512u) && (shared.lotes_roti_cfg > 100);
       const uint32_t m_tile = m512 ? 512u : 256u;
       const uint32_t alvo_onda = uint32_t((shared.lotes_roti_cfg > 100) ? (shared.lotes_roti_cfg - 100) : shared.lotes_roti_cfg);
       if constexpr (!propriedades_modelo::FLASH_NEXT) {
-        if (subblocos_cheios < 2u) return {0u, m_tile};
+        if (subblocos_cheios < 2u && orcamento_bo_.wgps_dispositivo >= 20u) return {0u, m_tile};
       }
       uint32_t esc = std::max<uint32_t>(1u, (alvo_onda * subblocos_cheios) / 2u);
       if (!propriedades_modelo::FLASH_NEXT && eh_qsa && subblocos_cheios >= 2u && !m512) {
@@ -3360,29 +3531,37 @@ public:
       return {esc <= teto_s ? esc : teto_s, m_tile};
     }
     if (shared.lotes_roti_cfg == 0) return {0u, 256u};
-    if (shared.lotes_roti_cfg == -2) {
+    const bool usar_politica_pesada_npu =
+        (shared.lotes_roti_cfg == -2) ||
+        (shared.lotes_roti_cfg == -1 && !propriedades_modelo::FLASH_NEXT && orcamento_bo_.wgps_dispositivo < 20u);
+    if (usar_politica_pesada_npu) {
       if constexpr (propriedades_modelo::FLASH_NEXT) {
-        if (subblocos_cheios == 1u) return {4u, 256u};
-        if (subblocos_cheios == 2u) return {6u, 256u};
-        return {8u, 256u};
+        const uint32_t esc_fn = (subblocos_cheios == 1u) ? 4u : ((subblocos_cheios == 2u) ? 6u : 8u);
+        return {std::min<uint32_t>(teto_s, esc_fn), 256u};
       }
       if (subblocos_cheios == 1u) {
-        return {eh_qsa ? 7u : 5u, 256u};
+        const uint32_t esc_s1 = eh_qsa ? 7u : 5u;
+        return {std::min<uint32_t>(teto_s, esc_s1), 256u};
       }
       constexpr uint32_t TETO_ECO_MALL = 13u;
       const uint32_t alvo_onda_2sub = eh_qsa ? 7u : 5u;
-      const uint32_t esc_eco = std::min<uint32_t>(TETO_ECO_MALL, (alvo_onda_2sub * subblocos_cheios) / 2u);
-      return {esc_eco, 512u};
+      uint32_t esc_eco = (alvo_onda_2sub * subblocos_cheios) / 2u;
+      if (m_max_rt < 512u && eh_qsa) {
+        esc_eco = std::max<uint32_t>(esc_eco, alvo_onda_2sub);
+      }
+      const uint32_t teto_eco = std::min<uint32_t>(TETO_ECO_MALL, teto_s);
+      return {std::min<uint32_t>(teto_eco, esc_eco), (m_max_rt >= 512u) ? 512u : 256u};
     }
     if constexpr (propriedades_modelo::FLASH_NEXT) {
       if (!eh_qsa) return {0u, 256u};
-      if (subblocos_cheios == 1u) return {1u, 256u};
-      if (subblocos_cheios == 2u) return {3u, 256u};
-      return {4u, 256u};
+      const uint32_t esc_fn = (subblocos_cheios == 1u) ? 1u : ((subblocos_cheios == 2u) ? 3u : 4u);
+      return {std::min<uint32_t>(teto_s, esc_fn), 256u};
     }
-    if (!eh_qsa || subblocos_cheios < 2u) return {0u, 512u};
-    const uint32_t esc_qsa = std::min<uint32_t>(teto_s, (3u * subblocos_cheios) / 2u);
-    return {esc_qsa, 512u};
+    const uint32_t m_auto = (m_max_rt >= 512u) ? 512u : 256u;
+    if (!eh_qsa || subblocos_cheios < 2u) return {0u, m_auto};
+    const uint32_t mult_qsa = (m_auto >= 512u) ? 3u : 5u;
+    const uint32_t esc_qsa = std::min<uint32_t>(teto_s, (mult_qsa * subblocos_cheios) / 2u);
+    return {esc_qsa, m_auto};
   }
 
   /** Indica se o pipeline zero-drain de `hc_attn.hc_down` / `hc_mlp.hc_down` está montado e ativo nesta sessão. */
@@ -3393,14 +3572,21 @@ public:
 
   /** Ponteiro GPU mapeado do slot `slot` de `shared.C_dn` (`8x8` BF16). */
   const uint16_t *ponteiro_c_dn_shared_gpu(uint32_t slot) const {
+    if (slot >= shared.slots_shared_ativos)
+      throw std::out_of_range("shared_expert E3 C_dn slot out of active ring range");
     return static_cast<const uint16_t *>(shared.C_dn.at(slot).GPU);
   }
 
   /** Ponteiro coerente da caixa de sinalização do slot `slot` de `shared_expert`. */
   CaixaSinalSharedE3 *caixa_shared_slot(uint32_t slot) const {
-    if (!shared.caixas || slot >= SLOTS_ANEL_SHARED_E3)
+    if (!shared.caixas || slot >= shared.slots_shared_ativos)
       throw std::out_of_range("shared_expert E3 signal box slot out of range");
     return &shared.caixas[slot];
+  }
+
+  /** Ponteiro device da escala FP32 `[OCULTO]` de `shared_down_proj` na camada `camada` (v2 INT8) ou `nullptr` (v1 MXFP4). */
+  const float *escala_down_shared_gpu(uint32_t camada) const noexcept {
+    return (camada < shared.esc_sh_down_gpu.size()) ? shared.esc_sh_down_gpu[camada] : nullptr;
   }
 
   /** Grava `shared.evento_uso_gpu` após a última fusão direta `shared.C_dn` em `combinar_residuo_adiado_normar_HC`. */
@@ -3430,7 +3616,7 @@ public:
       throw std::invalid_argument("invalid lookahead dense E3 preparation arguments");
     if (lookahead_denso_abortado_.load(std::memory_order_acquire))
       throw std::runtime_error("lookahead dense E3 session already aborted");
-    const uint32_t slot = static_cast<uint32_t>((seq - 1ull) % SLOTS_ANEL_LOOKAHEAD_DENSO_E3);
+    const uint32_t slot = static_cast<uint32_t>((seq - 1ull) % lookahead_denso.slots_ativos);
     registrar_lancamento_gpu_lookahead_denso(fluxo, false, [&] {
       hipLaunchKernelGGL(preparar_X_denso_sinalizado_E3, dim3(80), dim3(256), 0, fluxo,
                          entrada_x, passo_x, m_real, static_cast<uint8_t *>(lookahead_denso.A[slot].GPU),
@@ -3467,7 +3653,7 @@ public:
       throw std::invalid_argument("invalid output dense E3 preparation arguments");
     if (saida_densa_abortada_.load(std::memory_order_acquire))
       throw std::runtime_error("output dense E3 session already aborted");
-    const uint32_t slot = static_cast<uint32_t>((seq - 1ull) % SLOTS_ANEL_SAIDA_DENSA_E3);
+    const uint32_t slot = static_cast<uint32_t>((seq - 1ull) % saida_densa.slots_ativos);
     uint8_t *a0 = static_cast<uint8_t *>(saida_densa.A[0][slot].GPU);
     uint8_t *a1 = static_cast<uint8_t *>(saida_densa.A[1][slot].GPU);
     uint8_t *a2 = nullptr;
@@ -3507,12 +3693,13 @@ public:
   /** Enfileira na GPU `consumir_saida_densa_E3` (`C_out[0][slot] + C_out[1][slot] -> saida_f32`). */
   void lancar_consumo_saida_densa_M2048(
       uint32_t camada, uint32_t canais_npu, uint32_t m_real, uint64_t seq,
-      const float *escala_int8, float *saida_f32, uint32_t *erro_moe, hipStream_t fluxo) {
+      const float *escala_int8, float *saida_f32, uint32_t *erro_moe, hipStream_t fluxo,
+      bool sem_barreira = true) {
     if (!saida_densa.ativo || camada >= saida_densa.B.size() ||
         (canais_npu != uint32_t(N_SAIDA_METADE_E3) && canais_npu != uint32_t(N_SAIDA_LOGICO_E3)) ||
         m_real < 768u || m_real > 2048u || !saida_f32 || !erro_moe || seq == 0ull)
       throw std::invalid_argument("invalid output dense E3 consumption arguments");
-    const uint32_t slot = static_cast<uint32_t>((seq - 1ull) % SLOTS_ANEL_SAIDA_DENSA_E3);
+    const uint32_t slot = static_cast<uint32_t>((seq - 1ull) % saida_densa.slots_ativos);
     const uint16_t *c_src0 = static_cast<const uint16_t *>(saida_densa.C[0][slot].GPU);
     const uint16_t *c_src1 = static_cast<const uint16_t *>(saida_densa.C[1][slot].GPU);
     const uint16_t *c_src2 = nullptr;
@@ -3522,6 +3709,10 @@ public:
     CaixaSinalLookaheadDensoE3 *cx_ptr = &saida_densa.caixas[slot];
     uint64_t prazo = saida_densa.prazo_ciclos;
     const bool gravar_ev = (camada + 1u == uint32_t(dimensoes_modelo::CAMADAS));
+    const uint32_t flags =
+        (sem_barreira && megakernel::topologia_wgp::wgps_dispositivo_atual() >= 20u)
+            ? uint32_t(hipExtAnyOrderLaunch)
+            : 0u;
     registrar_lancamento_gpu_saida_densa(fluxo, gravar_ev, [&] {
       void *args[] = {
           &c_src0, &c_src1, &c_src2, &cx_ptr, &seq, &m_real, &canais_npu,
@@ -3529,7 +3720,7 @@ public:
       };
       verificar_orquestracao_HIP(hipExtLaunchKernel(
           reinterpret_cast<const void *>(consumir_saida_densa_E3),
-          dim3(40), dim3(256), args, 0, fluxo, nullptr, nullptr, hipExtAnyOrderLaunch));
+          dim3(40), dim3(256), args, 0, fluxo, nullptr, nullptr, flags));
       verificar_orquestracao_HIP(hipGetLastError());
     });
   }
@@ -3549,7 +3740,7 @@ public:
     if (!saida_densa.ativo || camada >= saida_densa.B.size() ||
         canais_npu != uint32_t(N_SAIDA_LOGICO_E3) || seq == 0ull)
       throw std::invalid_argument("invalid fused output dense E3 descriptor arguments");
-    const uint32_t slot = static_cast<uint32_t>((seq - 1ull) % SLOTS_ANEL_SAIDA_DENSA_E3);
+    const uint32_t slot = static_cast<uint32_t>((seq - 1ull) % saida_densa.slots_ativos);
     SlotSaidaDensaFundidaE3 s{};
     s.c_src0 = static_cast<const uint16_t *>(saida_densa.C[0][slot].GPU);
     s.c_src1 = static_cast<const uint16_t *>(saida_densa.C[1][slot].GPU);
@@ -3691,7 +3882,7 @@ public:
         (exige_escala && !escala_int8) || (exige_escala_ab && !escala_ab) ||
         !saida_projecao || !erro_moe || seq == 0ull || !ctas_gx)
       throw std::invalid_argument("invalid lookahead dense E3 consumption arguments");
-    const uint32_t slot = static_cast<uint32_t>((seq - 1ull) % SLOTS_ANEL_LOOKAHEAD_DENSO_E3);
+    const uint32_t slot = static_cast<uint32_t>((seq - 1ull) % lookahead_denso.slots_ativos);
     const uint16_t *c0 = static_cast<const uint16_t *>(lookahead_denso.C[0][slot].GPU);
     const uint16_t *c1 = (num_fatias >= 2u) ? static_cast<const uint16_t *>(lookahead_denso.C[1][slot].GPU) : nullptr;
     const uint16_t *c2 = (num_fatias >= 3u) ? static_cast<const uint16_t *>(lookahead_denso.C[2][slot].GPU) : nullptr;
@@ -3701,13 +3892,15 @@ public:
     }
     CaixaSinalLookaheadDensoE3 *cx_ptr = &lookahead_denso.caixas[slot];
     uint64_t prazo = lookahead_denso.prazo_ciclos;
+    bool mono_i8 = (camada < lookahead_denso.monolitico_int8_camada.size()) &&
+                   (lookahead_denso.monolitico_int8_camada[camada] != 0u);
     const bool gravar_ev = fechar_camada_ev && (camada + 1u == uint32_t(dimensoes_modelo::CAMADAS));
     const uint32_t flags = sem_barreira ? uint32_t(hipExtAnyOrderLaunch) : 0u;
     registrar_lancamento_gpu_lookahead_denso(fluxo, gravar_ev, [&] {
       void *args[] = {
           &c0, &c1, &c2, &c3, &cx_ptr, &seq, &m_real, &eh_qsa,
           &escala_int8, &escala_ab, &saida_projecao, &erro_moe, &prazo,
-          &b_m16_ini, &b_m16_lim, &ctas_esperados,
+          &b_m16_ini, &b_m16_lim, &ctas_esperados, &mono_i8,
       };
       verificar_orquestracao_HIP(hipExtLaunchKernel(
           reinterpret_cast<const void *>(consumir_fatias_lookahead_denso_E3),
@@ -3789,7 +3982,7 @@ public:
                                             hipStream_t fluxo, uint32_t ctas_esperados_override = 0u) {
     if (!shared.ativo_shared || camada >= shared.B_gu.size() || !entrada_moe || seq_macro == 0ull ||
         m_real < 768u || m_real > 2048u ||
-        slot_macro >= SLOTS_ANEL_SHARED_E3 || sub_no_macro >= total_subs_no_macro || total_subs_no_macro > 4u)
+        slot_macro >= shared.slots_shared_ativos || sub_no_macro >= total_subs_no_macro || total_subs_no_macro > 4u)
       throw std::invalid_argument("invalid shared_expert E3 macro preparation arguments");
     if (shared_abortado_.load(std::memory_order_acquire))
       throw std::runtime_error("shared_expert E3 session already aborted");
@@ -3814,23 +4007,25 @@ public:
                                          hipStream_t fluxo) {
     if (!shared.ativo_roti || camada >= shared.bancos_moe_gpu.size() ||
         camada >= shared.B_pool_gu.size() || !shared.B_pool_gu[camada] || !shared.B_pool_dn[camada] ||
-        !num_lotes || num_lotes > SLOTS_ANEL_MOE_ROTEADO_E3 || !plano_vram || !entrada_x || !csr_tokens ||
+        !num_lotes || num_lotes > shared.slots_roti_ativos || !plano_vram || !entrada_x || !csr_tokens ||
         !csr_coefs || !erro_moe || !pesos_roti_vram ||
-        (m_tile != 256u && m_tile != 512u) || m_tile > M_MAX_SLOT_MOE_ROTEADO_E3)
+        (m_tile != 256u && m_tile != 512u) || m_tile > shared.m_max_roti_ativo)
       throw std::invalid_argument("invalid routed MoE E3 preparation arguments");
     if (shared_abortado_.load(std::memory_order_acquire))
       throw std::runtime_error("MoE E3 session already aborted");
     PonteirosAnelMoERoteadoE3 anel_a{};
-    for (uint32_t s = 0u; s < SLOTS_ANEL_MOE_ROTEADO_E3; ++s) {
+    for (uint32_t s = 0u; s < shared.slots_roti_ativos; ++s) {
       anel_a.a_gu[s] = static_cast<uint8_t *>(shared.A_roti_gu[s].GPU);
     }
 
     const uint32_t ctas_x = (num_lotes >= 4u) ? 32u : ((num_lotes >= 2u) ? 40u : 80u);
+    const uint32_t slots_rt_ativo = shared.slots_roti_ativos;
+    const uint32_t e_cache_ativo = shared.e_cache_roti_ativo;
     registrar_lancamento_gpu_shared(fluxo, false, [&] {
       hipLaunchKernelGGL(
           preparar_A_moe_roteado_camada_E3, dim3(ctas_x, num_lotes), dim3(256), 0, fluxo,
           plano_vram, seq_base_roti, entrada_x, csr_tokens, csr_coefs, erro_moe,
-          anel_a, pesos_roti_vram, shared.caixas_roti);
+          anel_a, pesos_roti_vram, shared.caixas_roti, slots_rt_ativo, e_cache_ativo);
       verificar_orquestracao_HIP(hipGetLastError());
     });
   }
@@ -3882,15 +4077,24 @@ public:
     if (!shared.ativo || ((acumulador == nullptr) == (y_moe_npu_bf16 == nullptr)) ||
         !erro_moe || !contadores_gpu || !shared.contador_ctas_acum)
       throw std::invalid_argument("invalid MoE E3 accumulation arguments");
-    if (num_macro_shared > SLOTS_ANEL_SHARED_E3 || num_lotes_roti > moe_grande::MAX_LOTES_MOE_NPU)
+    if (num_macro_shared > shared.slots_shared_ativos ||
+        num_lotes_roti > std::min<uint32_t>(moe_grande::MAX_LOTES_MOE_NPU, shared.slots_roti_ativos))
       throw std::out_of_range("MoE E3 accumulation exceeds ring/batch descriptor capacity");
 
     DescritorAcumSharedE3 desc_sh{};
     desc_sh.num_macros = num_macro_shared;
+    if (num_macro_shared > 0u && macros_shared != nullptr) {
+      const uint32_t cam0 = macros_shared[0].camada;
+      for (uint32_t m = 1u; m < num_macro_shared; ++m) {
+        if (macros_shared[m].camada != cam0)
+          throw std::invalid_argument("MoE E3 accumulation macros_shared must belong to a single layer");
+      }
+      desc_sh.escala_down_gpu = escala_down_shared_gpu(cam0);
+    }
     uint32_t acc_tok = 0u;
     for (uint32_t m = 0u; m < num_macro_shared; ++m) {
       const uint64_t seq_m = seq_base_shared + uint64_t(m);
-      const uint32_t sl = static_cast<uint32_t>((seq_m - 1ull) % SLOTS_ANEL_SHARED_E3);
+      const uint32_t sl = static_cast<uint32_t>((seq_m - 1ull) % shared.slots_shared_ativos);
       acc_tok += macros_shared ? macros_shared[m].linhas : uint32_t(LINHAS_BLOCO_E3);
       desc_sh.tok_fim[m] = acc_tok;
       desc_sh.c_dn_gpu[m] = static_cast<const uint16_t *>(shared.C_dn[sl].GPU);
@@ -3899,7 +4103,7 @@ public:
     DescritorAcumRoTiE3 desc_rt{};
     for (uint32_t b = 0u; b < num_lotes_roti; ++b) {
       const uint64_t seq_b = seq_base_roti + uint64_t(b);
-      const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+      const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % shared.slots_roti_ativos);
       desc_rt.c_dn_gpu[b] = static_cast<const uint16_t *>(shared.C_roti_dn[sl].GPU);
     }
 
@@ -3907,6 +4111,8 @@ public:
     CaixaSinalSharedE3 *cx_sh = shared.caixas;
     uint32_t *ptr_cnt_acum = shared.contador_ctas_acum;
     uint64_t prazo = shared.prazo_ciclos;
+    uint32_t slots_sh_arg = shared.slots_shared_ativos;
+    uint32_t slots_rt_arg = shared.slots_roti_ativos;
 
     if (num_macro_shared == 0u && num_lotes_roti > 0u && acumulador != nullptr && y_moe_npu_bf16 == nullptr) {
       if (!plano_roti || !pesos_roti_vram || !a_linhas)
@@ -3919,7 +4125,7 @@ public:
           const uint32_t ctas_cp = (num_lotes_roti >= 3u) ? 40u : 80u;
           void *args_cp[] = {
               &plano_roti, &num_lotes_roti, &cx_rt, &desc_rt, &seq_base_roti,
-              &m_tile_roti, &c_dn_roti_vram, &erro_moe, &prazo,
+              &m_tile_roti, &c_dn_roti_vram, &erro_moe, &prazo, &slots_rt_arg,
           };
           const uint32_t flags_cp = reducao_ja_drenada ? uint32_t(hipExtAnyOrderLaunch) : 0u;
           verificar_orquestracao_HIP(hipExtLaunchKernel(
@@ -3931,7 +4137,7 @@ public:
             &tokens_total, &tokens_shared_npu,
             &plano_roti, &num_lotes_roti, &cx_rt, &desc_rt, &seq_base_roti, &m_tile_roti,
             &ptr_roti_mall_esp, &pesos_roti_vram, &a_linhas, &contadores_gpu,
-            &acumulador, &passo_acum, &ptr_cnt_acum, &erro_moe, &prazo,
+            &acumulador, &passo_acum, &ptr_cnt_acum, &erro_moe, &prazo, &slots_rt_arg,
         };
         verificar_orquestracao_HIP(hipExtLaunchKernel(
             reinterpret_cast<const void *>(acumular_roti_esparso_em_parcelas_E3),
@@ -3954,7 +4160,7 @@ public:
         const uint32_t ctas_cp = (num_lotes_roti >= 3u) ? 40u : 80u;
         void *args_cp[] = {
             &plano_roti, &num_lotes_roti, &cx_rt, &desc_rt, &seq_base_roti,
-            &m_tile_roti, &c_dn_roti_vram, &erro_moe, &prazo,
+            &m_tile_roti, &c_dn_roti_vram, &erro_moe, &prazo, &slots_rt_arg,
         };
         verificar_orquestracao_HIP(hipExtLaunchKernel(
             reinterpret_cast<const void *>(copiar_C_roti_dn_para_mall_E3),
@@ -3967,6 +4173,7 @@ public:
           &plano_roti, &num_lotes_roti, &cx_rt, &desc_rt, &seq_base_roti, &m_tile_roti,
           &ptr_roti_mall, &pesos_roti_vram,
           &a_linhas, &contadores_gpu, &acumulador, &passo_acum, &y_moe_npu_bf16, &ptr_cnt_acum, &erro_moe, &prazo,
+          &slots_sh_arg, &slots_rt_arg,
       };
       const uint32_t flags_acum = estagiar_roti_mall ? 0u : flags_primeiro;
       verificar_orquestracao_HIP(hipExtLaunchKernel(

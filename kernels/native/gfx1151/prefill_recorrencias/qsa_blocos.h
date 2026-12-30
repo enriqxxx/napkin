@@ -118,10 +118,15 @@ __device__ __forceinline__ void segurar_lote_K_QSA(f3_qsahc::v4u (&k)[LOTE_K_PRE
     asm("" : "+v"(k[0]), "+v"(k[1]), "+v"(k[2]), "+v"(k[3]));
 }
 /**
- * Linhas de V de um tile pedidas de uma vez no trecho denso/unário: 4 (16 VGPRs por lane), em 4 lotes por
+ * Linhas de V de um tile pedidas de uma vez no trecho denso/unário BF16: 4 (16 VGPRs por lane), em 4 lotes por
  * tile. Só muda quando as linhas de V chegam: cada o[h][j] continua recebendo uma fmaf por token, na ordem t = 0..15.
  */
 constexpr int LOTE_V_PREFILL = 4;
+/**
+ * Linhas de V em voo no ping-pong `[v_fp8_0, v_fp8_1]` do caminho `KV_FP8` (`atender_QSA_onda_prefill<true>`): 2
+ * registradores `uint2` por lane (`t = 0` e `t = 1` pré-carregados antes do laço `tk`, avançando de 2 em 2).
+ */
+constexpr int LOTE_V_FP8_PREFILL = 2;
 /**
  * Linhas de V em voo no par com seleção (`atender_QSA_par_prefill`, 6 ondas/SIMD): 8 linhas (32 VGPRs por lane, 230
  * VGPRs totais <= 252, `0` spill), escondendo a latência DRAM das páginas esparsas de V em 4× mais profundidade.
@@ -662,8 +667,8 @@ __device__ __forceinline__ void atender_QSA_onda_prefill(const f3_qsahc::ParamAt
                 const float v_esc = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v_esc_lane), tk));
                 float vf_escalar[8];
                 fp8x8_para_f32_escalado((tk & 1) ? v_fp8_1 : v_fp8_0, v_esc, vf_escalar);
-                if (tk + LOTE_V_PREFILL < TILE) {
-                    const uint2 prox_v = carregar_linha_v_fp8(base, tk + LOTE_V_PREFILL, deslocamento_tile);
+                if (tk + LOTE_V_FP8_PREFILL < TILE) {
+                    const uint2 prox_v = carregar_linha_v_fp8(base, tk + LOTE_V_FP8_PREFILL, deslocamento_tile);
                     if (tk & 1) v_fp8_1 = prox_v;
                     else v_fp8_0 = prox_v;
                 }
@@ -958,7 +963,12 @@ __device__ __forceinline__ void atender_QSA_par_prefill(const f3_qsahc::ParamAte
  */
 template <bool KV_FP8 = false>
 static __global__ __launch_bounds__(32 * ONDAS_ATENCAO_PREFILL)
-    __attribute__((amdgpu_waves_per_eu(8, 8))) void atender_QSA_parcial_prefill(
+#if defined(__gfx1151__)
+    __attribute__((amdgpu_waves_per_eu(8, 8)))
+#else
+    __attribute__((amdgpu_waves_per_eu(5, 5)))
+#endif
+    void atender_QSA_parcial_prefill(
     const f3_qsahc::ParamAtencao p) {
     using namespace f3_qsahc;
     __shared__ __attribute__((aligned(16))) uint16_t q_lds[TILE][PASSO_Q_LDS_PREFILL];
@@ -1035,15 +1045,23 @@ union AreaAtencaoFundidaQSA {
 };
 
 /**
- * @llmdoc Ondas por SIMD da atenção fundida, mínimo e máximo do amdgpu_waves_per_eu: 10 ondas = até 144 VGPRs no Qwen4,
- *   e 8 = até 192 VGPRs no Flash (12 cabeças Q por cabeça KV, 2 CTAs de 8 ondas por CU = 8 ondas/SIMD reais com 0 B/lane
- *   de spill). Só o alocador e o escalonador mudam: mesmas operações.
+ * @llmdoc Ondas por SIMD da atenção fundida, mínimo e máximo do amdgpu_waves_per_eu: no `gfx1151` (`1536` VGPRs/SIMD),
+ *   `10` ondas = até `144` VGPRs no Qwen4 e `8` = até `192` VGPRs no Flash; em `gfx1150`/`gfx1152` (`1024` VGPRs/SIMD,
+ *   grânulo `16`), `7` ondas = até `144` VGPRs e `5` = até `192` VGPRs (`0` spill).
  */
+#if defined(__gfx1151__)
 constexpr int ONDAS_SIMD_ATENCAO_FUNDIDA_QSA = f3_qsahc::Q_POR_KV > 8 ? 8 : 10;
-/** @llmdoc Ondas por SIMD da mesma atenção com LINHAS_DENSAS_QSA linhas por onda: 7 ondas = até 212 VGPRs. */
+/** @llmdoc Ondas por SIMD da mesma atenção com LINHAS_DENSAS_QSA linhas por onda: 7 ondas = até 216 VGPRs no gfx1151. */
 constexpr int ONDAS_SIMD_ATENCAO_DENSA_QSA = 7;
-/** @llmdoc Ondas por SIMD do par com seleção: a LDS só deixa três CTAs por WGP, então 6 ondas, com até 252 VGPRs. */
+/** @llmdoc Ondas por SIMD do par com seleção: a LDS só deixa três CTAs por WGP, então 6 ondas no gfx1151. */
 constexpr int ONDAS_SIMD_ATENCAO_PAR_QSA = 6;
+#else
+constexpr int ONDAS_SIMD_ATENCAO_FUNDIDA_QSA = f3_qsahc::Q_POR_KV > 8 ? 5 : 7;
+/** @llmdoc Ondas por SIMD com LINHAS_DENSAS_QSA em 1024 VGPRs/SIMD (gfx1150/1152): 4 ondas = até 256 VGPRs (0 spill). */
+constexpr int ONDAS_SIMD_ATENCAO_DENSA_QSA = 4;
+/** @llmdoc Ondas por SIMD do par com seleção em 1024 VGPRs/SIMD (gfx1150/1152): 4 ondas = até 256 VGPRs (0 spill). */
+constexpr int ONDAS_SIMD_ATENCAO_PAR_QSA = 4;
+#endif
 /** @llmdoc Ondas por SIMD de uma instância da atenção fundida. */
 template <int LINHAS, int PARTES>
 constexpr int ONDAS_SIMD_QSA = LINHAS == 1 ? ONDAS_SIMD_ATENCAO_FUNDIDA_QSA

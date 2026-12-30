@@ -206,7 +206,9 @@ inline PesosTorrePixtralGPU carregar_torre_pixtral_gpu(const std::filesystem::pa
     PesosTorrePixtralGPU pesos;
     pesos.bytes_banco = bytes_dados;
     const size_t aloc_bytes = size_t(((bytes_dados + 255ull) / 256ull) * 256ull);
-    if (hipMalloc(reinterpret_cast<void**>(&pesos.banco_dev), aloc_bytes) != hipSuccess || !pesos.banco_dev) {
+    const hipError_t e_banco = hipMalloc(reinterpret_cast<void**>(&pesos.banco_dev), aloc_bytes);
+    if (e_banco != hipSuccess || !pesos.banco_dev) {
+        if (e_banco == hipErrorOutOfMemory) (void)hipGetLastError();
         throw std::runtime_error("hipMalloc failed for Pixtral vision tower (" + std::to_string(aloc_bytes) + " B)");
     }
 
@@ -357,7 +359,9 @@ public:
             const size_t al = ((bytes + 255u) / 256u) * 256u;
             alocacoes_.reserve(alocacoes_.size() + 1u);
             void* p = nullptr;
-            if (hipMalloc(&p, al) != hipSuccess || !p) {
+            const hipError_t e_al = hipMalloc(&p, al);
+            if (e_al != hipSuccess || !p) {
+                if (e_al == hipErrorOutOfMemory) (void)hipGetLastError();
                 throw std::runtime_error("ExecutorTorrePixtralHIP: hipMalloc failed (" + std::to_string(al) + " B)");
             }
             alocacoes_.push_back(p);

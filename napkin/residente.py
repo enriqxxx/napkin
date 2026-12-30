@@ -20,6 +20,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -39,17 +40,49 @@ DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 """`creationflags` de grupo próprio: o Ctrl+C do console não chega ao residente, que é encerrado pelo pipe."""
 
-PRAZO_PRONTO_S = 180.0 if eh_windows() else 600.0
-"""Prazo para o residente carregar os pesos e imprimir `RESIDENTE pronto` (600 s no Linux/WSL2 para 9p)."""
+PRAZO_PRONTO_S = 900.0
+"""Prazo para o residente carregar os pesos e imprimir `RESIDENTE pronto` (cobre modelos de 60+ GiB em drives USB externos a ~80-90 MiB/s e 9p)."""
 
 MARCA_PRONTO = "RESIDENTE pronto "
 """Linha que o residente imprime quando os pesos estão carregados (`residente_pesos.hip`)."""
 
-NOME_REGISTRO = "compartilhado.json"
-"""Registro da carga do residente, em `dados\\residente` (o `serve --model` o lê)."""
+MARCA_INUTILIZADO = re.compile(r"RESIDENTE retained (?:contaminated|control interrupted) without a new session motivo=.*")
+"""Linha que o residente imprime quando passa a segurar os pesos sem aceitar outra sessão (`residente_pesos.hip`)."""
 
-PREFIXOS_CARGA =("bancos alocados=", "carga shards=", "RESULTADO delta_e8m0_residente ")
+NOME_REGISTRO = "compartilhado.json"
+"""Registro legado/espelhado da carga do residente em `dados\\residente` (mantido compatível com chamadas sem `--model`)."""
+
+PREFIXOS_CARGA = ("bancos alocados=", "carga shards=", "RESULTADO delta_e8m0_residente ")
 """Linhas do log da carga guardadas no registro."""
+
+
+def validar_identificador_registro_modelo(modelo_id: str) -> str:
+    """Valida o identificador de modelo usado para nomear `dados/residente/<modelo_id>.json`.
+
+    @param modelo_id Identificador do modelo (ex.: `qwen4-35b-a3b` ou `mistral-5-nano`).
+    @return str Identificador limpo sem espaços nas pontas.
+    @throws ValueError Se o identificador for vazio, contiver separadores de caminho/`..` ou colidir com `compartilhado`.
+    @llmdoc Garante isolamento por arquivo em `dados/residente/` sem risco de path traversal nem colisão com o espelho
+            legado `compartilhado.json`.
+    """
+    texto = str(modelo_id or "").strip()
+    if (not texto or texto.lower() == "compartilhado" or "/" in texto or "\\" in texto
+            or ".." in texto or ":" in texto or any(ord(c) < 32 for c in texto)):
+        raise ValueError(f"invalid resident model registry identifier: {modelo_id!r}")
+    return texto
+
+
+def caminho_registro_modelo(pasta_dados: Path, modelo_id: str | None = None) -> Path:
+    """Resolve o caminho do registro JSON de um residente (por modelo ou `compartilhado.json` legado).
+
+    @param pasta_dados Pasta `dados/residente`.
+    @param modelo_id Identificador do modelo; `None` devolve `pasta_dados / "compartilhado.json"`.
+    @return Path Caminho do arquivo JSON de registro.
+    @throws ValueError Se `modelo_id` for inválido (`validar_identificador_registro_modelo`).
+    """
+    if modelo_id is None:
+        return pasta_dados / NOME_REGISTRO
+    return pasta_dados / f"{validar_identificador_registro_modelo(modelo_id)}.json"
 
 
 def gravar_texto_atomico(destino: Path, conteudo: str) -> None:
@@ -351,6 +384,28 @@ def opcoes_argv(argv: list[str]) -> dict[str, str]:
     return dict(parte.split("=", 1) for parte in argv[1:] if "=" in parte)
 
 
+def processo_posix_com_pesos(pesos: Path) -> int | None:
+    """PID de um processo vivo que recebeu `pesos` na linha de comando, no Linux.
+
+    @param pesos Pasta de pesos procurada.
+    @return int | None PID, ou None sem nenhum; no Windows, sempre None.
+    @llmdoc Acha o residente que ainda está carregando: o registro dele só é gravado depois de `RESIDENTE pronto`.
+    """
+    if eh_windows():
+        return None
+    alvo = pesos.resolve()
+    for linha in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            argv = [os.fsdecode(parte) for parte in linha.read_bytes().split(b"\0")]
+            valor = opcoes_argv(argv).get("pesos")
+            # `--weights` vai como foi escrito: o caminho relativo parte da pasta de trabalho do residente.
+            if valor and Path(os.readlink(linha.with_name("cwd")), valor).resolve() == alvo:
+                return int(linha.parent.name)
+        except OSError:
+            continue
+    return None
+
+
 def pastas_rocm_runtime(residente: Path | None = None) -> list[str]:
     """Pastas com as bibliotecas de runtime do ROCm desta máquina (`amdhip64`, `hiprtc`).
 
@@ -398,34 +453,149 @@ def residente_registrado_vivo(registro: Path) -> dict | None:
         return None
 
 
+def consultar_residentes_vivos(pasta_dados: Path) -> dict[str, dict]:
+    """Lista todos os processos `napkin-resident` atualmente vivos registrados em `pasta_dados`.
+
+    @param pasta_dados Pasta `dados/residente`.
+    @return dict[str, dict] Mapa `modelo_id -> dados_do_registro` (enriquecido com `caminho_registro`), sem duplicar
+            o processo espelhado em `compartilhado.json`.
+    @throws SystemExit Se algum arquivo de registro ativo estiver corrompido (`residente_registrado_vivo`).
+    @llmdoc Varre primeiro `<modelo_id>.json` e por último `compartilhado.json` (para cargas legadas que ainda não
+            gravaram `<modelo_id>.json`), deduplicando por `(PID, criacao_FILETIME)`.
+    """
+    if not pasta_dados.is_dir():
+        return {}
+    candidatos = sorted(
+        arq for arq in pasta_dados.glob("*.json")
+        if arq.is_file() and not arq.name.startswith(".") and arq.name != NOME_REGISTRO
+    )
+    legado = pasta_dados / NOME_REGISTRO
+    if legado.is_file():
+        candidatos.append(legado)
+    vistos: set[tuple[int, int]] = set()
+    vivos: dict[str, dict] = {}
+    for arq in candidatos:
+        identidade = residente_registrado_vivo(arq)
+        if identidade is None:
+            continue
+        chave_proc = (int(identidade["PID"]), int(identidade["criacao_FILETIME"]))
+        if chave_proc in vistos:
+            continue
+        try:
+            dados = json.loads(arq.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as erro:
+            raise SystemExit(f"unreadable resident registry {arq} ({type(erro).__name__}: {erro})") from None
+        vistos.add(chave_proc)
+        id_mod = str(dados.get("modelo") or arq.stem)
+        vivos[id_mod] = {**dados, "caminho_registro": str(arq), "identidade_servidor_controle": identidade}
+    return vivos
+
+
+def consultar_residente(pasta_dados: Path, modelo_id: str | None = None) -> dict | None:
+    """Consulta o registro de um residente vivo específico (`modelo_id`) ou o legado (`compartilhado.json`).
+
+    @param pasta_dados Pasta `dados/residente`.
+    @param modelo_id Identificador do modelo procurado, ou `None` para consultar o residente padrão/espelhado.
+    @return dict | None Dicionário completo do registro vivo, ou `None` se não houver residente ativo para o alvo.
+    """
+    if modelo_id is not None:
+        alvo = validar_identificador_registro_modelo(modelo_id)
+        reg_modelo = caminho_registro_modelo(pasta_dados, alvo)
+        ident = residente_registrado_vivo(reg_modelo)
+        if ident is not None:
+            dados = json.loads(reg_modelo.read_text(encoding="utf-8"))
+            return {**dados, "caminho_registro": str(reg_modelo), "identidade_servidor_controle": ident}
+        legado = pasta_dados / NOME_REGISTRO
+        ident_leg = residente_registrado_vivo(legado)
+        if ident_leg is not None:
+            dados_leg = json.loads(legado.read_text(encoding="utf-8"))
+            if str(dados_leg.get("modelo") or "").lower() == alvo.lower():
+                return {**dados_leg, "caminho_registro": str(legado), "identidade_servidor_controle": ident_leg}
+        return None
+    legado = pasta_dados / NOME_REGISTRO
+    ident_leg = residente_registrado_vivo(legado)
+    if ident_leg is not None:
+        dados_leg = json.loads(legado.read_text(encoding="utf-8"))
+        return {**dados_leg, "caminho_registro": str(legado), "identidade_servidor_controle": ident_leg}
+    todos = consultar_residentes_vivos(pasta_dados)
+    return next(iter(todos.values()), None)
+
+
+def motivo_inutilizado(pasta_dados: Path, dados: dict) -> str | None:
+    """Motivo gravado por um residente que segura os pesos mas não aceita mais nenhuma sessão.
+
+    @param pasta_dados Pasta `dados/residente`, onde ficam os logs.
+    @param dados Registro do residente vivo.
+    @return str | None Motivo, ou None para o residente que aceita sessões ou cujo log não existe mais.
+    @llmdoc Depois de um erro de GPU, o processo continua vivo e o canal nunca mais abre, o que visto de fora é igual a um
+            residente saudável ocupado por outro servidor. Só o log distingue os dois (`MARCA_INUTILIZADO`), e é achado pelo
+            nome do canal, único por carga.
+    """
+    for log in sorted(pasta_dados.glob(f"resident-{dados['modelo']}-*.log"), reverse=True):
+        texto = log.read_text(encoding="utf-8", errors="replace")
+        if dados["controle"] in texto:
+            return next((linha.partition("motivo=")[2] for linha in texto.splitlines()
+                         if MARCA_INUTILIZADO.fullmatch(linha)), None)
+    return None
+
+
+def _sincronizar_espelho_legado(pasta_dados: Path, preferido: dict | None = None) -> None:
+    """Mantém `compartilhado.json` sincronizado com um residente vivo ou remove-o quando nenhum resta.
+
+    @param pasta_dados Pasta `dados/residente`.
+    @param preferido Conteúdo de registro recém-subido para espelhar diretamente, ou `None` para reconciliar pelos
+           `<modelo_id>.json` vivos restantes.
+    @return None
+    @llmdoc Garante que chamadas legadas sem `--model` sempre enxerguem um `compartilhado.json` válido enquanto houver
+            ao menos um residente vivo, sem jamais apagar `<outro_modelo>.json`.
+    """
+    legado = pasta_dados / NOME_REGISTRO
+    if preferido is not None:
+        copia = {k: v for k, v in preferido.items() if k != "caminho_registro"}
+        gravar_texto_atomico(legado, json.dumps(copia, indent=2, ensure_ascii=False) + "\n")
+        return
+    if residente_registrado_vivo(legado) is not None:
+        return
+    vivos = consultar_residentes_vivos(pasta_dados)
+    if not vivos:
+        legado.unlink(missing_ok=True)
+        return
+    escolhido = next(iter(vivos.values()))
+    copia = {k: v for k, v in escolhido.items() if k != "caminho_registro"}
+    gravar_texto_atomico(legado, json.dumps(copia, indent=2, ensure_ascii=False) + "\n")
+
+
 def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_dll: str, gdn_mxfp4: int,
                     primeiro_plano: bool, modo_eco: bool = False,
-                    limite_potencia_eco_w: int | None = None) -> int:
-    """Sobe o residente de `napkin resident`, grava o registro e o deixa em segundo plano (ou até o Ctrl+C).
+                    limite_potencia_eco_w: int | None = None,
+                    atualizar_espelho_legado: bool = True) -> int:
+    """Sobe o residente de `napkin resident`, grava `<modelo_id>.json` (e espelha `compartilhado.json`) e o mantém vivo.
 
     @param argv Argv do residente (de `argv_residente`), com `controle=`, `pesos=` e `contexto=`.
     @param modelo Entrada do catálogo do modelo carregado.
-    @param pasta_dados Pasta `dados\\residente` (registro e logs).
+    @param pasta_dados Pasta `dados\\residente` (registros por modelo, espelho legado e logs).
     @param motor_dll DLL do motor do mesmo build (`kernels\\<id>\\napkin-engine.dll`), gravada no registro.
     @param gdn_mxfp4 Modo `gdn_mxfp4` pedido (0 no modo normal).
     @param primeiro_plano Verdadeiro com `--foreground`: a CLI fica com o residente até o Ctrl+C.
     @param modo_eco Verdadeiro quando o residente foi iniciado com `--eco-mode` (`< 40 W`).
     @param limite_potencia_eco_w Teto de potência em Watts aplicado para `--eco-mode`, ou None.
+    @param atualizar_espelho_legado Verdadeiro para espelhar este residente em `compartilhado.json`.
     @return int 0 com o residente pronto em segundo plano ou encerrado pelo Ctrl+C; o código do residente se ele sair
             sozinho em primeiro plano.
-    @throws SystemExit Outro residente registrado ainda vivo, ROCm SDK ausente ou falha na subida (com o log).
-    @llmdoc Em segundo plano (padrão) o residente nasce sem console (`DETACHED_PROCESS`) e sobrevive ao fim da CLI e
-            ao fechamento da janela; quem o descarrega é `parar_residente` (`napkin resident --stop`), e um registro de
-            residente morto é reconhecido por `residente_registrado_vivo`. Em primeiro plano ele roda em grupo de
-            processo próprio: o Ctrl+C (e o Ctrl+Break) do console chega só a esta CLI, que manda `encerrar` pelo pipe,
-            espera até 60 s e, se preciso, termina pelo HANDLE verificado, apagando o registro na saída. O Ctrl+C
-            durante a carga derruba o residente novo nos dois modos (`subir_residente`).
+    @throws SystemExit Residente deste mesmo modelo ainda vivo, ROCm SDK ausente ou falha na subida (com o log).
+    @llmdoc Cada modelo grava o seu próprio `dados/residente/<modelo_id>.json`, permitindo múltiplos processos
+            `napkin-resident` co-residentes simultâneos sem sobrescrever o JSON dos demais modelos, enquanto
+            `compartilhado.json` continua espelhado de forma atômica para compatibilidade com chamadas legadas sem
+            `--model`.
     """
-    registro = pasta_dados / NOME_REGISTRO
-    vivo = residente_registrado_vivo(registro)
-    if vivo is not None:
-        raise SystemExit(f"a resident is already running (PID {vivo['PID']}, registry {registro}): unload it first "
-                         "with 'napkin resident --stop'")
+    modelo_id = validar_identificador_registro_modelo(str(modelo["id"]))
+    registro = caminho_registro_modelo(pasta_dados, modelo_id)
+    existente = consultar_residente(pasta_dados, modelo_id)
+    if existente is not None:
+        ident_exist = existente["identidade_servidor_controle"]
+        arq_exist = existente.get("caminho_registro", str(registro))
+        raise SystemExit(f"a resident is already running for {modelo_id} (PID {ident_exist['PID']}, "
+                         f"registry {arq_exist}): unload it first with 'napkin resident --stop'")
     opcoes = opcoes_argv(argv)
     controle = opcoes["controle"]
     ambiente = os.environ.copy()
@@ -436,7 +606,7 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
         atual_ld = ambiente.get("LD_LIBRARY_PATH", "")
         ambiente["LD_LIBRARY_PATH"] = os.pathsep.join(rocm_dirs + ([atual_ld] if atual_ld else []))
     ambiente["GPU_RESOURCE_CACHE_SIZE"] = "0"
-    log = pasta_dados / f"resident-{datetime.datetime.now():%Y%m%d-%H%M%S}.log"
+    log = pasta_dados / f"resident-{modelo_id}-{datetime.datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}.log"
     print(f"Loading {modelo['name']} on the GPU (log: {log}) ...", flush=True)
     try:
         flags = CREATE_NEW_PROCESS_GROUP if primeiro_plano else DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
@@ -460,8 +630,12 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
             "pronto_s": vivo.pronto_s,
             "carga_inicial": linhas_carga(log),
         }
-        gravar_texto_atomico(registro, json.dumps(conteudo, indent=2, ensure_ascii=False) + "\n")
+        texto_json = json.dumps(conteudo, indent=2, ensure_ascii=False) + "\n"
+        gravar_texto_atomico(registro, texto_json)
+        if atualizar_espelho_legado:
+            _sincronizar_espelho_legado(pasta_dados, conteudo)
     except BaseException:
+        registro.unlink(missing_ok=True)
         derrubar_residente_novo(vivo.processo, controle, vivo.identidade, pronto=True)
         raise
     print(f"Resident ready in {vivo.pronto_s:.1f} s (PID {vivo.identidade['PID']}). Registry: {registro}", flush=True)
@@ -474,28 +648,19 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
     return manter_ate_interromper(vivo, registro, restaurar_eco=bool(modo_eco))
 
 
-def parar_residente(pasta_dados: Path) -> int:
-    """Descarrega o residente registrado (`napkin resident --stop`).
+def _encerrar_processo_residente_registrado(registro: Path, dados: dict, vivo: dict) -> None:
+    """Envia `encerrar` pelo canal de controle e garante o término verificado de um único processo residente.
 
-    @param pasta_dados Pasta `dados\\residente`.
-    @return int 0 com o residente encerrado ou sem residente vivo.
-    @throws SystemExit Se o residente continuar vivo depois do encerramento pelo pipe e do término verificado.
-    @llmdoc Manda `encerrar` pelo pipe e espera até 60 s o PID sumir; depois termina pelo HANDLE verificado (PID e
-            criação). Com o pipe indisponível (residente retido por uma troca que caiu), termina sem esperar. O
-            `TerminateProcess` recusado (acesso negado a um processo que já está saindo, como depois de uma falha da
-            GPU) não é erro por si: espera até 15 s o residente sumir. Registro de residente morto é só apagado.
+    @param registro Arquivo JSON principal deste residente (removido após confirmação de saída).
+    @param dados Conteúdo lido do registro.
+    @param vivo Identidade `{PID, criacao_FILETIME}` já validada viva.
+    @return None
+    @throws SystemExit Se o processo continuar vivo após o encerramento pelo pipe e `terminar_pid_verificado`.
     """
-    registro = pasta_dados / NOME_REGISTRO
-    vivo = residente_registrado_vivo(registro)
-    if vivo is None:
-        registro.unlink(missing_ok=True)
-        from . import energia as modulo_energia
-        modulo_energia.restaurar_potencia_eco(pasta_dados)
-        print("No resident is running.", flush=True)
-        return 0
-    dados = json.loads(registro.read_text(encoding="utf-8"))
     pid = int(vivo["PID"])
-    print(f"Unloading the weights (resident PID {pid}) ...", flush=True)
+    modelo_nome = dados.get("modelo")
+    sufixo_mod = f" [{modelo_nome}]" if modelo_nome else ""
+    print(f"Unloading the weights (resident PID {pid}{sufixo_mod}) ...", flush=True)
     prazo_saida = 60.0
     try:
         resposta = comando_controle_residente(dados["controle"], vivo, {"comando": "encerrar"}, prazo=8.0)
@@ -512,13 +677,94 @@ def parar_residente(pasta_dados: Path) -> int:
         except OSError as erro:
             print(f"TerminateProcess refused ({erro}); waiting for the resident to exit.", flush=True)
         limite = time.monotonic() + 15.0
-        while residente_registrado_vivo(registro) is not None and time.monotonic() < limite:
+        while True:
+            try:
+                ainda_mesmo = obter_identidade_pid(pid) == vivo
+            except OSError:
+                ainda_mesmo = False
+            if not ainda_mesmo or time.monotonic() >= limite:
+                break
             time.sleep(0.5)
-        if residente_registrado_vivo(registro) is not None:
+        try:
+            ainda_vivo = obter_identidade_pid(pid) == vivo
+        except OSError:
+            ainda_vivo = False
+        if ainda_vivo:
             raise SystemExit(f"the resident (PID {pid}) is still running after the stop")
     registro.unlink(missing_ok=True)
+
+
+def _restaurar_eco_se_nenhum_vivo(pasta_dados: Path, *, restaurar_energia_eco: bool = True) -> None:
+    """Restaura limites de potência `--eco-mode` apenas quando nenhum residente co-residente vivo permanece em eco.
+
+    @param pasta_dados Pasta `dados/residente`.
+    @param restaurar_energia_eco Falso quando o coordenador externo gerencia leases refcounted de energia.
+    @return None
+    """
+    if not restaurar_energia_eco:
+        return
+    restantes = consultar_residentes_vivos(pasta_dados)
+    if any(bool(d.get("modo_eco")) for d in restantes.values()):
+        return
     from . import energia as modulo_energia
     modulo_energia.restaurar_potencia_eco(pasta_dados)
+
+
+def parar_residente(pasta_dados: Path, modelo_id: str | None = None, *,
+                    restaurar_energia_eco: bool = True) -> int:
+    """Descarrega um residente específico (`modelo_id`) ou todos os residentes registrados (`modelo_id=None`).
+
+    @param pasta_dados Pasta `dados\\residente`.
+    @param modelo_id Identificador opcional do modelo a descarregar sem afetar outros residentes co-residentes; `None`
+           encerra todos os residentes registrados (comportamento legado de `napkin resident --stop`).
+    @param restaurar_energia_eco Verdadeiro para restaurar o teto de potência `--eco-mode` quando nenhum residente eco
+           permanecer ativo.
+    @return int 0 com o(s) residente(s) encerrado(s) ou quando nenhum estava vivo.
+    @throws SystemExit Se algum residente alvo continuar vivo depois do encerramento pelo pipe e do término verificado.
+    @llmdoc Ao parar um único `modelo_id`, remove apenas `<modelo_id>.json` e reconcilia `compartilhado.json` para
+            apontar a outro residente co-residente ainda vivo (ou remove `compartilhado.json` se nenhum restar), sem
+            tocar nos processos nem nos registros dos outros modelos.
+    """
+    legado = pasta_dados / NOME_REGISTRO
+    if modelo_id is not None:
+        alvo = validar_identificador_registro_modelo(modelo_id)
+        reg_modelo = caminho_registro_modelo(pasta_dados, alvo)
+        info = consultar_residente(pasta_dados, alvo)
+        if info is None:
+            reg_modelo.unlink(missing_ok=True)
+            _sincronizar_espelho_legado(pasta_dados)
+            _restaurar_eco_se_nenhum_vivo(pasta_dados, restaurar_energia_eco=restaurar_energia_eco)
+            print(f"No resident for {alvo} is running.", flush=True)
+            return 0
+        ident_alvo = info["identidade_servidor_controle"]
+        arq_principal = Path(info.get("caminho_registro", str(reg_modelo)))
+        _encerrar_processo_residente_registrado(arq_principal, info, ident_alvo)
+        reg_modelo.unlink(missing_ok=True)
+        if legado.is_file():
+            ident_leg = residente_registrado_vivo(legado)
+            if ident_leg is None or ident_leg == ident_alvo:
+                legado.unlink(missing_ok=True)
+        _sincronizar_espelho_legado(pasta_dados)
+        _restaurar_eco_se_nenhum_vivo(pasta_dados, restaurar_energia_eco=restaurar_energia_eco)
+        print("Resident stopped.", flush=True)
+        return 0
+
+    vivos = consultar_residentes_vivos(pasta_dados)
+    if pasta_dados.is_dir():
+        for arq in pasta_dados.glob("*.json"):
+            if arq.is_file() and not arq.name.startswith(".") and residente_registrado_vivo(arq) is None:
+                arq.unlink(missing_ok=True)
+    if not vivos:
+        legado.unlink(missing_ok=True)
+        _restaurar_eco_se_nenhum_vivo(pasta_dados, restaurar_energia_eco=restaurar_energia_eco)
+        print("No resident is running.", flush=True)
+        return 0
+    for id_mod, info in vivos.items():
+        arq_principal = Path(info.get("caminho_registro", str(pasta_dados / f"{id_mod}.json")))
+        _encerrar_processo_residente_registrado(arq_principal, info, info["identidade_servidor_controle"])
+        (pasta_dados / f"{id_mod}.json").unlink(missing_ok=True)
+    legado.unlink(missing_ok=True)
+    _restaurar_eco_se_nenhum_vivo(pasta_dados, restaurar_energia_eco=restaurar_energia_eco)
     print("Resident stopped.", flush=True)
     return 0
 
@@ -527,11 +773,12 @@ def manter_ate_interromper(vivo: ResidenteVivo, registro: Path, *, restaurar_eco
     """Espera o residente sair ou o Ctrl+C, encerrando pelo pipe no segundo caso.
 
     @param vivo Residente subido.
-    @param registro Registro a apagar na saída.
-    @param restaurar_eco Verdadeiro para restaurar o teto de potência anterior ao sair.
+    @param registro Registro `<modelo_id>.json` a apagar na saída.
+    @param restaurar_eco Verdadeiro para restaurar o teto de potência anterior ao sair se nenhum outro eco seguir vivo.
     @return int 0 no encerramento pedido; o código do residente se ele sair sozinho.
     @llmdoc Ctrl+C e Ctrl+Break viram KeyboardInterrupt (o Ctrl+Break é o que chega a um console sem foco ou a um
-            grupo de processo, como num teste automatizado).
+            grupo de processo, como num teste automatizado). Na saída, remove o registro deste modelo e reconcilia o
+            espelho `compartilhado.json`.
     """
     def interromper(*_):
         raise KeyboardInterrupt
@@ -563,7 +810,16 @@ def manter_ate_interromper(vivo: ResidenteVivo, registro: Path, *, restaurar_eco
         print("Resident stopped.", flush=True)
         return 0
     finally:
+        pasta_dados = registro.parent
         registro.unlink(missing_ok=True)
+        legado = pasta_dados / NOME_REGISTRO
+        if legado.is_file():
+            try:
+                ident_leg = residente_registrado_vivo(legado)
+            except SystemExit:
+                ident_leg = None
+            if ident_leg is None or ident_leg == vivo.identidade:
+                legado.unlink(missing_ok=True)
+        _sincronizar_espelho_legado(pasta_dados)
         if restaurar_eco:
-            from . import energia as modulo_energia
-            modulo_energia.restaurar_potencia_eco(registro.parent)
+            _restaurar_eco_se_nenhum_vivo(pasta_dados, restaurar_energia_eco=True)

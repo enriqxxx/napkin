@@ -14,12 +14,15 @@
  */
 #pragma once
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include "redraft_mtp.h"
 #include "../native/gfx1151/dimensoes_modelo.h"
+#include "../native/gfx1151/modelos/propriedades_modelo.h"
 #include "../native/gfx1151/f3_qsahc/kv_fp8_e4m3fn.h"
 #include "../native/gfx1151/prefill_grande/multimodal_prefill.h"
 
@@ -180,19 +183,27 @@ struct VinculosDraftPrefillBlocoMTP {
 /**
  * Resolve, por nome, tipo, categoria e elementos exatos, os vínculos da camada MTP no manifesto de uma forma do re-draft.
  * @tparam Ligacoes coleção de registros Ligacao (nome, categoria, tipo, elementos, buffer)
+ * @tparam MapeadorDelta tipo opcional com `mapear_escala_opcional(const uint8_t*)` (ex.: `BancoDeltaE8M0SessaoHIP`)
  * @param ligacoes manifesto vivo de uma forma do re-draft (os estados já são os do draft M1)
  * @param enderecos endereços por id do mesmo manifesto
+ * @param mxfp4 flag de projeções densas MXFP4 (`DENSAS_MTP_E_QSA_SAIDA_MXFP4` ativo incondicionalmente nos modos Normal e `--fast`)
+ * @param paginasPoolFp8 páginas físicas do pool KV quando `kv_cache=fp8` (`0` em BF16)
+ * @param deltaE8M0 sessão `Delta-E8M0` opcional para validar/mapear escalas `E8M0_DENSA` do MTP
  * @return VinculosDraftPrefillBlocoMTP vínculos prontos para os kernels de bloco
  * @throws std::runtime_error vínculo ausente, repetido, com tipo, categoria ou tamanho divergente, endereço nulo ou
  *   caches fora da capacidade da tabela
  * @llmdoc Só metadados HOST. A identidade dos caches com o draft M1 já é exigida na ligação do re-draft (estados
  *   aliasados por nome).
  */
-template <class Ligacoes>
-inline VinculosDraftPrefillBlocoMTP resolver_draft_prefill_bloco(const Ligacoes& ligacoes,
-                                                                 const std::vector<uint64_t>& enderecos,
-                                                                 bool mxfp4 = false,
-                                                                 uint32_t paginasPoolFp8 = 0u) {
+template <class Ligacoes, class MapeadorDelta = std::nullptr_t>
+inline VinculosDraftPrefillBlocoMTP resolver_draft_prefill_bloco(
+    const Ligacoes& ligacoes,
+    const std::vector<uint64_t>& enderecos,
+    bool mxfp4 = propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4,
+    uint32_t paginasPoolFp8 = 0u,
+    const MapeadorDelta* deltaE8M0 = nullptr) {
+    (void)mxfp4;
+    const bool usarMxfp4 = propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4;
     /**
      * Acha um vínculo único e devolve o registro.
      * @param nome nome exato no manifesto
@@ -244,11 +255,17 @@ inline VinculosDraftPrefillBlocoMTP resolver_draft_prefill_bloco(const Ligacoes&
         return enderecos.at(l.buffer);
     };
     VinculosDraftPrefillBlocoMTP v;
-    v.mxfp4 = mxfp4;
+    v.mxfp4 = usarMxfp4;
     const auto exigir_densa = [&](const std::string& base, uint64_t n, uint64_t k, uint64_t& w_out, uint64_t& e_out) {
-        if (mxfp4) {
+        if (usarMxfp4) {
             w_out = exigir(base + ".peso", "peso", 3, n * (k / 2u));
             e_out = exigir(base + ".escala", "peso", 3, n * (k / 32u));
+            if constexpr (!std::is_same_v<MapeadorDelta, std::nullptr_t>) {
+                if (deltaE8M0) {
+                    e_out = reinterpret_cast<uint64_t>(
+                        deltaE8M0->mapear_escala_opcional(reinterpret_cast<const uint8_t*>(e_out)));
+                }
+            }
         } else {
             w_out = exigir(base + ".peso", "peso", 3, n * k);
             e_out = exigir(base + ".escala", "peso", 1, n);

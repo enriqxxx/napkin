@@ -1,0 +1,289 @@
+{
+  "versao": 1,
+  "modelo": "muse-glimmer-1.5",
+  "motor_nativo": "glimmer15",
+  "kv_cache_padrao": "fp8",
+  "formato_visao": "vit_g14",
+  "dflash2": "dflash2",
+  "vagas_padrao": 4,
+  "lote": {
+    "lote_rota": "NPU_entrada",
+    "lote_pedaco_M8B": 8192,
+    "lote_prefixo_reaproveitado": "vaga"
+  },
+  "argv": [
+    "modo=serve",
+    "contexto={contexto}",
+    "gdn_mxfp4={gdn_mxfp4}",
+    "mxfp4_delta_e8m0=sim",
+    "prefill_M8B=sim",
+    "prefill_NPU=entrada",
+    "prefill_NPU_camadas=todas",
+    "prefill_NPU_diretorio={pacote}\\npu",
+    "imagem_linhas_max=4096",
+    "torre_visao={visao}"
+  ],
+  "visao": "vision/torre_visao.safetensors",
+  "programas": {
+    "1048576": {},
+    "524288": {},
+    "262144": {},
+    "131072": {},
+    "65536": {}
+  },
+  "opcoes_por_vagas": {
+    "1": [],
+    "2": [],
+    "4": []
+  },
+  "memoria": {
+    "1x1048576": {
+      "gpu_gib": 12.95,
+      "host_gib": 1.14
+    },
+    "1x524288": {
+      "gpu_gib": 9.53,
+      "host_gib": 1.14
+    },
+    "1x262144": {
+      "gpu_gib": 7.83,
+      "host_gib": 1.14
+    },
+    "1x131072": {
+      "gpu_gib": 6.97,
+      "host_gib": 1.14
+    },
+    "1x65536": {
+      "gpu_gib": 6.55,
+      "host_gib": 1.14
+    },
+    "2x1048576": {
+      "gpu_gib": 13.17,
+      "host_gib": 1.18
+    },
+    "2x524288": {
+      "gpu_gib": 13.17,
+      "host_gib": 1.18
+    },
+    "2x262144": {
+      "gpu_gib": 9.75,
+      "host_gib": 1.18
+    },
+    "2x131072": {
+      "gpu_gib": 8.05,
+      "host_gib": 1.18
+    },
+    "2x65536": {
+      "gpu_gib": 7.19,
+      "host_gib": 1.18
+    },
+    "4x1048576": {
+      "gpu_gib": 13.61,
+      "host_gib": 1.26
+    },
+    "4x524288": {
+      "gpu_gib": 13.61,
+      "host_gib": 1.26
+    },
+    "4x262144": {
+      "gpu_gib": 13.61,
+      "host_gib": 1.26
+    },
+    "4x131072": {
+      "gpu_gib": 10.19,
+      "host_gib": 1.26
+    },
+    "4x65536": {
+      "gpu_gib": 8.49,
+      "host_gib": 1.26
+    }
+  },
+  "kv_modelo": {
+    "base_gpu_gib": 5.9,
+    "por_vaga_gpu_gib": 0.22,
+    "fator_gpu_kv": 1.05,
+    "base_host_gib": 1.1,
+    "por_vaga_host_gib": 0.04,
+    "fator_host_kv": 0.0,
+    "bytes_por_token_bf16": 13312,
+    "bytes_por_token_fp8": 6656,
+    "pool_padrao_tokens_fp8": 1048576
+  },
+  "npu_e3": [
+    "npu\\densa_M2048_K2048_N4096_lr_urtp.e3",
+    "npu\\densa_M2048_K2048_N2048_lr_urtp.e3",
+    "npu\\densa_M2048_K2048_N1024_lr_urtp.e3",
+    "npu\\densa_M4096_K2048_N1024_lr_urtp.e3",
+    "npu\\densa_M8192_K2048_N1024_lr_urtp.e3",
+    "npu\\densa_M2048_K512_N2048_lr_urtp.e3",
+    "npu\\densa_M4096_K512_N2048_lr_urtp.e3",
+    "npu\\densa_M8192_K512_N2048_lr_urtp.e3"
+  ],
+  "artefatos": [
+    {
+      "caminho": "npu/densa_M2048_K2048_N1024_lr_urtp.e3",
+      "bytes": 869,
+      "sha256": "aa125635dd0f9c7a80196e9742aab22f01eb2e2c18f49719965a216472d193a4"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N1024_lr_urtp/e3_x1bf16_M2048_K2048_N1024_c64a16k128n128_lr_urtp.bin",
+      "bytes": 18064,
+      "sha256": "60ca43f72075adc341b312484d4f9724e5d336727d2e05b525c1b348665852d0"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N1024_lr_urtp/e3_x1bf16_M2048_K2048_N1024_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
+      "bytes": 564511,
+      "sha256": "ef8a5341cd7e0fd63f8599b1d4c1642ba672774cf8920502315c45befa8716b4"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N1024_lr_urtp/e3_x1bf16_M2048_K2048_N1024_c64a16k128n128_lr_urtp.xclbin",
+      "bytes": 122398,
+      "sha256": "3c3b0241894eea99945c035613cc1e5bb13a2e77bca4a772350c98b2756bb47d"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N2048_lr_urtp.e3",
+      "bytes": 869,
+      "sha256": "49beafc029f06e4fbcdd116c049947132775e0255a7e6d2fce298eb129f55a32"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N2048_lr_urtp/e3_x1bf16_M2048_K2048_N2048_c64a16k128n128_lr_urtp.bin",
+      "bytes": 34256,
+      "sha256": "d4ab076386e4f3318f27b6aa23abb07302aea3de39eb365828e152a365683bd5"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N2048_lr_urtp/e3_x1bf16_M2048_K2048_N2048_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
+      "bytes": 631271,
+      "sha256": "28bbe937d883b0735bc754cee3122ce2ca9167bc00f38e3585e38600b7cb1fb7"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N2048_lr_urtp/e3_x1bf16_M2048_K2048_N2048_c64a16k128n128_lr_urtp.xclbin",
+      "bytes": 122398,
+      "sha256": "3c3b0241894eea99945c035613cc1e5bb13a2e77bca4a772350c98b2756bb47d"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N4096_lr_urtp.e3",
+      "bytes": 869,
+      "sha256": "d3106287011b7ef51f40f75e4721b5189b8d09eed70db4080452269f574c786d"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N4096_lr_urtp/e3_x1bf16_M2048_K2048_N4096_c64a16k128n128_lr_urtp.bin",
+      "bytes": 66640,
+      "sha256": "00932e34ca8374e992bfb291aa35423244c17df67962947ecf85df1e8fde5af3"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N4096_lr_urtp/e3_x1bf16_M2048_K2048_N4096_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
+      "bytes": 766355,
+      "sha256": "a0bbfbd30bf19db1bf4b6cde0c8d5c585eb534d493cbd017ab2e57c5432375c3"
+    },
+    {
+      "caminho": "npu/densa_M2048_K2048_N4096_lr_urtp/e3_x1bf16_M2048_K2048_N4096_c64a16k128n128_lr_urtp.xclbin",
+      "bytes": 122398,
+      "sha256": "3c3b0241894eea99945c035613cc1e5bb13a2e77bca4a772350c98b2756bb47d"
+    },
+    {
+      "caminho": "npu/densa_M2048_K512_N2048_lr_urtp.e3",
+      "bytes": 862,
+      "sha256": "54ae9f22bac60c18aeb0a3083e78a479be412120a0f9bebcfbbb787512ec7164"
+    },
+    {
+      "caminho": "npu/densa_M2048_K512_N2048_lr_urtp/e3_x1bf16_M2048_K512_N2048_c64a16k128n128_lr_urtp.bin",
+      "bytes": 39120,
+      "sha256": "e22702c0f139f259f30458a97debf8cef550d6f742add25df802a929375340db"
+    },
+    {
+      "caminho": "npu/densa_M2048_K512_N2048_lr_urtp/e3_x1bf16_M2048_K512_N2048_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
+      "bytes": 628379,
+      "sha256": "cfb1bd11f87cf87474eb973ebe2070fee0b3068ba464fb1b7ffc34915c00b188"
+    },
+    {
+      "caminho": "npu/densa_M2048_K512_N2048_lr_urtp/e3_x1bf16_M2048_K512_N2048_c64a16k128n128_lr_urtp.xclbin",
+      "bytes": 122398,
+      "sha256": "3c3b0241894eea99945c035613cc1e5bb13a2e77bca4a772350c98b2756bb47d"
+    },
+    {
+      "caminho": "npu/densa_M4096_K2048_N1024_lr_urtp.e3",
+      "bytes": 869,
+      "sha256": "3ca4d6ef7d6d90ea9079e30bf4c471098c40e16bb1ea4cb0e4b6f6ffdeffd326"
+    },
+    {
+      "caminho": "npu/densa_M4096_K2048_N1024_lr_urtp/e3_x1bf16_M4096_K2048_N1024_c64a16k128n128_lr_urtp.bin",
+      "bytes": 38160,
+      "sha256": "111ec5796b18450fdaa0d25264d4f9d6b38548b5ea55d1e03e9a80f477c36542"
+    },
+    {
+      "caminho": "npu/densa_M4096_K2048_N1024_lr_urtp/e3_x1bf16_M4096_K2048_N1024_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
+      "bytes": 633412,
+      "sha256": "5887f07a48bcef36ec6f33798b36803472a2003447b0d956ea7cdcd323794814"
+    },
+    {
+      "caminho": "npu/densa_M4096_K2048_N1024_lr_urtp/e3_x1bf16_M4096_K2048_N1024_c64a16k128n128_lr_urtp.xclbin",
+      "bytes": 122398,
+      "sha256": "3c3b0241894eea99945c035613cc1e5bb13a2e77bca4a772350c98b2756bb47d"
+    },
+    {
+      "caminho": "npu/densa_M4096_K512_N2048_lr_urtp.e3",
+      "bytes": 862,
+      "sha256": "f2265c3c48e38e5b4ff0753bab6259b71fcfb2a8696d2803a368508f9d2bb916"
+    },
+    {
+      "caminho": "npu/densa_M4096_K512_N2048_lr_urtp/e3_x1bf16_M4096_K512_N2048_c64a16k128n128_lr_urtp.bin",
+      "bytes": 69584,
+      "sha256": "1ed9ef66ea9f1a318c2f60c7d1f76192b3e74dfdce3bdf77460bdea6ae53c311"
+    },
+    {
+      "caminho": "npu/densa_M4096_K512_N2048_lr_urtp/e3_x1bf16_M4096_K512_N2048_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
+      "bytes": 746254,
+      "sha256": "62d3b8f5cbbb38c036959db3defec92de0cba686ac86f3b671acf8e1913bade5"
+    },
+    {
+      "caminho": "npu/densa_M4096_K512_N2048_lr_urtp/e3_x1bf16_M4096_K512_N2048_c64a16k128n128_lr_urtp.xclbin",
+      "bytes": 122398,
+      "sha256": "3c3b0241894eea99945c035613cc1e5bb13a2e77bca4a772350c98b2756bb47d"
+    },
+    {
+      "caminho": "npu/densa_M8192_K2048_N1024_lr_urtp.e3",
+      "bytes": 869,
+      "sha256": "722300d4dd84595f00745f5df4bb0b3844fb31bb9d72e3735f22fcaae16f959b"
+    },
+    {
+      "caminho": "npu/densa_M8192_K2048_N1024_lr_urtp/e3_x1bf16_M8192_K2048_N1024_c64a16k128n128_lr_urtp.bin",
+      "bytes": 68624,
+      "sha256": "4c8b8acf105d1ca7cec4395f43fe30ac071810929d7563616b791d2dc5f80594"
+    },
+    {
+      "caminho": "npu/densa_M8192_K2048_N1024_lr_urtp/e3_x1bf16_M8192_K2048_N1024_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
+      "bytes": 759811,
+      "sha256": "fa642fd00a6b55a3b74d8f8202ae3b580640aade3d1c8d56a34e1f99ea8dc93d"
+    },
+    {
+      "caminho": "npu/densa_M8192_K2048_N1024_lr_urtp/e3_x1bf16_M8192_K2048_N1024_c64a16k128n128_lr_urtp.xclbin",
+      "bytes": 122398,
+      "sha256": "3c3b0241894eea99945c035613cc1e5bb13a2e77bca4a772350c98b2756bb47d"
+    },
+    {
+      "caminho": "npu/densa_M8192_K512_N2048_lr_urtp.e3",
+      "bytes": 863,
+      "sha256": "3c0626e463894c341e74b82ab8eee723b80cfa426f2d13851c9d5680b1cff1d3"
+    },
+    {
+      "caminho": "npu/densa_M8192_K512_N2048_lr_urtp/e3_x1bf16_M8192_K512_N2048_c64a16k128n128_lr_urtp.bin",
+      "bytes": 130512,
+      "sha256": "06359e549a46877304c056ad7f6e83e3060fd938e703913a77200262a82fa33f"
+    },
+    {
+      "caminho": "npu/densa_M8192_K512_N2048_lr_urtp/e3_x1bf16_M8192_K512_N2048_c64a16k128n128_lr_urtp.prj/npu_dma_lowered.mlir",
+      "bytes": 982075,
+      "sha256": "fab5f1a8d3cb215bc6cbb3c038e4aac1c4714bf69798ea62d6a0e155c9f294f3"
+    },
+    {
+      "caminho": "npu/densa_M8192_K512_N2048_lr_urtp/e3_x1bf16_M8192_K512_N2048_c64a16k128n128_lr_urtp.xclbin",
+      "bytes": 122398,
+      "sha256": "3c3b0241894eea99945c035613cc1e5bb13a2e77bca4a772350c98b2756bb47d"
+    },
+    {
+      "caminho": "npu/plano_densas_lr_urtp.json",
+      "bytes": 5009,
+      "sha256": "62ff91d320cad0e1d9559b6c77502f82709a8f664cbd74e221759f73399b8e49"
+    }
+  ]
+}

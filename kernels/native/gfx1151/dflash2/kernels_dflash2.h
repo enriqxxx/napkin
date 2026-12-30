@@ -1487,14 +1487,21 @@ __global__ void __launch_bounds__(256) dflash2_cabeca_mxfp4_topk16_fase1_w32(
     const uint16_t* pa_lds = &x_lds[m_linha][0];
 
     if (int(blockIdx.x) < DF2_CABECA_BLOCOS_MX) {
+        const bool base_eh_delta = (base_esc_e8m0 != nullptr) &&
+            (*reinterpret_cast<const uint32_t*>(base_esc_e8m0) == mxfp4_delta_e8m0::MAGICA_DELTA_E8M0);
+        mxfp4_delta_e8m0::VisaoDeltaE8M0 vis_delta{};
+        if (base_eh_delta) vis_delta = mxfp4_delta_e8m0::abrir_visao_delta_e8m0(base_esc_e8m0);
         const int num_tiles = n_base_mx >> 4;
         for (int tile = int(blockIdx.x) * N_WAVES + onda; tile < num_tiles; tile += DF2_CABECA_BLOCOS_MX * N_WAVES) {
             const size_t no_ladrilho = size_t(metade) * 16u + size_t(l16);
             const uint8_t* pw = base_peso_mx + size_t(tile) * lote_real_m16::PASSO_LADRILHO_CABECA + no_ladrilho * 16u;
             const uint8_t* pe = base_esc_e8m0 + size_t(tile) * GRUPOS_K * 16u + no_ladrilho;
+            const uint32_t w32_base = uint32_t((size_t(tile) * GRUPOS_K) >> 1);
 
             uint4 w_meu = f3moe::carregar_peso<true>(pw);
-            uint32_t e_meu = f3moe::carregar_escala<false>(pe);
+            uint32_t e_meu = base_eh_delta
+                ? mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(vis_delta, w32_base, uint32_t(lane))
+                : f3moe::carregar_escala<false>(pe);
             f3_gdn::v8f32 acc = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
 
 #pragma unroll 1
@@ -1509,7 +1516,10 @@ __global__ void __launch_bounds__(256) dflash2_cabeca_mxfp4_topk16_fase1_w32(
                 if (g64 + 1 < NBLOCOS64) {
                     const size_t off_g = size_t(g64 + 1) * 32u;
                     w_meu = f3moe::carregar_peso<true>(pw + off_g * 16u);
-                    e_meu = f3moe::carregar_escala<false>(pe + off_g);
+                    e_meu = base_eh_delta
+                        ? mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(
+                              vis_delta, w32_base + uint32_t(g64 + 1), uint32_t(lane))
+                        : f3moe::carregar_escala<false>(pe + off_g);
                 }
                 const uint4 w_outro = make_uint4(
                     __builtin_amdgcn_permlanex16(wc.x, wc.x, 0x76543210u, 0xfedcba98u, false, false),
@@ -1568,6 +1578,9 @@ __global__ void __launch_bounds__(256) dflash2_cabeca_mxfp4_topk16_fase1_w32(
             const int blk_cauda = int(blockIdx.x) - DF2_CABECA_BLOCOS_MX;
             const int num_tiles_cauda = (n_cauda + 15) >> 4;
             for (int tile = blk_cauda * N_WAVES + onda; tile < num_tiles_cauda; tile += DF2_CABECA_BLOCOS_CAUDA_MX * N_WAVES) {
+                if (tile > 0 && cauda_mapa_i32 != nullptr && cauda_mapa_i32[tile * 16] == cauda_mapa_i32[tile * 16 - 1]) {
+                    break;
+                }
                 const int n_row = tile * 16 + l16;
                 const int n_clamp = min(n_row, n_cauda - 1);
                 const int32_t tok_id = (n_row < n_cauda && cauda_mapa_i32) ? cauda_mapa_i32[n_row] : -1;
@@ -1777,6 +1790,325 @@ __global__ void __launch_bounds__(256) dflash2_seletor_caminhada_w32(
         }
         __syncthreads();
     }
+}
+
+/** Saída completa do seletor de árvore `M = 8` do DFlash2 (7 propostas + topologia DFS `1×8` / `5+2` / `top-2`). */
+struct SaidaArvoreDFlash2Dev {
+    int32_t propostas[GAMMA_DF2];                     ///< 7 tokens propostos para os nós 1..7
+    lote_real_m16::TopologiaArvoreM8 topologia;       ///< topologia DFS completa (linear 1×8 ou árvore top-2)
+};
+
+/** Espelho device do cursor lógico SWA-2048 da vaga para encadeamento GPU pós-verify (`0,00 ms` de vão host-GPU). */
+struct EstadoSWADeviceDF2 {
+    int32_t pos_ctx_valido = 0;   ///< comprimento lógico válido no anel SWA-2048
+    int32_t pos_ctx_base = 0;     ///< menor posição absoluta contígua válida no anel SWA-2048
+    int32_t cauda_linhas = 0;     ///< linhas ativas da cauda privada INT8 do prompt
+    int32_t reservado = 0;
+};
+
+/** Limiar de margem `Δ0 = escore_top1 - escore_top2` na raiz para manter cadeia linear em alta confiança/código. */
+inline constexpr float LIMIAR_MARGEM_RAIZ_DF2 = 2.25f;
+/** Limiar de margem `Δ1 = escore_top1 - escore_top2` na profundidade 2 para bifurcar ou equilibrar árvore `top-2`. */
+inline constexpr float LIMIAR_MARGEM_NIVEL1_DF2 = 1.75f;
+
+/**
+ * Seletor dinâmico de árvore `M = 8` (`top-2`) do `CandidateSelector` DFlash2 em 1 CTA (`100% δ = 0` no verify):
+ * escolhe dinamicamente pela margem de logit `Δ = escore1 - escore2` entre:
+ * - cadeia linear `1×8` (`eh_arvore = 0`, código / alta confiança);
+ * - bifurcação `5+2` (`pai = {-1,0,1,2,3,4, 0,6}` na raiz ou `{-1,0,1,2,3,4, 1,6}` no nível 1);
+ * - árvore `top-2` balanceada `4+2+2` (`pai = {-1,0,1,2, 1,4, 0,6}` em prosa / baixa margem).
+ *
+ * @param ctrl controle device contendo `ancora_id`
+ * @param parc_ids IDs parciais `[n_blocos, GAMMA_DF2, 16]` produzidos pela Fase 1
+ * @param parc_vals logits parciais `[n_blocos, GAMMA_DF2, 16]` produzidos pela Fase 1
+ * @param n_blocos quantidade de blocos parciais da Fase 1 (`43`)
+ * @param h_proj projeção do seletor BF16 `[8, 256]` (usa linhas `1..7`)
+ * @param pred_codebook dicionário predecessor BF16 `[VOCAB, 256]`
+ * @param succ_codebook dicionário sucessor BF16 `[VOCAB, 256]`
+ * @param ids_propostas_out saída opcional `I32 [7]` compatível com `propor_bloco_t8`
+ * @param arvore_out saída device completa (`propostas[7]` + `TopologiaArvoreM8`)
+ * @return void
+ * @llmdoc Grid `(1)` × `256`. Todas as topologias emitidas preservam `profundidade[2*i + 1] == profundidade[2*i] + 1`
+ *   nos 4 pares `(0,1), (2,3), (4,5), (6,7)`, garantindo `δ = 0` exato em `T = 0` e `T > 0`.
+ */
+__global__ void __launch_bounds__(256) dflash2_seletor_arvore_m8_w32(
+    const ControlePassoDFlash2Dev* __restrict__ ctrl,
+    const int32_t* __restrict__ parc_ids,
+    const float* __restrict__ parc_vals,
+    int32_t n_blocos,
+    const uint16_t* __restrict__ h_proj,
+    const uint16_t* __restrict__ pred_codebook,
+    const uint16_t* __restrict__ succ_codebook,
+    int32_t* __restrict__ ids_propostas_out,
+    SaidaArvoreDFlash2Dev* __restrict__ arvore_out) {
+    __shared__ float s_red_val[GAMMA_DF2][4][SELETOR_TOPK_DF2];
+    __shared__ int32_t s_red_id[GAMMA_DF2][4][SELETOR_TOPK_DF2];
+    __shared__ float s_porta[SELETOR_RANK_DF2];
+    __shared__ float s_escore[SELETOR_TOPK_DF2];
+    __shared__ int32_t s_top1_tok, s_top2_tok;
+    __shared__ float s_top1_esc, s_top2_esc;
+    __shared__ int32_t s_props[GAMMA_DF2];
+    __shared__ int32_t s_pais[BLOCO_T_DF2];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t onda = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t cand_c = tid >> 4;
+    const uint32_t lane16 = tid & 15u;
+    constexpr uint32_t V = uint32_t(dimensoes_modelo::VOCABULARIO);
+
+    if (onda < uint32_t(GAMMA_DF2)) {
+        for (uint32_t idx = lane; idx < 64u; idx += 32u) {
+            s_red_val[onda][idx >> 4][idx & 15u] = -INFINITY;
+            s_red_id[onda][idx >> 4][idx & 15u] = -1;
+        }
+    }
+    __syncthreads();
+
+    if (onda < uint32_t(GAMMA_DF2) && (lane & 7u) == 0u) {
+        const int sub = int(lane >> 3);
+        for (int b = sub; b < n_blocos; b += 4) {
+            const size_t base = (size_t(b) * size_t(GAMMA_DF2) + size_t(onda)) * 16u;
+            for (int k = 0; k < 16; ++k) {
+                const float cv = parc_vals[base + size_t(k)];
+                const int32_t ci = parc_ids[base + size_t(k)];
+                if (cv < s_red_val[onda][sub][15] || ci < 0) break;
+                df2_inserir_topk16_lds(s_red_val[onda][sub], s_red_id[onda][sub], cv, ci);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (onda < uint32_t(GAMMA_DF2) && lane == 0u) {
+        for (int sub = 1; sub < 4; ++sub) {
+            for (int k = 0; k < 16; ++k) {
+                const float cv = s_red_val[onda][sub][k];
+                const int32_t ci = s_red_id[onda][sub][k];
+                if (cv < s_red_val[onda][0][15] || ci < 0) break;
+                df2_inserir_topk16_lds(s_red_val[onda][0], s_red_id[onda][0], cv, ci);
+            }
+        }
+    }
+    __syncthreads();
+
+    auto pontuar_pos = [&](uint32_t pos, int32_t pred_atual) {
+        const bool pred_valido = (pred_atual >= 0 && uint32_t(pred_atual) < V);
+        const float ep = pred_valido
+            ? df2_bf16_para_f32(pred_codebook[size_t(pred_atual) * SELETOR_RANK_DF2 + size_t(tid)])
+            : 0.0f;
+        const float hp = df2_bf16_para_f32(h_proj[size_t(pos + 1u) * SELETOR_RANK_DF2 + size_t(tid)]);
+        s_porta[tid] = df2_bf16_para_f32(df2_f32_para_bf16_rne(ep * hp));
+        __syncthreads();
+
+        const int32_t tok_c = s_red_id[pos][0][cand_c];
+        float dot_parc = 0.0f;
+        if (tok_c >= 0 && uint32_t(tok_c) < V) {
+            const uint4* suc_u4 = reinterpret_cast<const uint4*>(
+                succ_codebook + size_t(tok_c) * SELETOR_RANK_DF2 + size_t(lane16) * 16u);
+            const uint4 u0 = suc_u4[0];
+            const uint4 u1 = suc_u4[1];
+            const uint32_t w0[4] = {u0.x, u0.y, u0.z, u0.w};
+            const uint32_t w1[4] = {u1.x, u1.y, u1.z, u1.w};
+            const uint32_t r_base = lane16 * 16u;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                dot_parc = fmaf(s_porta[r_base + uint32_t(2 * j)], df2_bf16_para_f32(uint16_t(w0[j])), dot_parc);
+                dot_parc = fmaf(s_porta[r_base + uint32_t(2 * j + 1)], df2_bf16_para_f32(uint16_t(w0[j] >> 16)),
+                                dot_parc);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                dot_parc = fmaf(s_porta[r_base + 8u + uint32_t(2 * j)], df2_bf16_para_f32(uint16_t(w1[j])), dot_parc);
+                dot_parc = fmaf(s_porta[r_base + 8u + uint32_t(2 * j + 1)],
+                                df2_bf16_para_f32(uint16_t(w1[j] >> 16)), dot_parc);
+            }
+        }
+        const float dot_total = df2_soma_grupo16(dot_parc);
+        if (lane16 == 0u) s_escore[cand_c] = s_red_val[pos][0][cand_c] + dot_total;
+        __syncthreads();
+
+        if (tid == 0u) {
+            int i1 = 0;
+            float e1 = s_escore[0];
+#pragma unroll
+            for (int k = 1; k < SELETOR_TOPK_DF2; ++k) {
+                if (s_escore[k] > e1) {
+                    e1 = s_escore[k];
+                    i1 = k;
+                }
+            }
+            const int32_t t1 = s_red_id[pos][0][i1];
+            int32_t t2 = -1;
+            float e2 = -INFINITY;
+#pragma unroll
+            for (int k = 0; k < SELETOR_TOPK_DF2; ++k) {
+                const int32_t tk = s_red_id[pos][0][k];
+                if (k != i1 && tk >= 0 && tk != t1 && s_escore[k] > e2) {
+                    e2 = s_escore[k];
+                    t2 = tk;
+                }
+            }
+            s_top1_tok = t1;
+            s_top1_esc = e1;
+            s_top2_tok = t2;
+            s_top2_esc = e2;
+        }
+        __syncthreads();
+    };
+
+    // Passo 0 (profundidade 1, filho da âncora) e Passo 1 (profundidade 2, filho de top-1 da raiz).
+    pontuar_pos(0u, ctrl->ancora_id);
+    const int32_t r_tok1 = s_top1_tok;
+    const int32_t r_tok2 = s_top2_tok;
+    const float delta0 = (r_tok2 >= 0 && isfinite(s_top2_esc)) ? (s_top1_esc - s_top2_esc) : INFINITY;
+
+    pontuar_pos(1u, r_tok1);
+    const int32_t d2_tok1 = s_top1_tok;
+    const int32_t d2_tok2 = s_top2_tok;
+    const float delta1 = (d2_tok2 >= 0 && isfinite(s_top2_esc)) ? (s_top1_esc - s_top2_esc) : INFINITY;
+
+    const bool amb_raiz = (delta0 < LIMIAR_MARGEM_RAIZ_DF2) && (r_tok2 >= 0);
+    const bool amb_niv1 = (delta1 < LIMIAR_MARGEM_NIVEL1_DF2) && (d2_tok2 >= 0);
+
+    if (tid == 0u) {
+#pragma unroll
+        for (int m = 0; m < BLOCO_T_DF2; ++m) s_pais[m] = m - 1;
+    }
+
+    if (!amb_raiz && !amb_niv1) {
+        // Cadeia linear 1×8 (alta confiança / código).
+        if (tid == 0u) {
+            s_props[0] = r_tok1;
+            s_props[1] = d2_tok1;
+        }
+        int32_t cur = d2_tok1;
+#pragma unroll
+        for (uint32_t pos = 2u; pos < uint32_t(GAMMA_DF2); ++pos) {
+            pontuar_pos(pos, cur);
+            cur = s_top1_tok;
+            if (tid == 0u) s_props[pos] = cur;
+        }
+    } else if (amb_raiz && !amb_niv1) {
+        // Bifurcação 5+2 na raiz: ramo principal 1..5 (prof 1..5) + ramo secundário 6..7 (prof 1..2).
+        if (tid == 0u) {
+            s_pais[6] = 0;
+            s_pais[7] = 6;
+            s_props[0] = r_tok1;
+            s_props[1] = d2_tok1;
+        }
+        int32_t cur = d2_tok1;
+#pragma unroll
+        for (uint32_t pos = 2u; pos <= 4u; ++pos) {
+            pontuar_pos(pos, cur);
+            cur = s_top1_tok;
+            if (tid == 0u) s_props[pos] = cur;
+        }
+        pontuar_pos(1u, r_tok2);
+        if (tid == 0u) {
+            s_props[5] = r_tok2;
+            s_props[6] = s_top1_tok;
+        }
+    } else if (!amb_raiz && amb_niv1) {
+        // Bifurcação 5+2 no nível 1: ramo principal 1..5 (prof 1..5) + ramo secundário 6..7 a partir do nó 1 (prof 2..3).
+        if (tid == 0u) {
+            s_pais[6] = 1;
+            s_pais[7] = 6;
+            s_props[0] = r_tok1;
+            s_props[1] = d2_tok1;
+        }
+        int32_t cur = d2_tok1;
+#pragma unroll
+        for (uint32_t pos = 2u; pos <= 4u; ++pos) {
+            pontuar_pos(pos, cur);
+            cur = s_top1_tok;
+            if (tid == 0u) s_props[pos] = cur;
+        }
+        pontuar_pos(2u, d2_tok2);
+        if (tid == 0u) {
+            s_props[5] = d2_tok2;
+            s_props[6] = s_top1_tok;
+        }
+    } else {
+        // Árvore top-2 balanceada 4+2+2 (prosa / baixa margem na raiz e no nível 1).
+        if (tid == 0u) {
+            s_pais[4] = 1;
+            s_pais[5] = 4;
+            s_pais[6] = 0;
+            s_pais[7] = 6;
+            s_props[0] = r_tok1;
+            s_props[1] = d2_tok1;
+        }
+        pontuar_pos(2u, d2_tok1);
+        if (tid == 0u) {
+            s_props[2] = s_top1_tok;
+            s_props[3] = d2_tok2;
+        }
+        pontuar_pos(2u, d2_tok2);
+        if (tid == 0u) {
+            s_props[4] = s_top1_tok;
+            s_props[5] = r_tok2;
+        }
+        pontuar_pos(1u, r_tok2);
+        if (tid == 0u) s_props[6] = s_top1_tok;
+    }
+
+    if (tid == 0u) {
+#pragma unroll
+        for (int g = 0; g < GAMMA_DF2; ++g) {
+            if (ids_propostas_out) ids_propostas_out[g] = s_props[g];
+            if (arvore_out) arvore_out->propostas[g] = s_props[g];
+        }
+        if (arvore_out) {
+            (void)lote_real_m16::montar_topologia_arvore_m8_de_pais(s_pais, arvore_out->topologia);
+        }
+    }
+}
+
+/**
+ * Ponte GPU pós-verify (`Grid(1) × 32`) que encadeia diretamente na GPU a injeção SWA-2048 dos `comprometidos` tokens
+ * aceitos e o próximo passo do `DFlash2` (`0,00 ms` de vão host-GPU, sem ida e volta à CPU/Python).
+ *
+ * @param pos0 posição absoluta da âncora verificada
+ * @param sai_verify saídas device recém-produzidas pelo verify `T = 8` (`comprometidos` e `mtp_tokens`)
+ * @param swa_dev espelho device do cursor lógico SWA-2048 da vaga (atualizado in-place)
+ * @param ctrl_ctx_out controle device de `grafo_ctx_exec_` preenchido na GPU
+ * @param ctrl_propor_out controle device de `grafo_propor_exec_` preenchido na GPU
+ * @return void
+ * @llmdoc Roda em `< 2 µs` na mesma fila da GPU logo após a compactação pós-verify e antes de `grafo_ctx_exec_` +
+ *   `grafo_propor_exec_`, mantendo a GPU 100% ocupada durante o retorno IPC `aceitos_lote` ao Python.
+ */
+__global__ void __launch_bounds__(32) ponte_verify_t8_para_dflash2_t8(
+    int32_t pos0,
+    const lote_real_m16::SaidasVerifyAdaptativoB1* __restrict__ sai_verify,
+    EstadoSWADeviceDF2* __restrict__ swa_dev,
+    ControlePassoDFlash2Dev* __restrict__ ctrl_ctx_out,
+    ControlePassoDFlash2Dev* __restrict__ ctrl_propor_out) {
+    if (threadIdx.x != 0u) return;
+    const int32_t comp = min(max(sai_verify->comprometidos, 1), BLOCO_T_DF2);
+    const int32_t prox_ancora = sai_verify->mtp_tokens[comp - 1];
+    int32_t base = swa_dev->pos_ctx_base;
+    if (pos0 > swa_dev->pos_ctx_valido) base = pos0;
+    const int32_t novo_fim = pos0 + comp;
+    const int32_t piso = max(0, novo_fim - JANELA_SWA_DF2);
+    if (base < piso) base = piso;
+    swa_dev->pos_ctx_valido = novo_fim;
+    swa_dev->pos_ctx_base = base;
+
+    ctrl_ctx_out->pos_ctx = pos0;
+    ctrl_ctx_out->n_acc = comp;
+    ctrl_ctx_out->pos_bloco = novo_fim;
+    ctrl_ctx_out->pos_ctx_validos = novo_fim;
+    ctrl_ctx_out->ancora_id = prox_ancora;
+    ctrl_ctx_out->pos_ctx_base = base;
+    ctrl_ctx_out->cauda_linhas = swa_dev->cauda_linhas;
+
+    ctrl_propor_out->pos_ctx = pos0;
+    ctrl_propor_out->n_acc = comp;
+    ctrl_propor_out->pos_bloco = novo_fim;
+    ctrl_propor_out->pos_ctx_validos = novo_fim;
+    ctrl_propor_out->ancora_id = prox_ancora;
+    ctrl_propor_out->pos_ctx_base = base;
+    ctrl_propor_out->cauda_linhas = swa_dev->cauda_linhas;
 }
 
 }  // namespace megakernel::dflash2

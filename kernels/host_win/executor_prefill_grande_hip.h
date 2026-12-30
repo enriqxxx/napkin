@@ -89,6 +89,8 @@ inline uint64_t bytes_arena_prefill_grande(uint32_t maximo, uint32_t contexto, u
             const auto plano=prefill_grande::planejar_memoria_executor(contrato,contexto,blocosCabeca,fases);
             maior=std::max(maior,plano.bytes);
         }
+        maior = prefill_grande::somar_bytes(prefill_grande::alinhar_bytes(maior),
+                                            prefill_grande::BYTES_SCRATCH_P6B_TOTAL);
         anterior={maximo,contexto,blocosCabeca,maior,true};
         return maior;
     }
@@ -102,7 +104,8 @@ inline uint64_t bytes_arena_prefill_grande(uint32_t maximo, uint32_t contexto, u
             prefill_grande::planejar_temporarios(contrato, blocosCabeca));
         bytes = std::max(bytes, plano.bytes);
     }
-    return bytes;
+    return prefill_grande::somar_bytes(prefill_grande::alinhar_bytes(bytes),
+                                       prefill_grande::BYTES_SCRATCH_P6B_TOTAL);
 }
 
 /**
@@ -151,11 +154,15 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
     std::function<void()> zeragemAgendada_;   ///< zeragem da abertura adiada para depois da entrada da camada 0
     const prefill_grande::EntradaMultimodalPrefill* multimodal_ = nullptr;  ///< requisição aberta; nulo = texto puro
     GuardasNoBlocoServe* guardasNoBloco_ = nullptr;  ///< guardas do prefixo no meio do próximo executar; nulo = sem elas
+    bool suprimirTapsDFlash2Proximo_ = false; ///< omite captura de taps DFlash2 no próximo executar (bloco intermediário fora da janela SWA)
     uint32_t maximoM8B_ = 0;                  ///< maior prefixo M8B aceito numa linha; 0 = só bloco base 2048
     uint16_t* tapsDFlash2Prefill_ = nullptr;  ///< buffer BF16 [<=2048, 5*H] para semear SWA-2048 do DFlash2 (nullptr = desligado)
     const OverlayDeltaE8M0Prefill* deltaE8M0_ = nullptr;  ///< overlay opcional de bancos comprimidos Delta-E8M0 da sessão
     megakernel::amostragem::ConfigAmostragemReq amostragem_{};  ///< amostragem ativa da vaga (`temperatura == 0` = greedy)
     float* logitsAmostragem_ = nullptr;  ///< scratch F32[VOCABULARIO] alocado sob demanda no primeiro pedido com `top_p`, `top_k` ou logprobs
+    ParcialLogprobsGPU* parciaisLogprobsDev_ = nullptr;  ///< scratch reutilizável `[80]` em VRAM para `logprobs` 100% GPU
+    uint32_t* ticketLogprobsDev_ = nullptr;              ///< ticket atômico `uint32_t` zerado na GPU
+    PacoteLogprobsGPU* pacoteLogprobsDev_ = nullptr;     ///< saída compacta `184 B` de `logprobs` na GPU
     std::string campoLogprobs_;          ///< campo ` logprobs=...` da última chamada com cabeça (vazio sem o pedido)
 
     /**
@@ -215,8 +222,20 @@ public:
             throw std::runtime_error("incomplete real reservation of the large prefill");
     }
 
-    /** Libera o banco de logits alocado sob demanda. @llmdoc Os demais recursos pertencem à sessão. */
+    /** Libera os buffers auxiliares de logits e `logprobs` alocados sob demanda. @llmdoc Os demais recursos pertencem à sessão. */
     ~ExecutorPrefillGrandeHIP() override {
+        if (pacoteLogprobsDev_) {
+            (void)hipFree(pacoteLogprobsDev_);
+            pacoteLogprobsDev_ = nullptr;
+        }
+        if (ticketLogprobsDev_) {
+            (void)hipFree(ticketLogprobsDev_);
+            ticketLogprobsDev_ = nullptr;
+        }
+        if (parciaisLogprobsDev_) {
+            (void)hipFree(parciaisLogprobsDev_);
+            parciaisLogprobsDev_ = nullptr;
+        }
         if (logitsAmostragem_) {
             (void)hipFree(logitsAmostragem_);
             logitsAmostragem_ = nullptr;
@@ -494,6 +513,11 @@ public:
      */
     bool usa_NPU(uint32_t linhas) const noexcept { return plugE3_ && linhas == 2048; }
 
+    /** @copydoc ExecutorPrefillGrandeServe::suprimir_taps_dflash2_proximo */
+    void suprimir_taps_dflash2_proximo(bool suprimir) noexcept override {
+        suprimirTapsDFlash2Proximo_ = suprimir;
+    }
+
     /**
      * Executa um bloco admitido, sem repetição automática.
      * @copydoc ExecutorPrefillGrandeServe::executar
@@ -522,6 +546,7 @@ public:
         int32_t posicao, ControlesGDN& controles, const std::vector<int32_t>& paginas,
         std::array<int64_t, 2>& contexto, int32_t& proxima, bool pularCabeca = false) override {
         GuardasNoBlocoServe* const guarda = std::exchange(guardasNoBloco_, nullptr);
+        const bool suprimirTapsDF2 = std::exchange(suprimirTapsDFlash2Proximo_, false);
         if (tokens.empty() || tokens.size() > capacidade() || posicao != proxima)
             throw std::runtime_error("block outside the reservation or the large prefill order");
         const auto particaoGuarda = guarda
@@ -596,6 +621,7 @@ public:
             if (comFronteira) preencher(guarda->fronteira, particaoGuarda.subblocos - 1);
             preencher(guarda->fim, prefill_grande::publicacoes_GDN_M8B(particaoGuarda) - 1);
         }
+        bool executouNativo = false;
         try {
         const std::vector<ProgramaPrefillCompartilhado> programas{{ligacoes_, enderecos_, controles}};
         const auto inicioHOST = std::chrono::steady_clock::now();
@@ -624,7 +650,7 @@ public:
         configuracao.engramAntecipado=preparo.get();
         configuracao.tokensFixados=tokensFixados_;
         configuracao.capacidadeTokensFixados=capacidadeTokensFixados_;
-        configuracao.tapsDFlash2Prefill=tapsDFlash2Prefill_;
+        configuracao.tapsDFlash2Prefill=suprimirTapsDF2 ? nullptr : tapsDFlash2Prefill_;
         // O nativo executa esta função uma vez na camada 0: enfileira a zeragem adiada e envia o lote sem espera.
         std::function<void()> zeragemBloco;
         if (zeragemAgendada_) {
@@ -638,6 +664,7 @@ public:
         resultado_ = executar_prefill_ligado(plano_, programas, paginas, pedido, configuracao, auxiliar_,
             tabela_, quente_, arena_, bytesArena_, ciclo_, ligacao, cacheLigacao_, M8B, deltaE8M0_,
             yarnFreqDev_, yarnMscale_);
+        executouNativo = true;
         if (zeragemBloco)
             throw std::logic_error("deferred opening zeroing was not consumed by the native executor");
         // Falha antes de publicar os controles, para nada deste bloco entrar no prefixo guardado.
@@ -645,15 +672,45 @@ public:
                                          resultado_.cabeca.chave <= int32_t(0x807fffffu)))
             throw std::runtime_error("large prefill: non-finite logits at position " +
                                      std::to_string(posicao + int32_t(pedido.quantidade) - 1));
+        std::string logprobsFormatado;
+        if (pedirLogprobs) {
+            if (!parciaisLogprobsDev_) {
+                if (hipMalloc(reinterpret_cast<void**>(&parciaisLogprobsDev_),
+                              size_t(BLOCOS_LOGPROBS_GPU) * sizeof(ParcialLogprobsGPU)) != hipSuccess ||
+                    !parciaisLogprobsDev_) {
+                    parciaisLogprobsDev_ = nullptr;
+                    throw std::runtime_error("ExecutorPrefillGrandeHIP: hipMalloc failed for GPU logprobs partials");
+                }
+            }
+            if (!ticketLogprobsDev_) {
+                if (hipMalloc(reinterpret_cast<void**>(&ticketLogprobsDev_), sizeof(uint32_t)) != hipSuccess ||
+                    !ticketLogprobsDev_) {
+                    ticketLogprobsDev_ = nullptr;
+                    throw std::runtime_error("ExecutorPrefillGrandeHIP: hipMalloc failed for GPU logprobs ticket");
+                }
+                moe_grande::exigir_HIP(hipMemset(ticketLogprobsDev_, 0, sizeof(uint32_t)));
+            }
+            if (!pacoteLogprobsDev_) {
+                if (hipMalloc(reinterpret_cast<void**>(&pacoteLogprobsDev_), sizeof(PacoteLogprobsGPU)) != hipSuccess ||
+                    !pacoteLogprobsDev_) {
+                    pacoteLogprobsDev_ = nullptr;
+                    throw std::runtime_error("ExecutorPrefillGrandeHIP: hipMalloc failed for GPU logprobs packet");
+                }
+            }
+            lancar_logprobs_topk_gpu_m16<uint32_t(dimensoes_modelo::VOCABULARIO)>(
+                configuracao.logitsUltimaLinha, nullptr, int32_t(resultado_.cabeca.id), amostragem_.logprobs,
+                parciaisLogprobsDev_, ticketLogprobsDev_, pacoteLogprobsDev_, configuracao.fluxo);
+            moe_grande::exigir_HIP(hipGetLastError());
+            PacoteLogprobsGPU pctHost{};
+            moe_grande::exigir_HIP(hipMemcpy(&pctHost, pacoteLogprobsDev_, sizeof(PacoteLogprobsGPU),
+                                             hipMemcpyDeviceToHost));
+            logprobsFormatado = formatar_pacote_logprobs_gpu(
+                pctHost, int32_t(resultado_.cabeca.id), amostragem_.logprobs,
+                static_cast<size_t>(dimensoes_modelo::VOCABULARIO));
+        }
         uint64_t posterior = uint64_t(proxima);
         publicar_controles_prefill(ligacao, programas, pedido, resultado_, ciclo_, contexto, posterior);
-        if (pedirLogprobs) {
-            std::vector<float> logitsHOST(static_cast<size_t>(dimensoes_modelo::VOCABULARIO));
-            moe_grande::exigir_HIP(hipMemcpy(logitsHOST.data(), configuracao.logitsUltimaLinha,
-                                             logitsHOST.size() * sizeof(float), hipMemcpyDeviceToHost));
-            campoLogprobs_ = montar_campo_logprobs(logitsHOST.data(), logitsHOST.size(),
-                                                   int32_t(resultado_.cabeca.id), amostragem_.logprobs);
-        }
+        if (pedirLogprobs) campoLogprobs_ = std::move(logprobsFormatado);
         proxima = int32_t(posterior); linhas_ = pedido.quantidade;
         const auto fimHOST = std::chrono::steady_clock::now();
         const double parede = std::chrono::duration<double, std::milli>(fimHOST - inicioHOST).count();
@@ -668,6 +725,10 @@ public:
                               posicao, linhas_, resultado_.subblocos);
         return {argmaxRetorno, reinterpret_cast<uint64_t>(resultado_.residuoHC), linhas_};
         } catch (...) {
+            if (executouNativo) {
+                if (!ciclo_.erroOriginal) ciclo_.erroOriginal = std::current_exception();
+                ciclo_.invalidada = true;
+            }
             relatar_falha_bloco(requisicao, posicao, tokens.size(), std::current_exception());
             throw;
         }

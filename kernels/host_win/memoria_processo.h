@@ -30,6 +30,7 @@
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <hip/hip_runtime_api.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -74,6 +75,10 @@ inline LUID luid_do_dispositivo() {
  * @return MemoriaProcesso medidas
  * @throws std::runtime_error: falha HIP, DXCore, D3DKMT ou Win32
  * @llmdoc Sincroniza o dispositivo antes (nenhuma cópia ou kernel pendente altera a conta). Não aloca nada na GPU.
+ *   Em APUs Windows WDDM com carveout UMA pequeno (`512 MB..16 GB`, ex.: `48 GB + 8 GB UMA` ou `64 GB + 4 GB UMA`),
+ *   `hipMemGetInfo` desconta `2x` acima do UMA e pode zerar `livre` mesmo havendo vários GiB alocáveis no segmento
+ *   compartilhado (`NonLocal`). Nesses casos, `m.livre_GPU` usa `std::max(uint64_t(livre), folga_dxcore_alocavel)`
+ *   combinando `Local` e `min(NonLocal, ullAvailPhys)` do DXCore, preservando todos os contadores DXCore detalhados.
  */
 inline MemoriaProcesso medir_memoria_processo(const LUID& luid) {
     MemoriaProcesso m;
@@ -87,18 +92,42 @@ inline MemoriaProcesso medir_memoria_processo(const LUID& luid) {
     const HRESULT hr=fabrica->GetAdapterByLuid(luid,&adaptador);
     fabrica->Release();
     if(FAILED(hr)) throw std::runtime_error("IDXCoreAdapterFactory::GetAdapterByLuid");
+    uint64_t orc_local=0,orc_nao_local=0;
     for(uint32_t grupo=0;grupo<2;++grupo) {
         DXCoreAdapterMemoryBudgetNodeSegmentGroup entrada{0,grupo==0 ? DXCoreSegmentGroup::Local : DXCoreSegmentGroup::NonLocal};
         DXCoreAdapterMemoryBudget orcamento{};
         const HRESULT q=adaptador->QueryState(DXCoreAdapterState::AdapterMemoryBudget,sizeof entrada,&entrada,sizeof orcamento,&orcamento);
         if(FAILED(q)) { adaptador->Release();throw std::runtime_error("IDXCoreAdapter::QueryState(AdapterMemoryBudget)"); }
         (grupo==0 ? m.dxcore_uso_local : m.dxcore_uso_nao_local)=orcamento.currentUsage;
+        (grupo==0 ? orc_local : orc_nao_local)=orcamento.budget;
 #if defined(MK395_MOTOR_DLL)
         (grupo==0 ? m.dxcore_orcamento_local : m.dxcore_orcamento_nao_local)=orcamento.budget;
         if(grupo==0) m.dxcore_reservavel_local=orcamento.availableForReservation;
 #endif  // MK395_MOTOR_DLL
     }
+    uint64_t dedicada=0;
+    const bool tem_dedicada=SUCCEEDED(adaptador->GetProperty(
+        DXCoreAdapterProperty::DedicatedAdapterMemory,sizeof dedicada,&dedicada));
     adaptador->Release();
+    MEMORYSTATUSEX ms{};
+    ms.dwLength=sizeof ms;
+    const bool tem_phys=(GlobalMemoryStatusEx(&ms)!=0);
+    const uint64_t folga_local=(orc_local>m.dxcore_uso_local) ? (orc_local-m.dxcore_uso_local) : 0ull;
+    const uint64_t folga_nao_local=(orc_nao_local>m.dxcore_uso_nao_local) ? (orc_nao_local-m.dxcore_uso_nao_local) : 0ull;
+    uint64_t folga_dxcore_alocavel=0ull;
+    if(orc_nao_local>0ull) {
+        const uint64_t folga_compartilhada=tem_phys
+            ? std::min<uint64_t>(folga_nao_local,uint64_t(ms.ullAvailPhys))
+            : folga_nao_local;
+        folga_dxcore_alocavel=folga_local+folga_compartilhada;
+    } else if(orc_local>0ull) {
+        const uint64_t folga_ded=(tem_dedicada && dedicada>m.dxcore_uso_local) ? (dedicada-m.dxcore_uso_local) : 0ull;
+        folga_dxcore_alocavel=tem_phys
+            ? std::min<uint64_t>(folga_local,folga_ded+uint64_t(ms.ullAvailPhys))
+            : folga_local;
+    }
+    m.livre_GPU=std::max<uint64_t>(uint64_t(livre),folga_dxcore_alocavel);
+    m.total_GPU=std::max<uint64_t>(uint64_t(total),m.livre_GPU);
     D3DKMT_QUERYSTATISTICS q{};
     q.Type=D3DKMT_QUERYSTATISTICS_ADAPTER;q.AdapterLuid=luid;
     if(D3DKMTQueryStatistics(&q)!=0) throw std::runtime_error("D3DKMTQueryStatistics(ADAPTER)");

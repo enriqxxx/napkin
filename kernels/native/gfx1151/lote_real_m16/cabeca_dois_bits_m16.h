@@ -20,6 +20,7 @@
 #include <cstdint>
 #include "aquecer_codigo.h"
 #include "densas_hc_m16.h"
+#include "../topologia_wgp.h"
 #include "../amostragem_espalhada_m16.h"
 #include "../argmax_chave.h"
 #include "../dimensoes_modelo.h"
@@ -27,16 +28,46 @@
 
 namespace megakernel::lote_real_m16 {
 
-/** Grupos de 256 threads da triagem e dos refinos (dois por CU). */
+/** Grupos máximos de 256 threads da triagem e dos refinos (dois por CU em 20 WGPs; teto dos buffers parciais). */
 inline constexpr uint32_t CABECA_GRUPOS = 80u;
 /**
- * Grupos da triagem em VALU: 20 WGPs vezes os que cabem em cada um, pelos registradores.
+ * Grupos da triagem em VALU para 20 WGPs: 20 WGPs vezes os que cabem em cada um, pelos registradores.
  *
  * @tparam M tokens do lançamento (1..4)
  * @tparam BITS bits por peso
  */
 template <int M, int BITS>
 inline constexpr uint32_t GRUPOS_TRIAGEM_VALU = dimensoes_modelo::OCULTO > 2048 && M > 2 && BITS == 2 ? 60u : CABECA_GRUPOS;
+
+/**
+ * Grupos de lançamento dos kernels persistentes de triagem/refino dimensionados aos WGPs ativos (`<= CABECA_GRUPOS`).
+ *
+ * @return uint32_t `CABECA_GRUPOS` (`80`) quando `wgps >= 20`, ou `max(16, 4 * wgps)` quando `wgps < 20`
+ * @throws std::invalid_argument se `NAPKIN_SIMULAR_WGPS` for inválida
+ * @throws std::runtime_error se a consulta HIP falhar
+ * @llmdoc Preserva `80` CTAs bit a bit no `gfx1151` (`wgps == 20`) e garante piso de `16` CTAs (`>= M` para `V = 1..4`).
+ */
+inline uint32_t cabeca_grupos_atual_m16() {
+    const uint32_t wgps = megakernel::topologia_wgp::wgps_dispositivo_atual();
+    return wgps < 20u ? std::max<uint32_t>(16u, std::min(CABECA_GRUPOS, 4u * wgps)) : CABECA_GRUPOS;
+}
+
+/**
+ * Grupos de lançamento de `cabeca_triagem_valu_m16<M, BITS>` dimensionados aos WGPs ativos.
+ *
+ * @tparam M tokens do lançamento (`1..4`)
+ * @tparam BITS bits por peso (`1..2`)
+ * @return uint32_t `GRUPOS_TRIAGEM_VALU<M, BITS>` quando `wgps >= 20`, ou `max(16, (GRUPOS_TRIAGEM_VALU<M, BITS> / 20) * wgps)`
+ * @throws std::invalid_argument se `NAPKIN_SIMULAR_WGPS` for inválida
+ * @throws std::runtime_error se a consulta HIP falhar
+ * @llmdoc Mantém `3` ou `4` CTAs por WGP conforme a pressão de registradores da especialização, com piso `16` (`>= M`).
+ */
+template <int M, int BITS>
+inline uint32_t grupos_triagem_valu_atual_m16() {
+    const uint32_t wgps = megakernel::topologia_wgp::wgps_dispositivo_atual();
+    constexpr uint32_t POR_WGP = GRUPOS_TRIAGEM_VALU<M, BITS> / 20u;
+    return wgps < 20u ? std::max<uint32_t>(16u, std::min(GRUPOS_TRIAGEM_VALU<M, BITS>, POR_WGP * wgps)) : GRUPOS_TRIAGEM_VALU<M, BITS>;
+}
 /** Colunas cujos pesos entram exatos, em INT8, na triagem. */
 inline constexpr int CABECA_EXATAS = 16;
 /**
@@ -351,7 +382,7 @@ __device__ __forceinline__ void preparar_ativacao_cabeca_m16(const uint16_t* __r
         for (int i = tid; i < K / 2; i += 256) {
             const uint32_t w = xm[i];
             const float a = __uint_as_float(w << 16), b = __uint_as_float(w & 0xFFFF0000u);
-            if (x_f16 != nullptr && int(blockIdx.x) == m) {
+            if (x_f16 != nullptr && int(blockIdx.x) == (m % int(gridDim.x))) {
                 const f3s::meio2 h = {(_Float16)a, (_Float16)b};
                 const int k = 2 * i, c = k / 32, j = (k % 32) / 8;
                 x_f16[size_t(m) * size_t(K / 2) + size_t((j * (K / 32) + c) * 4 + (k % 8) / 2)] = __builtin_bit_cast(uint32_t, h);

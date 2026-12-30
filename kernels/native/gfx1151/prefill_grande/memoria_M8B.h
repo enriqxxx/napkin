@@ -446,6 +446,7 @@ inline uint64_t bytes_arena_prefill_M8B(uint32_t maximo, uint32_t contexto, uint
             TILES, blocosCabeca);
         maior = std::max(maior, plano.bytes);
     }
+    maior = somar_bytes(alinhar_bytes(maior), BYTES_SCRATCH_P6B_TOTAL);
     anterior = {maximo, contexto, blocosCabeca, maior, true};
     return maior;
 }

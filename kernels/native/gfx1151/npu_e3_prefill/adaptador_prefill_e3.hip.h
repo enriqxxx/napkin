@@ -38,22 +38,25 @@ inline constexpr size_t BYTES_RESERVA_E3 = 256;
  * Particiona `subblocosCheios` em macro-chamadas gulosas `{4, 2, 1}` (`8192, 4096, 2048` linhas) e localiza `k`.
  * @param k índice do sub-bloco cheio (`0 .. subblocosCheios - 1`)
  * @param subblocosCheios total de sub-blocos cheios de 2048 linhas (`1..16`)
- * @param idxMacro saída: índice do macro-item na camada (`0 .. SLOTS_ANEL_SHARED_E3 - 1`)
+ * @param idxMacro saída: índice do macro-item na camada (`0 .. slotsAnelShared - 1`)
  * @param inicioSub saída: primeiro sub-bloco pertencente ao macro-item de `k`
  * @param subsDoMacro saída: quantidade de sub-blocos neste macro-item (`1`, `2` ou `4`)
+ * @param slotsAnelShared capacidade ativa do anel de macro-slots do `shared_expert`
  * @return void
  * @throws std::invalid_argument `k >= subblocosCheios` ou excesso de macro-slots
+ * @llmdoc Para qualquer `subblocosCheios` em `1..16`, a partição gulosa `{4, 2, 1}` gera no máximo `5` macro-slots.
  */
 inline void resolver_macro_subbloco_shared_E3(
     uint32_t k, uint32_t subblocosCheios,
-    uint32_t& idxMacro, uint32_t& inicioSub, uint32_t& subsDoMacro) {
+    uint32_t& idxMacro, uint32_t& inicioSub, uint32_t& subsDoMacro,
+    uint32_t slotsAnelShared = e3::SLOTS_ANEL_SHARED_E3) {
     uint32_t cur = 0u;
     uint32_t mIdx = 0u;
     while (cur < subblocosCheios) {
         const uint32_t rest = subblocosCheios - cur;
         const uint32_t tam = (rest >= 4u) ? 4u : ((rest >= 2u) ? 2u : 1u);
         if (k >= cur && k < cur + tam) {
-            if (mIdx >= e3::SLOTS_ANEL_SHARED_E3)
+            if (mIdx >= slotsAnelShared)
                 throw std::invalid_argument("shared_expert E3 macro-slots in layer exceed ring capacity");
             idxMacro = mIdx;
             inicioSub = cur;
@@ -75,7 +78,8 @@ inline void resolver_macro_subbloco_shared_E3(
  * @param com_saida verdadeiro quando o pipeline zero-drain de `out_proj / o_proj` está habilitado
  * @param com_moe_roti verdadeiro quando os lotes agrupados `moe_G8_*` de especialistas roteados estão habilitados
  * @param com_hc_baixo verdadeiro quando o pipeline zero-drain de `hc_down` (`4 × K=2048, N=1024`) está habilitado
- * @param roti_so_qsa verdadeiro quando `B_pool` de especialistas roteados é montado apenas nas camadas que alimentam janelas QSA (`Flash-Next` em `auto`)
+ * @param roti_so_qsa verdadeiro quando `B_pool` de especialistas roteados é montado apenas nas camadas que alimentam janelas QSA
+ * @param orc orçamento adaptativo de cache e anéis pela RAM física do host
  * @return size_t bytes totais dos BOs XRT que a montagem vai adquirir
  * @throws std::exception artefato ausente, ilegível, de outra forma ou com `.xclbin` divergente do canônico `_lr_urtp`
  * @llmdoc Lê os metadados e os binários inteiros; `montar()` lê de novo e conserva os bytes então lidos.
@@ -83,7 +87,8 @@ inline void resolver_macro_subbloco_shared_E3(
 inline size_t conferir_artefato_entrada_E3(const std::filesystem::path& diretorio, size_t num_camadas = 1,
                                            bool com_shared = false, bool com_lookahead = false,
                                            bool com_saida = false, bool com_moe_roti = false,
-                                           bool com_hc_baixo = false, bool roti_so_qsa = false) {
+                                           bool com_hc_baixo = false, bool roti_so_qsa = false,
+                                           const e3::OrcamentoBOE3& orc = e3::calcular_orcamento_bo_E3()) {
     const bool precisa_urtp = ((com_shared || com_moe_roti) && e3::MODELO_SUPORTA_SHARED_E3) ||
                               (com_saida && e3::MODELO_SUPORTA_SAIDA_DENSA_E3) ||
                               (com_hc_baixo && e3::MODELO_SUPORTA_HC_BAIXO_E3) ||
@@ -119,7 +124,7 @@ inline size_t conferir_artefato_entrada_E3(const std::filesystem::path& diretori
             if (art_q3.binario != artefato.binario)
                 throw std::runtime_error("selective QSA 3rd-slice E3 artifact does not share the universal _lr_urtp xclbin");
         }
-        total += e3::bytes_BO_lookahead_denso_E3(artefato.forma);
+        total += e3::bytes_BO_lookahead_denso_E3(artefato.forma, orc.slots_lookahead);
     }
     if (com_saida && e3::MODELO_SUPORTA_SAIDA_DENSA_E3) {
         const auto cam_s_met = diretorio / e3::nome_metadados_saida_metade_urtp_E3();
@@ -134,7 +139,7 @@ inline size_t conferir_artefato_entrada_E3(const std::filesystem::path& diretori
         e3::exigir_forma_saida_E3(art_s_tot.forma, e3::N_SAIDA_TOTAL_E3, e3::nome_metadados_saida_total_urtp_E3());
         if (art_s_met.binario != artefato.binario || art_s_tot.binario != artefato.binario)
             throw std::runtime_error("output E3 artifacts do not share the universal RTP xclbin");
-        total += e3::bytes_BO_saida_densa_E3(art_s_tot.forma);
+        total += e3::bytes_BO_saida_densa_E3(art_s_tot.forma, orc.slots_saida);
     }
     if (com_shared && e3::MODELO_SUPORTA_SHARED_E3) {
         static constexpr int MS_SH[3] = {2048, 4096, 8192};
@@ -156,7 +161,7 @@ inline size_t conferir_artefato_entrada_E3(const std::filesystem::path& diretori
     if (com_moe_roti && e3::MODELO_SUPORTA_SHARED_E3) {
         static constexpr int MS_RT[2] = {256, 512};
         for (const int m_rt : MS_RT) {
-            if (m_rt > int(e3::M_MAX_SLOT_MOE_ROTEADO_E3)) continue;
+            if (m_rt > int(orc.m_max_roti)) continue;
             const auto n_gu = e3::nome_metadados_moe_lr_urtp_E3(m_rt, e3::K_SHARED_GU_E3, e3::N_SHARED_GU_E3);
             const auto n_dn = e3::nome_metadados_moe_lr_urtp_E3(m_rt, e3::K_SHARED_DN_E3, e3::N_SHARED_DN_E3);
             if (!std::filesystem::is_regular_file(diretorio / n_gu, erro))
@@ -172,7 +177,7 @@ inline size_t conferir_artefato_entrada_E3(const std::filesystem::path& diretori
         }
     }
     if ((com_shared || com_moe_roti) && e3::MODELO_SUPORTA_SHARED_E3) {
-        total += e3::bytes_BO_moe_E3(size_t(dimensoes_modelo::CAMADAS), com_shared, com_moe_roti, roti_so_qsa);
+        total += e3::bytes_BO_moe_E3(size_t(dimensoes_modelo::CAMADAS), com_shared, com_moe_roti, roti_so_qsa, orc);
     }
     if (com_hc_baixo && e3::MODELO_SUPORTA_HC_BAIXO_E3) {
         const auto cam_hc = diretorio / e3::nome_metadados_saida_metade_urtp_E3();
@@ -275,6 +280,43 @@ class CoordenadorPrefillE3 final : public PlugPrefillE3 {
     bool guMoESubmetido_ = false;  ///< verdadeiro quando `MOE_GU` da onda corrente já entrou em `fila_moe_urgente_`
     bool ponteMoEEntrePortaEReducao_ = false;  ///< verdadeiro quando `ponte_swiglu` roda entre `porta` e `reducao`
     e3::ItemFilaMoECamadaE3 itemMoEAberto_{};  ///< descritor corrente da fase MoE submetida
+    uint32_t wgpsDispositivo_ = 20u;  ///< WGPs ativos da GPU HIP (`< 20` desativa `hipExtAnyOrderLaunch` em consumidores spin)
+    bool modoEco_ = false;            ///< verdadeiro quando `lotesMoERoti == -2` (`--eco-mode`, pula `xrt-smi --pmode turbo`)
+
+    /**
+     * Despacha `SessaoE3::lancar_consumo_saida_densa_M2048`, propagando `semBarreira` quando a assinatura de `SessaoE3`
+     * aceita o 9º parâmetro booleano.
+     *
+     * @tparam SessaoT tipo da sessão E3 (`e3::SessaoE3`)
+     * @param sessao instância ativa da sessão E3
+     * @param camada índice da camada (`0 .. CAMADAS-1`)
+     * @param canais canais cedidos à NPU (`1024` ou `OCULTO`)
+     * @param mReal linhas reais do sub-bloco (`768..2048`)
+     * @param seq número de sequência preparado no anel
+     * @param escalaInt8 escalas FP32 por canal
+     * @param saidaF32 destino FP32 da projeção de saída
+     * @param erroMoE palavra de erro coerente na GPU
+     * @param fluxo stream HIP do prefill
+     * @param semBarreira `true` somente com `>= 20` WGPs; `false` força barreira AQL para evitar spin-wait com deadlock
+     * @return void
+     * @llmdoc Compatível em compilação tanto com `SessaoE3::lancar_consumo_saida_densa_M2048` de 9 argumentos quanto de 8.
+     */
+    template <typename SessaoT>
+    static void despachar_consumo_saida_densa_M2048(
+        SessaoT& sessao, uint32_t camada, uint32_t canais, uint32_t mReal, uint64_t seq,
+        const float* escalaInt8, float* saidaF32, uint32_t* erroMoE, hipStream_t fluxo,
+        bool semBarreira) {
+        if constexpr (requires {
+            sessao.lancar_consumo_saida_densa_M2048(
+                camada, canais, mReal, seq, escalaInt8, saidaF32, erroMoE, fluxo, semBarreira);
+        }) {
+            sessao.lancar_consumo_saida_densa_M2048(
+                camada, canais, mReal, seq, escalaInt8, saidaF32, erroMoE, fluxo, semBarreira);
+        } else {
+            sessao.lancar_consumo_saida_densa_M2048(
+                camada, canais, mReal, seq, escalaInt8, saidaF32, erroMoE, fluxo);
+        }
+    }
 
     /** Fecha o trabalhador e a sessão; marca retenção se não destruir.
      * @return void
@@ -412,10 +454,13 @@ public:
         const bool comLookahead = (modoLookahead != e3::ModoLookaheadDensoE3::DESLIGADO && !camadasLookahead.empty());
         const bool comSaida = (modoSaida != e3::ModoSaidaDensaE3::DESLIGADO && !camadasSaida.empty());
         const bool comHCBaixoEfetivo = comLookahead && comSaida && !camadasHCBaixo.empty() && habilitarHCBaixo;
-        const bool rotiSoQSA = propriedades_modelo::FLASH_NEXT && (lotesMoERoti == -1);
+        const auto orc = e3::calcular_orcamento_bo_E3();
+        wgpsDispositivo_ = orc.wgps_dispositivo;
+        modoEco_ = (lotesMoERoti == -2);
+        const bool rotiSoQSA = e3::usar_roti_so_qsa_padrao_E3(lotesMoERoti);
         (void)conferir_artefato_entrada_E3(
             diretorio, camadas_.size(), comSharedEfetivo, comLookahead, comSaida, comMoERoTiEfetivo,
-            comHCBaixoEfetivo, rotiSoQSA);
+            comHCBaixoEfetivo, rotiSoQSA, orc);
         if (!reserva || reinterpret_cast<uintptr_t>(reserva) % 256)
             throw std::invalid_argument("host E3 reservation missing or misaligned");
         (void)e3::arrendar_regiao_E3(alocacoes_, reserva, BYTES_RESERVA_E3);
@@ -445,8 +490,10 @@ public:
      */
     void montar() {
         if (!sessao_ || montada_ || invalida_) throw std::logic_error("E3 assembly repeated or without session");
+        e3::EscopoModoEcoEnergiaE3 guardaEco(modoEco_);
         const auto estado = sessao_->montar();
         if (estado != e3::EstadoOperacaoE3::QUIESCENTE) falhar(estado, "E3 assembly");
+        wgpsDispositivo_ = sessao_->orcamento_bo().wgps_dispositivo;
         sessao_->iniciar_trabalhador();
         montada_ = true;
     }
@@ -801,11 +848,12 @@ public:
         } else if (camadaPreparoShared_ != int32_t(camada)) {
             throw std::logic_error("shared_expert E3 preparation switched layers mid-batch");
         }
+        const uint32_t slotsSharedAtivos = sessao_->slots_anel_shared_ativos();
         uint32_t idxMacro = 0u, inicioSub = 0u, subsDoMacro = 0u;
-        resolver_macro_subbloco_shared_E3(k, subblocosShared, idxMacro, inicioSub, subsDoMacro);
+        resolver_macro_subbloco_shared_E3(k, subblocosShared, idxMacro, inicioSub, subsDoMacro, slotsSharedAtivos);
         if (k == inicioSub) {
             const uint64_t seqMacro = ++proximoSeqShared_;
-            const uint32_t slotMacro = static_cast<uint32_t>((seqMacro - 1ull) % e3::SLOTS_ANEL_SHARED_E3);
+            const uint32_t slotMacro = static_cast<uint32_t>((seqMacro - 1ull) % slotsSharedAtivos);
             macrosCamadaShared_[idxMacro] = {
                 camada, slotMacro, subsDoMacro * uint32_t(e3::LINHAS_BLOCO_E3), seqMacro
             };
@@ -890,9 +938,10 @@ public:
             !ctasMaxPorSub || !saidaPorSub)
             throw std::invalid_argument("invalid direct shared_expert C_dn combination descriptor arguments");
         const uint64_t prazo = sessao_->prazo_ciclos_shared();
+        const uint32_t slotsSharedAtivos = sessao_->slots_anel_shared_ativos();
         for (uint32_t s = 0u; s < subsSharedOnda; ++s) {
             uint32_t idxMacro = 0u, inicioSub = 0u, subsDoMacro = 0u;
-            resolver_macro_subbloco_shared_E3(s, subsSharedOnda, idxMacro, inicioSub, subsDoMacro);
+            resolver_macro_subbloco_shared_E3(s, subsSharedOnda, idxMacro, inicioSub, subsDoMacro, slotsSharedAtivos);
             if (idxMacro >= numMacrosCamadaShared_)
                 throw std::logic_error("direct shared_expert C_dn combination macro index out of bounds");
             const auto& mItem = macrosCamadaShared_[idxMacro];
@@ -908,6 +957,7 @@ public:
             DescritorCombinacaoDiretaSharedE3 d{};
             d.c_dn_shared_8x8 = sessao_->ponteiro_c_dn_shared_gpu(mItem.slot);
             d.compartilhado_shared = compartilhado + deslFatiaPorSub[s];
+            d.escala_down_shared = sessao_->escala_down_shared_gpu(camada);
             d.caixa_shared = sessao_->caixa_shared_slot(mItem.slot);
             d.seq_shared = mItem.seq;
             d.prazo_ciclos_shared = prazo;
@@ -989,6 +1039,11 @@ public:
         }
     }
 
+    /** @copydoc PlugPrefillE3::slots_lookahead_ativos */
+    uint32_t slots_lookahead_ativos() const noexcept override {
+        return sessao_ ? sessao_->slots_anel_lookahead_ativos() : e3::SLOTS_ANEL_LOOKAHEAD_DENSO_E3;
+    }
+
     /** @copydoc PlugPrefillE3::usa_lookahead_denso_NPU */
     bool usa_lookahead_denso_NPU() const noexcept override {
         return sessao_ && montada_ && !invalida_ && !retida_ && sessao_->tem_lookahead_denso();
@@ -997,6 +1052,16 @@ public:
     /** @copydoc PlugPrefillE3::fatias_lookahead_denso_M2048 */
     uint32_t fatias_lookahead_denso_M2048(bool ehQSA, uint32_t k, uint32_t subblocosCheios) const noexcept override {
         if (!usa_lookahead_denso_NPU()) return 0u;
+        const uint32_t slotsLook = sessao_->slots_anel_lookahead_ativos();
+        if (subblocosCheios > 2u * slotsLook || subblocosCheios > e3::SLOTS_ANEL_LOOKAHEAD_DENSO_E3) {
+            return 0u;
+        }
+        if (subblocosCheios > slotsLook) {
+            const bool janelasCobertas =
+                usa_saida_densa_NPU() &&
+                (sessao_->slots_anel_saida_ativos() >= slotsLook);
+            if (!janelasCobertas) return 0u;
+        }
         return e3::fatias_lookahead_denso_E3(sessao_->modo_lookahead_denso(), ehQSA, k, subblocosCheios);
     }
 
@@ -1038,11 +1103,13 @@ public:
             seqLookaheadPorCamadaSub_[camada][k] == 0ull)
             throw std::logic_error("lookahead dense E3 consumption out of sequential order");
         const uint32_t fatias = fatias_lookahead_denso_M2048(ehQSA, k, subblocosElegiveis);
+        const bool semBarreiraEfetiva = (wgpsDispositivo_ >= 20u) ? semBarreira : false;
         if (etapaMetade == 0u) {
             const uint64_t seq = seqLookaheadPorCamadaSub_[camada][k];
             seqLookaheadPorCamadaSub_[camada][k] = 0ull;
             sessao_->lancar_consumo_lookahead_denso_M2048(
-                camada, fatias, mReal, seq, ehQSA, escalaInt8, saidaProjecao, erroMoE, fluxo, escalaAB, semBarreira);
+                camada, fatias, mReal, seq, ehQSA, escalaInt8, saidaProjecao, erroMoE, fluxo, escalaAB,
+                semBarreiraEfetiva);
         } else {
             constexpr uint32_t CTAS_GX_METADE0 = 40u;
             constexpr uint32_t CTAS_GX_METADE1 = 12u; // 36 CTAs (3 fatias) nos 4 WGPs livres durante krnCompact(0, metade)
@@ -1055,15 +1122,15 @@ public:
             if (etapaMetade == 1u) {
                 const uint64_t seq = seqLookaheadPorCamadaSub_[camada][k];
                 sessao_->lancar_consumo_lookahead_denso_M2048(
-                    camada, fatias, mReal, seq, false, escalaInt8, saidaProjecao, erroMoE, fluxo, escalaAB, semBarreira,
-                    0u, bMeio, CTAS_GX_METADE0, ctasTot, /*fechar_camada_ev=*/false);
+                    camada, fatias, mReal, seq, false, escalaInt8, saidaProjecao, erroMoE, fluxo, escalaAB,
+                    semBarreiraEfetiva, 0u, bMeio, CTAS_GX_METADE0, ctasTot, /*fechar_camada_ev=*/false);
                 return;
             }
             const uint64_t seq = seqLookaheadPorCamadaSub_[camada][k];
             seqLookaheadPorCamadaSub_[camada][k] = 0ull;
             sessao_->lancar_consumo_lookahead_denso_M2048(
-                camada, fatias, mReal, seq, false, escalaInt8, saidaProjecao, erroMoE, fluxo, escalaAB, semBarreira,
-                bMeio, bFim, CTAS_GX_METADE1, ctasTot, /*fechar_camada_ev=*/true);
+                camada, fatias, mReal, seq, false, escalaInt8, saidaProjecao, erroMoE, fluxo, escalaAB,
+                semBarreiraEfetiva, bMeio, bFim, CTAS_GX_METADE1, ctasTot, /*fechar_camada_ev=*/true);
         }
         ++consumidosPorCamadaLookahead_[camada];
         if (consumidosPorCamadaLookahead_[camada] == subblocosElegiveis) {
@@ -1160,8 +1227,9 @@ public:
         bool gravarEvento, bool semBarreira = true) override {
         if (!usa_hc_baixo_NPU() || seq == 0ull)
             throw std::logic_error("HC_baixo E3 consumption called without an active prepared sequence");
+        const bool semBarreiraEfetiva = (wgpsDispositivo_ >= 20u) ? semBarreira : false;
         sessao_->lancar_consumo_hc_baixo_M2048(
-            camada, mReal, seq, escalaBaixo, baixoBF16, injecaoF32, erroMoE, fluxo, gravarEvento, semBarreira);
+            camada, mReal, seq, escalaBaixo, baixoBF16, injecaoF32, erroMoE, fluxo, gravarEvento, semBarreiraEfetiva);
     }
 
     /** @copydoc PlugPrefillE3::ondas_maximas_cruzamento_M8B */
@@ -1170,7 +1238,8 @@ public:
         if (sessao_) {
             const auto m = sessao_->modo_lookahead_denso();
             if (m == e3::ModoLookaheadDensoE3::MAXIMO) return 1u;
-            if (m == e3::ModoLookaheadDensoE3::CRUZADO && subblocos >= 3u) return 3u;
+            if (m == e3::ModoLookaheadDensoE3::CRUZADO && subblocos >= 3u &&
+                subblocos <= sessao_->slots_anel_lookahead_ativos()) return 3u;
         }
         return 2u;
     }
@@ -1199,11 +1268,12 @@ public:
             seqSaidaPorCamadaSub_[camada][k] = 0ull;
             return;
         }
+        const bool semBarreiraEfetiva = (wgpsDispositivo_ >= 20u) ? semBarreira : false;
         if (etapaMetade == 0u) {
             const uint64_t seq = ++proximoSeqSaida_;
             seqSaidaPorCamadaSub_[camada][k] = seq;
             const auto item = sessao_->lancar_preparo_saida_densa_M2048(
-                camada, canais, mReal, atencaoX, passoX, seq, fluxo, 0u, 0u, 80u, 0u, semBarreira);
+                camada, canais, mReal, atencaoX, passoX, seq, fluxo, 0u, 0u, 80u, 0u, semBarreiraEfetiva);
             if (camada <= 2u) {
                 prefill_denso::enviar_fluxo_sem_espera(fluxo);
             }
@@ -1222,7 +1292,7 @@ public:
             seqSaidaPorCamadaSub_[camada][k] = seq;
             (void)sessao_->lancar_preparo_saida_densa_M2048(
                 camada, canais, mReal, atencaoX, passoX, seq, fluxo,
-                0u, bMeio, CTAS_GX_METADE0, CTAS_TOTAIS_DIV, semBarreira);
+                0u, bMeio, CTAS_GX_METADE0, CTAS_TOTAIS_DIV, semBarreiraEfetiva);
             return;
         }
         const uint64_t seq = seqSaidaPorCamadaSub_[camada][k];
@@ -1230,7 +1300,7 @@ public:
             throw std::logic_error("output dense E3 second-half preparation called without first half");
         const auto item = sessao_->lancar_preparo_saida_densa_M2048(
             camada, canais, mReal, atencaoX, passoX, seq, fluxo,
-            bMeio, bTotal, CTAS_GX_METADE1, CTAS_TOTAIS_DIV, semBarreira);
+            bMeio, bTotal, CTAS_GX_METADE1, CTAS_TOTAIS_DIV, semBarreiraEfetiva);
         if (camada <= 2u) {
             prefill_denso::enviar_fluxo_sem_espera(fluxo);
         }
@@ -1250,8 +1320,9 @@ public:
         const uint64_t seq = seqSaidaPorCamadaSub_[camada][k];
         if (seq == 0ull)
             throw std::logic_error("output dense E3 consumption requested for unprepared sub-block");
-        sessao_->lancar_consumo_saida_densa_M2048(
-            camada, canais, mReal, seq, escalaInt8, saidaF32, erroMoE, fluxo);
+        const bool semBarreira = (wgpsDispositivo_ >= 20u);
+        despachar_consumo_saida_densa_M2048(
+            *sessao_, camada, canais, mReal, seq, escalaInt8, saidaF32, erroMoE, fluxo, semBarreira);
         seqSaidaPorCamadaSub_[camada][k] = 0ull;
     }
 

@@ -20,6 +20,16 @@
 
 namespace megakernel::prefill_grande {
 
+/** Capacidades disjuntas reservadas na cauda da arena do prefill para materialização sem perda de `Int8-6b-Patch`:
+ *  Slot A (`44 MiB`: `in_proj + pesoAB`, `PLE`, `shared_expert` ou `sorteio`), Slot B (`18 MiB`: `out_proj / o_proj`)
+ *  e Slot C (`4 MiB`: `HC_baixo`), somando `66 MiB` totais na cauda da `ArenaPrefill` e da `ArenaM8B` com zero
+ *  sobreposição entre faixas sobrepostas de GDN e misturadores HC. */
+inline constexpr uint64_t BYTES_SCRATCH_P6B_SLOT_A = 44ull << 20;
+inline constexpr uint64_t BYTES_SCRATCH_P6B_SLOT_B = 18ull << 20;
+inline constexpr uint64_t BYTES_SCRATCH_P6B_SLOT_C = 4ull << 20;
+inline constexpr uint64_t BYTES_SCRATCH_P6B_TOTAL =
+    BYTES_SCRATCH_P6B_SLOT_A + BYTES_SCRATCH_P6B_SLOT_B + BYTES_SCRATCH_P6B_SLOT_C;
+
 /**
  * Soma capacidades simultâneas com o alinhamento usado no ligador de bancos.
  * @param tamanhos bytes de cada banco

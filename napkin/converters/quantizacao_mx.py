@@ -1,15 +1,17 @@
-"""Quantização MXFP4 e FP8 (receita Quark 0.13) em NumPy puro, sem PyTorch.
+"""Quantização MXFP4 e FP8 OCP E4M3FN em NumPy puro, sem PyTorch.
 
 Responsabilidades:
 - Converter BF16 (bits `uint16`) para FP32 e arredondar FP32 para BF16 (`uint16`) por par mais próximo (IEEE RNE);
-- Calcular a escala E8M0 (`even` do Quark) e quantizar matrizes BF16/FP32 em MXFP4 (OCP E2M1 + E8M0, grupo de 32,
-  empate para o par, zero sempre `+0`, par no nibble baixo), bit a bit igual ao Quark 0.13/0.15;
+- Calcular a escala E8M0 (`even` do Quark ou busca ótima por menor MSE entre `{e_ceil, e_ceil - 1, e_ceil - 2}`) e
+  quantizar matrizes BF16/FP32 em MXFP4 (OCP E2M1 + E8M0, grupo de 32, empate para o par, zero sempre `+0`, par no
+  nibble baixo);
 - Calcular a escala BF16 única da tabela PLE (`amax ÷ 448` arredondado a BF16) e construir uma tabela de consulta
-  (LUT) de 64 KiB (`uint16 -> uint8`) que converte qualquer BF16 finito em FP8 OCP E4M3FN via quociente BF16
-  arredondado ao par e saturado em ±448, bit a bit igual ao Quark 0.13.
+  (LUT) de 64 KiB (`uint16 -> uint8`) que converte qualquer BF16 finito diretamente do quociente `float32` saturado em
+  ±448 para FP8 OCP E4M3FN (com opção legada `arredondar_quociente_bf16=True` para paridade Quark 0.13).
 
 @package napkin.converters.quantizacao_mx
-@llmdoc Paridade bit a bit com o Quark (0 bytes divergentes nos 65.536 valores BF16 de FP8 e nos blocos MXFP4). Tudo roda em CPU sobre `numpy`. Mensagens de erro
+@llmdoc Conversão direta `FP32 -> FP8 E4M3FN` sem duplo arredondamento artificial via BF16 por padrão, além de busca
+        de escala E8M0 por menor erro quadrático (MSE) em MXFP4. Tudo roda em CPU sobre `numpy`. Mensagens de erro
         para a pessoa em inglês; identificadores e documentação em português.
 """
 
@@ -20,6 +22,8 @@ import numpy as np
 GRUPO_MX = 32
 """Elementos por escala no MXFP4 do OCP MX."""
 
+E2M1_MODULOS = np.array((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0), dtype=np.float32)
+"""Módulos finitos representáveis pelos códigos 0..7 do OCP FP4 E2M1."""
 
 E2M1_PONTOS_MEDIOS = np.array((0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0), dtype=np.float32)
 """Pontos médios entre módulos consecutivos do E2M1 (0; 0,5; 1; 1,5; 2; 3; 4; 6)."""
@@ -114,15 +118,93 @@ def expoente_e8m0_par(amax: np.ndarray) -> np.ndarray:
     return (expoente + 127).astype(np.uint8)
 
 
-def quantizar_mxfp4_f32(valores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Quantiza uma matriz 2D `float32` em MXFP4 com a receita exata do Quark (`even` + `half_even`).
+def expoente_e8m0_teto(amax: np.ndarray) -> np.ndarray:
+    """Menor código E8M0 (`uint8`, `0..254`) sem ceifar `amax` (`6.0 * 2^(e - 127) >= amax`).
+
+    @param amax Array `np.float32` finito e não negativo.
+    @return np.ndarray Array `np.uint8` com o código `e_ceil` por grupo (`0` quando `amax == 0`).
+    @throws TypeError Se o dtype não for `np.float32`.
+    @throws ValueError Se algum valor for negativo ou não finito.
+    @llmdoc Em IEEE-754 FP32, `6.0 = 1.5 * 2^2` (`mantissa = 0x400000`); somar `0x3FFFFF` (`2^22 - 1`) antes de `>> 23`
+            produz o teto exato `e_ceil` em inteiros para todos os `2^31` floats finitos não negativos.
+    """
+    if not isinstance(amax, np.ndarray) or amax.dtype != np.float32:
+        raise TypeError(f"MXFP4 amax requires float32 ndarray, got {getattr(amax, 'dtype', None)}")
+    if not np.isfinite(amax).all() or np.any(amax < np.float32(0.0)):
+        raise ValueError("MXFP4 amax must be finite and non-negative")
+    bits = np.ascontiguousarray(amax).view(np.uint32).astype(np.int64)
+    e_ceil = ((bits + 0x003FFFFF) >> 23) - 2
+    return np.clip(e_ceil, 0, 254).astype(np.uint8)
+
+
+def _quantizar_grupos_com_escala(
+    grupos: np.ndarray,
+    codigos_escala: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Quantiza grupos `[..., 32]` em E2M1 (`half_even`, zero `+0`) para códigos E8M0 dados e devolve a desquantização.
+
+    @param grupos Array `np.float32 [..., 32]` finito.
+    @param codigos_escala Array `np.uint8 [...]` com códigos E8M0 (`0..254`).
+    @return tuple[np.ndarray, np.ndarray, np.ndarray] `(indice uint8, sinal uint8, dequant float32)` de forma `[..., 32]`.
+    @llmdoc Empate nos pontos médios arredonda para o código de mantissa par; zero sai sempre como `+0` (código 0).
+    """
+    escala = desquantizar_e8m0(codigos_escala)[..., None]
+    with np.errstate(over="ignore"):
+        quociente = grupos / escala
+    modulo = np.abs(quociente)
+    indice = np.searchsorted(E2M1_PONTOS_MEDIOS, modulo, side="left")
+    indice_limitado = np.minimum(indice, len(E2M1_PONTOS_MEDIOS) - 1)
+    empate = (indice < len(E2M1_PONTOS_MEDIOS)) & (modulo == E2M1_PONTOS_MEDIOS[indice_limitado])
+    indice = np.where(empate & ((indice & 1) == 1), indice + 1, indice).astype(np.uint8)
+    negativo = np.signbit(quociente) & (indice != 0)
+    sinal = negativo.astype(np.uint8)
+    modulo_deq = E2M1_MODULOS[indice] * escala
+    dequant = np.where(negativo, -modulo_deq, modulo_deq)
+    return indice, sinal, dequant
+
+
+def expoente_e8m0_mse(grupos: np.ndarray) -> np.ndarray:
+    """Escolhe por grupo de 32 elementos o código E8M0 em `{e_ceil, max(0, e_ceil - 1), max(0, e_ceil - 2)}` com menor MSE.
+
+    @param grupos Array `np.float32 [..., 32]` finito.
+    @return np.ndarray Array `np.uint8 [...]` com o código E8M0 que minimiza `sum((x - dequant(q, e))^2)`.
+    @throws TypeError Se o dtype não for `np.float32`.
+    @throws ValueError Se a última dimensão não for 32 ou houver valor não finito.
+    @llmdoc Acumula o erro quadrático em `float64` para evitar underflow/overflow numérico em pesos muito pequenos
+            ou grandes, preservando `e_ceil` em caso de empate exato.
+    """
+    if not isinstance(grupos, np.ndarray) or grupos.dtype != np.float32:
+        raise TypeError(f"expoente_e8m0_mse requires float32 ndarray, got {getattr(grupos, 'dtype', None)}")
+    if grupos.ndim < 1 or grupos.shape[-1] != GRUPO_MX:
+        raise ValueError(f"MXFP4 group MSE requires last dimension {GRUPO_MX}, got {grupos.shape}")
+    if not np.isfinite(grupos).all():
+        raise ValueError("Non-finite weight cannot be quantized to MXFP4")
+    amax = np.abs(grupos).max(axis=-1)
+    e_ceil = expoente_e8m0_teto(amax).astype(np.int32)
+    grupos_f64 = grupos.astype(np.float64)
+    melhor_e = e_ceil.astype(np.uint8)
+    _, _, deq0 = _quantizar_grupos_com_escala(grupos, melhor_e)
+    melhor_erro = np.sum((grupos_f64 - deq0.astype(np.float64)) ** 2, axis=-1)
+    for passo in (1, 2):
+        cand = np.maximum(0, e_ceil - passo).astype(np.uint8)
+        _, _, deq = _quantizar_grupos_com_escala(grupos, cand)
+        erro = np.sum((grupos_f64 - deq.astype(np.float64)) ** 2, axis=-1)
+        melhorou = erro < melhor_erro
+        melhor_e = np.where(melhorou, cand, melhor_e)
+        melhor_erro = np.where(melhorou, erro, melhor_erro)
+    return melhor_e
+
+
+def quantizar_mxfp4_f32(valores: np.ndarray, *, modo_escala: str = "even") -> tuple[np.ndarray, np.ndarray]:
+    """Quantiza uma matriz 2D `float32` em MXFP4 (`even` do Quark ou busca ótima `mse` em E8M0).
 
     @param valores Array `np.float32 [saida, entrada]`, com `entrada` múltipla de 32 e finito.
+    @param modo_escala `"even"` (paridade Quark `even_round`) ou `"mse"` (menor MSE em `{e_ceil, e_ceil-1, e_ceil-2}`).
     @return tuple[np.ndarray, np.ndarray] `(peso uint8 [saida, entrada/2], escala uint8 [saida, entrada/32])`.
     @throws TypeError Se o dtype não for `np.float32`.
-    @throws ValueError Se a forma for inválida ou houver valor não finito.
+    @throws ValueError Se a forma for inválida, houver valor não finito ou `modo_escala` for desconhecido.
     @llmdoc Empate nos pontos médios arredonda para o código de mantissa par; zero sai sempre como `+0` (código 0,
-            nunca `-0`/código 8), idêntico ao export do Quark 0.13/0.15.
+            nunca `-0`/código 8).
     """
     if not isinstance(valores, np.ndarray) or valores.dtype != np.float32:
         raise TypeError(f"quantizar_mxfp4_f32 requires float32 ndarray, got {getattr(valores, 'dtype', None)}")
@@ -130,36 +212,92 @@ def quantizar_mxfp4_f32(valores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         raise ValueError(f"MXFP4 requires 2D weight with input width multiple of {GRUPO_MX}, got {valores.shape}")
     if not np.isfinite(valores).all():
         raise ValueError("Non-finite weight cannot be quantized to MXFP4")
+    if modo_escala not in ("even", "mse"):
+        raise ValueError(f"MXFP4 scale mode must be 'even' or 'mse', got {modo_escala!r}")
     saida, entrada = valores.shape
     grupos = valores.reshape(saida, entrada // GRUPO_MX, GRUPO_MX)
-    amax = np.abs(grupos).max(axis=-1)
-    codigos_escala = expoente_e8m0_par(amax)
-    quociente = grupos / desquantizar_e8m0(codigos_escala)[..., None]
-    modulo = np.abs(quociente)
-    indice = np.searchsorted(E2M1_PONTOS_MEDIOS, modulo, side="left")
-    indice_limitado = np.minimum(indice, len(E2M1_PONTOS_MEDIOS) - 1)
-    empate = (indice < len(E2M1_PONTOS_MEDIOS)) & (modulo == E2M1_PONTOS_MEDIOS[indice_limitado])
-    indice = np.where(empate & ((indice & 1) == 1), indice + 1, indice)
-    sinal = (np.signbit(quociente) & (indice != 0)).astype(np.uint8)
-    codigos = (indice.astype(np.uint8) | (sinal << np.uint8(3))).reshape(saida, entrada)
+    if modo_escala == "mse":
+        codigos_escala = expoente_e8m0_mse(grupos)
+    else:
+        amax = np.abs(grupos).max(axis=-1)
+        codigos_escala = expoente_e8m0_par(amax)
+    indice, sinal, _ = _quantizar_grupos_com_escala(grupos, codigos_escala)
+    codigos = (indice | (sinal << np.uint8(3))).reshape(saida, entrada)
     empacotado = (codigos[:, 0::2] | (codigos[:, 1::2] << np.uint8(4))).astype(np.uint8)
     return empacotado, codigos_escala
 
 
-def quantizar_mxfp4_bf16(bits_u16: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Quantiza uma matriz 2D BF16 (`uint16`) em MXFP4 com a receita do Quark.
+def quantizar_mxfp4_f32_mse(valores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Quantiza uma matriz 2D `float32` em MXFP4 escolhendo a escala E8M0 por menor erro quadrático (MSE).
+
+    @param valores Array `np.float32 [saida, entrada]`, com `entrada` múltipla de 32 e finito.
+    @return tuple[np.ndarray, np.ndarray] `(peso uint8 [saida, entrada/2], escala uint8 [saida, entrada/32])`.
+    @throws TypeError Se o dtype não for `np.float32`.
+    @throws ValueError Se a forma for inválida ou houver valor não finito.
+    @llmdoc Avalia `{e_ceil, max(0, e_ceil - 1), max(0, e_ceil - 2)}` por grupo de 32 elementos e escolhe o código E8M0
+            que minimiza `sum((x - dequant(q, e))^2)`.
+    """
+    return quantizar_mxfp4_f32(valores, modo_escala="mse")
+
+
+def quantizar_mxfp4_bf16(bits_u16: np.ndarray, *, modo_escala: str = "even") -> tuple[np.ndarray, np.ndarray]:
+    """Quantiza uma matriz 2D BF16 (`uint16`) em MXFP4 (`even` do Quark ou `mse`).
 
     @param bits_u16 Array `np.uint16 [saida, entrada]` com bits BF16 e `entrada` múltipla de 32.
+    @param modo_escala `"even"` (paridade Quark) ou `"mse"` (busca por menor MSE).
     @return tuple[np.ndarray, np.ndarray] `(peso uint8 [saida, entrada/2], escala uint8 [saida, entrada/32])`.
     @throws TypeError Se o dtype não for `np.uint16`.
-    @throws ValueError Se a forma for inválida ou houver Inf/NaN.
+    @throws ValueError Se a forma for inválida, houver Inf/NaN ou `modo_escala` for desconhecido.
     @llmdoc Converte BF16 para FP32 sem perda e delega a `quantizar_mxfp4_f32`.
     """
     if not isinstance(bits_u16, np.ndarray) or bits_u16.dtype != np.uint16:
         raise TypeError(f"quantizar_mxfp4_bf16 requires uint16 ndarray, got {getattr(bits_u16, 'dtype', None)}")
     if bf16_tem_nao_finito(bits_u16):
         raise ValueError("Non-finite BF16 weight cannot be quantized to MXFP4")
-    return quantizar_mxfp4_f32(bf16_para_f32(bits_u16))
+    return quantizar_mxfp4_f32(bf16_para_f32(bits_u16), modo_escala=modo_escala)
+
+
+def quantizar_mxfp4_bf16_mse(bits_u16: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Quantiza uma matriz 2D BF16 (`uint16`) em MXFP4 com escala E8M0 escolhida por menor MSE.
+
+    @param bits_u16 Array `np.uint16 [saida, entrada]` com bits BF16 e `entrada` múltipla de 32.
+    @return tuple[np.ndarray, np.ndarray] `(peso uint8 [saida, entrada/2], escala uint8 [saida, entrada/32])`.
+    @throws TypeError Se o dtype não for `np.uint16`.
+    @throws ValueError Se a forma for inválida ou houver Inf/NaN.
+    @llmdoc Converte BF16 para FP32 exato e delega a `quantizar_mxfp4_f32_mse`.
+    """
+    return quantizar_mxfp4_bf16(bits_u16, modo_escala="mse")
+
+
+def desquantizar_mxfp4_f32(empacotado: np.ndarray, codigos_escala: np.ndarray) -> np.ndarray:
+    """Desquantiza um par `(peso uint8 [saida, entrada/2], escala uint8 [saida, entrada/32])` MXFP4 para `float32`.
+
+    @param empacotado Array `np.uint8 [saida, entrada/2]` com dois códigos E2M1 por byte (par no nibble baixo).
+    @param codigos_escala Array `np.uint8 [saida, entrada/32]` com códigos E8M0 (`0..254`).
+    @return np.ndarray Array `np.float32 [saida, entrada]` reconstruído exatamente.
+    @throws TypeError Se os arrays não forem `np.uint8`.
+    @throws ValueError Se as formas forem incompatíveis ou houver código E8M0 `0xFF`.
+    @llmdoc Usado na verificação numérica da busca MSE e nos testes unitários.
+    """
+    if not isinstance(empacotado, np.ndarray) or empacotado.dtype != np.uint8:
+        raise TypeError("MXFP4 packed weights must be uint8 ndarray")
+    if not isinstance(codigos_escala, np.ndarray) or codigos_escala.dtype != np.uint8:
+        raise TypeError("MXFP4 scales must be uint8 ndarray")
+    if empacotado.ndim != 2 or codigos_escala.ndim != 2:
+        raise ValueError("MXFP4 packed weights and scales must be 2D")
+    saida, metade = empacotado.shape
+    entrada = metade * 2
+    if entrada % GRUPO_MX != 0 or codigos_escala.shape != (saida, entrada // GRUPO_MX):
+        raise ValueError(f"incompatible MXFP4 shapes: weights {empacotado.shape}, scales {codigos_escala.shape}")
+    codigos = np.empty((saida, entrada), dtype=np.uint8)
+    codigos[:, 0::2] = empacotado & np.uint8(0x0F)
+    codigos[:, 1::2] = (empacotado >> np.uint8(4)) & np.uint8(0x0F)
+    indice = codigos & np.uint8(0x07)
+    negativo = (codigos & np.uint8(0x08)) != np.uint8(0)
+    modulos = E2M1_MODULOS[indice].reshape(saida, entrada // GRUPO_MX, GRUPO_MX)
+    escalas = desquantizar_e8m0(codigos_escala)[..., None]
+    valores = (modulos * escalas).reshape(saida, entrada)
+    return np.where(negativo, -valores, valores).astype(np.float32)
 
 
 def escala_fp8_por_tensor_u16(amax: float) -> int:
@@ -215,17 +353,18 @@ def _f32_finito_para_fp8_e4m3fn_u8(valores_f32: np.ndarray) -> np.ndarray:
     return (sinal | magnitude).astype(np.uint8)
 
 
-def construir_lut_fp8_bf16(escala_u16: int) -> np.ndarray:
+def construir_lut_fp8_bf16(escala_u16: int, *, arredondar_quociente_bf16: bool = False) -> np.ndarray:
     """Constrói a LUT de 64 KiB (`uint16 -> uint8`) de `BF16 -> FP8 E4M3FN` para uma escala BF16 fixa.
 
     @param escala_u16 Padrão `uint16` da escala BF16 positiva e finita (de `escala_fp8_por_tensor_u16`).
+    @param arredondar_quociente_bf16 Quando `False` (padrão), converte o quociente `float32` saturado em `[-448, +448]`
+           direto para FP8 E4M3FN sem arredondamento intermediário em BF16; quando `True`, reproduz o duplo
+           arredondamento legado `FP32 -> BF16 -> FP8 E4M3FN` do Quark 0.13.
     @return np.ndarray Array `np.uint8` de forma `(65536,)` mapeando todo BF16 finito ao byte FP8 E4M3FN.
     @throws ValueError Se `escala_u16` não representar um BF16 finito e estritamente positivo.
-    @llmdoc Reproduz bit a bit os dois arredondamentos do Quark 0.13:
-            1) quociente `bf16(bf16_to_f32(x) / bf16_to_f32(escala))` (RNE em BF16);
-            2) saturação em `[-448, +448]` e conversão RNE para OCP E4M3FN.
-            Entradas não finitas recebem 0x7F na tabela, mas `quantizar_fp8_por_tensor_bf16` sempre rejeita
-            qualquer entrada não finita antes do lookup.
+    @llmdoc Por padrão elimina a perda de precisão do arredondamento duplo `FP32 -> BF16 -> FP8`. Entradas não finitas
+            recebem `0x7F` na tabela, mas `quantizar_fp8_por_tensor_bf16` sempre rejeita qualquer entrada não finita
+            antes do lookup.
     """
     if not isinstance(escala_u16, int) or isinstance(escala_u16, bool) or not 0 <= escala_u16 <= 0xFFFF:
         raise ValueError(f"FP8 BF16 scale must be uint16 int, got {escala_u16!r}")
@@ -242,10 +381,9 @@ def construir_lut_fp8_bf16(escala_u16: int) -> np.ndarray:
     seguros_u16 = np.where(finito, todos_u16, np.uint16(0))
     with np.errstate(over="ignore"):
         quociente_f32 = bf16_para_f32(seguros_u16) / fator
-    # Primeiro arredondamento (como `peso / escala` em torch.bfloat16).
-    quociente_bf16_f32 = bf16_para_f32(f32_para_bf16_u16(quociente_f32))
-    # Saturação em ±448 e segundo arredondamento para E4M3FN.
-    saturado = np.clip(quociente_bf16_f32, -FP8_E4M3_MAXIMO, FP8_E4M3_MAXIMO)
+    if arredondar_quociente_bf16:
+        quociente_f32 = bf16_para_f32(f32_para_bf16_u16(quociente_f32))
+    saturado = np.clip(quociente_f32, -FP8_E4M3_MAXIMO, FP8_E4M3_MAXIMO)
     lut = _f32_finito_para_fp8_e4m3fn_u8(saturado)
     lut = np.where(finito, lut, np.uint8(0x7F)).astype(np.uint8)
     return lut

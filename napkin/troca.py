@@ -102,7 +102,9 @@ def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool
             carregados, cada combinação medida leva `cabe` pelo mesmo critério do `serve` (`pacote.escolher_combinacao`
             com a GPU livre do registro, a RAM livre agora e as flags ativas de KV/pool/YaRN) e, sem caber, o motivo;
             nos outros, `cabe` fica None (e `--kv-pool`/`--yarn` do modelo carregado não vazam para outros modelos): a
-            memória deles só se sabe depois da carga, e a troca confere de novo (`configuracao_do_modelo`).
+            memória deles só se sabe depois da carga, e a troca confere de novo (`configuracao_do_modelo`). `kv_caches` são os
+            formatos com que a combinação pode subir, na ordem em que são tentados: um só quando já se sabe qual, e o padrão
+            seguido de `fp8` quando depende da memória que sobrar depois da carga.
     """
     from . import cli, pacote
     from . import residente as modulo_residente
@@ -137,7 +139,8 @@ def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool
             variantes_oferecidas.append({"id": modelo_id, "api_id": modelo["api_id"], "base": motor_id,
                                          "pasta": str(raiz_pesos / modelo_id)})
         suportados = pacote.kv_caches_suportados(molde)
-        kv_efetivo = kv_cache if (kv_cache is not None and kv_cache in suportados) else pacote.kv_cache_padrao(molde)
+        kv_auto = kv_cache if (kv_cache is not None and kv_cache in suportados) else None
+        kv_efetivo = kv_auto if kv_auto is not None else pacote.kv_cache_padrao(molde)
         eh_modelo_carregado = (modelo_id == carregado[0])
         pool_efetivo = kv_pool if eh_modelo_carregado else None
         yarn_efetivo = bool(usar_yarn) if eh_modelo_carregado else False
@@ -147,20 +150,21 @@ def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool
                                                               kv_pool_tokens=pool_efetivo,
                                                               incluir_yarn=yarn_efetivo):
                 cabe, motivo = None, None
+                kv_caches = list(pacote.kv_caches_possiveis(molde, kv_auto))
                 if bloqueio_npu is not None:
                     cabe, motivo = False, bloqueio_npu
                 elif carregado == (modelo_id, modo):
                     try:
-                        pacote.escolher_combinacao(molde, vagas, contexto, livre_gpu, livre_host,
-                                                   kv_cache=kv_efetivo, kv_pool_tokens=pool_efetivo,
-                                                   incluir_yarn=yarn_efetivo)
+                        kv_caches = [pacote.escolher_combinacao_com_kv(
+                            molde, vagas, contexto, livre_gpu, livre_host, kv_cache=kv_auto,
+                            kv_pool_tokens=pool_efetivo, incluir_yarn=yarn_efetivo)[2]]
                         cabe = True
                     except SystemExit as erro:
                         cabe, motivo = False, str(erro)
                 codigo = codigo_producao(modelo_id, modo, vagas, contexto)
                 producoes[codigo] = {"familia": modelo_id, "modo": modo, "vagas": vagas, "contexto": contexto,
                                      "motor_dll": str(pasta_pacote / pacote.NOME_DLL_MOTOR), "cabe": cabe,
-                                     "motivo": motivo}
+                                     "motivo": motivo, "kv_caches": kv_caches}
                 if cabe is not False:
                     oferecidas.append((vagas, contexto, codigo))
             if oferecidas:
@@ -222,8 +226,11 @@ def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: i
     @param watts_serve_eco Watts aplicados pelo `napkin serve` quando `posse_energia_eco` é verdadeiro.
     @return tuple[bool, int | None] Novo par `(posse_energia_eco, watts_serve_eco)` após a troca.
     @throws SystemExit Falha ao parar ou subir o residente, ou combinação que não cabe (`configuracao_do_modelo`).
-    @llmdoc O residente só é parado e subido quando o modelo ou o modo mudam; a troca de perfil do mesmo modelo só
-            monta a configuração nova. Quando um novo residente sobe com `--eco-mode`, a posse do teto passa a ele.
+    @llmdoc O residente só é parado e subido quando o modelo ou o modo mudam, ou quando ele não aceita mais sessões
+            (`residente.motivo_inutilizado`); a troca de perfil do mesmo modelo só monta a configuração nova. Sem
+            contexto pedido, as vagas que não couberem com nenhum contexto dão lugar às menores, e a `producao` do estado
+            passa a ser a do perfil que subiu, que é o que o servidor de destino compara para concluir a troca. Quando um
+            novo residente sobe com `--eco-mode`, a posse do teto passa a ele.
     """
     from . import cli, pacote
     from . import residente as modulo_residente
@@ -234,17 +241,24 @@ def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: i
     eco_destino = bool(
         eco_atual
         and cli.variantes.id_motor(modelo_alvo) in cli.MODELOS_MODO_ECO
-        and modo == "fast"
+        and (modo == "fast" or cli.eco_aceita_modo_normal(modelo_alvo))
     )
     watts_troca_eco: int | None = None
-    if modelo_carregado() != (modelo_id, modo):
+    recarregar = modelo_carregado() != (modelo_id, modo)
+    if not recarregar and (vivo := modulo_residente.consultar_residente(cli.PASTA_DADOS_RESIDENTE)) is not None:
+        inutilizado = modulo_residente.motivo_inutilizado(cli.PASTA_DADOS_RESIDENTE, vivo)
+        if inutilizado is not None:
+            print(f"napkin: notice: the resident of {modelo_id} accepts no new session after an engine error "
+                  f"({inutilizado}); loading it again.", file=sys.stderr, flush=True)
+            recarregar = True
+    if recarregar:
         _gravar_fase(estado, "pausando_atual")
         if modulo_residente.parar_residente(cli.PASTA_DADOS_RESIDENTE) != 0:
             raise SystemExit("the resident did not stop")
         posse_energia_eco = False
         watts_serve_eco = None
         _gravar_fase(estado, "instalando_destino")
-        flag_modo = ["--eco-mode"] if eco_destino else (["--fast"] if modo == "fast" else [])
+        flag_modo = (["--fast"] if modo == "fast" else []) + (["--eco-mode"] if eco_destino else [])
         opcoes = ["resident", "--model", modelo_id] + flag_modo
         codigo = cli.resident(cli.montar_argumentos().parse_args(opcoes))
         if codigo != 0:
@@ -274,7 +288,7 @@ def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: i
         _gravar_fase(estado, "subindo_destino", kv_cache_adaptado=padrao_destino)
         kv_destino = padrao_destino
     else:
-        kv_destino = argumentos.kv_cache if argumentos.kv_cache is not None else padrao_destino
+        kv_destino = argumentos.kv_cache
     mesmo_modelo = (modelo_id == getattr(argumentos, "modelo_servido", None))
     kv_pool_atual = getattr(argumentos, "kv_pool", None)
     yarn_atual = bool(getattr(argumentos, "yarn", False))
@@ -303,12 +317,26 @@ def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: i
         modulo_energia.restaurar_potencia_eco(cli.PASTA_DADOS_RESIDENTE)
         posse_energia_eco = False
         watts_serve_eco = None
-    configuracao, vagas_servidas = cli.configuracao_do_modelo(
-        modelo_id, vagas, contexto, not argumentos.no_memory_check, kv_cache=kv_destino,
-        kv_pool=kv_pool_destino,
-        usar_yarn=yarn_destino,
-        modo_eco=eco_destino,
-        limite_potencia_eco_w=watts_troca_eco)
+    tentativas = [vagas]
+    if contexto is None and vagas is not None:
+        tentativas += sorted((v for v in map(int, molde_destino["opcoes_por_vagas"]) if v < vagas), reverse=True)
+    for vagas_tentadas in tentativas:
+        try:
+            configuracao, vagas_servidas = cli.configuracao_do_modelo(
+                modelo_id, vagas_tentadas, contexto, not argumentos.no_memory_check, kv_cache=kv_destino,
+                kv_pool=kv_pool_destino,
+                usar_yarn=yarn_destino,
+                modo_eco=eco_destino,
+                limite_potencia_eco_w=watts_troca_eco)
+            break
+        except SystemExit as erro:
+            if vagas_tentadas == tentativas[-1] or "no slots x context fits this machine" not in str(erro):
+                raise
+    if contexto is None:
+        manifesto = json.loads(configuracao.read_text(encoding="utf-8"))["manifesto_referencia"]
+        contexto = json.loads(Path(manifesto).read_text(encoding="utf-8"))["contexto"]
+        _gravar_fase(estado, "subindo_destino", producao=codigo_producao(modelo_id, modo, vagas_servidas, contexto),
+                     perfil=f"{vagas_servidas}x{contexto}", perfil_escolhido=True)
     argumentos.modelo_servido = modelo_id
     argumentos.motor_configuracao = configuracao
     argumentos.vagas = vagas_servidas
@@ -360,11 +388,14 @@ def executar_troca(argumentos: argparse.Namespace, *, posse_energia_eco: bool = 
     if not isinstance(estado, dict) or not estado.get("em_andamento"):
         raise SystemExit(f"the server stopped for a model switch, but {CAMINHO_ESTADO} has none in progress")
     modelo_id, modo, vagas, contexto = ler_codigo_producao(estado.get("producao"))
+    if not estado["perfil_escolhido"]:
+        contexto = None
     carregado = modelo_carregado()
     modo_origem = carregado[1] if carregado else _modo_origem_config(argumentos.motor_configuracao)
     origem = (argumentos.modelo_servido, modo_origem, argumentos.vagas, argumentos.contexto)
     eco_origem = bool(getattr(argumentos, "eco_mode", False))
-    print(f"Switching to {modelo_id} ({modo} mode, {vagas} slot{'s' if vagas > 1 else ''} of {contexto:,} tokens), "
+    tamanho = f"{contexto:,} tokens" if contexto is not None else "the largest context that fits"
+    print(f"Switching to {modelo_id} ({modo} mode, {vagas} slot{'s' if vagas > 1 else ''} of {tamanho}), "
           "requested from the chat ...", flush=True)
     try:
         _gravar_fase(estado, "preparando")

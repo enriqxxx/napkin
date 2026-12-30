@@ -43,7 +43,9 @@ lote, de 0 a N-1; cada vaga corresponde ao prefixo `lote<s>.` dos programas just
   pedido. Cada entrada tem a semântica do `mtp <ancora> <posicao> <limite>` de lote 1 e TEM de dar os mesmos tokens
   que ele daria: é a regra de bits iguais por sequência.
 - `fim <s>` -> `fim <s>`: encerra a sequência, zera o estado dela e libera a vaga. Só depois do prompt inteiro
-  consumido: o fim antecipado fica fora da v1 (a D15 responde `recusado_seq <s> fim antes de consumir o prompt`).
+  consumido nos motores v1 sem `fim_parcial=1` (a D15 responde `recusado_seq <s> fim antes de consumir o prompt`);
+  motores que publicam `fim_parcial=1` na prontidão (como o Mistral 5 Nano) aceitam `fim <s>` durante a leitura para
+  liberar imediatamente sequências canceladas.
 - `recusado <motivo>`: linha sem vaga legível, vaga fora do lote, comando desconhecido ou `mtp_lote` recusado inteiro
   (vaga livre, repetida, fora do lote ou com prompt incompleto). Nada é executado e a troca segue, em qualquer linha.
   Fora das recusas, toda falha do motor continua fatal para a troca.
@@ -52,8 +54,9 @@ lote, de 0 a N-1; cada vaga corresponde ao prefixo `lote<s>.` dos programas just
 - Resposta da D15 (26/11/2026 03:38) em `FRENTES-DECODE-20261126/D16-FILA-MULTI/RESPOSTA-D15.md`.
 
 Prefixo reaproveitado por vaga (`lote_prefixo_reaproveitado=vaga`, em toda troca):
-- A prontidão termina em `... cap=<c> kv_pool_paginas=<P> radix_lugares=<n> lote=<N> prefixo=vaga` nos Qwen; o
-  Mistral 5 não tem árvore Radix e não declara `radix_lugares`.
+- A prontidão termina em `... cap=<c> kv_pool_paginas=<P> radix_lugares=<n> mtp_max=<M> lote=<N> prefixo=vaga` nos Qwen
+  (`mtp_max` omitido em binários anteriores à Frente 5); o Mistral 5 e o Muse Glimmer 1.5 não têm árvore Radix e não
+  declaram `radix_lugares`.
 - `entrar <s> <total> <maximo>` continua com base 0: o prefixo guardado da vaga vale até o HOST aceitar a primeira
   linha do prompt dessa requisição, e então é descartado.
 - `entrar <s> <total> <maximo> reaproveitar=<G> fnv=<16 hexadecimais minúsculos>`: G > 0, menor que `total`, igual a uma
@@ -127,8 +130,10 @@ PEDACO_M8B_MAXIMO = 32768
 """Maior `prefill_pedaco_M8B` que o HOST aceita."""
 MARCA_PRONTO_LOTE = "serve MTP pronto k=3 "
 """Início da linha de prontidão do serve MTP; no motor em lote ela traz também `lote=<N>`."""
-LIMITE_MTP_LOTE = 4
-"""Maior `limite` de uma entrada do `mtp_lote` (o mesmo do `mtp` de lote 1)."""
+LIMITE_MTP_LOTE = 8
+"""Maior `limite` padrão de uma entrada do `mtp_lote` (`1..8` tokens aceitos num único passo `T = 8` / DFlash2)."""
+LIMITE_MTP_LOTE_T16 = 16
+"""Maior `limite` estendido de uma entrada do `mtp_lote` para motores com `DFlash2 T = 16` (`Muse Glimmer 1.5`)."""
 OPCAO_PREFIXO_LOTE = "lote_prefixo_reaproveitado"
 """Opção do argv com que o HOST guarda o prefixo por vaga (`lote_prefixo_reaproveitado=vaga`)."""
 PREFIXO_POR_VAGA = "vaga"
@@ -299,10 +304,7 @@ def _validar_opcoes_opcionais_npu(opcoes: dict[str, str]) -> None:
     if v_hc is not None and v_hc not in ("auto", "sim", "nao"):
         raise ValueError("prefill_NPU_hc_baixo accepts only auto, sim or nao: %r" % (v_hc,))
     v_ml = opcoes.get("prefill_NPU_moe_lotes")
-    if v_ml == "eco":
-        if opcoes.get("gdn_mxfp4", "0") == "0":
-            raise ValueError("prefill_NPU_moe_lotes=eco requires selective MXFP4 fast mode (gdn_mxfp4 != 0)")
-    elif v_ml is not None and v_ml != "auto":
+    if v_ml is not None and v_ml not in ("auto", "eco"):
         if "x" in v_ml:
             s_l, _, s_m = v_ml.partition("x")
             if s_m not in ("256", "512"):
@@ -392,6 +394,23 @@ def ler_kv_pool_paginas(linha: str) -> int | None:
         return None
     if len(valores) > 1 or not valores[0].isdecimal() or int(valores[0]) < 256:
         raise ErroProtocoloLote("invalid kv_pool_paginas field at readiness: %r" % linha)
+    return int(valores[0])
+
+
+def ler_mtp_max_prontidao(linha: str) -> int | None:
+    """Extrai `mtp_max=<M>` publicado na linha de prontidão do motor em lote, se presente.
+
+    @param linha linha de prontidão lida do stderr (sem a quebra).
+    @return int | None teto `1..16` aceito por `mtp_lote` no motor vivo, ou None em binários anteriores sem o campo.
+    @throws ErroProtocoloLote se `mtp_max=` estiver malformado, repetido ou fora de `1..16`.
+    @llmdoc Permite enviar `limite = 8` nos motores Qwen com `T = 8` (Prompt Lookup `lk7`, neural `T = 8` e `DFlash2`)
+            mesmo quando `dflash2_pesos` está ausente (ex.: 48/64 GB), mantendo `4` em binários legados sem o campo.
+    """
+    valores = [campo.partition("=")[2] for campo in linha.split() if campo.startswith("mtp_max=")]
+    if not valores:
+        return None
+    if len(valores) > 1 or not valores[0].isdecimal() or not (1 <= int(valores[0]) <= 16):
+        raise ErroProtocoloLote("invalid mtp_max field at readiness: %r" % linha)
     return int(valores[0])
 
 
@@ -592,21 +611,24 @@ def linha_passo(vaga: int, token: int, posicao: int) -> str:
     return "passo %d %d %d" % (vaga, token, posicao)
 
 
-def linha_mtp_lote(entradas: list[tuple[int, int, int, int]]) -> str:
+def linha_mtp_lote(entradas: list[tuple[int, int, int, int]], *, limite_max: int = LIMITE_MTP_LOTE) -> str:
     """Linha `mtp_lote` com uma entrada (vaga, âncora, posição, limite) por sequência.
 
     @param entradas lista não vazia de (vaga, ancora, posicao, limite), vagas distintas.
+    @param limite_max teto permitido para `limite` (`LIMITE_MTP_LOTE = 8` padrão, `16` para `DFlash2 T = 16`).
     @return str linha sem a quebra.
-    @throws ValueError lista vazia, vaga repetida ou limite fora de 1..4.
+    @throws ValueError lista vazia, vaga repetida ou limite fora de `1..limite_max`.
     @llmdoc A ordem da resposta é a ordem desta lista.
     """
     if not entradas:
         raise ValueError("mtp_lote requires at least one sequence")
+    if isinstance(limite_max, bool) or not isinstance(limite_max, int) or not (1 <= limite_max <= LIMITE_MTP_LOTE_T16):
+        raise ValueError("invalid limite_max for mtp_lote: %r" % (limite_max,))
     vagas = [e[0] for e in entradas]
     if len(set(vagas)) != len(vagas):
         raise ValueError("mtp_lote with a repeated slot: %r" % vagas)
-    if any(not 1 <= e[3] <= LIMITE_MTP_LOTE for e in entradas):
-        raise ValueError("mtp_lote limit outside 1..%d: %r" % (LIMITE_MTP_LOTE, entradas))
+    if any(not 1 <= e[3] <= limite_max for e in entradas):
+        raise ValueError("mtp_lote limit outside 1..%d: %r" % (limite_max, entradas))
     return "mtp_lote " + " ".join("%d %d %d %d" % e for e in entradas)
 
 

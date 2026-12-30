@@ -178,6 +178,8 @@ extern "C" MK_API int mk_destruir_verificado(void* ptr) {
  * @param ptr sessão
  * @param bytes tamanho positivo em bytes
  * @return uint64_t endereço device ou 0 em erro
+ * @llmdoc A falta de memória não toca a GPU: o erro HIP pendente é consumido aqui, senão o motor o acharia no fim da
+ *   troca e o residente se daria por contaminado. Qualquer outro erro continua pendente.
  */
 extern "C" MK_API uint64_t mk_alocar(void* ptr, uint64_t bytes) {
     uint64_t endereco = 0;
@@ -187,6 +189,7 @@ extern "C" MK_API uint64_t mk_alocar(void* ptr, uint64_t bytes) {
         s.faixas.reserve(s.faixas.size() + 1);
         void* p = nullptr;
         const hipError_t e = hipMalloc(&p, size_t(bytes));
+        if (e == hipErrorOutOfMemory) (void)hipGetLastError();
         if (e != hipSuccess || !p)
             throw std::runtime_error("hipMalloc ordinal=" + std::to_string(s.alocacoes.size() + 1) + " bytes=" +
                                      std::to_string(bytes) + ": " + hipGetErrorString(e));

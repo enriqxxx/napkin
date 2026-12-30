@@ -56,6 +56,11 @@ MASCARA_64 = (1 << 64) - 1
 TOKENS_SUBBLOCO = 2048
 FATIAS_MAXIMAS = 16
 FAIXAS_MINIMAS_POR_FATIA = 256
+MARGEM_LIVRE_TABELA_INTEIRA_BYTES = 12 << 30
+BLOCO_TABELA_FUNDO_BYTES = 32 << 20
+PEDIDO_POSIX_BYTES = 128 << 10  # a menor janela de leitura antecipada usual do Linux (read_ahead_kb = 128)
+PAUSA_OCUPADO_FUNDO_S = 0.05
+VAR_PREAQUECER_TABELA_ENGRAM = "NAPKIN_PREAQUECER_TABELA_ENGRAM"
 # @llmdoc Pedaços pré-aquecidos à frente do pedaço que a GPU está rodando. Com 1, na abertura da troca os pedaços 0 e 1
 #   são liberados (o preparo da troca, de 16 a 30 s [M, SERVIDOR-HTTP-1170], cobre os dois) e, ao enviar a linha do
 #   pedaço i, o pedaço i + 1 é liberado. Um pedaço de 8192 tokens pede no máximo 131.072 ids, cerca de 512 MiB de
@@ -298,6 +303,7 @@ class MapaTabelaPLE:
         self.constantes = ConstantesPLE(vetor("layer_multipliers", NGRAM), vetor("ngram_heads_vocab_sizes", CABECAS),
                                         vetor("ngram_heads_offsets", CABECAS))
         self.arquivos: list[Path] = []
+        self.tamanhos_arquivos: list[int] = []
         self.shards: list[tuple[int, int, int]] = []
         self.largura: int = 0
         indice_arquivo = {}
@@ -326,6 +332,7 @@ class MapaTabelaPLE:
             if arquivo not in indice_arquivo:
                 indice_arquivo[arquivo] = len(self.arquivos)
                 self.arquivos.append(self.pasta / arquivo)
+                self.tamanhos_arquivos.append(int(cabecalhos[arquivo][1]))
             self.shards.append((indice_arquivo[arquivo], meta["inicio"], forma[0]))
             cobertas += forma[0]
         if not self.shards or not self.largura:
@@ -386,6 +393,57 @@ class MapaTabelaPLE:
         quantidades = np.diff(comecos, append=len(chaves))
         faixas = np.stack([chaves[comecos] >> 40, (chaves[comecos] & (1 << 40) - 1) * PAGINA, quantidades * PAGINA], 1)
         return faixas, len(chaves)
+
+    def bytes_totais(self) -> int:
+        """Total lógico em bytes de todos os shards `fp8_ngram` da tabela PLE.
+
+        @return int soma de `linhas * largura` nos shards mapeados.
+        @llmdoc No Qwen4-35B-A3B vale ~20,48 GB (`33` shards); usado para decidir o aquecimento sequencial em fundo.
+        """
+        return sum(int(linhas) * int(self.largura) for _, _, linhas in self.shards)
+
+    def faixas_sequenciais_tabela(self, bloco_bytes: int = BLOCO_TABELA_FUNDO_BYTES) -> list[np.ndarray]:
+        """Divide toda a tabela PLE em blocos sequenciais alinhados a 4 KiB dentro dos limites reais de cada arquivo.
+
+        @param bloco_bytes tamanho máximo (múltiplo de `PAGINA`) de cada pedido sequencial ao sistema.
+        @return list[np.ndarray] lista de matrizes I64 `[1, 3]` `(arquivo, deslocamento, bytes)` em ordem física.
+        @throws ValueError `bloco_bytes` menor que uma página de 4 KiB.
+        @llmdoc Garante `deslocamento + bytes <= tamanho_do_arquivo` na última página de cada shard, evitando faixa fora
+                da vista mapeada em `MapViewOfFile` / `PrefetchVirtualMemory` e permitindo cancelamento cooperativo a
+                cada `bloco_bytes` (~32 MiB = ~5–8 ms em NVMe).
+        """
+        import numpy as np
+
+        if bloco_bytes < PAGINA:
+            raise ValueError("bloco_bytes must be at least one 4 KiB page: %d" % bloco_bytes)
+        passo = (int(bloco_bytes) // PAGINA) * PAGINA
+        intervalos_por_arq: dict[int, list[tuple[int, int]]] = {}
+        for arq_idx, inicio, linhas in self.shards:
+            tam_tensor = int(linhas) * int(self.largura)
+            if tam_tensor <= 0:
+                continue
+            ini_alinhado = (int(inicio) // PAGINA) * PAGINA
+            fim_bruto = ((int(inicio) + tam_tensor + PAGINA - 1) // PAGINA) * PAGINA
+            fim_alinhado = min(fim_bruto, int(self.tamanhos_arquivos[arq_idx]))
+            if fim_alinhado > ini_alinhado:
+                intervalos_por_arq.setdefault(int(arq_idx), []).append((ini_alinhado, fim_alinhado))
+
+        blocos: list[np.ndarray] = []
+        for arq_idx in sorted(intervalos_por_arq):
+            intervalos = sorted(intervalos_por_arq[arq_idx])
+            fundidos: list[tuple[int, int]] = []
+            for ini, fim in intervalos:
+                if fundidos and ini <= fundidos[-1][1]:
+                    fundidos[-1] = (fundidos[-1][0], max(fundidos[-1][1], fim))
+                else:
+                    fundidos.append((ini, fim))
+            for ini, fim in fundidos:
+                cursor = ini
+                while cursor < fim:
+                    tam = min(passo, fim - cursor)
+                    blocos.append(np.array([[arq_idx, cursor, tam]], dtype=np.int64))
+                    cursor += tam
+        return blocos
 
 
 class PedidoPaginasWin32:
@@ -508,9 +566,10 @@ class PedidoPaginasWin32:
 
 
 class PedidoPaginasPOSIX:
-    """Pede páginas ao kernel por posix_fadvise(WILLNEED) (provas de CPU no Linux).
+    """Pede páginas ao kernel por posix_fadvise(WILLNEED).
 
-    @llmdoc Mesmo contrato do PedidoPaginasWin32; só os descritores ficam abertos até `fechar`.
+    @llmdoc Mesmo contrato do PedidoPaginasWin32; só os descritores ficam abertos até `fechar`. Cada faixa são uma ou mais
+            chamadas ao sistema, que retomam o GIL ao sair: `pedir_em_fatias` usa uma fatia só com esta classe.
     """
 
     def __init__(self, arquivos: list[Path]):
@@ -541,13 +600,16 @@ class PedidoPaginasPOSIX:
 
         @param faixas I64 [n][3] de arquivo, deslocamento e bytes.
         @return int 0, ou o errno da primeira recusa (consultiva).
-        @llmdoc Uma chamada de posix_fadvise por faixa.
+        @llmdoc Uma chamada de posix_fadvise por PEDIDO_POSIX_BYTES: o kernel descarta, sem erro, o que passa da janela de
+                leitura antecipada do disco.
         """
         for arquivo, deslocamento, tamanho in faixas.tolist():
-            try:
-                os.posix_fadvise(self._descritores[arquivo], deslocamento, tamanho, os.POSIX_FADV_WILLNEED)
-            except OSError as erro:
-                return erro.errno or -1
+            for parte in range(0, tamanho, PEDIDO_POSIX_BYTES):
+                try:
+                    os.posix_fadvise(self._descritores[arquivo], deslocamento + parte,
+                                     min(PEDIDO_POSIX_BYTES, tamanho - parte), os.POSIX_FADV_WILLNEED)
+                except OSError as erro:
+                    return erro.errno or -1
         return 0
 
     def fechar(self) -> None:
@@ -587,10 +649,11 @@ def pedir_em_fatias(pedido, faixas: np.ndarray,
     @return tuple (fatias, fatias recusadas, último código de recusa ou 0).
     @throws OSError prioridade recusada numa fatia (o primeiro erro, depois de juntar todas as threads).
     @llmdoc A fatia 0 roda na thread chamadora (que já está abaixo do normal); as demais no pool persistente (quando
-            fornecido) ou em threads próprias que baixam a prioridade antes de pedir.
+            fornecido) ou em threads próprias que baixam a prioridade antes de pedir. Com PedidoPaginasPOSIX é uma
+            fatia só: são milhares de chamadas curtas, e várias threads disputariam o GIL entre si e com o servidor.
     """
     n = len(faixas)
-    total = fatias_pedido(n)
+    total = min(n, 1) if isinstance(pedido, PedidoPaginasPOSIX) else fatias_pedido(n)
     codigos = [0] * total
     erros: list[BaseException | None] = [None] * total
 
@@ -799,11 +862,36 @@ class PreaquecimentoRequisicao:
             self._erro = "%s: %s" % (type(erro).__name__, erro)
 
 
+def aquecimento_tabela_habilitado_env() -> bool:
+    """Informa se o aquecimento sequencial da tabela Engram inteira em fundo está habilitado no ambiente.
+
+    @return bool falso apenas quando `NAPKIN_PREAQUECER_TABELA_ENGRAM` vale `0`, `false`, `off` ou `no`.
+    @llmdoc Ligado por padrão em produção; desligável em microbenchmarks sintéticos de NVMe frio vs quente.
+    """
+    bruto = os.environ.get(VAR_PREAQUECER_TABELA_ENGRAM, "1").strip().lower()
+    return bruto not in ("0", "false", "off", "no", "nao")
+
+
+def deve_aquecer_tabela_inteira(bytes_tabela: int, ram_livre_bytes: int,
+                                margem_livre_bytes: int = MARGEM_LIVRE_TABELA_INTEIRA_BYTES) -> bool:
+    """Decide se a tabela Engram inteira cabe com folga na RAM livre do host após a subida do motor.
+
+    @param bytes_tabela bytes totais dos shards `fp8_ngram` (`MapaTabelaPLE.bytes_totais()`).
+    @param ram_livre_bytes RAM física disponível no host após alocar pesos, BOs XRT e arenas da sessão.
+    @param margem_livre_bytes folga mínima preservada para SO, Python e picos transitórios (padrão 12 GiB).
+    @return bool verdadeiro somente quando `ram_livre_bytes >= bytes_tabela + margem_livre_bytes`.
+    @llmdoc Em Strix Halo 128 GB sobram ~70–85 GiB após subir o motor (~20,5 GB da tabela cabem com >50 GiB livres);
+            em Strix/Krackan 48 GB e 64 GB sobram ~8–22 GiB (< 32,5 GiB) e o aquecimento integral é pulado sozinho.
+    """
+    return bytes_tabela > 0 and ram_livre_bytes >= bytes_tabela + max(0, int(margem_livre_bytes))
+
+
 class PreaquecimentoEngram:
     """Pré-aquecimento Engram do servidor: mapa da tabela e vistas abertas uma vez, uma thread por requisição.
 
     @llmdoc Criado uma vez pelo MotorReal quando o checkpoint tem a tabela; as vistas ficam abertas até `fechar` (no fim
-            do processo, se ninguém chamar).
+            do processo, se ninguém chamar). Também oferece aquecimento sequencial único da tabela inteira em segundo
+            plano quando houver RAM física livre suficiente após a abertura da troca.
     """
 
     def __init__(self, pasta_pesos: str | os.PathLike, pedido=None):
@@ -829,6 +917,11 @@ class PreaquecimentoEngram:
         )
         self._fios_prioridade: set[int] = set()
         self._trava_prioridade = threading.Lock()
+        self._trava_fundo = threading.Lock()
+        self._evento_parar_fundo = threading.Event()
+        self._fio_fundo: threading.Thread | None = None
+        self._recibo_fundo: dict | None = None
+        self._fechado = False
 
     def iniciar(self, tokens: list[int], plano: list[int], *, base: int = 0) -> PreaquecimentoRequisicao | None:
         """Começa o pré-aquecimento dos pedaços de uma requisição.
@@ -853,12 +946,139 @@ class PreaquecimentoEngram:
             trava_prioridade=getattr(self, "_trava_prioridade", None),
         ).iniciar()
 
+    def iniciar_aquecimento_tabela_em_fundo(
+        self,
+        *,
+        ram_livre_bytes: int,
+        esta_ocupado=None,
+        margem_livre_bytes: int = MARGEM_LIVRE_TABELA_INTEIRA_BYTES,
+        bloco_bytes: int = BLOCO_TABELA_FUNDO_BYTES,
+    ) -> dict:
+        """Dispara uma única leitura sequencial em segundo plano de toda a tabela Engram para a lista standby do SO,
+        somente quando `ram_livre_bytes >= bytes_tabela + margem_livre_bytes` e `NAPKIN_PREAQUECER_TABELA_ENGRAM != 0`.
+
+        @param ram_livre_bytes RAM física disponível no host medida após a sessão do motor subir.
+        @param esta_ocupado callback opcional `() -> bool`; quando verdadeiro, a thread cede o NVMe até o motor ociosar.
+        @param margem_livre_bytes margem mínima de RAM física livre preservada além da tabela inteira (padrão 12 GiB).
+        @param bloco_bytes granularidade sequencial de cada pedido ao SO (padrão 32 MiB).
+        @return dict estado inicial ou final (`started`, `already_running`, `already_done`, `disabled_env`,
+                `skipped_low_ram`, `closed`).
+        @llmdoc Leitura sequencial de 20,48 GB em NVMe PCIe 4.0 leva ~3–4 s contra ~220k faltas aleatórias de 4 KiB
+                no 1º prefill frio (-700+ tok/s). Idempotente: nunca relança se já concluído ou em andamento.
+        """
+        bytes_tab = self.mapa.bytes_totais()
+        with self._trava_fundo:
+            if self._fechado:
+                return {"status": "closed", "table_bytes": bytes_tab, "free_ram_bytes": int(ram_livre_bytes)}
+            if not aquecimento_tabela_habilitado_env():
+                recibo = {"status": "disabled_env", "table_bytes": bytes_tab, "free_ram_bytes": int(ram_livre_bytes)}
+                self._recibo_fundo = recibo
+                return dict(recibo)
+            if self._fio_fundo is not None and self._fio_fundo.is_alive():
+                return {"status": "already_running", "table_bytes": bytes_tab, "free_ram_bytes": int(ram_livre_bytes)}
+            if self._recibo_fundo is not None and self._recibo_fundo.get("status") == "done":
+                return {**self._recibo_fundo, "status": "already_done"}
+            if not deve_aquecer_tabela_inteira(bytes_tab, int(ram_livre_bytes), margem_livre_bytes):
+                recibo = {
+                    "status": "skipped_low_ram",
+                    "table_bytes": bytes_tab,
+                    "free_ram_bytes": int(ram_livre_bytes),
+                    "required_ram_bytes": bytes_tab + max(0, int(margem_livre_bytes)),
+                }
+                self._recibo_fundo = recibo
+                return dict(recibo)
+
+            blocos = self.mapa.faixas_sequenciais_tabela(bloco_bytes=bloco_bytes)
+            self._evento_parar_fundo.clear()
+            self._recibo_fundo = {
+                "status": "running",
+                "table_bytes": bytes_tab,
+                "free_ram_bytes": int(ram_livre_bytes),
+                "blocks_total": len(blocos),
+                "blocks_done": 0,
+            }
+
+            def _rodar_fundo() -> None:
+                t0 = time.perf_counter()
+                feitos = 0
+                bytes_pedidos = 0
+                recusas = 0
+                ultimo_cod = 0
+                erro_txt: str | None = None
+                try:
+                    self.pedido.baixar_prioridade()
+                    for faixa in blocos:
+                        while not self._evento_parar_fundo.is_set() and esta_ocupado is not None and esta_ocupado():
+                            self._evento_parar_fundo.wait(PAUSA_OCUPADO_FUNDO_S)
+                        if self._evento_parar_fundo.is_set():
+                            break
+                        cod = self.pedido.pedir(faixa)
+                        feitos += 1
+                        bytes_pedidos += int(faixa[0, 2])
+                        if cod:
+                            recusas += 1
+                            ultimo_cod = int(cod)
+                except Exception as erro:
+                    erro_txt = "%s: %s" % (type(erro).__name__, erro)
+                dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                estado_fim = (
+                    "error" if erro_txt is not None
+                    else ("cancelled" if feitos < len(blocos) else "done")
+                )
+                with self._trava_fundo:
+                    self._recibo_fundo = {
+                        "status": estado_fim,
+                        "table_bytes": bytes_tab,
+                        "prefetched_bytes": bytes_pedidos,
+                        "free_ram_bytes": int(ram_livre_bytes),
+                        "blocks_total": len(blocos),
+                        "blocks_done": feitos,
+                        "refused_blocks": recusas,
+                        "refusal_code": ultimo_cod,
+                        "duration_ms": dur_ms,
+                        "error": erro_txt,
+                    }
+
+            self._fio_fundo = threading.Thread(
+                target=_rodar_fundo,
+                name="preaquecimento-engram-tabela-fundo",
+                daemon=True,
+            )
+            self._fio_fundo.start()
+            return {
+                "status": "started",
+                "table_bytes": bytes_tab,
+                "free_ram_bytes": int(ram_livre_bytes),
+                "blocks_total": len(blocos),
+            }
+
+    def esperar_aquecimento_tabela_em_fundo(self, prazo_s: float | None = None) -> dict | None:
+        """Espera opcionalmente o término da thread de aquecimento integral em fundo e devolve o recibo atual.
+
+        @param prazo_s tempo máximo de espera em segundos (`None` espera sem limite).
+        @return dict | None cópia do último recibo registrado ou `None` se nunca iniciado.
+        @llmdoc Usado em testes determinísticos e diagnósticos; nunca bloqueia `fechar()` além do bloco em curso.
+        """
+        with self._trava_fundo:
+            fio = self._fio_fundo
+        if fio is not None and fio.is_alive():
+            fio.join(timeout=prazo_s)
+        with self._trava_fundo:
+            return dict(self._recibo_fundo) if self._recibo_fundo is not None else None
+
     def fechar(self) -> None:
-        """Encerra o pool de fatias e fecha as vistas.
+        """Cancela e junta eventual aquecimento em fundo, encerra o pool de fatias e fecha as vistas.
 
         @return None
-        @llmdoc Idempotente; sem requisição em curso.
+        @llmdoc Idempotente; junta `_fio_fundo` ANTES de `self.pedido.fechar()` para nunca desmapear vistas em uso.
         """
+        with self._trava_fundo:
+            self._fechado = True
+            self._evento_parar_fundo.set()
+            fio_fundo = self._fio_fundo
+            self._fio_fundo = None
+        if fio_fundo is not None and fio_fundo.is_alive():
+            fio_fundo.join()
         executor = getattr(self, "_executor", None)
         if executor is not None:
             executor.shutdown(wait=True)

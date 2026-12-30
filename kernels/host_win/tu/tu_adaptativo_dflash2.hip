@@ -3,8 +3,9 @@
  * paralelo `DFlash2` (`ExecutorDFlash2HIP`).
  *
  * Responsabilidades:
- * - compilar em paralelo os kernels de `adaptativo_b1.h`, `draft_m16.h` (`R=1..7`) e `kernels_dflash2.h`;
- * - implementar `criar_adaptativo_b1_hip` e `criar_dflash2_hip`.
+ * - compilar em paralelo os kernels de `adaptativo_b1.h`, `draft_m16.h` (`R=1..8`) e `kernels_dflash2.h`;
+ * - implementar `criar_adaptativo_b1_hip`, `criar_recursos_dflash2_hip`, `criar_dflash2_hip` e
+ *   `aplicar_delta_e8m0_pesos_m16_hip`.
  *
  * @package megakernel.host_win.tu
  * @llmdoc Compilada como objeto independente (`-c`) em `napkin/build.py` para os modelos Qwen.
@@ -39,6 +40,16 @@ ResultadoFabricaAdaptativoB1 criar_adaptativo_b1_hip(const ParamAdaptativoB1Fabr
     return r;
 }
 
+std::shared_ptr<RecursosCompartilhadosDFlash2HIP> criar_recursos_dflash2_hip(
+    const std::filesystem::path& dir_checkpoint,
+    const PesosModeloVerifyM16* pesos_v) {
+    if (dir_checkpoint.empty() || !pesos_v) {
+        throw std::runtime_error("DFlash2 shared resources factory: invalid parameters");
+    }
+    return std::make_shared<RecursosCompartilhadosDFlash2HIP>(
+        dir_checkpoint, pesos_v->embed_peso, pesos_v->embed_escala);
+}
+
 ResultadoFabricaDFlash2 criar_dflash2_hip(const ParamDFlash2Fabrica& p) {
     if (!p.pesos_v || !p.pesos_d || !p.ls_fd3 || !p.end_fd3) {
         throw std::runtime_error("DFlash2 factory: invalid parameters");
@@ -54,7 +65,9 @@ ResultadoFabricaDFlash2 criar_dflash2_hip(const ParamDFlash2Fabrica& p) {
     cab.cauda_escala = vaga.cabeca_cauda_escala;
     cab.cauda_mapa = vaga.cabeca_cauda_mapa;
     cab.cauda_linhas = megakernel::lote_real_m16::DRAFT_PODADA_CAUDA;
-    auto ptr = std::make_unique<ExecutorDFlash2HIP>(p.dir_checkpoint, p.pesos_v->embed_peso, p.pesos_v->embed_escala, cab);
+    auto rec = p.recursos_compartilhados ? p.recursos_compartilhados
+                                         : criar_recursos_dflash2_hip(p.dir_checkpoint, p.pesos_v);
+    auto ptr = std::make_unique<ExecutorDFlash2HIP>(std::move(rec), cab);
     ResultadoFabricaDFlash2 r{};
     r.taps_brutos = ptr->buffer_taps_brutos();
     r.taps_prefill = ptr->buffer_taps_prefill();
@@ -63,6 +76,43 @@ ResultadoFabricaDFlash2 criar_dflash2_hip(const ParamDFlash2Fabrica& p) {
     r.cauda_linhas = cab.cauda_linhas;
     r.executor = std::move(ptr);
     return r;
+}
+
+void aplicar_delta_e8m0_pesos_m16_hip(
+    PesosModeloVerifyM16* pesos_v,
+    PesosModeloDraftM16* pesos_d,
+    const std::function<const uint8_t*(const uint8_t*, const char*)>& mapear_moe,
+    const std::function<const uint8_t*(const uint8_t*)>& mapear_opcional) {
+    if (pesos_v && mapear_opcional) {
+        for (auto& cam : pesos_v->camadas) {
+            if (cam.ent_escala_e8m0) cam.ent_escala_e8m0 = mapear_opcional(cam.ent_escala_e8m0);
+            if (cam.sai_escala_e8m0) cam.sai_escala_e8m0 = mapear_opcional(cam.sai_escala_e8m0);
+        }
+    }
+    if (pesos_d) {
+        if (pesos_d->moe_mxfp4) {
+            if (!mapear_moe) {
+                throw std::runtime_error("aplicar_delta_e8m0_pesos_m16_hip: null mapear_moe callback");
+            }
+            pesos_d->moe_banco.gate_s = mapear_moe(pesos_d->moe_banco.gate_s, "mtp.moe.gs");
+            pesos_d->moe_banco.up_s = mapear_moe(pesos_d->moe_banco.up_s, "mtp.moe.us");
+            pesos_d->moe_banco.down_s = mapear_moe(pesos_d->moe_banco.down_s, "mtp.moe.ds");
+        }
+        if (mapear_opcional) {
+            if (pesos_d->fc_emb_escala_e8m0) {
+                pesos_d->fc_emb_escala_e8m0 = mapear_opcional(pesos_d->fc_emb_escala_e8m0);
+            }
+            if (pesos_d->fc_hid_escala_e8m0) {
+                pesos_d->fc_hid_escala_e8m0 = mapear_opcional(pesos_d->fc_hid_escala_e8m0);
+            }
+            if (pesos_d->qsa_ent_escala_e8m0) {
+                pesos_d->qsa_ent_escala_e8m0 = mapear_opcional(pesos_d->qsa_ent_escala_e8m0);
+            }
+            if (pesos_d->qsa_sai_escala_e8m0) {
+                pesos_d->qsa_sai_escala_e8m0 = mapear_opcional(pesos_d->qsa_sai_escala_e8m0);
+            }
+        }
+    }
 }
 
 }  // namespace megakernel::host_win

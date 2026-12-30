@@ -5,10 +5,10 @@ Responsabilidades:
   `config.json`, `model.safetensors.index.json` e todos os cabeçalhos safetensors antes de escrever;
 - Gerar a pasta de pesos pronta para o motor NAPKIN (`weights/qwen4-35b-a3b`):
   - copiar byte a byte todos os tensores já no formato do motor (experts roteados MXFP4, camadas não-expert BF16,
-    MTP inteiro, que `atualizar_mtp` troca no fim, `embed_tokens`, `lm_head`);
-  - quantizar o expert compartilhado das 40 camadas (`mlp.shared_expert.{gate,up,down}_proj`) de BF16 para MXFP4
-    (`U8` peso + `U8` `weight_scale`, receita Quark 0.13, `E8M0 <= 240`) usando apenas NumPy;
-  - quantizar as 128 partes da tabela n-gram (PLE) de BF16 para FP8 OCP E4M3FN via LUT de 64 KiB (`uint16 -> uint8`),
+    o expert compartilhado `mlp.shared_expert.{gate,up,down}_proj` das 40 camadas preservado em BF16 cru sem gerar
+    `.shared_expert.*.weight_scale`, MTP inteiro, que `atualizar_mtp` troca no fim, `embed_tokens`, `lm_head`);
+  - quantizar as 128 partes da tabela n-gram (PLE) de BF16 para FP8 OCP E4M3FN via LUT direta de 64 KiB
+    (`uint16 -> uint8`, sem duplo arredondamento BF16),
     com `weight_scale` BF16 única calculada do `amax` global (primeira passada) e gravada no shard da `shard_0`; a
     primeira passada guarda cada parte BF16 num cache local (`PASTA_CACHE_NGRAM`), que a segunda passada lê no lugar
     da rede e apaga shard a shard, para a tabela (~38 GiB) ser baixada uma vez só;
@@ -22,7 +22,10 @@ Responsabilidades:
   cada shard, e barra de progresso dentro de cada parte n-gram e de cada shard;
 - Extrair a torre de visão em streaming (`extrair_torre_visao`);
 - Trocar o MTP da pasta convertida pelo que a Qwen publicou depois do checkpoint da AMD (`atualizar_mtp`), numa
-  conversão nova ou numa pasta já pronta.
+  conversão nova ou numa pasta já pronta;
+- Atualizar no lugar uma pasta `v1` já convertida para `v2` (`atualizar_shared_expert_bf16`), baixando apenas os 120
+  tensores BF16 do `shared_expert` via HTTP Range e reescrevendo atomicamente somente os shards afetados, o índice e o
+  recibo.
 
 @package napkin.converters.conversor_qwen4
 @llmdoc Roda em Python 3.12 + NumPy puro (zero PyTorch), chamado por `napkin pull qwen4-35b-a3b` e pela instalação do
@@ -57,12 +60,11 @@ from .quantizacao_mx import (
     construir_lut_fp8_bf16,
     escala_fp8_por_tensor_u16,
     quantizar_fp8_por_tensor_bf16,
-    quantizar_mxfp4_bf16,
 )
-from .recibo_qwen4 import NOME_RECIBO, esquecer_mtp, registrar_mtp
+from .recibo_qwen4 import NOME_RECIBO, esquecer_mtp, ler_recibo, registrar_mtp
 
 
-VERSAO_CONVERSOR = "qwen4-35b-a3b/v1"
+VERSAO_CONVERSOR = "qwen4-35b-a3b/v2"
 """Identidade da receita de conversão."""
 
 RE_NGRAM = re.compile(r"^model\.language_model\.layers\.1\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$")
@@ -471,26 +473,29 @@ class FonteHTTP:
         self._contar(len(dados))
         return dados
 
-    def ler_em_blocos(self, relativo: str, inicio: int, tamanho: int, bloco: int):
+    def ler_em_blocos(self, relativo: str, inicio: int, tamanho: int, bloco: int, *,
+                      cancelar: threading.Event | None = None):
         """Gera blocos em ordem com até `self.conexoes` leituras paralelas em voo.
 
         @param relativo Caminho relativo à raiz.
         @param inicio Byte inicial.
         @param tamanho Total de bytes a ler.
         @param bloco Tamanho máximo de cada bloco.
+        @param cancelar Evento opcional de cancelamento cooperativo, repassado a `ler`.
         @return Iterator[bytes] Blocos em ordem sequencial.
+        @throws RuntimeError Os de `ler`, inclusive o cancelamento.
         @llmdoc Mantém vazão próxima ao teto da conexão mesmo em HTTP Range de alta latência.
         """
         faixas = [(inicio + d, min(bloco, tamanho - d)) for d in range(0, tamanho, bloco)]
         if not faixas:
             return
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.conexoes) as leitor:
-            pendentes = [leitor.submit(self.ler, relativo, *f) for f in faixas[:self.conexoes]]
+            pendentes = [leitor.submit(self.ler, relativo, *f, cancelar=cancelar) for f in faixas[:self.conexoes]]
             proxima = len(pendentes)
             while pendentes:
                 atual = pendentes.pop(0).result()
                 if proxima < len(faixas):
-                    pendentes.append(leitor.submit(self.ler, relativo, *faixas[proxima]))
+                    pendentes.append(leitor.submit(self.ler, relativo, *faixas[proxima], cancelar=cancelar))
                     proxima += 1
                 yield atual
 
@@ -599,8 +604,9 @@ def planejar(fonte: Fonte) -> Plano:
     @param fonte Fonte de leitura.
     @return Plano Plano validado.
     @throws ValueError Divergência entre índice e cabeçalhos, forma inesperada ou nomes duplicados.
-    @llmdoc `shared_expert` BF16 -> MXFP4, 128 partes n-gram BF16 -> FP8, `weight_scale` única no shard da `shard_0`,
-            torre visual descartada.
+    @llmdoc Preserva os 120 tensores `shared_expert` em BF16 cru (cópia byte a byte, sem `.weight_scale`), converte as
+            128 partes n-gram BF16 -> FP8 com `weight_scale` única no shard da `shard_0` e descarta a torre visual dos
+            shards de texto.
     """
     config = json.loads(fonte.ler_arquivo("config.json"))
     texto = conferir_config(config)
@@ -645,10 +651,7 @@ def planejar(fonte: Fonte) -> Plano:
                 if t.dtype != "BF16" or t.forma != esperada:
                     raise ValueError(f"shared_expert outside BF16 {esperada}: {t.nome} {t.dtype} {t.forma}")
                 compartilhados.add((int(compartilhado.group(1)), compartilhado.group(2)))
-                linhas, entrada = t.forma
-                saida.append(TensorSaida(t.nome, "U8", (linhas, entrada // 2), "mxfp4_peso", t))
-                saida.append(TensorSaida(t.nome + "_scale", "U8", (linhas, entrada // 32), "mxfp4_escala", t))
-                intacto = False
+                saida.append(TensorSaida(t.nome, t.dtype, t.forma, "copia", t))
             elif t.nome.startswith(PREFIXO_VISUAL):
                 descartados.append(t)
                 intacto = False
@@ -938,8 +941,9 @@ def _livre(pasta: Path) -> int:
 
 
 def escrever_shard(fonte: Fonte, shard: ShardSaida, pasta: Path, escala_u16: int | None, lut_fp8: np.ndarray | None,
-                   bloco: int, piso_livre: int, pasta_cache: Path | None, progresso: Progresso) -> dict:
-    """Grava um shard de saída (cópia integral ou reescrito com MXFP4/FP8 via LUT) de forma atômica.
+                   bloco: int, piso_livre: int, pasta_cache: Path | None, progresso: Progresso,
+                   cancelar: threading.Event) -> dict:
+    """Grava um shard de saída (cópia integral ou reescrito com FP8 via LUT 64 KiB) de forma atômica.
 
     @param fonte Fonte de leitura.
     @param shard Shard do plano.
@@ -950,8 +954,9 @@ def escrever_shard(fonte: Fonte, shard: ShardSaida, pasta: Path, escala_u16: int
     @param piso_livre Bytes mínimos livres exigidos após o shard.
     @param pasta_cache Pasta do cache local da tabela n-gram, ou None.
     @param progresso Barra compartilhada pelos shards em paralelo (soma os bytes gravados e recebe a linha final).
+    @param cancelar Evento que interrompe as leituras do shard (Ctrl+C).
     @return dict Recibo do shard gravado (`arquivo`, `bytes`, `intacto`, `convertidos`).
-    @throws RuntimeError Disco insuficiente, tamanho gravado divergente ou E8M0 acima de `E8M0_MAXIMO_KERNEL`.
+    @throws RuntimeError Disco insuficiente, tamanho gravado divergente ou cancelamento.
     @llmdoc Escreve em `<shard>.parcial`, faz `fsync` e troca atomicamente com `os.replace`, sem cálculo de SHA-256.
             Cada parte n-gram vem do cache local quando ele está completo, e da rede quando não; o cache das partes
             do shard é apagado só depois do `os.replace`. Roda em paralelo com outros shards: só toca arquivos dele.
@@ -970,16 +975,16 @@ def escrever_shard(fonte: Fonte, shard: ShardSaida, pasta: Path, escala_u16: int
     inicio = time.time()
     with open(parcial, "wb") as saida:
         if shard.intacto:
-            for dados in fonte.ler_em_blocos(shard.arquivo, 0, shard.bytes_fonte, bloco):
+            for dados in fonte.ler_em_blocos(shard.arquivo, 0, shard.bytes_fonte, bloco, cancelar=cancelar):
                 saida.write(dados)
                 progresso.avancar(len(dados))
         else:
             saida.write(cabecalho)
             progresso.avancar(len(cabecalho))
-            mxfp4: dict[str, tuple[bytes, bytes]] = {}
             for item in corridas_de_copia(shard.tensores):
                 if isinstance(item, CorridaCopia):
-                    for dados in fonte.ler_em_blocos(item.arquivo, item.inicio, item.bytes, bloco):
+                    for dados in fonte.ler_em_blocos(item.arquivo, item.inicio, item.bytes, bloco,
+                                                     cancelar=cancelar):
                         saida.write(dados)
                         progresso.avancar(len(dados))
                     continue
@@ -1000,26 +1005,16 @@ def escrever_shard(fonte: Fonte, shard: ShardSaida, pasta: Path, escala_u16: int
                         usados_cache.append(cache)
                     else:
                         blocos = fonte.ler_em_blocos(t.origem.arquivo, t.origem.inicio, t.origem.bytes,
-                                                     linhas_bloco * 2 * largura)
+                                                     linhas_bloco * 2 * largura, cancelar=cancelar)
                     for dados in blocos:
+                        if cancelar.is_set():
+                            raise RuntimeError(f"write cancelled: {shard.arquivo}")
                         u16 = np.frombuffer(dados, dtype="<u2")
                         saida.write(quantizar_fp8_por_tensor_bf16(u16, lut_fp8).tobytes())
                         progresso.avancar(len(dados) // 2)
                     convertidos.append({"nome": t.nome, "transformacao": t.transformacao, "bytes": t.bytes})
                 else:
-                    if t.origem.nome not in mxfp4:
-                        dados = fonte.ler(t.origem.arquivo, t.origem.inicio, t.origem.bytes)
-                        u16 = np.frombuffer(dados, dtype="<u2").reshape(-1, t.origem.forma[1])
-                        peso, escala = quantizar_mxfp4_bf16(u16)
-                        maior = int(escala.max())
-                        if maior > E8M0_MAXIMO_KERNEL:
-                            raise RuntimeError(f"E8M0 {maior} exceeds kernel limit {E8M0_MAXIMO_KERNEL} in {t.origem.nome}")
-                        mxfp4[t.origem.nome] = (peso.tobytes(), escala.tobytes())
-                    peso_b, escala_b = mxfp4[t.origem.nome]
-                    dados_out = peso_b if t.transformacao == "mxfp4_peso" else escala_b
-                    saida.write(dados_out)
-                    progresso.avancar(len(dados_out))
-                    convertidos.append({"nome": t.nome, "transformacao": t.transformacao, "bytes": t.bytes})
+                    raise RuntimeError(f"unexpected tensor transformation {t.transformacao!r} for {t.nome}")
         saida.flush()
         os.fsync(saida.fileno())
     if parcial.stat().st_size != total:
@@ -1428,7 +1423,8 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
     @return dict Recibo gravado em `conversao-qwen4.json`.
     @throws ValueError Se `pasta_visao` coincidir com `pasta`.
     @throws RuntimeError Estado conflitante ou espaço insuficiente em disco.
-    @llmdoc Zero PyTorch: usa LUT 64 KiB para FP8 e NumPy vetorizado para MXFP4. Os shards da segunda passada rodam em
+    @llmdoc Zero PyTorch: usa LUT 64 KiB em NumPy para quantizar a tabela n-gram em FP8 e preserva `shared_expert` e
+            demais tensores densos em BF16 cru. Os shards da segunda passada rodam em
             `paralelo` threads (o NumPy solta o GIL na LUT e o disco e a rede trabalham em paralelo), dividindo as
             conexões HTTP da fonte e uma barra de progresso agregada. Falha num shard cancela os que ainda não
             começaram, espera os que estão em gravação e relança o primeiro erro; os shards já gravados ficam no
@@ -1465,7 +1461,21 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
         caminho_estado = pasta / NOME_ESTADO
         estado = json.loads(caminho_estado.read_text(encoding="utf-8")) if caminho_estado.exists() else {}
         if estado and estado.get("identidade") != identidade:
-            raise RuntimeError(f"conflicting conversion state in {caminho_estado}: {estado.get('identidade')}")
+            id_ant = estado.get("identidade")
+            id_v1_compat = {"versao": "qwen4-35b-a3b/v1", "fonte": fonte.raiz, "fatia_linhas": None, "filtro": None}
+            if id_ant == id_v1_compat and isinstance(estado.get("shards"), dict):
+                shards_regravar_v2 = {
+                    s.arquivo
+                    for s in plano.shards
+                    if any(".shared_expert." in t.nome or t.transformacao == "fp8_ngram" for t in s.tensores)
+                }
+                for arq_sh in shards_regravar_v2:
+                    estado["shards"].pop(arq_sh, None)
+                estado.pop("preservou_tabela_ngram_v1", None)
+                estado.pop("receita_tabela_ngram", None)
+                estado.pop("shared_expert_bf16", None)
+            else:
+                raise RuntimeError(f"conflicting conversion state in {caminho_estado}: {id_ant}")
         estado["identidade"] = identidade
         prontos = estado.setdefault("shards", {})
 
@@ -1477,6 +1487,17 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
         def pronto(s: ShardSaida) -> bool:
             r = prontos.get(s.arquivo)
             return r is not None and (pasta / s.arquivo).exists() and (pasta / s.arquivo).stat().st_size == r["bytes"]
+
+        from .recibo_qwen4 import MARCADOR_PROVENIENCIA_NGRAM_DESCONHECIDA, RECEITA_TABELA_NGRAM_DESCONHECIDA
+        shards_com_ngram = [s for s in plano.shards if any(t.transformacao == "fp8_ngram" for t in s.tensores)]
+        proveniencia_ngram_desconhecida = (
+            MARCADOR_PROVENIENCIA_NGRAM_DESCONHECIDA in str(estado.get("receita_tabela_ngram") or "")
+        )
+        if proveniencia_ngram_desconhecida and shards_com_ngram and any(not pronto(s) for s in shards_com_ngram):
+            for s_ng in shards_com_ngram:
+                prontos.pop(s_ng.arquivo, None)
+            estado.pop("receita_tabela_ngram", None)
+            proveniencia_ngram_desconhecida = False
 
         pasta_cache = pasta / PASTA_CACHE_NGRAM
         amax_feitos = estado.get("amax_ngram", {})
@@ -1499,6 +1520,22 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
             usar_cache = False
         else:
             usar_cache = True
+        preservou_ngram_v1 = bool(
+            estado.get("preservou_tabela_ngram_v1")
+            and shards_com_ngram
+            and any(pronto(s) for s in shards_com_ngram)
+        )
+        preservar_proveniencia_desconhecida = bool(
+            proveniencia_ngram_desconhecida
+            and not preservou_ngram_v1
+            and shards_com_ngram
+            and all(pronto(s) for s in shards_com_ngram)
+        )
+        if not preservou_ngram_v1:
+            estado.pop("preservou_tabela_ngram_v1", None)
+            if not preservar_proveniencia_desconhecida:
+                estado.pop("receita_tabela_ngram", None)
+            estado.pop("shared_expert_bf16", None)
         gravar_estado()
         pequenos = copiar_pequenos(fonte, plano, pasta)
         escala_u16: int | None = None
@@ -1508,7 +1545,7 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
         if plano.partes_ngram and any(t.transformacao == "fp8_ngram" for s in plano.shards for t in s.tensores):
             amax = medir_amax_ngram(fonte, plano, estado, gravar_estado, bloco, pasta_cache if usar_cache else None)
             escala_u16 = escala_fp8_por_tensor_u16(amax)
-            lut_fp8 = construir_lut_fp8_bf16(escala_u16)
+            lut_fp8 = construir_lut_fp8_bf16(escala_u16, arredondar_quociente_bf16=preservou_ngram_v1)
             valor_escala = float(bf16_para_f32(np.array([escala_u16], dtype=np.uint16))[0])
             estado["escala_ngram"] = {"amax": amax, "bf16_hex": f"{escala_u16:04x}", "valor": valor_escala}
             gravar_estado()
@@ -1518,6 +1555,7 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
         progresso = Progresso(f"converting {len(faltantes)} shards", sum(tamanho_shard_saida(s) for s in faltantes))
         cache_da_passada = pasta_cache if pasta_cache.is_dir() else None
         trava_estado = threading.Lock()
+        cancelar = threading.Event()
 
         def gravar_um(s: ShardSaida) -> None:
             """Grava um shard e registra no estado sob trava.
@@ -1527,51 +1565,59 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
             @llmdoc Chamado em paralelo; o estado é um dicionário compartilhado, por isso a trava.
             """
             recibo_shard = escrever_shard(fonte, s, pasta, escala_u16, lut_fp8, bloco, piso_livre, cache_da_passada,
-                                          progresso)
+                                          progresso, cancelar)
             with trava_estado:
                 prontos[s.arquivo] = recibo_shard
                 gravar_estado()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=paralelo) as executor:
             futuros = [executor.submit(gravar_um, s) for s in faltantes]
-            erros = []
-            for futuro in futuros:
-                try:
-                    futuro.result()
-                except Exception as erro:
-                    erros.append(erro)
-                    for pendente in futuros:
-                        pendente.cancel()
+            try:
+                # No Windows, uma espera sem prazo não deixa o Ctrl+C chegar.
+                faltam = set(futuros)
+                while faltam:
+                    terminados, faltam = concurrent.futures.wait(faltam, timeout=0.5,
+                                                                 return_when=concurrent.futures.FIRST_EXCEPTION)
+                    if any(not f.cancelled() and f.exception() for f in terminados):
+                        # Os shards em curso terminam e ficam prontos para a retomada; os da fila não começam.
+                        for futuro in faltam:
+                            futuro.cancel()
+            except BaseException:
+                cancelar.set()
+                raise
+            finally:
+                for futuro in futuros:
+                    futuro.cancel()
         progresso.terminar()
-        if erros:
-            raise erros[0]
+        for futuro in futuros:
+            if not futuro.cancelled():
+                futuro.result()
         if pasta_cache.is_dir():
             shutil.rmtree(pasta_cache)
         indice = gravar_indice(plano, pasta)
-        recibo_visao: dict | None = None
-        if pasta_visao is not None:
-            recibo_visao = extrair_torre_visao(
-                fonte,
-                pasta_visao,
-                bloco=bloco,
-                piso_livre=piso_livre,
-                tensores_prontos=(plano.config, tensores_visao_validados or plano.descartados),
+        texto_tabela_ngram = (
+            str(
+                estado.get("receita_tabela_ngram")
+                or "FP8 E4M3FN per-tensor (preserved in place during v1->v2 shared_expert upgrade; ~38 GiB n-gram shards not re-downloaded)"
             )
-        descricao_visao = (
-            f"extracted: {recibo_visao['tensores']} tensors, {recibo_visao['bytes_tensores']} bytes -> {recibo_visao['shard']}"
-            if recibo_visao is not None
-            else f"dropped: {len(plano.descartados)} tensors, {sum(t.bytes for t in plano.descartados)} bytes"
+            if preservou_ngram_v1
+            else (
+                RECEITA_TABELA_NGRAM_DESCONHECIDA
+                if preservar_proveniencia_desconhecida
+                else "FP8 E4M3FN per-tensor, single BF16 scale = bf16(global amax / 448), direct FP32->FP8 64 KiB LUT"
+            )
         )
+        descricao_visao_inicial = f"dropped: {len(plano.descartados)} tensors, {sum(t.bytes for t in plano.descartados)} bytes"
         recibo = {
             "identidade": identidade,
             "repositorio": fonte.repositorio,
             "revisao": fonte.revisao,
             "motor_conversao": "numpy-lut64k-sem-torch",
             "receita": {
-                "compartilhado": "MXFP4 OCP, block 32, E8M0 even (Quark even_round), element half_even, zero=+0, even low nibble",
-                "torre_visual": descricao_visao,
-                "tabela_ngram": "FP8 E4M3FN per-tensor, single BF16 scale = bf16(global amax / 448), 64 KiB BF16->FP8 LUT",
-                "copiado_bf16": "non-expert, MTP and lm_head remain BF16 (engine quantizes to per-channel INT8 or -fast MXFP4 at load time)",
+                "compartilhado": "raw BF16 preserved byte-for-byte from source (no MXFP4 pre-quantization)",
+                "torre_visual": descricao_visao_inicial,
+                "tabela_ngram": texto_tabela_ngram,
+                "copiado_bf16": "non-expert, shared_expert, MTP and lm_head remain BF16 (engine quantizes to per-channel INT8 or -fast MXFP4 at load time)",
             },
             "escala_ngram": estado.get("escala_ngram"),
             "amax_ngram": estado.get("amax_ngram"),
@@ -1581,14 +1627,46 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
             "bytes_lidos_nesta_execucao": fonte.bytes_lidos,
             "segundos_nesta_execucao": round(time.time() - inicio, 1),
         }
-        if recibo_visao is not None:
+        if preservou_ngram_v1:
+            base_se = estado.get("shared_expert_bf16") if isinstance(estado.get("shared_expert_bf16"), dict) else {}
+            recibo["shared_expert_bf16"] = {
+                "repositorio": str(base_se.get("repositorio") or fonte.repositorio),
+                "revisao": str(base_se.get("revisao") or fonte.revisao),
+                "preservou_tabela_ngram_v1": True,
+            }
+
+        def _gravar_recibo_atomico(conteudo_rec: dict) -> None:
+            caminho_rec = pasta / NOME_RECIBO
+            tmp_rec = caminho_rec.with_suffix(".tmp")
+            with open(tmp_rec, "w", encoding="utf-8") as arq_r:
+                arq_r.write(json.dumps(conteudo_rec, indent=2, sort_keys=True) + "\n")
+                arq_r.flush()
+                os.fsync(arq_r.fileno())
+            os.replace(tmp_rec, caminho_rec)
+
+        # Grava o recibo dos pesos de texto imediatamente após `gravar_indice`, antes do download da torre de visão.
+        _gravar_recibo_atomico(recibo)
+
+        if pasta_visao is not None:
+            recibo_visao = extrair_torre_visao(
+                fonte,
+                pasta_visao,
+                bloco=bloco,
+                piso_livre=piso_livre,
+                tensores_prontos=(plano.config, tensores_visao_validados or plano.descartados),
+            )
+            recibo["receita"]["torre_visual"] = (
+                f"extracted: {recibo_visao['tensores']} tensors, {recibo_visao['bytes_tensores']} bytes -> {recibo_visao['shard']}"
+            )
             recibo["torre_visual"] = {
                 "shard": recibo_visao["shard"],
                 "tensores": recibo_visao["tensores"],
                 "bytes_tensores": recibo_visao["bytes_tensores"],
                 "bytes_arquivo": recibo_visao["bytes_arquivo"],
             }
-        (pasta / NOME_RECIBO).write_text(json.dumps(recibo, indent=2, sort_keys=True), encoding="utf-8")
+            recibo["bytes_lidos_nesta_execucao"] = fonte.bytes_lidos
+            recibo["segundos_nesta_execucao"] = round(time.time() - inicio, 1)
+            _gravar_recibo_atomico(recibo)
         print(f"conversion ready in {pasta}: {recibo['total_size'] / GIB:.3f} GiB tensors, "
               f"{fonte.bytes_lidos / GIB:.3f} GiB read, {recibo['segundos_nesta_execucao']} s", flush=True)
         return recibo
@@ -1727,6 +1805,438 @@ def atualizar_mtp(pasta: Path, *, repositorio: str, revisao: str, bloco: int = 6
         registrar_mtp(pasta, repositorio=repositorio, revisao=revisao)
         print(f"MTP weights updated from {repositorio}: {fonte.bytes_lidos / GIB:.2f} GiB in "
               f"{time.time() - inicio:.1f} s", flush=True)
+
+
+def atualizar_shared_expert_bf16(
+    pasta_pesos: Path,
+    *,
+    repositorio: str = "amd/Qwen4-35B-A3B-Quark-MXFP4",
+    revisao: str = "3a6923b99623cdad0d42ad68935a7fbc7d85cce5",
+    bloco: int = 64 * 1024**2,
+) -> bool:
+    """Atualiza uma pasta convertida `qwen4-35b-a3b/v1` (shared_expert MXFP4) para `v2` (shared_expert BF16 cru).
+
+    @param pasta_pesos Pasta `weights/qwen4-35b-a3b` contendo o checkpoint convertido.
+    @param repositorio Repositório Hugging Face de origem com os tensores `shared_expert` em BF16.
+    @param revisao Commit SHA de 40 hex fixado no catálogo.
+    @param bloco Tamanho máximo de cada leitura HTTP Range ou cópia local em bytes.
+    @return bool `False` quando `pasta_pesos` já está em `v2` (sem qualquer requisição HTTP nem escrita); `True`
+            quando os tensores `shared_expert` foram restaurados para BF16 e o índice/recibo atualizados.
+    @throws ValueError Se `config.json`, `model.safetensors.index.json` ou os cabeçalhos safetensors locais/remotos
+            estiverem fora do contrato v1/v2, ou se houver valor BF16 não finito na origem.
+    @throws RuntimeError Se algum shard estiver em uso, sem permissão de escrita ou faltar espaço em disco.
+    @llmdoc Verifica todos os tensores `model.language_model.layers.<0..L-1>.mlp.shared_expert.{gate,up,down}_proj.weight`.
+            Se já forem `BF16` sem `.weight_scale`, devolve `False`. Se forem `v1` (`U8` + `U8 .weight_scale`), baixa
+            via HTTP Range apenas os tensores `BF16` do `shared_expert` (~240 MiB nas 40 camadas, +176,25 MiB líquidos
+            no disco), reescreve de forma atômica (`<shard>.v2.parcial` + `fsync` + `os.replace`) somente os shards
+            locais que contêm `shared_expert` preservando todos os demais tensores intactos byte a byte (inclusive os
+            shards locais `fp8_ngram` da `v1`, sem rebaixar ~38 GiB da tabela n-gram — fato registrado explicitamente em
+            `shared_expert_bf16.preservou_tabela_ngram_v1` e em `receita.tabela_ngram`), e atualiza atomicamente
+            `model.safetensors.index.json`, `conversao-qwen4.json` e `conversao-qwen4.estado.json` (mantendo a retomada
+            por shard em caso de reparo futuro).
+    """
+    pasta = Path(pasta_pesos)
+    if bloco < 1:
+        raise ValueError("chunk size must be positive")
+    with _trava_pasta(pasta):
+        from .recibo_qwen4 import conversao_v2_incompleta
+        if conversao_v2_incompleta(pasta):
+            raise RuntimeError(
+                f"incomplete v2 conversion in progress in {pasta}; run converter_qwen4 (or 'napkin pull') to finish it"
+            )
+        config = json.loads((pasta / "config.json").read_text(encoding="utf-8"))
+        if config.get("model_type") != "qwen4_moe":
+            raise ValueError(f"model_type {config.get('model_type')!r}: expected 'qwen4_moe'")
+        texto = config.get("text_config")
+        if not isinstance(texto, dict):
+            raise ValueError("config.json is missing text_config")
+        oculto = int(texto["hidden_size"])
+        intermediario = int(texto["shared_expert_intermediate_size"])
+        num_camadas = int(texto["num_hidden_layers"])
+        formas_compartilhado = {
+            "gate": (intermediario, oculto),
+            "up": (intermediario, oculto),
+            "down": (oculto, intermediario),
+        }
+        esperados: dict[str, tuple[int, int]] = {
+            f"model.language_model.layers.{camada}.mlp.shared_expert.{proj}_proj.weight": formas_compartilhado[proj]
+            for camada in range(num_camadas)
+            for proj in ("gate", "up", "down")
+        }
+        escalas_v1 = {f"{nome}_scale" for nome in esperados}
+
+        caminho_indice = pasta / "model.safetensors.index.json"
+        indice_local = json.loads(caminho_indice.read_text(encoding="utf-8"))
+        mapa_local = indice_local.get("weight_map")
+        if not isinstance(mapa_local, dict):
+            raise ValueError(f"{caminho_indice} is missing weight_map")
+        faltando_local = sorted(set(esperados) - set(mapa_local))
+        if faltando_local:
+            raise ValueError(
+                f"{caminho_indice} is missing {len(faltando_local)} shared_expert tensors (first: {faltando_local[0]})"
+            )
+
+        leitor_local = PastaLocal(pasta)
+        shards_compartilhado = sorted({mapa_local[n] for n in esperados} | {mapa_local[s] for s in escalas_v1 if s in mapa_local})
+        cabecalhos_locais: dict[str, tuple[dict | None, list[TensorFonte], int]] = {
+            arq: ler_cabecalho(leitor_local, arq) for arq in shards_compartilhado
+        }
+        tensores_por_nome: dict[str, TensorFonte] = {
+            t.nome: t for _, lista_t, _ in cabecalhos_locais.values() for t in lista_t
+        }
+
+        precisa_converter: set[str] = set()
+        shards_para_reescrever: set[str] = set()
+        for nome, forma_bf16 in esperados.items():
+            t_peso = tensores_por_nome.get(nome)
+            if t_peso is None:
+                raise ValueError(f"{nome} missing from local shard header {mapa_local[nome]}")
+            nome_escala = f"{nome}_scale"
+            t_escala = tensores_por_nome.get(nome_escala)
+            linhas, entrada = forma_bf16
+            if t_peso.dtype == "BF16" and t_peso.forma == forma_bf16 and t_escala is None:
+                continue
+            if (
+                t_peso.dtype == "U8"
+                and t_peso.forma == (linhas, entrada // 2)
+                and t_escala is not None
+                and t_escala.dtype == "U8"
+                and t_escala.forma == (linhas, entrada // 32)
+            ):
+                precisa_converter.add(nome)
+                shards_para_reescrever.add(t_peso.arquivo)
+                shards_para_reescrever.add(t_escala.arquivo)
+                continue
+            raise ValueError(
+                f"unexpected local shared_expert layout for {nome}: dtype={t_peso.dtype}, shape={t_peso.forma}, "
+                f"scale={None if t_escala is None else (t_escala.dtype, t_escala.forma)}"
+            )
+
+        def _finalizar_recibo_e_estado_v2(total_bytes_indice: int, *, migrou_no_lugar: bool) -> None:
+            fonte_padrao = f"https://huggingface.co/{repositorio}/resolve/{revisao}"
+            caminho_estado = pasta / NOME_ESTADO
+            try:
+                estado_ant = json.loads(caminho_estado.read_text(encoding="utf-8")) if caminho_estado.is_file() else {}
+            except (OSError, ValueError):
+                estado_ant = {}
+            if not isinstance(estado_ant, dict):
+                estado_ant = {}
+
+            recibo = ler_recibo(pasta)
+            versao_rec_ant = (recibo.get("identidade") or {}).get("versao")
+            versao_est_ant = ((estado_ant.get("identidade") or {}) if isinstance(estado_ant.get("identidade"), dict) else {}).get("versao")
+            identidade_rec = dict(recibo.get("identidade") or {})
+            identidade_rec["versao"] = VERSAO_CONVERSOR
+            identidade_rec.setdefault("fonte", fonte_padrao)
+            identidade_rec.setdefault("fatia_linhas", None)
+            identidade_rec.setdefault("filtro", None)
+            recibo["identidade"] = identidade_rec
+
+            receita_rec = dict(recibo.get("receita") or {})
+            receita_rec["compartilhado"] = "raw BF16 preserved byte-for-byte from source (no MXFP4 pre-quantization)"
+            if "copiado_bf16" in receita_rec and "shared_expert" not in str(receita_rec["copiado_bf16"]):
+                receita_rec["copiado_bf16"] = (
+                    "non-expert, shared_expert, MTP and lm_head remain BF16 "
+                    "(engine quantizes to per-channel INT8 or -fast MXFP4 at load time)"
+                )
+            from .recibo_qwen4 import MARCADOR_PROVENIENCIA_NGRAM_DESCONHECIDA, RECEITA_TABELA_NGRAM_DESCONHECIDA
+            if versao_est_ant == VERSAO_CONVERSOR and not migrou_no_lugar:
+                texto_est = str(estado_ant.get("receita_tabela_ngram") or "")
+                veio_de_v1 = bool(estado_ant.get("preservou_tabela_ngram_v1"))
+                if veio_de_v1:
+                    texto_ngram_atual = texto_est or str(receita_rec.get("tabela_ngram") or "")
+                    ngram_ja_direto = False
+                    origem_desconhecida = False
+                elif MARCADOR_PROVENIENCIA_NGRAM_DESCONHECIDA in texto_est:
+                    texto_ngram_atual = RECEITA_TABELA_NGRAM_DESCONHECIDA
+                    receita_rec["tabela_ngram"] = texto_ngram_atual
+                    ngram_ja_direto = False
+                    origem_desconhecida = True
+                else:
+                    texto_ngram_atual = (
+                        "FP8 E4M3FN per-tensor, single BF16 scale = bf16(global amax / 448), direct FP32->FP8 64 KiB LUT"
+                    )
+                    receita_rec["tabela_ngram"] = texto_ngram_atual
+                    ngram_ja_direto = True
+                    origem_desconhecida = False
+            else:
+                texto_ngram_atual = str(receita_rec.get("tabela_ngram") or estado_ant.get("receita_tabela_ngram") or "")
+                ngram_ja_direto = "direct FP32->FP8" in texto_ngram_atual
+                origem_desconhecida = MARCADOR_PROVENIENCIA_NGRAM_DESCONHECIDA in texto_ngram_atual
+                veio_de_v1 = (
+                    migrou_no_lugar
+                    or bool(estado_ant.get("preservou_tabela_ngram_v1"))
+                    or versao_rec_ant == "qwen4-35b-a3b/v1"
+                    or versao_est_ant == "qwen4-35b-a3b/v1"
+                    or (bool(texto_ngram_atual) and not ngram_ja_direto and not origem_desconhecida)
+                )
+            if veio_de_v1 and not ngram_ja_direto:
+                sufixo_preservado = (
+                    "(preserved in place during v1->v2 shared_expert upgrade; ~38 GiB n-gram shards not re-downloaded)"
+                )
+                if not texto_ngram_atual:
+                    receita_rec["tabela_ngram"] = f"FP8 E4M3FN per-tensor {sufixo_preservado}"
+                elif "preserved in place" not in texto_ngram_atual:
+                    receita_rec["tabela_ngram"] = f"{texto_ngram_atual} {sufixo_preservado}"
+                else:
+                    receita_rec["tabela_ngram"] = texto_ngram_atual
+            elif not ngram_ja_direto:
+                receita_rec["tabela_ngram"] = RECEITA_TABELA_NGRAM_DESCONHECIDA
+            recibo["receita"] = receita_rec
+            recibo["total_size"] = total_bytes_indice
+            recibo["shared_expert_bf16"] = {
+                "repositorio": repositorio,
+                "revisao": revisao,
+                "preservou_tabela_ngram_v1": bool(veio_de_v1 and not ngram_ja_direto),
+            }
+            shards_afetados = {
+                mapa_local[nome]
+                for nome in esperados
+                if nome in mapa_local
+            }
+            if isinstance(recibo.get("shards"), list):
+                for entrada_sh in recibo["shards"]:
+                    if not isinstance(entrada_sh, dict):
+                        continue
+                    arq_s = entrada_sh.get("arquivo")
+                    if isinstance(arq_s, str) and (pasta / arq_s).is_file():
+                        entrada_sh["bytes"] = (pasta / arq_s).stat().st_size
+                    if arq_s in shards_afetados:
+                        entrada_sh["intacto"] = False
+                        if isinstance(entrada_sh.get("convertidos"), list):
+                            entrada_sh["convertidos"] = [
+                                c for c in entrada_sh["convertidos"]
+                                if not (
+                                    isinstance(c, dict)
+                                    and str(c.get("transformacao", "")).startswith("mxfp4_")
+                                )
+                            ]
+
+            indice_atual = json.loads(caminho_indice.read_text(encoding="utf-8"))
+            mapa_atual = indice_atual.get("weight_map") if isinstance(indice_atual, dict) else None
+            arquivos_atuais = sorted({a for a in (mapa_atual or {}).values() if isinstance(a, str)})
+
+            id_est_ant = estado_ant.get("identidade") if isinstance(estado_ant.get("identidade"), dict) else {}
+            estado_novo = dict(estado_ant)
+            estado_novo["identidade"] = {
+                "versao": VERSAO_CONVERSOR,
+                "fonte": str(id_est_ant.get("fonte") or identidade_rec.get("fonte") or fonte_padrao),
+                "fatia_linhas": id_est_ant.get("fatia_linhas", identidade_rec.get("fatia_linhas")),
+                "filtro": id_est_ant.get("filtro", identidade_rec.get("filtro")),
+            }
+            if "amax_ngram" not in estado_novo and isinstance(recibo.get("amax_ngram"), dict):
+                estado_novo["amax_ngram"] = recibo["amax_ngram"]
+            if "escala_ngram" not in estado_novo and isinstance(recibo.get("escala_ngram"), dict):
+                estado_novo["escala_ngram"] = recibo["escala_ngram"]
+            estado_novo["preservou_tabela_ngram_v1"] = bool(veio_de_v1 and not ngram_ja_direto)
+            estado_novo["shared_expert_bf16"] = dict(recibo["shared_expert_bf16"])
+            if isinstance(receita_rec.get("tabela_ngram"), str):
+                estado_novo["receita_tabela_ngram"] = receita_rec["tabela_ngram"]
+
+            shards_est_ant = estado_ant.get("shards") if isinstance(estado_ant.get("shards"), dict) else {}
+            por_arquivo_rec = {
+                e["arquivo"]: e
+                for e in (recibo.get("shards") if isinstance(recibo.get("shards"), list) else [])
+                if isinstance(e, dict) and isinstance(e.get("arquivo"), str)
+            }
+            shards_est_novo: dict[str, dict] = {}
+            for arq_a in arquivos_atuais:
+                caminho_arq = pasta / arq_a
+                if not caminho_arq.is_file():
+                    continue
+                base_sh = por_arquivo_rec.get(arq_a) or shards_est_ant.get(arq_a)
+                entrada_est = dict(base_sh) if isinstance(base_sh, dict) else {
+                    "arquivo": arq_a,
+                    "intacto": False,
+                    "convertidos": [],
+                }
+                entrada_est["arquivo"] = arq_a
+                entrada_est["bytes"] = caminho_arq.stat().st_size
+                if arq_a in shards_afetados:
+                    entrada_est["intacto"] = False
+                    if isinstance(entrada_est.get("convertidos"), list):
+                        entrada_est["convertidos"] = [
+                            c for c in entrada_est["convertidos"]
+                            if not (
+                                isinstance(c, dict)
+                                and str(c.get("transformacao", "")).startswith("mxfp4_")
+                            )
+                        ]
+                shards_est_novo[arq_a] = entrada_est
+            estado_novo["shards"] = shards_est_novo
+
+            estado_tmp = caminho_estado.with_suffix(".tmp")
+            with open(estado_tmp, "w", encoding="utf-8") as arq_est:
+                arq_est.write(json.dumps(estado_novo, indent=2, sort_keys=True) + "\n")
+                arq_est.flush()
+                os.fsync(arq_est.fileno())
+            os.replace(estado_tmp, caminho_estado)
+
+            caminho_recibo = pasta / NOME_RECIBO
+            recibo_tmp = caminho_recibo.with_suffix(".tmp")
+            with open(recibo_tmp, "w", encoding="utf-8") as arq_rec:
+                arq_rec.write(json.dumps(recibo, indent=2, sort_keys=True) + "\n")
+                arq_rec.flush()
+                os.fsync(arq_rec.fileno())
+            os.replace(recibo_tmp, caminho_recibo)
+
+        escalas_no_mapa = bool(escalas_v1 & set(mapa_local))
+        if not precisa_converter and not escalas_no_mapa:
+            from .recibo_qwen4 import shared_expert_bf16_atualizado
+            recibo_atual = ler_recibo(pasta)
+            recibo_desatualizado = not recibo_atual or not shared_expert_bf16_atualizado(pasta)
+            caminho_estado_atual = pasta / NOME_ESTADO
+            estado_desatualizado = False
+            if caminho_estado_atual.is_file():
+                try:
+                    est_lido = json.loads(caminho_estado_atual.read_text(encoding="utf-8"))
+                    estado_desatualizado = (
+                        not isinstance(est_lido, dict)
+                        or (est_lido.get("identidade") or {}).get("versao") != VERSAO_CONVERSOR
+                    )
+                except (OSError, ValueError):
+                    estado_desatualizado = True
+            if recibo_desatualizado or estado_desatualizado:
+                total_atual = int((indice_local.get("metadata") or {}).get("total_size") or 0)
+                if total_atual <= 0:
+                    for arq in sorted(set(mapa_local.values())):
+                        _, lista_t, _ = ler_cabecalho(leitor_local, arq)
+                        total_atual += sum(t.bytes for t in lista_t)
+                _finalizar_recibo_e_estado_v2(total_atual, migrou_no_lugar=False)
+                return recibo_desatualizado
+            return False
+
+        shards_alvo = sorted(shards_para_reescrever)
+        for arq_local in shards_alvo:
+            _abrir_para_troca(pasta / arq_local).close()
+
+        inicio = time.time()
+        dados_bf16: dict[str, memoryview] = {}
+        bytes_lidos_rede = 0
+        if precisa_converter:
+            fonte = Fonte(repositorio, revisao)
+            indice_fonte = json.loads(fonte.ler_arquivo("model.safetensors.index.json"))
+            mapa_fonte = indice_fonte.get("weight_map")
+            if not isinstance(mapa_fonte, dict):
+                raise ValueError("source model.safetensors.index.json is missing weight_map")
+            faltando_fonte = sorted(precisa_converter - set(mapa_fonte))
+            if faltando_fonte:
+                raise ValueError(
+                    f"source {repositorio}@{revisao} is missing shared_expert tensors (first: {faltando_fonte[0]})"
+                )
+            shards_fonte = sorted({mapa_fonte[nome] for nome in precisa_converter})
+            origens: dict[str, TensorFonte] = {}
+            for arq_fonte in shards_fonte:
+                _, tensores_f, _ = ler_cabecalho(fonte, arq_fonte)
+                for tf in tensores_f:
+                    if tf.nome in precisa_converter:
+                        forma_esp = esperados[tf.nome]
+                        if tf.dtype != "BF16" or tf.forma != forma_esp:
+                            raise ValueError(
+                                f"source {tf.nome} has {tf.dtype} {tf.forma}, expected BF16 {forma_esp}"
+                            )
+                        origens[tf.nome] = tf
+            faltando_cab = sorted(precisa_converter - set(origens))
+            if faltando_cab:
+                raise ValueError(f"source shard headers missing shared_expert tensors (first: {faltando_cab[0]})")
+
+            a_baixar = sorted(origens.values(), key=lambda tf: (tf.arquivo, tf.inicio))
+            progresso = Progresso("shared_expert BF16", sum(tf.bytes for tf in a_baixar))
+            try:
+                for tf in a_baixar:
+                    partes: list[bytes] = []
+                    for pedaco in fonte.ler_em_blocos(tf.arquivo, tf.inicio, tf.bytes, bloco):
+                        partes.append(pedaco)
+                        progresso.avancar(len(pedaco))
+                    bruto = b"".join(partes)
+                    if len(bruto) != tf.bytes:
+                        raise RuntimeError(f"{tf.nome}: downloaded {len(bruto)} bytes, expected {tf.bytes}")
+                    if bf16_tem_nao_finito(np.frombuffer(bruto, dtype="<u2")):
+                        raise ValueError(f"non-finite BF16 value in source {tf.nome}")
+                    dados_bf16[tf.nome] = memoryview(bruto)
+            finally:
+                progresso.terminar()
+            bytes_lidos_rede = fonte.bytes_lidos
+
+        parcial_em_voo: Path | None = None
+        try:
+            for arq_local in shards_alvo:
+                metadados, tensores_loc, _ = cabecalhos_locais[arq_local]
+                novos_tensores: list[TensorSaida] = []
+                fontes_escrita: list[tuple[str, TensorFonte | None]] = []
+                for t_loc in tensores_loc:
+                    if t_loc.nome in escalas_v1:
+                        continue
+                    if t_loc.nome in precisa_converter:
+                        forma_bf16 = esperados[t_loc.nome]
+                        novos_tensores.append(TensorSaida(t_loc.nome, "BF16", forma_bf16, "copia", None))
+                        fontes_escrita.append((t_loc.nome, None))
+                    else:
+                        novos_tensores.append(TensorSaida(t_loc.nome, t_loc.dtype, t_loc.forma, "copia", t_loc))
+                        fontes_escrita.append((t_loc.nome, t_loc))
+                shard_novo = ShardSaida(arq_local, metadados, novos_tensores, intacto=False)
+                cab_bytes = montar_cabecalho(shard_novo)
+                total_novo = len(cab_bytes) + shard_novo.bytes_dados
+                if _livre(pasta) < total_novo + 64 * 1024**2:
+                    raise RuntimeError(
+                        f"insufficient disk space in {pasta} to rewrite {arq_local} ({total_novo / GIB:.2f} GiB needed)"
+                    )
+                parcial = pasta / f"{arq_local}.v2.parcial"
+                parcial.unlink(missing_ok=True)
+                parcial_em_voo = parcial
+                with open(pasta / arq_local, "rb") as entrada_loc, open(parcial, "wb") as saida:
+                    saida.write(cab_bytes)
+                    for nome_t, origem_loc in fontes_escrita:
+                        if origem_loc is None:
+                            saida.write(dados_bf16[nome_t])
+                        else:
+                            entrada_loc.seek(origem_loc.inicio)
+                            restante = origem_loc.bytes
+                            while restante > 0:
+                                fatia = entrada_loc.read(min(bloco, restante))
+                                if not fatia:
+                                    raise RuntimeError(f"{arq_local} truncated while copying {nome_t}")
+                                saida.write(fatia)
+                                restante -= len(fatia)
+                    saida.flush()
+                    os.fsync(saida.fileno())
+                if parcial.stat().st_size != total_novo:
+                    raise RuntimeError(f"{arq_local}: wrote {parcial.stat().st_size} bytes, expected {total_novo}")
+                os.replace(parcial, pasta / arq_local)
+                parcial_em_voo = None
+        except BaseException:
+            if parcial_em_voo is not None:
+                parcial_em_voo.unlink(missing_ok=True)
+            raise
+
+        todos_shards = sorted({arq for n, arq in mapa_local.items() if n not in escalas_v1})
+        novo_mapa: dict[str, str] = {}
+        total_dados = 0
+        for arq in todos_shards:
+            _, lista_t, _ = ler_cabecalho(leitor_local, arq)
+            for t in lista_t:
+                novo_mapa[t.nome] = arq
+                total_dados += t.bytes
+
+        metadados_indice = dict(indice_local.get("metadata") or {})
+        metadados_indice["total_size"] = total_dados
+        indice_novo = {"metadata": metadados_indice, "weight_map": novo_mapa}
+        indice_tmp = caminho_indice.with_name(caminho_indice.name + ".tmp")
+        with open(indice_tmp, "w", encoding="utf-8") as arq_idx:
+            arq_idx.write(json.dumps(indice_novo, indent=2, sort_keys=True) + "\n")
+            arq_idx.flush()
+            os.fsync(arq_idx.fileno())
+        os.replace(indice_tmp, caminho_indice)
+
+        _finalizar_recibo_e_estado_v2(total_dados, migrou_no_lugar=True)
+
+        print(
+            f"shared_expert upgraded to BF16 ({VERSAO_CONVERSOR}) in {pasta}: "
+            f"{len(precisa_converter)} tensors across {len(shards_alvo)} shards "
+            f"({bytes_lidos_rede / (1024**2):.1f} MiB read in {time.time() - inicio:.1f} s)",
+            flush=True,
+        )
+        return True
 
 
 def converter_qwen4(pasta_destino: Path, *, repositorio: str, revisao: str, pasta_visao: Path | None = None) -> dict:

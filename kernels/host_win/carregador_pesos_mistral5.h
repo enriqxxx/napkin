@@ -483,21 +483,54 @@ inline MatrizINT8Host quantizar_bf16_para_int8_host(const uint16_t* bf16, uint32
  * @param linhas número de linhas N
  * @param colunas número de colunas K (múltiplo de 32)
  * @param nome etiqueta para erro
+ * @param por_coluna verdadeiro em matrizes `w2` que também geram `empacotar_escalas_coluna` (respeitando `maior - menor <= 15`)
  * @return MatrizMXFP4Host buffers empacotados prontos para cópia H2D
  * @throws std::runtime_error em K não múltiplo de 32 ou valor não-finito
- * @llmdoc Livre de estado compartilhado (thread-safe para quantização paralela entre shards). Grupos com
- *   `amax < AMAX_MINIMO_NORMAL` recebem `e8m0 = 0` e nibbles `0`, evitando subnormais/overflow.
+ * @llmdoc Livre de estado compartilhado (thread-safe para quantização paralela entre shards). Avalia os 2 expoentes
+ *   `E8M0` vizinhos (`e8m0_ceil` e `e8m0_ceil - 1`) pelos pontos médios E2M1 com desempate para código par, escolhendo
+ *   o de menor erro quadrático (MSE) e revertendo ao teto apenas linhas que estourariam a faixa de 4 bits por coluna.
  */
 inline MatrizMXFP4Host quantizar_bf16_para_mxfp4_host(const uint16_t* bf16, uint32_t linhas, uint32_t colunas,
-                                                      const std::string& nome) {
+                                                      const std::string& nome, bool por_coluna = false) {
     if (colunas % 32u != 0u) {
         throw std::runtime_error("MXFP4 requires a column count that is a multiple of 32 in " + nome);
     }
     constexpr float TAB_E2M1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    auto quantizar_grupo = [&](const float (&vals)[32], uint8_t cand, uint8_t (&cods)[32]) -> float {
+        const float esc = std::ldexp(1.0f, int(cand) - 127);
+        const float inv_esc = std::ldexp(1.0f, 127 - int(cand));
+        float mse = 0.0f;
+        for (uint32_t i = 0; i < 32u; ++i) {
+            const float v = vals[i] * inv_esc;
+            const uint8_t sinal = (v < 0.0f) ? 8u : 0u;
+            const float av = std::fabs(v);
+            uint8_t mag = 7u;
+            if (av <= 0.25f) mag = 0u;
+            else if (av < 0.75f) mag = 1u;
+            else if (av <= 1.25f) mag = 2u;
+            else if (av < 1.75f) mag = 3u;
+            else if (av <= 2.5f) mag = 4u;
+            else if (av < 3.5f) mag = 5u;
+            else if (av <= 5.0f) mag = 6u;
+            cods[i] = (mag == 0u) ? 0u : static_cast<uint8_t>(sinal | mag);
+            const float q_abs = TAB_E2M1[mag] * esc;
+            const float q_val = (sinal != 0u) ? -q_abs : q_abs;
+            const float diff = vals[i] - q_val;
+            mse += diff * diff;
+        }
+        return mse;
+    };
+    auto empacotar16 = [](const uint8_t (&cods)[32], uint8_t* dst16) {
+        for (uint32_t b = 0; b < 16u; ++b) {
+            dst16[b] = static_cast<uint8_t>((cods[2u * b] & 0x0Fu) | ((cods[2u * b + 1u] & 0x0Fu) << 4));
+        }
+    };
     const uint32_t grupos = colunas / 32u;
     MatrizMXFP4Host out;
     out.dados.resize(size_t(linhas) * (colunas / 2u));
     out.escalas.resize(size_t(linhas) * grupos);
+    std::vector<uint8_t> tetos;
+    if (por_coluna) tetos.resize(size_t(linhas) * grupos);
     for (uint32_t r = 0; r < linhas; ++r) {
         const uint16_t* src = bf16 + size_t(r) * colunas;
         uint8_t* dst_p = out.dados.data() + size_t(r) * (colunas / 2u);
@@ -513,28 +546,58 @@ inline MatrizMXFP4Host quantizar_bf16_para_mxfp4_host(const uint16_t* bf16, uint
             }
             if (amax < AMAX_MINIMO_NORMAL) {
                 dst_s[g] = 0u;
+                if (por_coluna) tetos[size_t(r) * grupos + g] = 0u;
                 std::memset(dst_p + g * 16u, 0, 16u);
                 continue;
             }
-            int exp_i = 0;
-            (void)std::frexp(amax / 6.0f, &exp_i);
-            const int codigo = std::clamp(exp_i + 127, 1, 240);
-            const uint8_t e8m0 = static_cast<uint8_t>(codigo);
-            const float inv_esc = 1.0f / std::ldexp(1.0f, codigo - 127);
-            dst_s[g] = e8m0;
-            for (uint32_t b = 0; b < 16u; ++b) {
-                auto quant_nib = [&](float x) -> uint8_t {
-                    const uint8_t sinal = (x < 0.0f) ? 8u : 0u;
-                    const float ax = std::fabs(x) * inv_esc;
-                    uint8_t best = 0u;
-                    float best_d = std::fabs(ax - TAB_E2M1[0]);
-                    for (uint8_t k = 1u; k < 8u; ++k) {
-                        const float d = std::fabs(ax - TAB_E2M1[k]);
-                        if (d < best_d) { best_d = d; best = k; }
+            uint32_t bits_max = 0u;
+            std::memcpy(&bits_max, &amax, 4);
+            const int exp_max = int((bits_max >> 23) & 0xFFu) - 127;
+            const int exp_s_ceil = (amax > 6.0f * std::ldexp(1.0f, exp_max - 2)) ? (exp_max - 1) : (exp_max - 2);
+            const uint8_t e8m0_ceil = static_cast<uint8_t>(std::clamp(exp_s_ceil + 127, 1, 240));
+            if (por_coluna) tetos[size_t(r) * grupos + g] = e8m0_ceil;
+            uint8_t melhor_c[32];
+            float melhor_mse = quantizar_grupo(vals, e8m0_ceil, melhor_c);
+            uint8_t melhor_e = e8m0_ceil;
+            if (e8m0_ceil > 1u) {
+                const uint8_t cand1 = static_cast<uint8_t>(e8m0_ceil - 1u);
+                const float esc1 = std::ldexp(1.0f, int(cand1) - 127);
+                if (amax <= 7.25f * esc1) {
+                    uint8_t cand_c[32];
+                    const float mse1 = quantizar_grupo(vals, cand1, cand_c);
+                    if (mse1 < melhor_mse) {
+                        melhor_mse = mse1;
+                        melhor_e = cand1;
+                        std::memcpy(melhor_c, cand_c, 32u);
                     }
-                    return static_cast<uint8_t>(sinal | best);
-                };
-                dst_p[g * 16u + b] = static_cast<uint8_t>(quant_nib(vals[2u * b]) | (quant_nib(vals[2u * b + 1u]) << 4));
+                }
+            }
+            dst_s[g] = melhor_e;
+            empacotar16(melhor_c, dst_p + g * 16u);
+        }
+    }
+    if (por_coluna && linhas > 0u) {
+        for (uint32_t g = 0; g < grupos; ++g) {
+            uint8_t menor = 255u, maior = 0u;
+            for (uint32_t r = 0; r < linhas; ++r) {
+                const uint8_t e = out.escalas[size_t(r) * grupos + g];
+                menor = std::min(menor, e);
+                maior = std::max(maior, e);
+            }
+            if (maior - menor <= 15) continue;
+            for (uint32_t r = 0; r < linhas; ++r) {
+                const size_t idx = size_t(r) * grupos + g;
+                const uint8_t e = out.escalas[idx];
+                const uint8_t teto = tetos[idx];
+                if (e < teto && int(maior) - int(e) > 15) {
+                    float vals[32];
+                    const uint16_t* src = bf16 + size_t(r) * colunas + g * 32u;
+                    for (uint32_t i = 0; i < 32u; ++i) vals[i] = host_bf16_para_f32(src[i]);
+                    uint8_t cods[32];
+                    (void)quantizar_grupo(vals, teto, cods);
+                    out.escalas[idx] = teto;
+                    empacotar16(cods, out.dados.data() + size_t(r) * (colunas / 2u) + g * 16u);
+                }
             }
         }
     }
@@ -929,6 +992,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
             throw std::runtime_error("hipGetDevice failed before parallel shard load");
         }
         std::mutex mtx_gpu;
+        std::mutex mtx_disco;
         std::mutex mtx_log;
         std::mutex mtx_erro;
         std::exception_ptr primeiro_erro;
@@ -1112,12 +1176,16 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
             const uint64_t tam_arq = leitor.tamanho();
 
             uint64_t tam_cab = 0;
-            if (!leitor.ler_em(0u, &tam_cab, 8u, "header_len")) return;
-            if (tam_cab == 0 || tam_cab > (64ull << 20) || 8ull + tam_cab > tam_arq) {
-                throw std::runtime_error("invalid safetensors header in " + nome_shard);
+            std::string cab_txt;
+            {
+                std::lock_guard<std::mutex> lk_io(mtx_disco);
+                if (!leitor.ler_em(0u, &tam_cab, 8u, "header_len")) return;
+                if (tam_cab == 0 || tam_cab > (64ull << 20) || 8ull + tam_cab > tam_arq) {
+                    throw std::runtime_error("invalid safetensors header in " + nome_shard);
+                }
+                cab_txt.resize(size_t(tam_cab), '\0');
+                if (!leitor.ler_em(8u, cab_txt.data(), size_t(tam_cab), "header")) return;
             }
-            std::string cab_txt(size_t(tam_cab), '\0');
-            if (!leitor.ler_em(8u, cab_txt.data(), size_t(tam_cab), "header")) return;
             const auto cab = json::analisar(cab_txt);
             const uint64_t base_dados = 8ull + tam_cab;
             const uint64_t max_dados = tam_arq - base_dados;
@@ -1182,18 +1250,29 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                         }
                     }
                 } liberar_buf_grande{buf_host};
+                auto ler_disco_fatiado = [&](uint64_t pos, uint8_t* dst_io, size_t n_io) -> bool {
+                    size_t off_io = 0u;
+                    while (off_io < n_io) {
+                        if (cancelar.load(std::memory_order_relaxed)) return false;
+                        const size_t fatia_io = std::min<size_t>(size_t(tam_janela_seq), n_io - off_io);
+                        std::lock_guard<std::mutex> lk_io(mtx_disco);
+                        if (!leitor.ler_em(pos + off_io, dst_io + off_io, fatia_io, nome)) return false;
+                        off_io += fatia_io;
+                    }
+                    return true;
+                };
                 buf_host.resize(tam);
                 if (tam <= tam_janela_seq) {
                     if (ini < jan_ini || it.fim > jan_fim) {
                         const uint64_t ler_tam = std::min<uint64_t>(tam_janela_seq, max_dados - ini);
                         janela_arq.resize(size_t(ler_tam));
-                        if (!leitor.ler_em(base_dados + ini, janela_arq.data(), size_t(ler_tam), nome)) return;
+                        if (!ler_disco_fatiado(base_dados + ini, janela_arq.data(), size_t(ler_tam))) return;
                         jan_ini = ini;
                         jan_fim = ini + ler_tam;
                     }
                     std::memcpy(buf_host.data(), janela_arq.data() + size_t(ini - jan_ini), tam);
                 } else {
-                    if (!leitor.ler_em(base_dados + ini, buf_host.data(), tam, nome)) return;
+                    if (!ler_disco_fatiado(base_dados + ini, buf_host.data(), tam)) return;
                 }
                 if (cancelar.load(std::memory_order_relaxed)) return;
 
@@ -1219,7 +1298,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                     validar_meta_tensor(meta, nome, "BF16", {n_esp, k_esp}, tam);
                     if (permite_fast && modo == ModoCargaMistral5::FastMXFP4 && (k_esp % 32u == 0u)) {
                         const auto host = quantizar_bf16_para_mxfp4_host(
-                            reinterpret_cast<const uint16_t*>(buf_host.data()), n_esp, k_esp, nome);
+                            reinterpret_cast<const uint16_t*>(buf_host.data()), n_esp, k_esp, nome, por_coluna);
                         std::vector<uint8_t> dados_col, esc_col;
                         if (por_coluna) {
                             dados_col.resize(host.dados.size());

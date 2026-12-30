@@ -19,13 +19,15 @@
  * @package megakernel.native.gfx1151.lote_real_m16
  * @llmdoc Os kernels com vários KiB de código o leem no início (CodigoAquecido): a verificação e as densas do rascunho tiram o
  *   código da L2 entre um lançamento e outro. As cargas cobrem o maior código entre uma e quatro vagas e os dois modelos.
- *   Não é δ = 0 entre composições de lote: o `fc_hidden` troca de kernel conforme o número de linhas do
+ *   Não é δ = 0 entre composições de lote: o `fc_hidden` INT8 troca de kernel conforme o número de linhas do
  *   lançamento (LDS com `dot2` até 4 linhas, WMMA Split-K4 de 5 a 16 linhas), e o HC varia por executor: no
- *   `ExecutorDraftLoteHIP` roda em VALU sem LDS nos passos `d1..d3` e no re-draft fundido, ambos com até 4 linhas
- *   (`HC_up` VALU sem LDS em Flash-Next `LOWRANK = 320` e WMMA em Qwen4 `LOWRANK = 256`); no `ExecutorRedraftAvulsoHIP`
- *   (`V = 1`) usa VALU sem LDS em `R == 1` (`HC_up` WMMA no Qwen4) e WMMA em `R >= 2`; e no `ExecutorAdaptativoB1HIP`
- *   usa WMMA em todos os passos e em todo `R` de `lancar_redraft`. Isso muda só as propostas do draft e a taxa de
- *   aceite: a saída continua sendo o argmax do alvo, conferido no verify.
+ *   `ExecutorDraftLoteHIP` tanto `HC_down` (`draft_densa_w8a16_valu_sem_lds_m16`) quanto `HC_up`
+ *   (`draft_hc_cima_valu_sem_lds_m16`) rodam sempre em VALU sem LDS nos passos `d1..d3` e no re-draft fundido (em
+ *   Flash-Next e em Qwen4); no `ExecutorRedraftAvulsoHIP` (`V = 1`) `HC_down` e `HC_up` usam VALU sem LDS em `R == 1`
+ *   e WMMA em `R >= 2`; e no `ExecutorAdaptativoB1HIP` os passos de draft usam VALU sem LDS em `HC_down` e `HC_up`,
+ *   enquanto `lancar_redraft` usa VALU sem LDS em `HC_down` para `R == 1` e em `HC_up` para `R <= 4`, e WMMA em
+ *   `HC_down` a partir de `R >= 2` e em `HC_up` para `R >= 5`. Isso muda só as propostas do draft e a taxa de aceite:
+ *   a saída continua sendo decidida pela avaliação da cabeça do alvo no verify.
  */
 #pragma once
 #include <hip/hip_runtime.h>
@@ -56,9 +58,27 @@ inline constexpr int DRAFT_REFINO_GRUPOS = 40;
 inline constexpr int DRAFT_CAUDA_PARTES_VALU = 40;
 /** Máximo de partes do argmax da cabeça podada: as do refino da base e as da cauda. */
 inline constexpr int DRAFT_PODADA_PARTES_MAX = DRAFT_REFINO_GRUPOS + DRAFT_CAUDA_PARTES_VALU;
-using dimensoes_modelo::DRAFT_PODADA_BASE;
-using dimensoes_modelo::DRAFT_PODADA_CAUDA;
-static_assert(DRAFT_PODADA_BASE % 256 == 0 && DRAFT_PODADA_CAUDA > 0, "pruned head partition does not close");
+/**
+ * CTAs do refino da base MXFP4 da cabeça podada do draft escaladas aos WGPs ativos (`40` em `gfx1151`).
+ *
+ * @return uint32_t `2 * wgps` limitado a `[1, DRAFT_REFINO_GRUPOS]`
+ * @llmdoc Adapta a ocupação a `gfx1150`/`gfx1151`/`gfx1152` preservando `40` CTAs no Strix Halo (`20` WGPs).
+ */
+inline uint32_t draft_refino_grupos_atual_m16() {
+    const uint32_t wgps = megakernel::topologia_wgp::wgps_dispositivo_atual();
+    return std::max(1u, std::min<uint32_t>(uint32_t(DRAFT_REFINO_GRUPOS), 2u * wgps));
+}
+
+/**
+ * CTAs por vaga da cauda privada da cabeça podada e da pontuação QSA do draft escaladas aos WGPs ativos (`40` em `gfx1151`).
+ *
+ * @return uint32_t `2 * wgps` limitado a `[1, DRAFT_CAUDA_PARTES_VALU]`
+ * @llmdoc Mantém `partes_podadas <= DRAFT_PODADA_PARTES_MAX` em todas as arquiteturas RDNA 3.5 suportadas.
+ */
+inline uint32_t draft_cauda_partes_atual_m16() {
+    const uint32_t wgps = megakernel::topologia_wgp::wgps_dispositivo_atual();
+    return std::max(1u, std::min<uint32_t>(uint32_t(DRAFT_CAUDA_PARTES_VALU), 2u * wgps));
+}
 /** Partes da atenção QSA do draft (idêntico a draft-passo-m1x3-podada.tsv: 65 × 2 × 16 = 2080 >= 2051). */
 inline constexpr int QSA_PARTES_DRAFT = 65;
 /** Tiles de 16 tokens por parte na atenção QSA do draft. */
@@ -66,6 +86,9 @@ inline constexpr int QSA_TILES_POR_PARTE_DRAFT = 2;
 static_assert(QSA_PARTES_DRAFT == QSA_PARTES_VERIFY && QSA_TILES_POR_PARTE_DRAFT == QSA_TILES_POR_PARTE_VERIFY,
               "qsa_combinar_lote_m16 combines draft parts with the verify constants; they must match");
 
+using dimensoes_modelo::DRAFT_PODADA_BASE;
+using dimensoes_modelo::DRAFT_PODADA_CAUDA;
+static_assert(DRAFT_PODADA_BASE % 256 == 0 && DRAFT_PODADA_CAUDA > 0, "pruned head partition does not close");
 /**
  * Ponteiros de entrada, estado persistente e saída de uma vaga no draft unido (com ou sem re-draft R ∈ {0..3}).
  *
@@ -136,7 +159,9 @@ struct ArenaDraftM16 {
     float* qsa_o;                       ///< F32 [V][2560]
     float* moe_logits;                  ///< F32 [V][513]
     f3moe::TabelaSlots* moe_tabela;     ///< TabelaSlots unificada do passo
-    uint16_t* moe_h;                    ///< BF16 [V * 11][640]
+    CustosMoE* moe_custos;              ///< CustosMoE / FilaMoE do MoE MXFP4 do MTP
+    uint4* moe_x_fp16;                  ///< FP16 permutado [V][OCULTO/8] pré-convertido no roteador MoE MXFP4
+    _Float16* moe_h;                    ///< FP16 [V * 11][640] permutado (ou BF16 reinterpretado no fallback W8A16)
     float* moe_y_slot;                  ///< F32 [V * 11][2560]
     float* argmax_val;                  ///< F32 [V][DRAFT_PODADA_PARTES_MAX]
     int64_t* argmax_idx;                ///< I64 [V][DRAFT_PODADA_PARTES_MAX]
@@ -149,7 +174,7 @@ struct ArenaDraftM16 {
  * @param base endereço base da ArenaM8B (alinhado a 256 B)
  * @param capacidade_bytes tamanho total da ArenaM8B em bytes
  * @param v número de vagas (1..4)
- * @param r linhas de re-draft (0..3)
+ * @param r linhas de re-draft (0..8)
  * @param grupos_max_qsa máximo de grupos de 4 tokens no contexto (ex.: 16384 para 65536)
  * @return ArenaDraftM16 descritor com todos os ponteiros validados
  * @throws std::runtime_error se a ArenaM8B for nula, desalinhada ou menor que o necessário
@@ -159,7 +184,7 @@ inline ArenaDraftM16 fatiar_arena_draft_m16(uint64_t base, uint64_t capacidade_b
                                             int grupos_max_qsa) {
     if (!base || (base % ALINHAMENTO_ARENA) != 0u)
         throw std::runtime_error("draft M16: ArenaM8B null or not aligned to 256 B");
-    if (v < 1 || v > VAGAS_MAXIMAS || r < 0 || r > 7 || r * v > 12 || grupos_max_qsa <= 0)
+    if (v < 1 || v > VAGAS_MAXIMAS || r < 0 || r > 8 || r * v > 12 || grupos_max_qsa <= 0)
         throw std::runtime_error("draft M16: invalid parameters for arena slicing");
 
     const uint64_t m_max = uint64_t((r > 0 ? r : 1) * v);
@@ -200,7 +225,9 @@ inline ArenaDraftM16 fatiar_arena_draft_m16(uint64_t base, uint64_t capacidade_b
     a.qsa_o = reinterpret_cast<float*>(pegar(vu * dimensoes_modelo::OCULTO * sizeof(float)));
     a.moe_logits = reinterpret_cast<float*>(pegar(vu * f3moe::LINHAS_ROUTER * sizeof(float)));
     a.moe_tabela = reinterpret_cast<f3moe::TabelaSlots*>(pegar(sizeof(f3moe::TabelaSlots)));
-    a.moe_h = reinterpret_cast<uint16_t*>(pegar(vu * f3moe::LINHAS_TOKEN * f3moe::INTER * sizeof(uint16_t)));
+    a.moe_custos = reinterpret_cast<CustosMoE*>(pegar(sizeof(DivisaoMoE)));
+    a.moe_x_fp16 = reinterpret_cast<uint4*>(pegar(vu * (uint64_t(dimensoes_modelo::OCULTO) / 8u) * sizeof(uint4)));
+    a.moe_h = reinterpret_cast<_Float16*>(pegar(vu * f3moe::LINHAS_TOKEN * f3moe::INTER * sizeof(_Float16)));
     a.moe_y_slot = reinterpret_cast<float*>(pegar(vu * f3moe::LINHAS_TOKEN * f3moe::OCULTO * sizeof(float)));
     a.argmax_val = reinterpret_cast<float*>(pegar(vu * DRAFT_PODADA_PARTES_MAX * sizeof(float)));
     a.argmax_idx = reinterpret_cast<int64_t*>(pegar(vu * DRAFT_PODADA_PARTES_MAX * sizeof(int64_t)));
@@ -480,10 +507,16 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) draft_densa_w8a16_valu_m16(con
 #pragma unroll
         for (int m = 0; m < M; ++m) acc[r][m] = 0.0f;
 
+    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(W);
+    const auto vis_p6b = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W)
+                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+
     const f3_gdn::v4i32* ptr_w[R];
+    uint32_t idx16_base[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const int ln = min(linha0 + r, N - 1);
+        idx16_base[r] = uint32_t(ln) * uint32_t(K >> 4) + uint32_t(lane);
         ptr_w[r] = reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K));
     }
 
@@ -498,16 +531,27 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) draft_densa_w8a16_valu_m16(con
         __syncthreads();
 
         if (ativa) {
-            f3_gdn::v4i32 wv[R];
-#pragma unroll
-            for (int r = 0; r < R; ++r) wv[r] = f3_gdn::carregar_peso<true>(ptr_w[r] + fi * 32 + lane);
-
             float wf[R][16];
+            if (eh_p6b) {
+                int8_6b_patch_lossless::PacoteBase16Int8P6B pct[R];
 #pragma unroll
-            for (int r = 0; r < R; ++r)
+                for (int r = 0; r < R; ++r)
+                    pct[r] = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(
+                        vis_p6b, idx16_base[r] + uint32_t(fi * 32));
 #pragma unroll
-                for (int j = 0; j < 16; ++j)
-                    wf[r][j] = float(int32_t(uint32_t(wv[r][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+                for (int r = 0; r < R; ++r)
+                    int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
+                        vis_p6b, pct[r], idx16_base[r] + uint32_t(fi * 32), wf[r]);
+            } else {
+                f3_gdn::v4i32 wv[R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) wv[r] = f3_gdn::carregar_peso<true>(ptr_w[r] + fi * 32 + lane);
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+#pragma unroll
+                    for (int j = 0; j < 16; ++j)
+                        wf[r][j] = float(int32_t(uint32_t(wv[r][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+            }
 
 #pragma unroll
             for (int m = 0; m < M; ++m) {
@@ -597,32 +641,63 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) draft_densa_w8a16_valu_sem_lds
     for (int m = 0; m < M; ++m)
         ptr_x[m] = reinterpret_cast<const uint4*>(x + size_t(m) * K) + 2 * lane;
 
+    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(W);
+    const auto vis_p6b = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W)
+                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+
     const f3_gdn::v4i32* ptr_w[R];
+    uint32_t idx16_base[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const int ln = min(linha0 + r, N - 1);
+        idx16_base[r] = uint32_t(ln) * uint32_t(K >> 4) + uint32_t(lane);
         ptr_w[r] = reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K)) + lane;
     }
     f3_gdn::v4i32 w_prox[R];
+    int8_6b_patch_lossless::PacoteBase16Int8P6B pct_prox[R];
+    if (eh_p6b) {
 #pragma unroll
-    for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r]);
+        for (int r = 0; r < R; ++r)
+            pct_prox[r] = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_p6b, idx16_base[r]);
+    } else {
+#pragma unroll
+        for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r]);
+    }
 
 #pragma unroll 1
     for (int fi = 0; fi < FATIAS; ++fi) {
         f3_gdn::v4i32 wv[R];
-#pragma unroll
-        for (int r = 0; r < R; ++r) wv[r] = w_prox[r];
-        if (fi + 1 < FATIAS) {
-            const int desl_w = (fi + 1) * 32;
-#pragma unroll
-            for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r] + desl_w);
-        }
-        float wf[R][16];
+        int8_6b_patch_lossless::PacoteBase16Int8P6B pct_cur[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
+            wv[r] = w_prox[r];
+            pct_cur[r] = pct_prox[r];
+        }
+        if (fi + 1 < FATIAS) {
+            const int desl_w = (fi + 1) * 32;
+            if (eh_p6b) {
 #pragma unroll
-            for (int j = 0; j < 16; ++j)
-                wf[r][j] = float(int32_t(uint32_t(wv[r][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+                for (int r = 0; r < R; ++r)
+                    pct_prox[r] = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(
+                        vis_p6b, idx16_base[r] + uint32_t(desl_w));
+            } else {
+#pragma unroll
+                for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r] + desl_w);
+            }
+        }
+        float wf[R][16];
+        if (eh_p6b) {
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
+                    vis_p6b, pct_cur[r], idx16_base[r] + uint32_t(fi * 32), wf[r]);
+        } else {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int j = 0; j < 16; ++j)
+                    wf[r][j] = float(int32_t(uint32_t(wv[r][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+            }
         }
         const int desl_x = fi * 64;
 #pragma unroll
@@ -689,6 +764,10 @@ __global__ void __launch_bounds__(256) draft_hc_cima_valu_sem_lds_m16(const int8
     constexpr int PEDACOS = K / 16;
     static_assert(PEDACOS <= 32, "PEDACOS must fit in one wave32");
 
+    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(W);
+    const auto vis_p6b = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W)
+                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+
     const int tid = int(threadIdx.x);
     const int onda = tid >> 5;
     const int lane = tid & 31;
@@ -697,6 +776,7 @@ __global__ void __launch_bounds__(256) draft_hc_cima_valu_sem_lds_m16(const int8
 
     uint4 xa[M], xb[M];
     f3_gdn::v4i32 wv[4];
+    int8_6b_patch_lossless::PacoteBase16Int8P6B pct[4];
     if (lane < PEDACOS) {
 #pragma unroll
         for (int m = 0; m < M; ++m) {
@@ -704,10 +784,18 @@ __global__ void __launch_bounds__(256) draft_hc_cima_valu_sem_lds_m16(const int8
             xa[m] = px[0];
             xb[m] = px[1];
         }
+        if (eh_p6b) {
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            wv[r] = f3_gdn::carregar_peso<true>(
-                reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(d * 4 + r) * leiaute_densas::passo_linha_int8(K)) + lane);
+            for (int r = 0; r < 4; ++r) {
+                pct[r] = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(
+                    vis_p6b, uint32_t(d * 4 + r) * uint32_t(PEDACOS) + uint32_t(lane));
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                wv[r] = f3_gdn::carregar_peso<true>(
+                    reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(d * 4 + r) * leiaute_densas::passo_linha_int8(K)) + lane);
+            }
         }
     }
     const float4 esc4 = *reinterpret_cast<const float4*>(escala + d * 4);
@@ -733,9 +821,14 @@ __global__ void __launch_bounds__(256) draft_hc_cima_valu_sem_lds_m16(const int8
         for (int m = 0; m < M; ++m) acc[m] = 0.0f;
         if (lane < PEDACOS) {
             float wf[16];
+            if (eh_p6b) {
+                int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
+                    vis_p6b, pct[r], uint32_t(d * 4 + r) * uint32_t(PEDACOS) + uint32_t(lane), wf);
+            } else {
 #pragma unroll
-            for (int j = 0; j < 16; ++j)
-                wf[j] = float(int32_t(uint32_t(wv[r][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+                for (int j = 0; j < 16; ++j)
+                    wf[j] = float(int32_t(uint32_t(wv[r][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+            }
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 float xf[16];
@@ -1165,6 +1258,7 @@ __global__ void __launch_bounds__(256) draft_hc_combinar_normar_pos_moe_m16(
  * @param mapa IDs da cauda: crescentes e distintos, completados com cópias do último
  * @param linha linha da cauda
  * @return bool true do começo das cópias em diante
+ * @llmdoc Permite encerrar cedo o laço da cauda quando o prompt tem menos tokens distintos que `DRAFT_PODADA_CAUDA`.
  */
 __device__ __forceinline__ bool cauda_repetida(const int32_t* mapa, uint32_t linha) { return linha > 0u && mapa[linha] == mapa[linha - 1u]; }
 
@@ -1296,6 +1390,10 @@ __global__ void __launch_bounds__(128) draft_densa_w8a16_wmma_splitk4_m16(const 
     constexpr int KT = 256;
     constexpr int NFATIAS = K / KT;
 
+    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(W);
+    const auto vis_p6b = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W)
+                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+
     __shared__ float red[3 * M_PARES * 32];
 
     const int lane = int(threadIdx.x & 31u);
@@ -1305,11 +1403,18 @@ __global__ void __launch_bounds__(128) draft_densa_w8a16_wmma_splitk4_m16(const 
     const int m_linha = min(l16, M - 1);
     const int n0 = int(blockIdx.x) * 16;
     const int n_clamp = min(n0 + l16, N - 1);
+    const uint32_t idx16_base = uint32_t(n_clamp) * uint32_t(K >> 4) + uint32_t(onda * 4 + 2 * metade);
     const int8_t* pl = W + size_t(n_clamp) * leiaute_densas::passo_linha_int8(K) + onda * 64 + 32 * metade;
     const uint16_t* pa = x + size_t(m_linha) * K + onda * 64;
 
-    f3_gdn::v4i32 m0 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 0);
-    f3_gdn::v4i32 m1 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 1);
+    f3_gdn::v4i32 m0{}, m1{};
+    int8_6b_patch_lossless::PacotePar32Int8P6B pct_prox{};
+    if (eh_p6b) {
+        pct_prox = int8_6b_patch_lossless::pedir_par32_int8_6b_patch<false>(vis_p6b, idx16_base);
+    } else {
+        m0 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 0);
+        m1 = f3_gdn::carregar_peso<false>(reinterpret_cast<const f3_gdn::v4i32*>(pl) + 1);
+    }
     f3_gdn::v16i16 a0 = f3_gdn::ler_fragmento(pa + 0);
     f3_gdn::v16i16 a1 = f3_gdn::ler_fragmento(pa + 16);
     f3_gdn::v16i16 a2 = f3_gdn::ler_fragmento(pa + 32);
@@ -1318,21 +1423,34 @@ __global__ void __launch_bounds__(128) draft_densa_w8a16_wmma_splitk4_m16(const 
     f3_gdn::v8f32 acc = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll 1
     for (int f = 0; f < NFATIAS; ++f) {
-        const f3_gdn::v4i32 c0 = m0;
-        const f3_gdn::v4i32 c1 = m1;
+        f3_gdn::v4i32 c0 = m0;
+        f3_gdn::v4i32 c1 = m1;
+        const auto pct_cur = pct_prox;
         const f3_gdn::v16i16 b0 = a0;
         const f3_gdn::v16i16 b1 = a1;
         const f3_gdn::v16i16 b2 = a2;
         const f3_gdn::v16i16 b3 = a3;
         if (f + 1 < NFATIAS) {
             const int kf = (f + 1) * KT;
-            const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl + kf);
-            m0 = f3_gdn::carregar_peso<false>(p64 + 0);
-            m1 = f3_gdn::carregar_peso<false>(p64 + 1);
+            if (eh_p6b) {
+                pct_prox = int8_6b_patch_lossless::pedir_par32_int8_6b_patch<false>(
+                    vis_p6b, idx16_base + uint32_t(kf >> 4));
+            } else {
+                const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl + kf);
+                m0 = f3_gdn::carregar_peso<false>(p64 + 0);
+                m1 = f3_gdn::carregar_peso<false>(p64 + 1);
+            }
             a0 = f3_gdn::ler_fragmento(pa + kf + 0);
             a1 = f3_gdn::ler_fragmento(pa + kf + 16);
             a2 = f3_gdn::ler_fragmento(pa + kf + 32);
             a3 = f3_gdn::ler_fragmento(pa + kf + 48);
+        }
+        if (eh_p6b) {
+            int8_6b_patch_lossless::i32x4_p6b u0{}, u1{};
+            int8_6b_patch_lossless::reconstruir_par32_v4i32_int8_6b_patch(
+                vis_p6b, pct_cur, idx16_base + uint32_t(f * 16), u0, u1);
+            c0 = __builtin_bit_cast(f3_gdn::v4i32, u0);
+            c1 = __builtin_bit_cast(f3_gdn::v4i32, u1);
         }
         f3_gdn::v4i32 o0;
 #pragma unroll
@@ -1550,6 +1668,26 @@ __global__ void __launch_bounds__(256) publicar_ple_lote_m16(BancoVagasPublicarM
     else if (p == 3u) publicar_ple_canal_m16<3u>(h, x);
     else if (p == 4u) publicar_ple_canal_m16<4u>(h, x);
     else __builtin_trap();
+}
+
+/**
+ * Publica 1 token fixo (`P = 1`) no histórico da convolução PLE para a vaga 0, fundido ao fim de `grafo_m1_exec_` /
+ * `grafo_m1_stoch_exec_` (`δ = 0`).
+ *
+ * @param conv_entrada `L01.ple.conv.entrada` F32 `[>=1][HC_LARGURA]`
+ * @param ple_conv_state `L01.ple.ple_conv_state` BF16 `[HC_LARGURA][9]`
+ * @param anulado ponteiro opcional de anulação do Engram adiado (diferente de zero = aborta sem tocar o estado)
+ * @return void
+ * @llmdoc Grid `(HC_LARGURA / 256) × 256`. Não depende de `mtp.num_bonus` (sempre compromete exatamente `1` token).
+ */
+static __global__ void __launch_bounds__(256) publicar_ple_m1_fixo_m16(const float* __restrict__ conv_entrada,
+                                                                       uint16_t* __restrict__ ple_conv_state,
+                                                                       const uint32_t* __restrict__ anulado = nullptr) {
+    const uint32_t canal = blockIdx.x * 256u + threadIdx.x;
+    if (canal >= uint32_t(dimensoes_modelo::HC_LARGURA)) return;
+    if (anulado && *anulado) return;
+    uint16_t* h = ple_conv_state + uint64_t(canal) * uint32_t(PLE_JANELA_HIST);
+    publicar_ple_canal_m16<1u>(h, conv_entrada + canal);
 }
 
 }  // namespace megakernel::lote_real_m16

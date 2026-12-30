@@ -36,6 +36,7 @@ namespace megakernel::host_win {
 struct Plano;
 struct PesosModeloVerifyM16;
 struct PesosModeloDraftM16;
+struct RecursosCompartilhadosDFlash2HIP;
 class BancoDeltaE8M0SessaoHIP;
 
 /** Retorno unificado das fábricas de executores que implementam `ExecutorServe`. */
@@ -141,12 +142,46 @@ struct ResultadoFabricaDFlash2 {
 /** Parâmetros para construir `ExecutorDFlash2HIP` na sua TU dedicada. */
 struct ParamDFlash2Fabrica {
     std::filesystem::path dir_checkpoint;
+    std::shared_ptr<RecursosCompartilhadosDFlash2HIP> recursos_compartilhados;
     const PesosModeloVerifyM16* pesos_v = nullptr;
     const PesosModeloDraftM16* pesos_d = nullptr;
     const std::vector<Ligacao>* ls_fd3 = nullptr;
     const std::vector<uint64_t>* end_fd3 = nullptr;
     uint32_t paginas_pool_fp8 = 0;
 };
+
+/**
+ * Cria uma única vez os recursos compartilhados do DFlash2 (`~389 MiB` de pesos e buffers temporários de prefill/decode).
+ *
+ * @param dir_checkpoint diretório com `manifest.json` e `model.safetensors` do DFlash2
+ * @param pesos_v pesos resolvidos do verify alvo (`embed_tokens` + `lm_head` emprestados com `0 B` extras)
+ * @return std::shared_ptr<RecursosCompartilhadosDFlash2HIP> recursos compartilhados entre todas as vagas da sessão
+ * @throws std::runtime_error falha ao abrir o checkpoint ou erro HIP
+ * @llmdoc Permite instanciar um `ExecutorDFlash2HIP` por vaga (`k = 0..N-1`) alocando por vaga apenas o SWA-2048 privado
+ *   (`~10,31 MiB`) e os buffers de taps/controle da vaga.
+ */
+std::shared_ptr<RecursosCompartilhadosDFlash2HIP> criar_recursos_dflash2_hip(
+    const std::filesystem::path& dir_checkpoint,
+    const PesosModeloVerifyM16* pesos_v);
+
+/**
+ * Aplica os ponteiros mapeados de `Delta-E8M0` sobre escalas MXFP4 opcionais do verify e sobre os bancos MXFP4 do draft MTP.
+ *
+ * @param pesos_v pesos resolvidos do verify (pode ser nulo)
+ * @param pesos_d pesos resolvidos do draft MTP (pode ser nulo)
+ * @param mapear_moe callback para mapear escalas MoE (`mtp.moe.{gs,us,ds}`)
+ * @param mapear_opcional callback para mapear escalas densas MXFP4 quando comprimidas no pool Delta-E8M0
+ * @return void
+ * @throws std::runtime_error quando o callback de escala MoE é nulo com `pesos_d->moe_mxfp4` ativo
+ * @llmdoc Mantém a assinatura de `criar_pesos_draft_m16_hip` intacta em `tu_draft_v1.hip` enquanto conecta os cabeçalhos
+ *   `VisaoDeltaE8M0` em `mtp.moe.{gs,us,ds}`, `mtp.fc_{embedding,hidden}.escala`, `mtp.qsa.{entrada,o_proj}.escala` e
+ *   nas projeções densas MXFP4 do verify.
+ */
+void aplicar_delta_e8m0_pesos_m16_hip(
+    PesosModeloVerifyM16* pesos_v,
+    PesosModeloDraftM16* pesos_d,
+    const std::function<const uint8_t*(const uint8_t*, const char*)>& mapear_moe,
+    const std::function<const uint8_t*(const uint8_t*)>& mapear_opcional);
 
 /**
  * Resolve e prepara os pesos compartilhados de verify M16 (incluindo YaRN, Delta-E8M0 e Bitpack-INT8 quando ativos).

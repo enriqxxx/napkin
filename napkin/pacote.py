@@ -101,6 +101,9 @@ def validar_shard_visao(caminho: Path, *, formato: str = "qwen") -> tuple[bool, 
     @llmdoc Lê apenas o prefixo de cabeçalho safetensors (< 1 ms, sem NumPy/PyTorch), exigindo os tensores
             esperados em BF16 empacotados de forma contígua e batendo com o tamanho real do arquivo.
     """
+    if formato == "vit_g14":
+        from .converters import conversor_glimmer15
+        return conversor_glimmer15.validar_torre_visao_glimmer15(caminho)
     if formato not in ("qwen", "pixtral"):
         return False, f"unknown vision tower format {formato!r}"
     if not caminho.is_file():
@@ -212,7 +215,8 @@ def _garantir_torre_visao(modelo_id: str, visao: Path, pasta_pesos: Path, modelo
     @throws SystemExit Nome de arquivo inesperado, conversor desconhecido, shard local corrompido, pesos locais
             ausentes (checkpoint completo), dependência `numpy` ausente ou falha de rede/disco na extração streaming.
     @llmdoc Se `visao` já existe e passa em `validar_shard_visao`, não refaz nada. Em modelos `pixtral`/`nemochonk`,
-            reutiliza `weights\\<id>\\vision\\torre_visao.safetensors` ou extrai via `conversor_mistral5`. Em modelos
+            reutiliza `weights\\<id>\\vision\\torre_visao.safetensors` ou extrai via `conversor_mistral5`, dos shards de
+            `weights\\<id>` quando estão lá e do Hugging Face quando não. Em modelos
             com `converter` streaming (`qwen4_mxfp4_plefp8`), reutiliza `weights\\<id>\\vision\\torre_visao.safetensors`
             ou extrai via `conversor_qwen4`. Em checkpoints completos sem `converter` (ex.: Flash-Next), extrai dos
             shards locais via `conversor_torre_visao`.
@@ -223,10 +227,43 @@ def _garantir_torre_visao(modelo_id: str, visao: Path, pasta_pesos: Path, modelo
         modelo = _modelo_do_catalogo(modelo_id)
     if isinstance(modelo, dict) and modelo.get("model_type") == "nemochonk":
         formato_visao = "pixtral"
+    elif isinstance(modelo, dict) and modelo.get("model_type") == "muse_glimmer":
+        formato_visao = "vit_g14"
     if visao.is_file():
         ok, _ = validar_shard_visao(visao, formato=formato_visao)
         if ok:
             return
+    if formato_visao == "vit_g14":
+        origem_local = pasta_pesos / SUBPASTA_VISAO_PESOS / NOME_SHARD_VISAO
+        if origem_local.is_file():
+            ok, motivo = validar_shard_visao(origem_local, formato="vit_g14")
+            if not ok:
+                raise SystemExit(
+                    f"pre-extracted ViT-G/14 vision tower {origem_local} is invalid ({motivo}); "
+                    f"remove it and run 'napkin pull {modelo_id}' or 'napkin package {modelo_id}' again"
+                )
+            print(f"Copying ViT-G/14 vision tower from {origem_local} ...", flush=True)
+            try:
+                _copiar_arquivo_atomico(origem_local, visao)
+            except OSError as erro:
+                raise SystemExit(f"vision tower copy failed from {origem_local} to {visao}: {erro}") from None
+            return
+        repositorio = modelo.get("huggingface") if isinstance(modelo, dict) else None
+        revisao = modelo.get("revision") if isinstance(modelo, dict) else None
+        if not isinstance(repositorio, str) or not repositorio or not isinstance(revisao, str) or not revisao:
+            raise SystemExit(f"{modelo_id}: catalog entry is missing huggingface/revision for ViT-G/14 extraction")
+        from .converters import conversor_glimmer15
+        print(f"Downloading ViT-G/14 vision tower for {modelo_id} from {repositorio} (~3.5 GiB) ...", flush=True)
+        try:
+            conversor_glimmer15.extrair_torre_visao_glimmer15(
+                visao.parent, repositorio=repositorio, revisao=revisao
+            )
+        except Exception as erro:
+            raise SystemExit(f"ViT-G/14 vision tower extraction failed for {modelo_id}: {erro}") from None
+        ok, motivo = validar_shard_visao(visao, formato="vit_g14")
+        if not ok:
+            raise SystemExit(f"extracted ViT-G/14 vision tower {visao} failed validation: {motivo}")
+        return
     if formato_visao == "pixtral":
         origem_local = pasta_pesos / SUBPASTA_VISAO_PESOS / NOME_SHARD_VISAO
         if origem_local.is_file():
@@ -259,11 +296,16 @@ def _garantir_torre_visao(modelo_id: str, visao: Path, pasta_pesos: Path, modelo
                 f"missing dependency {erro.name!r} required to extract the Pixtral vision tower: "
                 "run installer/install.ps1 or install the required packages"
             ) from None
-        if not (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")):
-            print("Tip: set HF_TOKEN for faster Hugging Face downloads.", flush=True)
-        print(f"Downloading Pixtral vision tower for {modelo_id} from {repositorio} (~3.11 GiB) ...", flush=True)
         try:
-            conversor_mistral5.extrair_torre_visao_mistral5(visao.parent, repositorio=repositorio, revisao=revisao)
+            pesos_locais = pasta_pesos if conversor_mistral5.tem_shards_da_visao(pasta_pesos) else None
+            if pesos_locais is not None:
+                print(f"Extracting Pixtral vision tower from {pesos_locais} ...", flush=True)
+            else:
+                if not (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")):
+                    print("Tip: set HF_TOKEN for faster Hugging Face downloads.", flush=True)
+                print(f"Downloading Pixtral vision tower for {modelo_id} from {repositorio} (~3.11 GiB) ...", flush=True)
+            conversor_mistral5.extrair_torre_visao_mistral5(visao.parent, repositorio=repositorio, revisao=revisao,
+                                                            pasta_pesos=pesos_locais)
         except urllib.error.HTTPError as erro:
             if erro.code in (401, 403):
                 raise SystemExit(
@@ -450,6 +492,48 @@ def memoria_combinacao(molde: dict, vagas: int, contexto: int, *, kv_cache: str 
     return medidas.get(chave)
 
 
+def _piso_exigencia_motor_gpu_bytes(molde: dict, vagas: int, contexto: int, *, kv_cache: str = "bf16",
+                                    kv_pool_tokens: int | None = None) -> int:
+    """Piso mínimo real de memória GPU exigido pelo motor C++ (`servir_lote_justaposto.h`) na abertura da sessão.
+
+    @param molde Molde do modelo (`models/engines/<id>.json`).
+    @param vagas Vagas do lote.
+    @param contexto Contexto lógico por vaga.
+    @param kv_cache `"bf16"` ou `"fp8"`.
+    @param kv_pool_tokens Capacidade explícita `--kv-pool` em tokens, ou None para dimensionamento automático do motor.
+    @return int Bytes mínimos de GPU exigidos pelo motor (`0` quando `exigencia_motor` não se aplica).
+    @llmdoc Alinha `escolher_combinacao` à mesma fórmula de `servir_lote_justaposto.h` e `coordenador_multimodelo.py`
+            para nunca escolher um perfil que o motor recuse na abertura (achado B1): sem `--kv-pool`, soma `fixo_mib`
+            (`RESERVA_ENGRAM` inclusa), `vagas * por_vaga_mib`, `arena_prefill_mib[contexto]`, `256 MiB` de folga para
+            alocações pré-checagem (`scratch.temporario_inativo` + sessão NPU E3), `minimo_engram` e `1` contexto de KV;
+            com `--kv-pool`, cobra `arena + RESERVA_ENGRAM + 256 MiB + minimo_engram + kv_pool_tokens * bytes_por_token`.
+    """
+    kv_mod = molde.get("kv_modelo")
+    if not isinstance(kv_mod, dict):
+        return 0
+    motor = kv_mod.get("exigencia_motor")
+    if not isinstance(motor, dict):
+        return 0
+    arena_mib = (motor.get("arena_prefill_mib") or {}).get(str(contexto))
+    if arena_mib is None:
+        return 0
+    bpt = int(kv_mod["bytes_por_token_fp8"] if kv_cache == "fp8" else kv_mod["bytes_por_token_bf16"])
+    pedaco_m8b = int((molde.get("lote") or {}).get("lote_pedaco_M8B", 8192))
+    minimo_linhas = int(motor["cabecas_engram"]) * (pedaco_m8b + int(vagas) * 8)
+    bytes_minimo_engram = minimo_linhas * int(motor["bytes_linha_quente"])
+    folga_pre_checagem = 256 * (1 << 20)
+    if kv_pool_tokens is not None:
+        fixo_bytes = (int(arena_mib) + 2048) * (1 << 20) + folga_pre_checagem
+        tokens_min = int(kv_pool_tokens)
+    else:
+        fixo_bytes = (
+            (int(motor["fixo_mib"]) + int(vagas) * int(motor["por_vaga_mib"]) + int(arena_mib)) * (1 << 20)
+            + folga_pre_checagem
+        )
+        tokens_min = int(contexto)
+    return fixo_bytes + bytes_minimo_engram + tokens_min * bpt
+
+
 def combinacoes_medidas(molde: dict, *, kv_cache: str | None = None, kv_pool_tokens: int | None = None,
                         incluir_yarn: bool = False) -> list[tuple[int, int]]:
     """Combinações oferecidas pelo `serve`: as que o molde permite e possuem orçamento de memória (medido ou paramétrico).
@@ -475,14 +559,100 @@ def chave_combinacao(vagas: int, contexto: int) -> str:
     return f"{vagas}x{contexto}"
 
 
+def _gtt_livre_apu_linux() -> int | None:
+    """Lê os bytes livres reais de GTT (`mem_info_gtt_total - mem_info_gtt_used`) da APU integrada no sysfs Linux.
+
+    @return int | None Bytes livres de GTT da APU RDNA 3.5, ou `None` quando o sysfs DRM da APU não está presente.
+    @llmdoc Como `hipHostMalloc` no Linux fixa páginas via TTM/GTT do driver `amdgpu`, o transbordo de VRAM para RAM
+            nunca pode exceder o `GTT` livre real da APU mesmo quando `MemAvailable` (`livre_host`) é maior.
+    """
+    if sys.platform != "linux":
+        return None
+    from . import cli
+    dev = cli._selecionar_cartao_apu_drm_linux()
+    if dev is None:
+        return None
+    arq_total = dev / "mem_info_gtt_total"
+    arq_usado = dev / "mem_info_gtt_used"
+    if not arq_total.is_file() or not arq_usado.is_file():
+        return None
+    try:
+        gtt_total = int(arq_total.read_text(encoding="ascii").strip())
+        gtt_usado = int(arq_usado.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return None
+    if gtt_total <= 0:
+        return None
+    return max(0, gtt_total - max(0, gtt_usado))
+
+
+def _ram_fisica_host_gb_pacote() -> float | None:
+    """Obtém a RAM física instalada no host em GiB para dimensionamento de `dflash2_pesos`, com fallback seguro.
+
+    @return float | None Total de RAM física em GiB, ou `None` se indisponível.
+    """
+    from . import cli
+    from .plataforma import memoria_host_total_gb
+    try:
+        ram = cli.memoria_fisica_gb()
+        if ram > 0:
+            return float(ram)
+    except Exception:
+        pass
+    try:
+        ram_so = memoria_host_total_gb()
+        if ram_so > 0:
+            return float(ram_so)
+    except Exception:
+        pass
+    return None
+
+
+def _deve_habilitar_dflash2_perfil(
+    molde: dict,
+    dados_registro: dict,
+    vagas: int,
+    contexto: int,
+    *,
+    kv_cache: str,
+    kv_pool_tokens: int | None,
+) -> bool:
+    """Decide se `dflash2_pesos` deve ser ativado no perfil de `vagas` (`1`, `2` ou `4`).
+
+    @param molde Molde do modelo (`models/engines/<id>.json`).
+    @param dados_registro Conteúdo do `compartilhado.json` do residente vivo.
+    @param vagas Vagas do perfil (`1`, `2` ou `4`).
+    @param contexto Contexto por vaga em tokens.
+    @param kv_cache Formato do KV cache (`'bf16'` ou `'fp8'`).
+    @param kv_pool_tokens Capacidade opcional do pool KV em tokens.
+    @return bool Verdadeiro em todos os perfis de `1`, `2` e `4` vagas quando `molde.get('dflash2')` existe (para o
+            DFlash2 acelerar requisições com `B_ativo == 1` mesmo num servidor de 2 ou 4 vagas), exceto em hosts com
+            `<= 52 GB` de RAM física e `vagas >= 2` quando a folga de memória GPU está apertada.
+    """
+    if not molde.get("dflash2"):
+        return False
+    if vagas <= 1:
+        return True
+    ram_gb = _ram_fisica_host_gb_pacote()
+    if ram_gb is None or ram_gb > 52.0:
+        return True
+    livre_gpu = ((dados_registro.get("estado") or {}).get("pronto") or {}).get("livre_GPU")
+    medida = memoria_combinacao(molde, vagas, contexto, kv_cache=kv_cache, kv_pool_tokens=kv_pool_tokens)
+    if not isinstance(livre_gpu, int) or medida is None:
+        return False
+    margem_extra_dflash2 = int(1.5 * GIB)
+    exige_gpu = int((medida["gpu_gib"] + MARGEM_MEMORIA_GIB) * GIB)
+    return livre_gpu >= exige_gpu + margem_extra_dflash2
+
+
 def escolher_combinacao(molde: dict, vagas_pedidas: int | None, contexto_pedido: int | None, livre_gpu: int,
                         livre_host: int, *, kv_cache: str | None = None, kv_pool_tokens: int | None = None,
                         incluir_yarn: bool = False) -> tuple[int, int]:
     """Escolhe a combinação (vagas, contexto) a servir, recusando a que não existe ou não cabe.
 
     @param molde Molde do modelo.
-    @param vagas_pedidas `--slots`, ou None para as vagas padrão do molde.
-    @param contexto_pedido `--context`, ou None para o maior contexto que cabe com essas vagas.
+    @param vagas_pedidas `--slots`, ou None para tentar `molde["vagas_padrao"]` e recuar em ordem decrescente (`4 -> 2 -> 1`).
+    @param contexto_pedido `--context`, ou None para o maior contexto que cabe com as vagas testadas.
     @param livre_gpu Memória livre da GPU com o residente pronto, em bytes.
     @param livre_host RAM física disponível agora, em bytes.
     @param kv_cache Formato do KV cache (`"bf16"` ou `"fp8"`, omitido = padrão do molde).
@@ -490,9 +660,17 @@ def escolher_combinacao(molde: dict, vagas_pedidas: int | None, contexto_pedido:
     @param incluir_yarn Verdadeiro com `--yarn` (desbloqueia contextos estendidos via YaRN).
     @return tuple[int, int] Vagas e contexto.
     @throws SystemExit Combinação não oferecida (com a lista das oferecidas) ou que não cabe (com a memória exigida e a
-            livre); sem contexto pedido, nenhuma das combinações daquelas vagas cabe.
+            livre); com `vagas_pedidas` explícito, recusa se aquela quantidade de vagas não couber.
+    @llmdoc Quando `vagas_pedidas is None`, testa primeiro `molde["vagas_padrao"]` (ex.: `4`) e, se nenhuma combinação
+            couber na memória livre, faz fallback automático pelas demais opções de vagas do molde em ordem decrescente
+            (`4 -> 2 -> 1`), escolhendo o maior `(vagas, contexto)` que cabe.
     """
-    vagas = vagas_pedidas if vagas_pedidas is not None else molde["vagas_padrao"]
+    vagas_padrao = int(molde["vagas_padrao"])
+    if vagas_pedidas is not None:
+        ordem_vagas = [vagas_pedidas]
+    else:
+        todas_vagas = sorted((int(v) for v in molde["opcoes_por_vagas"]), reverse=True)
+        ordem_vagas = [vagas_padrao] + [v for v in todas_vagas if v != vagas_padrao]
     kv_efetivo = kv_cache if kv_cache is not None else kv_cache_padrao(molde)
     if kv_pool_tokens is not None and contexto_pedido is not None and kv_pool_tokens < contexto_pedido:
         raise SystemExit(
@@ -502,14 +680,20 @@ def escolher_combinacao(molde: dict, vagas_pedidas: int | None, contexto_pedido:
     existentes = combinacoes_medidas(molde, kv_cache=kv_efetivo, kv_pool_tokens=kv_pool_tokens,
                                      incluir_yarn=incluir_yarn)
     lista = ", ".join(f"{v}x{c}" for v, c in existentes)
-    candidatas = [(v, c) for v, c in existentes
-                  if v == vagas and (contexto_pedido is None or c == contexto_pedido)
-                  and (kv_pool_tokens is None or c <= kv_pool_tokens)]
+    candidatas: list[tuple[int, int]] = []
+    for vagas_cand in ordem_vagas:
+        candidatas.extend(
+            (v, c) for v, c in existentes
+            if v == vagas_cand and (contexto_pedido is None or c == contexto_pedido)
+            and (kv_pool_tokens is None or c <= kv_pool_tokens)
+        )
     if not candidatas:
+        vagas_ref = vagas_pedidas if vagas_pedidas is not None else vagas_padrao
         if kv_pool_tokens is not None and contexto_pedido is None:
+            alvo_msg = f"{vagas_pedidas} slot(s)" if vagas_pedidas is not None else "any slot count"
             raise SystemExit(
                 f"{molde['modelo']}: --kv-pool ({kv_pool_tokens:,} tokens) is smaller than every available "
-                f"context for {vagas} slot(s) (available: {lista})"
+                f"context for {alvo_msg} (available: {lista})"
             )
         if contexto_pedido is not None and not incluir_yarn:
             prog_raw = (molde.get("programas") or {}).get(str(contexto_pedido))
@@ -518,22 +702,35 @@ def escolher_combinacao(molde: dict, vagas_pedidas: int | None, contexto_pedido:
                     f"{molde['modelo']}: context {contexto_pedido} exceeds native position limit and requires --yarn "
                     f"(opt-in YaRN factor={prog_raw['yarn_fator']}; native available: {lista})"
                 )
-        pedido = f"{vagas} slot(s) of {contexto_pedido} tokens" if contexto_pedido else f"{vagas} slot(s)"
+        if vagas_pedidas is None and contexto_pedido is not None:
+            pedido = f"context of {contexto_pedido} tokens"
+        else:
+            pedido = f"{vagas_ref} slot(s) of {contexto_pedido} tokens" if contexto_pedido else f"{vagas_ref} slot(s)"
         raise SystemExit(f"{molde['modelo']} does not offer {pedido}; available slots x context: {lista}")
+    livre_gtt = _gtt_livre_apu_linux() if sys.platform == "linux" else None
     motivos = []
     for v, c in candidatas:
         medida = memoria_combinacao(molde, v, c, kv_cache=kv_efetivo, kv_pool_tokens=kv_pool_tokens)
         assert medida is not None
-        exige_gpu = (medida["gpu_gib"] + MARGEM_MEMORIA_GIB) * GIB
+        piso_motor_gpu = _piso_exigencia_motor_gpu_bytes(
+            molde, v, c, kv_cache=kv_efetivo, kv_pool_tokens=kv_pool_tokens
+        )
+        exige_gpu = max((medida["gpu_gib"] + MARGEM_MEMORIA_GIB) * GIB, float(piso_motor_gpu))
         exige_host = (medida["host_gib"] + MARGEM_MEMORIA_GIB) * GIB
-        # No Linux o motor põe na RAM o que não cabe na GPU (kernels/host_win/memoria_transbordo_linux.h).
+        # No Linux o motor põe em RAM mapeada via GTT o que não cabe na VRAM (memoria_transbordo_linux.h),
+        # limitado tanto pela RAM disponível quanto pelo GTT livre real (`gtt_total - gtt_used`) no sysfs da APU.
         transborda = max(0, exige_gpu - livre_gpu) if sys.platform == "linux" else 0
-        if transborda and livre_host >= exige_host + transborda:
+        cabe_gtt = (livre_gtt is None) or (transborda <= livre_gtt)
+        if transborda and cabe_gtt and livre_host >= exige_host + transborda:
             return v, c
         if livre_gpu < exige_gpu:
+            detalhe_extra = ""
+            if transborda:
+                detalhe_extra = f" and {livre_host / GIB:.1f} GiB of available RAM"
+                if not cabe_gtt and livre_gtt is not None:
+                    detalhe_extra += f" ({livre_gtt / GIB:.1f} GiB of free GTT)"
             motivos.append(f"{v}x{c}: needs {exige_gpu / GIB:.1f} GiB of free GPU memory with the weights loaded, "
-                           f"this machine has {livre_gpu / GIB:.1f} GiB"
-                           + (f" and {livre_host / GIB:.1f} GiB of available RAM" if transborda else ""))
+                           f"this machine has {livre_gpu / GIB:.1f} GiB" + detalhe_extra)
         elif livre_host < exige_host:
             motivos.append(f"{v}x{c}: needs {exige_host / GIB:.1f} GiB of free RAM, this machine has "
                            f"{livre_host / GIB:.1f} GiB available now")
@@ -541,6 +738,58 @@ def escolher_combinacao(molde: dict, vagas_pedidas: int | None, contexto_pedido:
             return v, c
     raise SystemExit(f"{molde['modelo']}: no slots x context fits this machine ({'; '.join(motivos)}). Choose "
                      f"another with --slots and --context (available: {lista})")
+
+
+def kv_caches_possiveis(molde: dict, kv_cache: str | None) -> tuple[str, ...]:
+    """Formatos de KV cache com que uma combinação pode subir, na ordem em que são tentados.
+
+    @param molde Molde do modelo.
+    @param kv_cache Formato explícito (`"bf16"` ou `"fp8"`), ou None para o padrão do molde.
+    @return tuple[str, ...] Um formato só, ou o padrão seguido de `"fp8"` quando a falta de memória permite recuar.
+    @llmdoc Regra única do recuo de `escolher_combinacao_com_kv` e do rótulo dos perfis no catálogo da troca.
+    """
+    if kv_cache is not None:
+        return (kv_cache,)
+    inicial = kv_cache_padrao(molde)
+    recua = inicial != "fp8" and "fp8" in kv_caches_suportados(molde) and isinstance(molde.get("kv_modelo"), dict)
+    return (inicial, "fp8") if recua else (inicial,)
+
+
+def escolher_combinacao_com_kv(molde: dict, vagas_pedidas: int | None, contexto_pedido: int | None, livre_gpu: int,
+                               livre_host: int, *, kv_cache: str | None = None, kv_pool_tokens: int | None = None,
+                               incluir_yarn: bool = False) -> tuple[int, int, str]:
+    """Escolhe `(vagas, contexto, kv_cache)` a servir, recuando automaticamente para KV FP8 se BF16 não couber.
+
+    @param molde Molde do modelo.
+    @param vagas_pedidas `--slots`, ou None para fallback automático `4 -> 2 -> 1`.
+    @param contexto_pedido `--context`, ou None para o maior contexto que cabe.
+    @param livre_gpu Memória livre da GPU com o residente pronto, em bytes.
+    @param livre_host RAM física disponível agora, em bytes.
+    @param kv_cache Formato explícito (`"bf16"` ou `"fp8"`), ou None para tentar o padrão e recuar a `"fp8"` se faltar GPU/RAM.
+    @param kv_pool_tokens Capacidade total do pool KV em tokens (`--kv-pool`), ou None.
+    @param incluir_yarn Verdadeiro com `--yarn`.
+    @return tuple[int, int, str] `(vagas, contexto, kv_efetivo)`.
+    @throws SystemExit Combinação inexistente ou insuficiente mesmo após fallback a `"fp8"` (ou sem fallback quando
+            `kv_cache` foi fixado explicitamente pelo usuário).
+    @llmdoc Em máquinas de 48 GB e 64 GB, preserva BF16 (`δ = 0`) sempre que ao menos uma combinação elegível couber, e
+            ativa automaticamente `kv_cache="fp8"` quando `kv_cache is None` e o orçamento padrão BF16 exceder a memória
+            livre (ex.: `1x65536` em 48 GB Windows com ~7,05 GiB livres após os pesos, ou `--slots 4` em 64 GB).
+    """
+    kv_inicial, *recuo = kv_caches_possiveis(molde, kv_cache)
+    try:
+        vagas, contexto = escolher_combinacao(
+            molde, vagas_pedidas, contexto_pedido, livre_gpu, livre_host,
+            kv_cache=kv_inicial, kv_pool_tokens=kv_pool_tokens, incluir_yarn=incluir_yarn,
+        )
+        return vagas, contexto, kv_inicial
+    except SystemExit as erro_bf16:
+        if not recuo or "no slots x context fits this machine" not in str(erro_bf16):
+            raise
+        vagas, contexto = escolher_combinacao(
+            molde, vagas_pedidas, contexto_pedido, livre_gpu, livre_host,
+            kv_cache="fp8", kv_pool_tokens=kv_pool_tokens, incluir_yarn=incluir_yarn,
+        )
+        return vagas, contexto, "fp8"
 
 
 def sha256_arquivo(caminho: Path) -> str:
@@ -754,7 +1003,9 @@ def resolver_shard_visao(molde: dict, pasta_pacote: Path,
     if candidato_pacote.is_file() and not variante:
         ok, motivo = validar_shard_visao(candidato_pacote, formato=formato_visao)
         return candidato_pacote, ok, motivo
-    if variante or (molde.get("motor_nativo") == "mistral5" and not molde["artefatos"]):
+    if variante or molde.get("motor_nativo") == "glimmer15" or (
+        molde.get("motor_nativo") == "mistral5" and not molde["artefatos"]
+    ):
         if pasta_pesos is None:
             from .cli import pasta_pesos_raiz
             base_pesos = pasta_pesos_raiz() / molde["modelo"]
@@ -764,6 +1015,49 @@ def resolver_shard_visao(molde: dict, pasta_pacote: Path,
         ok, motivo = validar_shard_visao(candidato_pesos, formato=formato_visao)
         return candidato_pesos, ok, motivo
     return candidato_pacote, False, "file not found"
+
+
+def resolver_pasta_dflash2(molde: dict, pasta_pacote: Path,
+                           pasta_pesos: Path | None = None) -> tuple[Path, bool, str]:
+    """Resolve e valida a pasta do proponente `DFlash2` (`dflash2/`) em `pasta_pacote` ou em `pasta_pesos`.
+
+    @param molde Molde do modelo (`models/engines/<id>.json`).
+    @param pasta_pacote Pasta `kernels/<id>`.
+    @param pasta_pesos Pasta efetiva dos pesos (opcional; padrão `pasta_pesos_raiz() / molde["modelo"]`).
+    @return tuple[Path, bool, str] `(caminho_resolvido, valido, motivo)`.
+    @llmdoc Nos Qwen o drafter vem empacotado em `kernels/<id>/dflash2`; no Muse Glimmer 1.5 o conversor streaming
+            extrai o drafter oficial para `weights/<id>/dflash2`. Consulta primeiro `pasta_pacote` e depois
+            `pasta_pesos`, acusando falta explícita em `conferir_pacote` se nenhum dos dois tiver `config.json` e pesos.
+            Na variante importada, a pasta dela vem primeiro; sem drafter próprio, vale o do modelo base, porque o alvo
+            confere cada token proposto.
+    """
+    rel = molde.get("dflash2")
+    if not rel:
+        return pasta_pacote, False, "dflash2 not configured"
+
+    def _pasta_df2_valida(p: Path) -> bool:
+        if not p.is_dir() or not (p / "config.json").is_file():
+            return False
+        return (
+            (p / "model.safetensors").is_file()
+            or (p / "model.safetensors.index.json").is_file()
+            or any(p.glob("*.safetensors"))
+        )
+
+    if pasta_pesos is None:
+        from .cli import pasta_pesos_raiz
+        base_pesos = pasta_pesos_raiz() / molde["modelo"]
+    else:
+        base_pesos = pasta_pesos
+    cand_pacote = _caminho_relativo(pasta_pacote, rel)
+    cand_pesos = _caminho_relativo(base_pesos, rel)
+    candidatos = (cand_pesos, cand_pacote) if molde.get("variante") else (cand_pacote, cand_pesos)
+    for candidato in candidatos:
+        if _pasta_df2_valida(candidato):
+            return candidato, True, "ok"
+
+    padrao = cand_pesos if molde.get("motor_nativo") == "glimmer15" else cand_pacote
+    return padrao, False, "dflash2 checkpoint missing config.json or safetensors"
 
 
 def conferir_pacote(molde: dict, pasta_pacote: Path, pasta_pesos: Path | None = None) -> list[str]:
@@ -789,6 +1083,10 @@ def conferir_pacote(molde: dict, pasta_pacote: Path, pasta_pesos: Path | None = 
         _, ok, _ = resolver_shard_visao(molde, pasta_pacote, pasta_pesos=pasta_pesos)
         if not ok:
             faltas.append(molde["visao"])
+    if molde.get("dflash2"):
+        _, ok_df2, _ = resolver_pasta_dflash2(molde, pasta_pacote, pasta_pesos=pasta_pesos)
+        if not ok_df2:
+            faltas.append(molde["dflash2"])
     return faltas
 
 
@@ -923,14 +1221,19 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
     motor_nativo = molde.get("motor_nativo")
     if modo_eco:
         modelo_base_eco = molde.get("modelo_base", molde["modelo"])
-        if modelo_base_eco not in ("qwen4-35b-a3b", "qwen3.8-flash-next", "mistral-5-nano") or gdn_mxfp4 == 0:
+        if modelo_base_eco not in ("qwen4-35b-a3b", "qwen3.8-flash-next", "mistral-5-nano", "muse-glimmer-1.5") or (
+            gdn_mxfp4 == 0 and modelo_base_eco not in ("qwen4-35b-a3b", "muse-glimmer-1.5")
+        ):
             raise SystemExit(
-                f"{molde['modelo']}: --eco-mode requires qwen4-35b-a3b, qwen3.8-flash-next or mistral-5-nano "
-                "in --fast mode"
+                f"{molde['modelo']}: --eco-mode requires qwen4-35b-a3b or muse-glimmer-1.5 (normal or --fast), or "
+                "qwen3.8-flash-next / mistral-5-nano in --fast mode"
             )
         if motor_nativo == "mistral5":
             argv = [a for a in argv if not a.startswith("prefill_NPU_lookahead=")]
             argv.append("prefill_NPU_lookahead=maximo")
+        elif motor_nativo == "glimmer15":
+            argv = [a for a in argv if not a.startswith("eco_mode=")]
+            argv.append("eco_mode=sim")
         else:
             argv = [a for a in argv if not a.startswith("prefill_NPU_moe_lotes=")]
             argv.append("prefill_NPU_moe_lotes=eco")
@@ -939,7 +1242,7 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
             f"{molde['modelo']}: this engine supports {', '.join(suportados).upper()} KV cache only "
             f"(pass --kv-cache {suportados[0]})"
         )
-    if kv_cache == "fp8" and motor_nativo != "mistral5":
+    if kv_cache == "fp8" and motor_nativo not in ("mistral5", "glimmer15"):
         tem_m8b = any(a == "prefill_M8B=sim" for a in argv)
         tem_draft_podado = any(a.startswith("draft_selecao=") for a in argv)
         if not tem_m8b or not tem_draft_podado:
@@ -985,14 +1288,20 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
     entrada = {"motor_dll": motor_dll, "manifesto_referencia": str(manifesto), **molde["lote"]}
     if motor_nativo:
         entrada["motor_nativo"] = motor_nativo
-    if kv_cache == "fp8":
-        entrada["kv_cache"] = "fp8"
+    # Sem a opção, o motor do Glimmer sobe em FP8 e os do Qwen em BF16.
+    if kv_cache == "fp8" or motor_nativo == "glimmer15":
+        entrada["kv_cache"] = kv_cache
     if lote_kv_paginas is not None:
         entrada["lote_kv_paginas"] = lote_kv_paginas
     if yarn_fator is not None:
         entrada["yarn_fator"] = yarn_fator
-    if vagas == 1 and molde.get("dflash2"):
-        entrada["dflash2_pesos"] = str(_caminho_relativo(pasta_pacote, molde["dflash2"]))
+    if _deve_habilitar_dflash2_perfil(
+        molde, dados_registro, vagas, contexto, kv_cache=kv_cache, kv_pool_tokens=kv_pool_tokens
+    ):
+        pesos_str = (dados_registro.get("contrato_carga") or {}).get("pesos")
+        pasta_pesos_df2 = Path(pesos_str) if pesos_str else None
+        caminho_df2, _, _ = resolver_pasta_dflash2(molde, pasta_pacote, pasta_pesos=pasta_pesos_df2)
+        entrada["dflash2_pesos"] = str(caminho_df2)
     perfis = {str(vagas): entrada}
     conferir_perfis_vagas(perfis)
     configuracao = pasta_motor / f"{base}.json"

@@ -11,6 +11,7 @@ Responsabilidades:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import subprocess
@@ -21,7 +22,10 @@ from pathlib import Path
 from llm_http_server.contract import REFUSAL_MEDIA_EXCEEDED, InvalidRequest, Media, MediaBudget
 
 from .visao import (FATOR_DIMENSAO, PIXTRAL_FATOR, PIXTRAL_MAX_LADO, PIXTRAL_PATCH, RAZAO_MAXIMA, TAMANHO_PATCH, ErroImagem,
-                    ImagemPreparada, preparar_rgb, preparar_rgb_pixtral)
+                    ImagemPreparada, buscar_preparado, guardar_preparado, preparar_rgb, preparar_rgb_pixtral,
+                    preparar_rgb_vitg14)
+
+FORMATOS_VISAO_PDF = ("qwen", "pixtral", "vit_g14")
 
 TOKENS_PAGINA_MAXIMO = 1400
 """Tokens de imagem de uma página quando sobra espaço: uma folha A4 fica com cerca de 1.200 pixels de altura."""
@@ -46,6 +50,11 @@ class DocumentoPreparado:
 
     partes: tuple[str | ImagemPreparada, ...]
 
+    @property
+    def imagens(self) -> tuple[ImagemPreparada, ...]:
+        """Imagens do documento. @return tuple[ImagemPreparada, ...] Na ordem das páginas."""
+        return tuple(parte for parte in self.partes if isinstance(parte, ImagemPreparada))
+
 
 def _rodar_conversor(dados: bytes, pedidos: list[str]) -> bytes:
     """Executa `conversor_pdf.py` com o PDF na entrada padrão.
@@ -67,21 +76,28 @@ def _rodar_conversor(dados: bytes, pedidos: list[str]) -> bytes:
     return saida.stdout
 
 
+def _validar_formato_pdf(formato: str) -> None:
+    """Valida que `formato` pertence aos formatos de visão suportados para renderização de PDF."""
+    if formato not in FORMATOS_VISAO_PDF:
+        raise ValueError("unsupported vision format for PDF rendering: %r" % (formato,))
+
+
 def tamanho_da_pagina(largura_pt: float, altura_pt: float, tokens: int, formato: str) -> tuple[int, int]:
     """Maior tamanho em pixels de uma página que cabe nos tokens dados.
 
     @param largura_pt largura em pontos.
     @param altura_pt altura em pontos.
     @param tokens teto de tokens de imagem.
-    @param formato `"qwen"` ou `"pixtral"`.
+    @param formato `"qwen"`, `"pixtral"` ou `"vit_g14"`.
     @return tuple[int, int] (largura, altura), múltiplos do bloco de um token (32 ou 28 pixels).
-    @throws ErroImagem página sem área ou com razão de aspecto acima de RAZAO_MAXIMA.
+    @throws ErroImagem página sem área ou com razão de aspecto acima de RAZAO_MAXIMA; ValueError formato desconhecido.
     """
+    _validar_formato_pdf(formato)
     if min(largura_pt, altura_pt) <= 0 or max(largura_pt, altura_pt) / min(largura_pt, altura_pt) > RAZAO_MAXIMA:
         raise ErroImagem("PDF page of %gx%g points cannot be converted to an image" % (largura_pt, altura_pt))
-    bloco = PIXTRAL_FATOR if formato == "pixtral" else FATOR_DIMENSAO
+    bloco = PIXTRAL_FATOR if formato in ("pixtral", "vit_g14") else FATOR_DIMENSAO
     colunas, linhas = math.sqrt(tokens * largura_pt / altura_pt), math.sqrt(tokens * altura_pt / largura_pt)
-    if formato == "pixtral":
+    if formato in ("pixtral", "vit_g14"):
         reducao = min(1.0, PIXTRAL_MAX_LADO / bloco / max(colunas, linhas))
         colunas, linhas = colunas * reducao, linhas * reducao
     return max(1, int(colunas)) * bloco, max(1, int(linhas)) * bloco
@@ -93,15 +109,19 @@ def _imagem_da_pagina(rgb: bytes | None, largura: int, altura: int, formato: str
     @param rgb pixels RGB de 8 bits, ou None na contagem de tokens.
     @param largura largura em pixels.
     @param altura altura em pixels.
-    @param formato `"qwen"` ou `"pixtral"`.
+    @param formato `"qwen"`, `"pixtral"` ou `"vit_g14"`.
     @return ImagemPreparada completa, ou só de cabeçalho sem os pixels.
     """
+    _validar_formato_pdf(formato)
     if rgb is None:
-        patch = PIXTRAL_PATCH if formato == "pixtral" else TAMANHO_PATCH
+        patch = PIXTRAL_PATCH if formato in ("pixtral", "vit_g14") else TAMANHO_PATCH
         return ImagemPreparada(None, (1, altura // patch, largura // patch), b"", altura, largura, formato=formato)
     import numpy as np
 
-    preparar = preparar_rgb_pixtral if formato == "pixtral" else preparar_rgb
+    preparar = (
+        preparar_rgb_pixtral if formato == "pixtral"
+        else (preparar_rgb_vitg14 if formato == "vit_g14" else preparar_rgb)
+    )
     return preparar(np.frombuffer(rgb, dtype=np.uint8).reshape(altura, largura, 3), altura, largura)
 
 
@@ -137,12 +157,13 @@ def _converter_paginas(dados: bytes, tamanhos: list[list[float]], numeros: tuple
     @throws ErroImagem página que não pode ser convertida; nesse caso nada foi reservado.
     @llmdoc As páginas dividem por igual os tokens livres, até TOKENS_PAGINA_MAXIMO cada uma.
     """
+    _validar_formato_pdf(formato)
     livres = orcamento.capabilities.max_media_tokens - orcamento.tokens
     teto = min(TOKENS_PAGINA_MAXIMO, livres // len(numeros))
     medidas = {numero: tamanho_da_pagina(*tamanhos[numero - 1], teto, formato) for numero in numeros}
     pixels = None if orcamento.count_only else _rodar_conversor(
         dados, ["%d:%d:%d" % (numero, *medida) for numero, medida in medidas.items()])
-    bloco = PIXTRAL_FATOR if formato == "pixtral" else FATOR_DIMENSAO
+    bloco = PIXTRAL_FATOR if formato in ("pixtral", "vit_g14") else FATOR_DIMENSAO
     paginas, inicio = {}, 0
     for numero, (largura, altura) in medidas.items():
         orcamento.reserve((largura // bloco) * (altura // bloco))
@@ -164,6 +185,31 @@ def preparar_pdf(midia: Media, orcamento: MediaBudget, formato: str) -> Document
     @llmdoc Num PDF que também tem texto, a página escaneada que não cabe vira AVISO_PAGINA_NAO_LIDA, e a que o PDFium não converte
             vira AVISO_PAGINA_COM_ERRO: recusar o arquivo perderia o texto dele. O PDFium pode contar outro número de páginas que o
             servidor num arquivo malformado, e aí a posição das páginas não é confiável: conta como falha de conversão.
+
+            O documento convertido fica no cache de imagens (`visao.guardar_preparado`), porque o cliente reenvia o arquivo a cada
+            turno. Os tokens livres entram na chave: o tamanho das páginas depende deles. Contagem e falha de conversão não são guardadas.
+    """
+    _validar_formato_pdf(formato)
+    chave = ("pdf", formato, orcamento.capabilities.max_media_tokens - orcamento.tokens, midia.page_texts, midia.scanned_pages,
+             len(midia.data), hashlib.blake2b(midia.data, digest_size=16).digest())
+    if not orcamento.count_only and (pronto := buscar_preparado(chave)) is not None:
+        for imagem in pronto.imagens:
+            orcamento.reserve(imagem.tokens)
+        return pronto
+    documento, completo = _montar_documento(midia, orcamento, formato)
+    if completo and documento.imagens and not orcamento.count_only:
+        guardar_preparado(chave, documento, documento.imagens)
+    return documento
+
+
+def _montar_documento(midia: Media, orcamento: MediaBudget, formato: str) -> tuple[DocumentoPreparado, bool]:
+    """Mede e converte as páginas escaneadas e monta o documento na ordem das páginas.
+
+    @param midia PDF entregue pelo servidor.
+    @param orcamento orçamento de mídia do pedido, em que os tokens das páginas são reservados.
+    @param formato `"qwen"`, `"pixtral"` ou `"vit_g14"`.
+    @return tuple[DocumentoPreparado, bool] o documento e se nenhuma conversão falhou.
+    @throws os de `preparar_pdf`.
     """
     if not midia.page_texts:
         tamanhos = _medir_paginas(midia.data)
@@ -175,7 +221,7 @@ def preparar_pdf(midia: Media, orcamento: MediaBudget, formato: str) -> Document
                                  "tokens, and %d of the %d of a request are free; send fewer pages"
                                  % (len(numeros), cabem, TOKENS_PAGINA_MINIMO, limite - orcamento.tokens, limite))
         paginas = _converter_paginas(midia.data, tamanhos, numeros, orcamento, formato)
-        return DocumentoPreparado(tuple(paginas[numero] for numero in numeros))
+        return DocumentoPreparado(tuple(paginas[numero] for numero in numeros)), True
     lidas, aviso = midia.scanned_pages[:_paginas_que_cabem(orcamento)], AVISO_PAGINA_NAO_LIDA
     paginas = {}
     if lidas:
@@ -193,4 +239,4 @@ def preparar_pdf(midia: Media, orcamento: MediaBudget, formato: str) -> Document
             partes.append(texto)
         if numero in midia.scanned_pages:
             partes.append(paginas.get(numero, aviso))
-    return DocumentoPreparado(tuple(partes))
+    return DocumentoPreparado(tuple(partes)), aviso != AVISO_PAGINA_COM_ERRO

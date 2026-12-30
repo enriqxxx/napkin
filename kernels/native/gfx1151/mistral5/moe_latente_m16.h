@@ -58,8 +58,8 @@ __device__ __forceinline__ uint32_t par_bf16_para_par_f16(uint32_t par_bf16) {
 __device__ __forceinline__ float sqrelu_clamp_seguro_m5(float x) {
     constexpr float LIMITE = dimensoes_mistral5::SQRELU_TANH_CLAMP;  // potência de 2: a divisão vira produto exato
     if (!isfinite(x)) return isnan(x) ? x : ((x > 0.0f) ? x : 0.0f);
-    const float clamped = LIMITE * tanhf(x / LIMITE);
-    const float r = (clamped > 0.0f) ? clamped : 0.0f;
+    const float limitado = LIMITE * tanhf(x / LIMITE);
+    const float r = (limitado > 0.0f) ? limitado : 0.0f;
     return r * r;
 }
 

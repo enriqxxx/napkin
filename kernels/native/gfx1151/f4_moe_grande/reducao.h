@@ -946,8 +946,13 @@ __device__ __forceinline__ void executar_item_reducao(Agrupamento a, Bancos b, S
  *   amdgpu_waves_per_eu(12) pede ao alocador pelo menos 12 ondas por SIMD (no máximo 120 VGPR no gfx1151, arquivo de
  *   1536 VGPR com grânulo de 24): com blocos de TAMANHO_BLOCO_REDUCAO threads, cabem 6 CTAs por WGP, o mesmo limite da LDS.
  */
+#if defined(__gfx1151__)
+constexpr int ONDAS_SIMD_REDUCAO_MOE = 12;
+#else
+constexpr int ONDAS_SIMD_REDUCAO_MOE = 8;
+#endif
 template <bool ESPERAR_PORTA = false>
-static __global__ __launch_bounds__(TAMANHO_BLOCO_REDUCAO) __attribute__((amdgpu_waves_per_eu(12)))
+static __global__ __launch_bounds__(TAMANHO_BLOCO_REDUCAO) __attribute__((amdgpu_waves_per_eu(ONDAS_SIMD_REDUCAO_MOE)))
 void calcular_reducao(Agrupamento a, Bancos b, Saidas s, uint32_t tokens) {
     __shared__ uint4 memoria[UINT4_LDS_REDUCAO];
     __shared__ uint4 tabela_linhas[TOKENS_POR_FAIXA / 4];

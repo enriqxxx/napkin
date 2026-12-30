@@ -1361,6 +1361,7 @@ static __global__ void exportar_estado_gdn(BuffersGDN buffers, const float* hist
 }
 
 } // namespace megakernel::prefill_recorrencias
+#include "../topologia_wgp.h"
 namespace megakernel::prefill_recorrencias {
 
 /**
@@ -1449,19 +1450,21 @@ inline uint32_t executar_gdn_bloco(const ContratoBloco& contrato, BuffersGDN buf
     if (sobreposicao.lancarEntrada) {
         if (!metade || !buffers.projecaoBlocada || controle.registros != 0)
             throw std::invalid_argument("split GDN input outside the fused-ends cut");
-        const uint32_t inicioHistorico = uint32_t(controle.historico);
-        const auto krnCompact = buffers.vzBlocadaBF16
-            ? recorrer_gdn_bloco_extremos_compactados_vz_bf16
-            : recorrer_gdn_bloco_extremos_compactados;
-        hipLaunchKernelGGL(krnCompact, dim3(CTAS_COMPACTADAS_GDN), dim3(THREADS_GDN), 0,
-                          fluxo, buffers, inicioHistorico, 0u, metade);
-        conferir_lancamento_gdn(hipGetLastError());
-        sobreposicao.lancarEntrada(sobreposicao.contextoEntrada, metade, contrato.tokens - metade);
-        hipLaunchKernelGGL(krnCompact, dim3(CTAS_COMPACTADAS_GDN), dim3(THREADS_GDN), 0,
-                          fluxo, buffers, inicioHistorico, metade, contrato.tokens - metade);
-        conferir_lancamento_gdn(hipGetLastError());
-        sobreposicao.lancar(sobreposicao.contexto, 0, metade);
-        return 4;
+        if (megakernel::topologia_wgp::wgps_dispositivo_atual() >= 20u) {
+            const uint32_t inicioHistorico = uint32_t(controle.historico);
+            const auto krnCompact = buffers.vzBlocadaBF16
+                ? recorrer_gdn_bloco_extremos_compactados_vz_bf16
+                : recorrer_gdn_bloco_extremos_compactados;
+            hipLaunchKernelGGL(krnCompact, dim3(CTAS_COMPACTADAS_GDN), dim3(THREADS_GDN), 0,
+                              fluxo, buffers, inicioHistorico, 0u, metade);
+            conferir_lancamento_gdn(hipGetLastError());
+            sobreposicao.lancarEntrada(sobreposicao.contextoEntrada, metade, contrato.tokens - metade);
+            hipLaunchKernelGGL(krnCompact, dim3(CTAS_COMPACTADAS_GDN), dim3(THREADS_GDN), 0,
+                              fluxo, buffers, inicioHistorico, metade, contrato.tokens - metade);
+            conferir_lancamento_gdn(hipGetLastError());
+            sobreposicao.lancar(sobreposicao.contexto, 0, metade);
+            return 4;
+        }
     }
     const dim3 grade_estado(
         (dimensoes_modelo::GDN_CABECAS_V * dimensoes_modelo::GDN_DIM_CABECA * dimensoes_modelo::GDN_DIM_CABECA + 255) / 256);
@@ -1483,6 +1486,10 @@ inline uint32_t executar_gdn_bloco(const ContratoBloco& contrato, BuffersGDN buf
             hipLaunchKernelGGL(recorrer_gdn_bloco, dim3(GRUPOS_GDN), dim3(THREADS_GDN), 0, fluxo,
                               buffers, entrada, saida, inicio, fim - inicio);
         conferir_lancamento_gdn(hipGetLastError());
+        if (sobreposicao.lancarEntrada && metade && inicio == 0u) {
+            sobreposicao.lancarEntrada(sobreposicao.contextoEntrada, metade, contrato.tokens - metade);
+            ++lancamentos;
+        }
         if (metade && inicio == metade) {
             sobreposicao.lancar(sobreposicao.contexto, 0, metade);
             ++lancamentos;

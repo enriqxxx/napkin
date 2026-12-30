@@ -24,6 +24,11 @@ constexpr uint32_t ESPECIALISTAS = dimensoes_modelo::MOE_LINHAS_ROTEADOR;
 constexpr uint32_t ROTEADOS = dimensoes_modelo::EXPERTS;
 constexpr uint32_t ESCOLHAS = dimensoes_modelo::TOPK;
 constexpr uint32_t PARCELAS = dimensoes_modelo::MOE_PARCELAS;
+/** Linhas de `OCULTO` floats por token reservadas em `s.parcelas` (`MOE_PARCELAS`): a redução acumula no lugar em
+ *  `[M][PASSO_ACUMULADOR]`, a cópia FP16 ocupa o fim e o miolo abriga `AreasVRAMMoENPU`. No Qwen4 (`PARCELAS == 9`),
+ *  `6` linhas por token cobrem todos os planos padrão e `--eco-mode` (`<= 5,58`) devolvendo `192 MiB` em `M = 8192`,
+ *  enquanto o Flash-Next (`PARCELAS == 11`) permanece intocado em `11`. */
+constexpr uint32_t LINHAS_ARENA_PARCELAS = (PARCELAS <= 9u) ? 6u : PARCELAS;
 constexpr uint32_t TOKENS_MAXIMOS = 32768;
 constexpr uint32_t TOKENS_POR_GRUPO = 128;
 constexpr uint32_t TOKENS_POR_FAIXA = 64;
@@ -153,14 +158,14 @@ constexpr size_t bytes_ativacao_FP16(uint32_t tokens) {
 /**
  * Deslocamento, em bytes a partir do início da área de parcelas, da cópia FP16 permutada da entrada.
  * @param tokens quantidade de tokens do bloco
- * @return PARCELAS*M*OCULTO*4 − bytes_ativacao_FP16(M): a cópia ocupa o fim da área de parcelas
+ * @return LINHAS_ARENA_PARCELAS*M*OCULTO*4 − bytes_ativacao_FP16(M): a cópia ocupa o fim da área de parcelas
  * @throws Não lança.
- * @llmdoc A área de parcelas tem PARCELAS*M*OCULTO palavras F32 (dimensionar). A redução só usa o começo
+ * @llmdoc A área de parcelas tem LINHAS_ARENA_PARCELAS*M*OCULTO palavras F32 (dimensionar). A redução só usa o começo
  *   (acumulador [M][PASSO_ACUMULADOR] e controle), longe do fim. Entre a cauda do roteador (que grava a cópia) e a
  *   porta (que a lê) só rodam os kernels da CSR, que não tocam as parcelas. O valor é múltiplo de 256 B.
  */
 constexpr size_t deslocamento_ativacao_FP16(uint32_t tokens) {
-    return size_t(tokens) * PARCELAS * OCULTO * sizeof(float) - bytes_ativacao_FP16(tokens);
+    return size_t(tokens) * LINHAS_ARENA_PARCELAS * OCULTO * sizeof(float) - bytes_ativacao_FP16(tokens);
 }
 static_assert(deslocamento_ativacao_FP16(1) % 256 == 0,
     "the FP16 copy of the input starts aligned to 256 B for every M");
@@ -350,7 +355,7 @@ inline Dimensoes dimensionar(uint32_t tokens) {
     const uint32_t grupos = (tokens + TOKENS_POR_GRUPO - 1) / TOKENS_POR_GRUPO;
     return {grupos, uint32_t((linhas + TOKENS_POR_FAIXA - 1) / TOKENS_POR_FAIXA + ESPECIALISTAS - 1),
             size_t(grupos) * ESPECIALISTAS, linhas, linhas * PASSO_INTERMEDIARIO,
-            linhas * OCULTO, size_t(tokens) * OCULTO};
+            size_t(tokens) * LINHAS_ARENA_PARCELAS * OCULTO, size_t(tokens) * OCULTO};
 }
 
 /**

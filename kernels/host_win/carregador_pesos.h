@@ -358,8 +358,12 @@ inline ResumoCarga carregar_pesos(const Plano& p,const std::filesystem::path& pa
                     size_t z=a+1;
                     while(z<lista.size()) {
                         const auto& y=lista[z]->first;
-                        if(y.inicio<fim || y.inicio-fim>VAO_MAXIMO_LEITURA || y.inicio+y.bytes-ini>JANELA_LEITURA) break;
-                        fim=y.inicio+y.bytes;++z;
+                        const uint64_t y_fim=y.inicio+y.bytes;
+                        const uint64_t novo_fim=std::max(fim,y_fim);
+                        if(y.inicio>fim && y.inicio-fim>VAO_MAXIMO_LEITURA) break;
+                        if(y.inicio!=lista[z-1]->first.inicio && novo_fim-ini>JANELA_LEITURA) break;
+                        fim=novo_fim;
+                        ++z;
                     }
                     const uint64_t base=ini/ALINHAMENTO_LEITURA*ALINHAMENTO_LEITURA;
                     const uint64_t n=(fim-base+ALINHAMENTO_LEITURA-1)/ALINHAMENTO_LEITURA*ALINHAMENTO_LEITURA;
@@ -378,12 +382,19 @@ inline ResumoCarga carregar_pesos(const Plano& p,const std::filesystem::path& pa
                         if(da.banco!=db.banco) return da.banco<db.banco;
                         return da.desl<db.desl;
                     });
+                    for(size_t pos=a;pos<z;++pos) {
+                        if(pos==a || lista[pos]->first.inicio!=lista[pos-1]->first.inicio ||
+                           lista[pos]->first.bytes!=lista[pos-1]->first.bytes) {
+                            q.bytes_lidos+=lista[pos]->first.bytes;
+                        }
+                    }
                     for(const size_t k:ordem) {
                         const auto& x=lista[k]->first;const auto& d=lista[k]->second;
-                        const bool tem_escala=d.t==Transformacao::INT8_CANAL || d.t==Transformacao::MXFP4_DENSA_BF16;
+                        const bool tem_escala=d.t==Transformacao::INT8_CANAL ||
+                                              d.t==Transformacao::MXFP4_DENSA_BF16 ||
+                                              d.t==Transformacao::MXFP4_EXPERT_BF16;
                         if(!p.bancos[d.banco].endereco || (tem_escala && !p.bancos[d.banco_escala].endereco)) {
                             ++q.tensores_sem_banco; continue; }  // banco fora do modo pedido (bancos=estado)
-                        q.bytes_lidos+=x.bytes;
                         transformar_tensor(x,d,dados+(x.inicio-base),area,subir);
                         switch(d.t) {
                             case Transformacao::BRUTO: ++q.bruto;break;

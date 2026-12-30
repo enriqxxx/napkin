@@ -6,8 +6,8 @@ Responsabilidades:
 - Conferir o contrato exato da torre visual Pixtral (prefixos `vision_encoder.`, `patch_merger.`,
   `pre_mm_projector_norm.` e `vision_language_adapter.`, 30 camadas ViT `dim=2048`, `patch=14`, `hidden=6144`,
   `out=3072`, `3.339.231.232 B` = `3,110 GiB` em BF16);
-- Extrair em streaming (HTTP Range, sem baixar os 55,8 GiB de texto) a torre visual Pixtral para
-  `torre_visao.safetensors` + recibo `torre_visao.json` com gravação atômica (`.parcial` + `fsync` + `os.replace`),
+- Extrair em streaming a torre visual Pixtral, dos pesos já baixados ou por HTTP Range (sem baixar os 55,8 GiB de
+  texto), para `torre_visao.safetensors` + recibo `torre_visao.json` com gravação atômica (`.parcial` + `fsync` + `os.replace`),
   trava exclusiva de pasta e cancelamento limpo em caso de erro.
 
 @package napkin.converters.conversor_mistral5
@@ -306,10 +306,59 @@ class FonteMistral5:
         raise RuntimeError(f"HTTP fetch failed after 5 attempts ({url}): {ultimo_erro}")
 
 
-def ler_cabecalho_safetensors(fonte: FonteMistral5, shard: str) -> tuple[int, dict]:
+class PastaMistral5:
+    """Leitura por faixa de bytes do checkpoint oficial já baixado, com a mesma interface de `FonteMistral5`."""
+
+    def __init__(self, pasta: Path) -> None:
+        """Guarda a pasta. @param pasta Pasta dos pesos (`weights/<id>`). @return None"""
+        self.pasta = Path(pasta)
+        self.base = str(self.pasta)
+
+    def ler_tudo(self, arquivo: str, cancelar: threading.Event | None = None) -> bytes:
+        """Lê um arquivo pequeno. @param arquivo Nome. @param cancelar Sem uso no disco. @return bytes Conteúdo."""
+        return (self.pasta / arquivo).read_bytes()
+
+    def ler_faixa(self, arquivo: str, inicio: int, tamanho: int,
+                  cancelar: threading.Event | None = None) -> bytes:
+        """Lê exatamente `tamanho` bytes a partir de `inicio`.
+
+        @param arquivo nome do shard `.safetensors`.
+        @param inicio deslocamento inicial em bytes.
+        @param tamanho quantidade exata de bytes.
+        @param cancelar evento opcional de cancelamento.
+        @return bytes bloco lido.
+        @throws RuntimeError arquivo mais curto que a faixa pedida, ou leitura cancelada.
+        """
+        if cancelar is not None and cancelar.is_set():
+            raise RuntimeError("cancelled")
+        with open(self.pasta / arquivo, "rb") as arq:
+            arq.seek(inicio)
+            dados = arq.read(tamanho)
+        if len(dados) != tamanho:
+            raise RuntimeError(f"{self.pasta / arquivo} is truncated")
+        return dados
+
+
+def tem_shards_da_visao(pasta: Path) -> bool:
+    """Diz se a pasta de pesos tem os arquivos de onde a torre Pixtral pode ser extraída sem baixar nada.
+
+    @param pasta pasta dos pesos (`weights/<id>`).
+    @return bool verdadeiro com `params.json`, o índice e todos os shards que o índice cita para a visão.
+    @throws ValueError índice que não é JSON.
+    """
+    pasta = Path(pasta)
+    indice = pasta / "consolidated.safetensors.index.json"
+    if not indice.is_file() or not (pasta / "params.json").is_file():
+        return False
+    mapa = json.loads(indice.read_text(encoding="utf-8")).get("weight_map") or {}
+    shards = {shard for nome, shard in mapa.items() if eh_tensor_visao_pixtral(nome)}
+    return bool(shards) and all((pasta / shard).is_file() for shard in shards)
+
+
+def ler_cabecalho_safetensors(fonte: FonteMistral5 | PastaMistral5, shard: str) -> tuple[int, dict]:
     """Lê apenas o cabeçalho JSON de um shard `.safetensors` (8 bytes + JSON).
 
-    @param fonte fonte HTTP Range.
+    @param fonte fonte HTTP Range ou pasta local.
     @param shard nome do arquivo shard.
     @return tuple[int, dict] `(offset_inicio_dados, dicionario_cabecalho)`.
     @throws ValueError se o tamanho do cabeçalho for inválido ou o JSON não for um objeto.
@@ -324,10 +373,10 @@ def ler_cabecalho_safetensors(fonte: FonteMistral5, shard: str) -> tuple[int, di
     return 8 + tam_cab, cab
 
 
-def planejar_torre_visao_pixtral(fonte: FonteMistral5) -> PlanoVisaoPixtral:
+def planejar_torre_visao_pixtral(fonte: FonteMistral5 | PastaMistral5) -> PlanoVisaoPixtral:
     """Valida `params.json` + índice + cabeçalhos dos shards e monta o plano exato de `torre_visao.safetensors`.
 
-    @param fonte fonte HTTP Range do checkpoint Mistral 5 Nano.
+    @param fonte fonte HTTP Range ou pasta local do checkpoint Mistral 5 Nano.
     @return PlanoVisaoPixtral plano validado com os 276 tensores BF16 (`3.339.231.232 B`).
     @throws ValueError se dimensões, contagem de tensores, dtype BF16 ou soma de bytes divergirem.
     @llmdoc Lê somente os cabeçalhos dos shards que efetivamente contêm tensores da torre visual Pixtral.
@@ -467,19 +516,21 @@ def extrair_torre_visao_mistral5(
     *,
     repositorio: str,
     revisao: str,
+    pasta_pesos: Path | None = None,
 ) -> Path:
     """Extrai em streaming os 276 tensores BF16 (`3,110 GiB`) da torre Pixtral para `destino/torre_visao.safetensors`.
 
     @param destino pasta de saída onde `torre_visao.safetensors` e `torre_visao.json` serão gravados.
     @param repositorio id do repositório no Hugging Face.
     @param revisao commit do repositório.
+    @param pasta_pesos pesos já baixados de onde ler (`tem_shards_da_visao`), ou None para baixar do repositório.
     @return Path caminho final de `torre_visao.safetensors`.
     @throws RuntimeError em falta de disco, erro de leitura ou verificação final inconsistente.
     @llmdoc Grava atomicamente em `.parcial`, chama `flush` + `os.fsync`, verifica tamanho exato e promove com
             `os.replace`, limpando `.parcial` e cancelando todos os workers em qualquer exceção.
     """
     pasta = Path(destino)
-    fonte = FonteMistral5(repositorio, revisao)
+    fonte = FonteMistral5(repositorio, revisao) if pasta_pesos is None else PastaMistral5(pasta_pesos)
     plano = planejar_torre_visao_pixtral(fonte)
 
     with _trava_pasta(pasta):
@@ -535,7 +586,7 @@ def extrair_torre_visao_mistral5(
             recibo = {
                 "version": VERSAO_EXTRATOR_VISAO,
                 "source": fonte.base,
-                "revision": revisao,
+                "revision": revisao if pasta_pesos is None else None,
                 "tensors": len(plano.tensores),
                 "data_bytes": plano.bytes_dados,
                 "file_bytes": plano.tamanho_arquivo_final,

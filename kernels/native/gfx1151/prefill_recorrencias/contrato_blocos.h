@@ -60,11 +60,7 @@ struct ContratoBloco {
  *   seleção em ladrilhos de selecao_QSA_ladrilhos.h. O consumidor deve preencher comprimentos[r]=posicao+r e usar uma tabela de páginas única.
  *   Partes/tiles não são escolhidos aqui: alterá-los muda a ordem da atenção.
  *   A janela só agrupa linhas M independentes por lançamento e dimensiona os
- *   temporários por janela; não entra na ordem de nenhuma redução. Acima de 32.768 tokens (g > 8192) e com janela de
- *   entrada >= 256, a janela interna j é limitada a max(256, (16777216 / g) & ~15) para manter o banco de escores em
- *   ~64 MiB até 256k e em 256 MiB em 1M (economizando 1,73 GiB de VRAM permanente e eliminando dezenas de GiB de tráfego
- *   DRAM por chamada M8B, com δ = 0 bit-exato), preservando escores >= 16777216 e ids/contagens dimensionados para m
- *   de modo 100% monotônico e idempotente para o planejador de arena. Parciais
+ *   temporários por janela; não entra na ordem de nenhuma redução. Parciais
  *   globais só existem com janela efetiva ≤ JANELA_MAXIMA_PARCIAIS; acima disso
  *   ficam com zero elementos e a cadeia QSA usa a atenção fundida à combinação
  *   (o executar_qsa_bloco recusa o caminho de quatro etapas sem elas).
@@ -83,6 +79,9 @@ inline ContratoBloco montar_contrato_bloco(uint32_t tokens, uint32_t posicao,
     // Uma coluna alocada mesmo sem grupo completo: a seleção ignora escores
     // quando todos os tokens cabem no orçamento de atenção.
     const size_t g = grupos ? grupos : 1;
+    // Acima do orçamento de 16M escores (64 MiB), fatia a janela interna QSA em múltiplos de 16 (>= 256)
+    // para evitar 2,00 GiB de banco temporário e 40+ GiB de spill DRAM por sub-bloco em 512k..1M (delta = 0),
+    // mantendo j_ids = m para monotonicidade e idempotência exatas de TEMP_RECORRENCIAS.
     constexpr size_t ORCAMENTO_ESCORES_JANELA = 16777216u;
     size_t j = j_orig;
     size_t escores_elem = j * g;

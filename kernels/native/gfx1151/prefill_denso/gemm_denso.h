@@ -64,6 +64,7 @@
 #include <hip/hip_runtime.h>
 #include "contrato_denso.h"
 #include "../dimensoes_modelo.h"
+#include "../mxfp4_delta_e8m0.h"
 
 namespace megakernel::prefill_denso {
 
@@ -453,8 +454,13 @@ constexpr bool ladrilho_N256_K64_denso(int linhas, int colunas, int passoK, Modo
  *   (INT8), com 0 B/lane de spill; HC_CIMA_N256, com o normado pedido durante o laço, também cabe no teto.
  */
 constexpr int ondas_minimas_denso(int linhas, int colunas, int passoK, ModoSaidaDensa modo) {
+#if defined(__gfx1151__)
     return banco_unico_HC_cima_denso(linhas, colunas, modo) ? 10 :
            ladrilho_N256_K64_denso(linhas, colunas, passoK, modo) ? 8 : 1;
+#else
+    return banco_unico_HC_cima_denso(linhas, colunas, modo) ? 7 :
+           ladrilho_N256_K64_denso(linhas, colunas, passoK, modo) ? 5 : 1;
+#endif
 }
 
 /**
@@ -688,10 +694,9 @@ __device__ __forceinline__ void priorizar_gravacao_denso() {
  *   exige normado e saidaBF16 disjuntos, então antecipar as cargas não muda nenhum valor lido. As contas são as de
  *   sempre, na mesma ordem, com sigmoide_exata no lugar da divisão sobre a exponencial.
  */
-template <int MT, int NT, int KT, int FN, int S, ModoSaidaDensa MODO, bool PROPRIO = false, bool PESO_MXFP4 = false>
-__global__ void __launch_bounds__(limite_threads_denso(32 * (MT / 32) * (NT / (16 * FN))),
-                                  ondas_minimas_denso(MT, NT, KT, MODO))
-gemm_denso_blocos(const ParametrosDensos p) {
+template <int MT, int NT, int KT, int FN, int S, ModoSaidaDensa MODO, bool PROPRIO, bool PESO_MXFP4,
+          bool ESCALA_DELTA_E8M0>
+__device__ __forceinline__ void gemm_denso_blocos_corpo(const ParametrosDensos& p, uint16_t* lds) {
     constexpr int FM = 2, WM = MT / 32, WN = NT / (16 * FN), THREADS = 32 * WM * WN;
     constexpr int C = KT / 8, SUB = KT / 16;
     constexpr int PEDACOS_A = MT * C, UNIDADES_B = NT * KT / 16;
@@ -702,7 +707,8 @@ gemm_denso_blocos(const ParametrosDensos p) {
     constexpr bool MEIA_FATIA_MXFP4 = PESO_MXFP4 && (GRUPOS_B_MXFP4 * 2 == THREADS);
     constexpr int UNIDADES_B_MXFP4 = MEIA_FATIA_MXFP4 ? THREADS : GRUPOS_B_MXFP4;
     constexpr int BPT_MXFP4 = PESO_MXFP4 ? (UNIDADES_B_MXFP4 / THREADS) : 1;
-    constexpr int CARGAS_EM_VOO = PESO_MXFP4 ? (APT + 2 * BPT_MXFP4) : (APT + BPT);
+    constexpr int CARGAS_EM_VOO =
+        PESO_MXFP4 ? (ESCALA_DELTA_E8M0 ? (APT + BPT_MXFP4) : (APT + 2 * BPT_MXFP4)) : (APT + BPT);
     constexpr int N_B_INT8 = PESO_MXFP4 ? 1 : BPT;
     constexpr bool QUARTETO = MODO == ModoSaidaDensa::HC_CIMA;
     constexpr bool PROJECAO_BLOCADA = MODO == ModoSaidaDensa::F32_GDN_BLOCADA;
@@ -748,7 +754,6 @@ gemm_denso_blocos(const ParametrosDensos p) {
     static_assert(LDS_MEIOS * 2 <= 65536 && THREADS <= 1024, "maximum resources per block");
     static_assert(S == 1 || S == 4 || S == 8, "production split-K or Trilha B (S4)");
     static_assert(!QUARTETO || (FN == 4 && S == 1), "quartet uses four fragments and whole K");
-    __shared__ __attribute__((aligned(16))) uint16_t lds[LDS_MEIOS];
     const int tid = int(threadIdx.x), onda = tid >> 5, lane = tid & 31;
     const int colunaLane = lane & 15, metade = lane >> 4;
     const int wm = onda % WM, wn = onda / WM;
@@ -796,8 +801,10 @@ gemm_denso_blocos(const ParametrosDensos p) {
         if constexpr (PESO_MXFP4) {
             recursoB = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.pesoMXFP4), 0,
                 uint32_t((nEfetivo + 15) >> 4) * uint32_t(passoLadrilhoB), CAMPOS_RECURSO);
-            recursoE = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.escalaE8M0), 0,
-                uint32_t(nEfetivo) * uint32_t(p.k >> 5), CAMPOS_RECURSO);
+            if constexpr (!ESCALA_DELTA_E8M0) {
+                recursoE = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.escalaE8M0), 0,
+                    uint32_t(nEfetivo) * uint32_t(p.k >> 5), CAMPOS_RECURSO);
+            }
         } else {
             recursoB = __builtin_amdgcn_make_buffer_rsrc(const_cast<int8_t*>(p.peso), 0,
                 uint32_t(p.n) * uint32_t(passoLinhaB), CAMPOS_RECURSO);
@@ -837,6 +844,13 @@ gemm_denso_blocos(const ParametrosDensos p) {
                                  uint32_t(pedaco * 8)) * uint32_t(sizeof(uint16_t));
         destinosA[u] = deslocamento_denso<KT>(linha, pedaco);
     }
+    [[maybe_unused]] mxfp4_delta_e8m0::VisaoDeltaE8M0 visaoDelta{};
+    [[maybe_unused]] uint32_t tileOffDelta = 0u;
+    if constexpr (PESO_MXFP4 && ESCALA_DELTA_E8M0) {
+        const uint8_t* const baseEscala = p.escalaE8M0 - size_t(p.linhasPuladasMXFP4) * size_t(p.k >> 5);
+        visaoDelta = mxfp4_delta_e8m0::abrir_visao_delta_e8m0(baseEscala);
+        tileOffDelta = uint32_t(p.linhasPuladasMXFP4 >> 4);
+    }
     if constexpr (PESO_MXFP4) {
         const size_t gruposK = size_t(p.k >> 5);
         #pragma unroll
@@ -850,14 +864,18 @@ gemm_denso_blocos(const ParametrosDensos p) {
                 const int linhaLimitada = menor_denso(n0 + linha, nEfetivo - 1);
                 const size_t tileAbs = size_t(linhaLimitada >> 4);
                 const size_t l16Abs = size_t(linhaLimitada & 15);
-                const size_t baseE0 = tileAbs * gruposK * 16u + l16Abs;
-                const size_t baseEIni = (tileAbs * gruposK + size_t(kInicial >> 5)) * 16u + l16Abs;
                 const size_t baseB0 = tileAbs * passoLadrilhoB + l16Abs * 16u;
                 fontesBMX[u] = p.pesoMXFP4 + baseB0 + size_t(kInicial >> 5) * 256u + size_t(metadeGrupo * 8);
-                fontesEMX[u] = p.escalaE8M0 + baseEIni;
+                if constexpr (!ESCALA_DELTA_E8M0) {
+                    const size_t baseE0 = tileAbs * gruposK * 16u + l16Abs;
+                    const size_t baseEIni = (tileAbs * gruposK + size_t(kInicial >> 5)) * 16u + l16Abs;
+                    fontesEMX[u] = p.escalaE8M0 + baseEIni;
+                    if constexpr (ORIGEM_UNIFORME || CARGA_BUFFER_GDN) {
+                        deslocamentosEMX[u] = uint32_t(baseE0);
+                    }
+                }
                 if constexpr (ORIGEM_UNIFORME || CARGA_BUFFER_GDN) {
                     deslocamentosBMX[u] = uint32_t(baseB0 + size_t(metadeGrupo * 8));
-                    deslocamentosEMX[u] = uint32_t(baseE0);
                 }
                 destinosBMX[u] = deslocamento_denso<KT>(linha, 2 * metadeGrupo);
             } else {
@@ -868,14 +886,18 @@ gemm_denso_blocos(const ParametrosDensos p) {
                 const int linhaLimitada = menor_denso(n0 + linha, nEfetivo - 1);
                 const size_t tileAbs = size_t(linhaLimitada >> 4);
                 const size_t l16Abs = size_t(linhaLimitada & 15);
-                const size_t baseE0 = (tileAbs * gruposK + size_t(grupo)) * 16u + l16Abs;
-                const size_t baseEIni = (tileAbs * gruposK + size_t(kInicial >> 5) + size_t(grupo)) * 16u + l16Abs;
                 const size_t baseB0 = tileAbs * passoLadrilhoB + (size_t(grupo) * 16u + l16Abs) * 16u;
                 fontesBMX[u] = p.pesoMXFP4 + baseB0 + size_t(kInicial >> 5) * 256u;
-                fontesEMX[u] = p.escalaE8M0 + baseEIni;
+                if constexpr (!ESCALA_DELTA_E8M0) {
+                    const size_t baseE0 = (tileAbs * gruposK + size_t(grupo)) * 16u + l16Abs;
+                    const size_t baseEIni = (tileAbs * gruposK + size_t(kInicial >> 5) + size_t(grupo)) * 16u + l16Abs;
+                    fontesEMX[u] = p.escalaE8M0 + baseEIni;
+                    if constexpr (ORIGEM_UNIFORME || CARGA_BUFFER_GDN) {
+                        deslocamentosEMX[u] = uint32_t(baseE0);
+                    }
+                }
                 if constexpr (ORIGEM_UNIFORME || CARGA_BUFFER_GDN) {
                     deslocamentosBMX[u] = uint32_t(baseB0);
-                    deslocamentosEMX[u] = uint32_t(baseE0);
                 }
                 destinosBMX[u] = deslocamento_denso<KT>(linha, 4 * grupo);
             }
@@ -1086,11 +1108,46 @@ gemm_denso_blocos(const ParametrosDensos p) {
                                  uint8_t (&jogoEMX)[BPT_MXFP4], int passo) {
         if constexpr (PESO_MXFP4) {
 #if defined(__HIP_DEVICE_COMPILE__)
+            if constexpr (ESCALA_DELTA_E8M0) {
+                const uint32_t kPasso = uint32_t(kInicial + passo * KT);
+                const uint32_t gruposK = uint32_t(p.k >> 5);
+                const uint32_t tileMax = uint32_t((nEfetivo - 1) >> 4);
+                const uint32_t tileBaseN0 = uint32_t(n0 >> 4);
+                const uint32_t ondaU = __builtin_amdgcn_readfirstlane(uint32_t(onda));
+                const uint32_t laneU = uint32_t(lane);
+                #pragma unroll
+                for (int u = 0; u < BPT_MXFP4; ++u) {
+                    if constexpr (KT == 64 && !MEIA_FATIA_MXFP4) {
+                        const uint32_t tLoc = ondaU + uint32_t(u) * uint32_t(THREADS / 32);
+                        const uint32_t tLim = (tileBaseN0 + tLoc <= tileMax) ? (tileBaseN0 + tLoc) : tileMax;
+                        const uint32_t g32Par = (tileOffDelta + tLim) * gruposK + (kPasso >> 5);
+                        jogoEMX[u] = uint8_t(mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(
+                            visaoDelta, g32Par >> 1, laneU));
+                    } else if constexpr (MEIA_FATIA_MXFP4) {
+                        const uint32_t tLoc = ondaU + uint32_t(u) * uint32_t(THREADS / 32);
+                        const uint32_t tLim = (tileBaseN0 + tLoc <= tileMax) ? (tileBaseN0 + tLoc) : tileMax;
+                        const uint32_t g16 = (tileOffDelta + tLim) * gruposK + (kPasso >> 5);
+                        jogoEMX[u] = uint8_t(mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(
+                            visaoDelta, g16 >> 1, ((g16 & 1u) << 4) | (laneU >> 1)));
+                    } else {
+                        const uint32_t tLoc0 = 2u * (ondaU + uint32_t(u) * uint32_t(THREADS / 32));
+                        const uint32_t tLoc1 = tLoc0 + 1u;
+                        const uint32_t tLim0 = (tileBaseN0 + tLoc0 <= tileMax) ? (tileBaseN0 + tLoc0) : tileMax;
+                        const uint32_t tLim1 = (tileBaseN0 + tLoc1 <= tileMax) ? (tileBaseN0 + tLoc1) : tileMax;
+                        const uint32_t g16_0 = (tileOffDelta + tLim0) * gruposK + (kPasso >> 5);
+                        const uint32_t g16_1 = (tileOffDelta + tLim1) * gruposK + (kPasso >> 5);
+                        const uint32_t e0 = mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(
+                            visaoDelta, g16_0 >> 1, ((g16_0 & 1u) << 4) | (laneU & 15u));
+                        const uint32_t e1 = mxfp4_delta_e8m0::ler_escala_onda32_visao_delta_e8m0(
+                            visaoDelta, g16_1 >> 1, ((g16_1 & 1u) << 4) | (laneU & 15u));
+                        jogoEMX[u] = uint8_t((laneU < 16u) ? e0 : e1);
+                    }
+                }
+            }
             if constexpr (CARGA_BUFFER_GDN) {
                 const uint32_t kPasso = uint32_t(kInicial + passo * KT);
                 const uint32_t passoA = kPasso * uint32_t(sizeof(uint16_t));
                 const uint32_t passoB = kPasso * 8u;
-                const uint32_t passoE = kPasso >> 1;
                 #pragma unroll
                 for (int u = 0; u < APT; ++u)
                     jogoA[u] = __builtin_bit_cast(Palavra4, __builtin_amdgcn_raw_buffer_load_b128(
@@ -1103,7 +1160,10 @@ gemm_denso_blocos(const ParametrosDensos p) {
                     else
                         jogoBMX[u] = __builtin_bit_cast(Palavra4, __builtin_amdgcn_raw_buffer_load_b128(
                             recursoB, deslocamentosBMX[u], passoB, 0));
-                    jogoEMX[u] = __builtin_amdgcn_raw_buffer_load_b8(recursoE, deslocamentosEMX[u], passoE, 0);
+                    if constexpr (!ESCALA_DELTA_E8M0) {
+                        const uint32_t passoE = kPasso >> 1;
+                        jogoEMX[u] = __builtin_amdgcn_raw_buffer_load_b8(recursoE, deslocamentosEMX[u], passoE, 0);
+                    }
                 }
                 return;
             }
@@ -1111,13 +1171,15 @@ gemm_denso_blocos(const ParametrosDensos p) {
             if constexpr (ORIGEM_UNIFORME) {
                 const char* origemA = reinterpret_cast<const char*>(p.x + kInicial + passo * KT);
                 const uint8_t* origemB = p.pesoMXFP4 + size_t(kInicial + passo * KT) * 8u;
-                const uint8_t* origemE = p.escalaE8M0 + size_t(kInicial + passo * KT) / 2u;
                 #pragma unroll
                 for (int u = 0; u < APT; ++u) jogoA[u] = *reinterpret_cast<const Palavra4*>(origemA + deslocamentosA[u]);
                 #pragma unroll
                 for (int u = 0; u < BPT_MXFP4; ++u) {
                     jogoBMX[u] = *reinterpret_cast<const CargaBMXFP4*>(origemB + deslocamentosBMX[u]);
-                    jogoEMX[u] = origemE[deslocamentosEMX[u]];
+                    if constexpr (!ESCALA_DELTA_E8M0) {
+                        const uint8_t* origemE = p.escalaE8M0 + size_t(kInicial + passo * KT) / 2u;
+                        jogoEMX[u] = origemE[deslocamentosEMX[u]];
+                    }
                 }
                 return;
             }
@@ -1126,7 +1188,9 @@ gemm_denso_blocos(const ParametrosDensos p) {
             #pragma unroll
             for (int u = 0; u < BPT_MXFP4; ++u) {
                 jogoBMX[u] = *reinterpret_cast<const CargaBMXFP4*>(fontesBMX[u] + size_t(passo) * size_t(KT) * 8u);
-                jogoEMX[u] = *(fontesEMX[u] + size_t(passo) * size_t(KT >> 1));
+                if constexpr (!ESCALA_DELTA_E8M0) {
+                    jogoEMX[u] = *(fontesEMX[u] + size_t(passo) * size_t(KT >> 1));
+                }
             }
         }
     };
@@ -1781,6 +1845,31 @@ gemm_denso_blocos(const ParametrosDensos p) {
             }
         }
     }
+}
+
+template <int MT, int NT, int KT, int FN, int S, ModoSaidaDensa MODO, bool PROPRIO = false, bool PESO_MXFP4 = false,
+          bool ESCALA_DELTA_E8M0 = false>
+__global__ void __launch_bounds__(limite_threads_denso(32 * (MT / 32) * (NT / (16 * FN))),
+                                  ondas_minimas_denso(MT, NT, KT, MODO))
+gemm_denso_blocos(const ParametrosDensos p) {
+    constexpr bool SAIDA_F32_N256 = MODO == ModoSaidaDensa::F32 && MT == 128 && NT == 256 && KT == 64 && FN == 4 &&
+        S == 1 && !PROPRIO;
+    constexpr bool ENTRADA_QSA_N256 = MODO == ModoSaidaDensa::F32_QSA_BLOCADA && MT == 128 && NT == 256 && KT == 64 &&
+        FN == 4 && S == 1 && !PROPRIO;
+    constexpr bool HC_CIMA_N256 = HC_cima_N256_denso(MT, NT, KT, MODO) && FN == 4 && S == 1 && !PROPRIO;
+    constexpr bool REUSO_ATIVACAO_GDN = (MODO == ModoSaidaDensa::F32_GDN_BLOCADA && MT == 128 && NT == 256 &&
+        KT == 64 && FN == 4 && S == 1 && !PROPRIO) || SAIDA_F32_N256 || ENTRADA_QSA_N256 || HC_CIMA_N256;
+    constexpr int BANCOS_B = (REUSO_ATIVACAO_GDN || banco_unico_HC_cima_denso(MT, NT, MODO)) ? 1 : 2;
+    constexpr int LDS_MEIOS = (2 * MT + BANCOS_B * NT) * KT;
+    __shared__ __attribute__((aligned(16))) uint16_t lds[LDS_MEIOS];
+    if constexpr (PESO_MXFP4 && !ESCALA_DELTA_E8M0) {
+        const uint8_t* const baseEscala = p.escalaE8M0 - size_t(p.linhasPuladasMXFP4) * size_t(p.k >> 5);
+        if (*reinterpret_cast<const uint32_t*>(baseEscala) == mxfp4_delta_e8m0::MAGICA_DELTA_E8M0) {
+            gemm_denso_blocos_corpo<MT, NT, KT, FN, S, MODO, PROPRIO, true, true>(p, lds);
+            return;
+        }
+    }
+    gemm_denso_blocos_corpo<MT, NT, KT, FN, S, MODO, PROPRIO, PESO_MXFP4, ESCALA_DELTA_E8M0>(p, lds);
 }
 
 }  // namespace megakernel::prefill_denso

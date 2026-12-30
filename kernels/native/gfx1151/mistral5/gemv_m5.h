@@ -101,9 +101,9 @@ __device__ __forceinline__ void carregar_x_gemv_m5(const uint16_t* __restrict__ 
     if constexpr (FUSAO_ENTRADA == 1) {
         constexpr uint32_t OC = uint32_t(dimensoes_mistral5::OCULTO);
         static_assert(PASSOS * 1024u == OC, "the fused prologue covers the hidden size in one slice");
-        const float a0 = 1.0f / (1.0f + expf(-bf16_para_f32(logit[0])));
-        const float a1 = 1.0f / (1.0f + expf(-bf16_para_f32(logit[1])));
-        const float a2 = 1.0f / (1.0f + expf(-bf16_para_f32(logit[2])));
+        const float a0 = peso_leitura_m5(logit[0]);
+        const float a1 = peso_leitura_m5(logit[1]);
+        const float a2 = peso_leitura_m5(logit[2]);
         uint32_t nrm[6];
         uint32_t cru[TM][6][3];
         #pragma unroll
@@ -125,10 +125,10 @@ __device__ __forceinline__ void carregar_x_gemv_m5(const uint16_t* __restrict__ 
             #pragma unroll
             for (int p = 0; p < 6; ++p) {
                 const uint32_t* c = cru[m][p];
-                const float v0 = fmaf(a0, bf16_para_f32(uint16_t(c[0])),
-                                      fmaf(a1, bf16_para_f32(uint16_t(c[1])), a2 * bf16_para_f32(uint16_t(c[2]))));
-                const float v1 = fmaf(a0, bf16_para_f32(uint16_t(c[0] >> 16)),
-                                      fmaf(a1, bf16_para_f32(uint16_t(c[1] >> 16)), a2 * bf16_para_f32(uint16_t(c[2] >> 16))));
+                const float v0 = misturar_streams_m5(a0, bf16_para_f32(uint16_t(c[0])), a1, bf16_para_f32(uint16_t(c[1])),
+                                                     a2, bf16_para_f32(uint16_t(c[2])));
+                const float v1 = misturar_streams_m5(a0, bf16_para_f32(uint16_t(c[0] >> 16)), a1,
+                                                     bf16_para_f32(uint16_t(c[1] >> 16)), a2, bf16_para_f32(uint16_t(c[2] >> 16)));
                 va[m][p] = v0;
                 vb[m][p] = v1;
                 s2 = fmaf(v0, v0, fmaf(v1, v1, s2));

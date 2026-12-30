@@ -25,21 +25,28 @@ namespace megakernel::lote_real_m16 {
 template <int CARGAS>
 class CodigoAquecido {
     static_assert(CARGAS >= 1 && CARGAS <= 16, "code warm-up covers 4 to 64 KiB");
-    /** Grupos de trabalho que leem: o despacho põe os primeiros um em cada WGP. */
+    /** Grupos de trabalho que leem por padrão no alvo compilado: uma onda por WGP físico da arquitetura. */
+#if defined(__gfx1152__)
+    static constexpr uint32_t GRUPOS = 4u;
+#elif defined(__gfx1150__)
+    static constexpr uint32_t GRUPOS = 8u;
+#else
     static constexpr uint32_t GRUPOS = 20u;
+#endif
     uint32_t lido[CARGAS];
     bool ativa;
 
 public:
     /**
-     * Dispara as leituras na primeira onda dos primeiros grupos, sem esperar por elas.
+     * Dispara as leituras na primeira onda dos primeiros grupos (até `grupos`, padrão `GRUPOS`), sem esperar por elas.
      *
+     * @param grupos limite de grupos de trabalho que aquecem o código (1 por WGP ativo)
      * @llmdoc O rótulo 777 vai para a subseção 1 da seção do kernel, que o montador põe depois de todo o código dela,
      *   inclusive dos blocos que ficam após o s_endpgm. A distância até ele é uma constante de montagem. Nenhum endereço
      *   passa da última palavra antes do rótulo.
      */
-    __device__ __forceinline__ CodigoAquecido() {
-        ativa = blockIdx.x < GRUPOS && blockIdx.y == 0u && threadIdx.x < 32u;
+    __device__ __forceinline__ explicit CodigoAquecido(uint32_t grupos = GRUPOS) {
+        ativa = blockIdx.x < grupos && blockIdx.y == 0u && threadIdx.x < 32u;
         uint64_t inicio;
         uint32_t bytes;
         asm volatile("s_getpc_b64 %0\n776:\n\ts_mov_b32 %1, 777f-776b\n\t.subsection 1\n777:\n\t.previous" : "=&s"(inicio), "=s"(bytes));

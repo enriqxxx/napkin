@@ -32,6 +32,7 @@ namespace megakernel::prefill_grande::npu {
 struct DescritorCombinacaoDiretaSharedE3 {
     const uint16_t* c_dn_shared_8x8 = nullptr;
     const float* compartilhado_shared = nullptr;
+    const float* escala_down_shared = nullptr;
     void* caixa_shared = nullptr;
     uint64_t seq_shared = 0ull;
     uint64_t prazo_ciclos_shared = 0ull;
@@ -65,6 +66,10 @@ public:
      * @return void
      * @llmdoc Implementações retêm capacidades não fechadas além da própria vida. */
     virtual ~PlugPrefillE3() = default;
+
+    /** Capacidade ativa de slots do anel `lookahead_denso` (`16` em 128 GB, `8` em 64/48 GB).
+     * @return uint32_t slots ativos montados no anel `lookahead_denso` */
+    virtual uint32_t slots_lookahead_ativos() const noexcept { return 16u; }
 
     /**
      * Informa se a receita cedeu a entrada densa da camada ao E3.

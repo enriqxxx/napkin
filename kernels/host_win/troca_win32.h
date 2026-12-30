@@ -19,6 +19,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -26,7 +27,9 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 #include "interface_motor.h"
+#pragma comment(lib, "shell32.lib")
 
 namespace megakernel::host_win {
 
@@ -79,6 +82,24 @@ inline std::string estreito(const std::wstring& w) {
     std::string s(size_t(n),'\0');
     if(WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),s.data(),n,nullptr,nullptr)!=n) falha_win32("WideCharToMultiByte");
     return s;
+}
+
+/**
+ * Argumentos da linha de comando deste processo, sem o nome do programa.
+ *
+ * @return std::vector<std::string> argumentos em UTF-8
+ * @throws std::runtime_error: linha de comando recusada
+ * @llmdoc O argv do main vem na página ANSI, que não representa todo caminho; a linha larga representa.
+ */
+inline std::vector<std::string> argumentos_UTF8() {
+    int n=0;
+    LPWSTR* largos=CommandLineToArgvW(GetCommandLineW(),&n);
+    if(!largos) falha_win32("CommandLineToArgvW");
+    std::vector<std::wstring> copia(largos+1,largos+n);
+    LocalFree(largos);
+    std::vector<std::string> r;
+    for(const auto& a:copia) r.push_back(estreito(a));
+    return r;
 }
 
 /**

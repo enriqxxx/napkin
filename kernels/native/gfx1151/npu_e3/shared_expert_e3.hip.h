@@ -5,8 +5,10 @@
  * VRAM persistente adicional).
  *
  * Responsabilidades:
- * - pré-formatar sem perda (`δ_W = 0`) na montagem da sessão E3 os pesos `MXFP4 + E8M0/Delta-E8M0` de `gate|up`
- *   (`[1024, 2048]`) e `down` (`[2048, 512]`) do `shared_expert` das 40 camadas em BOs XRT `host_only`;
+ * - pré-formatar sem perda (`δ_W = 0` em `MXFP4 + E8M0/Delta-E8M0`, ou `INT8` bruto exato em `bfp16ebs8` com
+ *   `escala_f32` aplicada nos consumidores `GU`/`DN` em checkpoints v2 BF16) na montagem da sessão E3 os pesos de
+ *   `gate|up` (`[1024, 2048]`) e `down` (`[2048, 512]`) do `shared_expert`
+ *   em BOs XRT `host_only`, dimensionando caches e anéis adaptativamente pela RAM física (`128 GB` / `64 GB` / `48 GB`);
  * - executar `shared_expert` em chamada única `M=8192` (`28,87 TOPS` GU / `21,55 TOPS` DN), `M=4096` ou `M=2048`, com
  *   ponte assíncrona CPU AVX2+FMA `PonteSwiGLUCPUAVX2E3` sobre BOs XRT `host_only` (`20/20` WGPs livres durante
  *   `calcular_porta_expansao` e `calcular_reducao` e `0` lançamentos GPU de ponte);
@@ -25,27 +27,39 @@
 #pragma once
 
 #include "cadeia_e3.hip.h"
+#include "arbitro_npu_multiprocesso.h"
 #include "metadados_e3.hip.h"
 #include "recursos_e3.hip.h"
 #include "../mxfp4_delta_e8m0.h"
+#include "../int8_6b_patch_lossless.h"
+#include "../topologia_wgp.h"
 #include "../f4_moe_grande/roteamento.h"
 #include "api_xrt_e3.h"
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(_WIN32) && !defined(__HIP_DEVICE_COMPILE__)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
 #endif
@@ -76,8 +90,137 @@ inline constexpr uint32_t SLOTS_ANEL_MOE_ROTEADO_E3 = propriedades_modelo::FLASH
 inline constexpr uint32_t GRUPOS_MOE_ROTEADO_E3 = moe_grande::SLOTS_POR_LOTE_MOE_NPU;
 /** @llmdoc Altura máxima de linhas por especialista num slot do anel de MoE roteado (`256` no `Flash-Next`, `512` no `Qwen4`). */
 inline constexpr uint32_t M_MAX_SLOT_MOE_ROTEADO_E3 = propriedades_modelo::FLASH_NEXT ? 256u : 512u;
-/** @llmdoc Quantidade de especialistas roteados mais quentes por camada pré-formatados e pré-sincronizados em `B_pool` (`128` no `Qwen4`, `32` no `Flash-Next` para preservar o orçamento de RAM de `64 GiB`). */
+/** @llmdoc Quantidade máxima de especialistas roteados mais quentes por camada pré-formatados e pré-sincronizados em `B_pool` (`128` no `Qwen4` 128 GB, `32` em 64 GB / `Flash-Next`, `16` em 48 GB). */
 inline constexpr uint32_t E_CACHE_MOE_ROTEADO_E3 = propriedades_modelo::FLASH_NEXT ? 32u : 128u;
+/** @llmdoc Teto de slots dos anéis coerentes `lookahead_denso` e `saida_densa` (`16` em 128 GB, `8` em 64/48 GB). */
+inline constexpr uint32_t TETO_SLOTS_ANEL_DENSO_E3 = 16u;
+
+/**
+ * Detecta a quantidade de Workgroup Processors (WGPs) da GPU HIP corrente, respeitando o override `NAPKIN_SIMULAR_WGPS`.
+ *
+ * @param dev_hip índice do dispositivo HIP (`0` por padrão; mantido por compatibilidade de assinatura)
+ * @return uint32_t contagem de WGPs (`20` em `gfx1151`, `8` em `gfx1150`, `2..4` em `gfx1152`)
+ * @throws std::invalid_argument quando `NAPKIN_SIMULAR_WGPS` está fora de `1..64`
+ * @throws std::runtime_error quando a consulta de propriedades do dispositivo HIP falha
+ * @llmdoc Delega para `megakernel::topologia_wgp::wgps_dispositivo_atual()`, mantendo fonte única de verdade entre
+ *   `prefill_grande`, `f4_moe_grande`, `lote_real_m16` e `npu_e3`.
+ */
+inline uint32_t detectar_wgps_dispositivo_E3(int dev_hip = 0) {
+  (void)dev_hip;
+#if !defined(__HIP_DEVICE_COMPILE__)
+  return megakernel::topologia_wgp::wgps_dispositivo_atual();
+#else
+  return 20u;
+#endif
+}
+
+/**
+ * Detecta a RAM física total instalada do host em GiB (`base 2^30`), respeitando `NAPKIN_SIMULAR_RAM_GB`.
+ *
+ * @param dev_hip índice do dispositivo HIP para identificar APU integrada (`0` por padrão)
+ * @return double RAM física total instalada em GiB (incluindo carveout UMA da BIOS apenas em APUs integradas)
+ * @throws std::invalid_argument quando `NAPKIN_SIMULAR_RAM_GB` não é um número real finito positivo
+ * @throws std::runtime_error quando a consulta de memória física do sistema operacional falha
+ * @llmdoc Delega para `megakernel::topologia_wgp::ram_fisica_host_bytes(dev_hip)`, mantendo fonte única de verdade sem
+ *   fallback silencioso.
+ */
+inline double detectar_ram_fisica_gb_E3(int dev_hip = 0) {
+#if !defined(__HIP_DEVICE_COMPILE__)
+  constexpr double BYTES_POR_GIB = static_cast<double>(1ull << 30);
+  return static_cast<double>(megakernel::topologia_wgp::ram_fisica_host_bytes(dev_hip)) / BYTES_POR_GIB;
+#else
+  (void)dev_hip;
+  return 128.0;
+#endif
+}
+
+/** Orçamento ativo em runtime dos caches `B_pool` e anéis coerentes XRT dimensionado pela RAM física instalada. */
+struct OrcamentoBOE3 {
+  uint32_t e_cache_roti = E_CACHE_MOE_ROTEADO_E3;
+  uint32_t slots_roti = SLOTS_ANEL_MOE_ROTEADO_E3;
+  uint32_t m_max_roti = M_MAX_SLOT_MOE_ROTEADO_E3;
+  uint32_t slots_shared = SLOTS_ANEL_SHARED_E3;
+  uint32_t slots_lookahead = TETO_SLOTS_ANEL_DENSO_E3;
+  uint32_t slots_saida = TETO_SLOTS_ANEL_DENSO_E3;
+  uint32_t wgps_dispositivo = 20u;
+  double ram_fisica_gb = 128.0;
+};
+
+/**
+ * Calcula deterministicamente o orçamento ativo de BOs XRT para sistemas de `128 GB` (`>= 112 GiB`), `96 GB`
+ * (`84..112 GiB`, `~6,5 GiB` de BOs), `64 GB` (`56..84 GiB`), `48 GB` (`> 36..56 GiB`) e `<= 36 GiB` enxuto,
+ * respeitando os tetos `constexpr` de compilação do modelo.
+ *
+ * @param dev_hip índice do dispositivo HIP (`0` por padrão)
+ * @return OrcamentoBOE3 contagens ativas para alocação de BOs, indexação modular e planejamento de lotes MoE
+ * @throws std::invalid_argument se `NAPKIN_SIMULAR_WGPS` ou `NAPKIN_SIMULAR_RAM_GB` contiver valor inválido
+ * @throws std::runtime_error se a consulta de propriedades do dispositivo HIP falhar
+ * @llmdoc Reduz os BOs XRT fixados do `Qwen4` para `12,49 GiB` em `128 GB` (`>= 112 GiB`), `~6,5 GiB` em `96 GB`
+ *   (`84..112 GiB`), `4,77–6,88 GiB` em `64 GB`, `3,72–4,77 GiB` em `48 GB` e faixa enxuta em `<= 36 GiB`.
+ */
+inline OrcamentoBOE3 calcular_orcamento_bo_E3(int dev_hip = 0, double teto_ram_gb = 0.0) {
+  OrcamentoBOE3 o{};
+  o.wgps_dispositivo = detectar_wgps_dispositivo_E3(dev_hip);
+  o.ram_fisica_gb = detectar_ram_fisica_gb_E3(dev_hip);
+  const double teto_escopo = orcamento_ram_gb_ativo_E3();
+  if (teto_escopo > 0.0 && teto_escopo < o.ram_fisica_gb) o.ram_fisica_gb = teto_escopo;
+  if (teto_ram_gb > 0.0 && teto_ram_gb < o.ram_fisica_gb) o.ram_fisica_gb = teto_ram_gb;
+  if (o.ram_fisica_gb >= 112.0) {
+    o.e_cache_roti = E_CACHE_MOE_ROTEADO_E3;
+    o.slots_roti = SLOTS_ANEL_MOE_ROTEADO_E3;
+    o.m_max_roti = M_MAX_SLOT_MOE_ROTEADO_E3;
+    o.slots_shared = SLOTS_ANEL_SHARED_E3;
+    o.slots_lookahead = TETO_SLOTS_ANEL_DENSO_E3;
+    o.slots_saida = TETO_SLOTS_ANEL_DENSO_E3;
+  } else if (o.ram_fisica_gb >= 84.0) {
+    o.e_cache_roti = (48u <= E_CACHE_MOE_ROTEADO_E3) ? 48u : E_CACHE_MOE_ROTEADO_E3;
+    o.slots_roti = (12u <= SLOTS_ANEL_MOE_ROTEADO_E3) ? 12u : SLOTS_ANEL_MOE_ROTEADO_E3;
+    o.m_max_roti = (512u <= M_MAX_SLOT_MOE_ROTEADO_E3) ? 512u : M_MAX_SLOT_MOE_ROTEADO_E3;
+    o.slots_shared = (6u <= SLOTS_ANEL_SHARED_E3) ? 6u : SLOTS_ANEL_SHARED_E3;
+    o.slots_lookahead = (8u <= TETO_SLOTS_ANEL_DENSO_E3) ? 8u : TETO_SLOTS_ANEL_DENSO_E3;
+    o.slots_saida = (8u <= TETO_SLOTS_ANEL_DENSO_E3) ? 8u : TETO_SLOTS_ANEL_DENSO_E3;
+  } else if (o.ram_fisica_gb >= 56.0) {
+    o.e_cache_roti = (32u <= E_CACHE_MOE_ROTEADO_E3) ? 32u : E_CACHE_MOE_ROTEADO_E3;
+    o.slots_roti = (8u <= SLOTS_ANEL_MOE_ROTEADO_E3) ? 8u : SLOTS_ANEL_MOE_ROTEADO_E3;
+    o.m_max_roti = 256u;
+    o.slots_shared = (5u <= SLOTS_ANEL_SHARED_E3) ? 5u : SLOTS_ANEL_SHARED_E3;
+    o.slots_lookahead = 8u;
+    o.slots_saida = 8u;
+  } else if (o.ram_fisica_gb > 36.0) {
+    o.e_cache_roti = (16u <= E_CACHE_MOE_ROTEADO_E3) ? 16u : E_CACHE_MOE_ROTEADO_E3;
+    o.slots_roti = (8u <= SLOTS_ANEL_MOE_ROTEADO_E3) ? 8u : SLOTS_ANEL_MOE_ROTEADO_E3;
+    o.m_max_roti = 256u;
+    o.slots_shared = (5u <= SLOTS_ANEL_SHARED_E3) ? 5u : SLOTS_ANEL_SHARED_E3;
+    o.slots_lookahead = 8u;
+    o.slots_saida = 8u;
+  } else {
+    o.e_cache_roti = (8u <= E_CACHE_MOE_ROTEADO_E3) ? 8u : E_CACHE_MOE_ROTEADO_E3;
+    o.slots_roti = (4u <= SLOTS_ANEL_MOE_ROTEADO_E3) ? 4u : SLOTS_ANEL_MOE_ROTEADO_E3;
+    o.m_max_roti = 256u;
+    o.slots_shared = (4u <= SLOTS_ANEL_SHARED_E3) ? 4u : SLOTS_ANEL_SHARED_E3;
+    o.slots_lookahead = 4u;
+    o.slots_saida = 4u;
+  }
+  return o;
+}
+
+/**
+ * Determina se `B_pool` de especialistas roteados deve ser montado apenas nas camadas que alimentam janelas QSA.
+ *
+ * @param lotes_moe_cfg política de lotes MoE (`-1` = `auto`, `-2` = `eco`, `0` = desligado, `>0` = fixo)
+ * @param dev_hip índice do dispositivo HIP (`0` por padrão)
+ * @return bool verdadeiro em modo `auto` no `Flash-Next` ou em GPUs grandes (`>= 20` WGPs no `Qwen4`), falso em `< 20` WGPs ou `eco`/fixo
+ * @throws std::invalid_argument se `NAPKIN_SIMULAR_WGPS` contiver valor inválido
+ * @throws std::runtime_error se a consulta de propriedades do dispositivo HIP falhar
+ * @llmdoc Em GPUs `< 20` WGPs (`gfx1150` 8 WGPs e `gfx1152` 2 WGPs), o modo `auto` usa política NPU-heavy também nas
+ *   camadas GDN, exigindo `B_pool` nas 40 camadas; no Strix Halo (`>= 20` WGPs) em `auto`, `roti_so_qsa = true`
+ *   economiza `8,44 GiB` de RAM fixada sem alterar nenhum despacho.
+ */
+inline bool usar_roti_so_qsa_padrao_E3(int32_t lotes_moe_cfg, int dev_hip = 0) {
+  if (lotes_moe_cfg != -1) return false;
+  if constexpr (propriedades_modelo::FLASH_NEXT) return true;
+  return detectar_wgps_dispositivo_E3(dev_hip) >= 20u;
+}
 
 /** @llmdoc Verdadeiro nos modelos cuja geometria MoE é suportada pelo `xclbin` universal `_lr_urtp` (`Qwen4` e `Flash-Next`). */
 inline constexpr bool MODELO_SUPORTA_SHARED_E3 =
@@ -101,7 +244,7 @@ inline std::string nome_metadados_moe_lr_urtp_E3(int m_exp, int k, int n) {
          "_K" + std::to_string(k) + "_N" + std::to_string(n) + "_lr_urtp.e3";
 }
 
-/** Ponteiros GPU dos bancos MXFP4 ladrilhados, escalas (`E8M0` ou `Delta-E8M0`) e roteador BF16 de uma camada MoE. */
+/** Ponteiros GPU dos bancos MXFP4 ladrilhados, escalas (`E8M0` ou `Delta-E8M0`), bancos INT8 opcionais do `shared_expert` (checkpoints v2 BF16) e roteador BF16 de uma camada MoE. */
 struct EntradaCamadaSharedMontagemE3 {
   uint32_t camada = 0;
   const uint8_t *gate_w = nullptr;
@@ -111,6 +254,12 @@ struct EntradaCamadaSharedMontagemE3 {
   const uint8_t *down_w = nullptr;
   const uint8_t *down_s = nullptr;
   const uint16_t *roteador_w = nullptr;
+  const int8_t *shared_gate_i8 = nullptr;
+  const float *shared_gate_esc = nullptr;
+  const int8_t *shared_up_i8 = nullptr;
+  const float *shared_up_esc = nullptr;
+  const int8_t *shared_down_i8 = nullptr;
+  const float *shared_down_esc = nullptr;
 };
 
 /** Caixa coerente de 64 B de um macro-slot do `shared_expert` (`GU -> Ponte GPU co-residente -> DN -> acúmulo 512 B`). */
@@ -235,13 +384,21 @@ inline std::vector<PatchBMoEE3> localizar_patches_b_moe_E3(
  * Redireciona em L1 CPU (`< 100 ns`) os 8 slots de `bo_b` num buffer de instruções `moe_G8_*` para quaisquer 8 índices
  * `idx_pool[0..7]` dentro do pool pré-sincronizado `B_pool[camada]`.
  *
- * @throws std::out_of_range `slot_exp >= 8` ou `idx_pool[slot_exp] >= E_CACHE_MOE_ROTEADO_E3`
+ * @param palavras_inst buffer mutável de palavras `uint32_t` das instruções TXN
+ * @param patches posições `DDR_PATCH` previamente validadas
+ * @param idx_pool índices `0 .. e_cache_ativo - 1` dos 8 especialistas do lote
+ * @param bytes_b_por_exp bytes de `B` por especialista em `B_pool`
+ * @param e_cache_ativo capacidade ativa de especialistas montados em `B_pool[camada]`
+ * @return void
+ * @throws std::out_of_range `slot_exp >= 8` ou `idx_pool[slot_exp] >= e_cache_ativo`
+ * @llmdoc Reescreve apenas os pares `(lo, hi)` de `argplus` em cache L1 CPU antes de `sincronizar` o BO de instruções.
  */
 inline void aplicar_patches_b_moe_E3(
     uint32_t *palavras_inst, const std::vector<PatchBMoEE3> &patches,
-    const uint8_t (&idx_pool)[8], size_t bytes_b_por_exp) {
+    const uint8_t (&idx_pool)[8], size_t bytes_b_por_exp,
+    uint32_t e_cache_ativo = E_CACHE_MOE_ROTEADO_E3) {
   for (const auto &p : patches) {
-    if (p.slot_exp >= 8u || idx_pool[p.slot_exp] >= E_CACHE_MOE_ROTEADO_E3)
+    if (p.slot_exp >= 8u || idx_pool[p.slot_exp] >= e_cache_ativo)
       throw std::out_of_range("MoE E3 B_pool slot or pool index out of range");
     const uint64_t idx = uint64_t(idx_pool[p.slot_exp]);
     const uint64_t off = idx * static_cast<uint64_t>(bytes_b_por_exp) + p.sub_offset_bytes;
@@ -350,7 +507,7 @@ __device__ __forceinline__ void converter_matriz_mxfp4_para_B_coalescido_E3(
 }
 
 /**
- * Pré-formata `gate`, `up` ou `down` do `EXPERT_COMPARTILHADO` durante `SessaoE3::montar()`.
+ * Pré-formata `gate`, `up` ou `down` do `EXPERT_COMPARTILHADO` a partir de bancos MXFP4 durante `SessaoE3::montar()`.
  */
 __global__ __launch_bounds__(256) void preparar_B_shared_MXFP4_E3(
     const uint8_t *peso_banco, const uint8_t *escala_banco, uint8_t *B_out,
@@ -359,6 +516,81 @@ __global__ __launch_bounds__(256) void preparar_B_shared_MXFP4_E3(
   converter_matriz_mxfp4_para_B_coalescido_E3<16u>(
       peso_banco, escala_banco, uint32_t(dimensoes_modelo::MOE_INDICE_COMPARTILHADO), B_out,
       linhas_mat, k_mat, lanes, desl_coluna_B, colunas_unidade, lds_144, blockIdx.x, gridDim.x);
+}
+
+/**
+ * Pré-formata sem perda (`δ_W = 0`) `shared_gate_proj`, `shared_up_proj` ou `shared_down_proj` a partir de bancos INT8
+ * por canal contíguos (`passo = k_mat`, como carregados por `destino_int8_com_passo(..., k)` em `leiaute_pesos.h:596`,
+ * valores em `[-127, +127]`, checkpoints v2 com `shared_expert` em BF16) durante `SessaoE3::montar()`, convertendo os
+ * inteiros INT8 exatos para `bfp16ebs8` na ordem física `indice_B` com escrita coalescida de `144 B` pela LDS.
+ *
+ * @param peso_i8 banco INT8 contíguo `[linhas_mat, k_mat]` (sem a folga `+256 B` de `passo_linha_int8`)
+ * @param B_out destino `bfp16ebs8` alinhado a 16 B (`B_gu` ou `B_dn`)
+ * @param linhas_mat linhas lógicas da matriz (`MOE_INTERMEDIARIO` em `gate`/`up`, `OCULTO` em `down`)
+ * @param k_mat colunas `K` (`OCULTO` em `gate`/`up`, `MOE_INTERMEDIARIO` em `down`)
+ * @param desl_coluna_B deslocamento de coluna em `B_out` (`0` em `gate`/`down`, `MOE_INTERMEDIARIO` em `up`)
+ * @param colunas_unidade `128` (`forma.colunas_unidade`)
+ * @return void
+ * @llmdoc Todo inteiro em `[-127, +127]` cabe exatamente em 7 bits de mantissa explícita BF16 com expoente `<= 133`,
+ *   garantindo `δ_W = 0` em qualquer bloco `bfp16ebs8` de 8 pesos; as escalas FP32 por linha (`shared_{gate,up,down}_esc`,
+ *   previamente validadas como finitas no host) são aplicadas exatamente na saída de `GU` (`PonteSwiGLUCPUAVX2E3`) e
+ *   `DN` (`combinar_residuo_adiado_normar_HC` / `acumular_moe_npu_camada_E3`).
+ */
+__global__ __launch_bounds__(256) void preparar_B_shared_INT8_bruto_E3(
+    const int8_t *__restrict__ peso_i8, uint8_t *__restrict__ B_out,
+    uint32_t linhas_mat, uint32_t k_mat, uint32_t desl_coluna_B, int colunas_unidade) {
+  constexpr uint32_t GRUPOS_CTA = 16u;
+  __shared__ alignas(16) uint8_t lds_144[GRUPOS_CTA][144];
+  const uint32_t grupos_k8 = k_mat >> 3;
+  const uint32_t blocos_l16 = linhas_mat >> 4;
+  const uint32_t total_tiles = blocos_l16 * grupos_k8;
+  const size_t passo_peso = static_cast<size_t>(k_mat);
+  const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(peso_i8);
+  int8_6b_patch_lossless::VisaoInt8Fixo6bPatch visao_p6b{};
+  if (eh_p6b) visao_p6b = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(peso_i8);
+  const uint32_t g_cta = threadIdx.x >> 4;
+  const uint32_t tl = threadIdx.x & 15u;
+
+  for (uint32_t tile_base = blockIdx.x * GRUPOS_CTA;
+       tile_base < total_tiles;
+       tile_base += gridDim.x * GRUPOS_CTA) {
+    const uint32_t tile = tile_base + g_cta;
+    uint32_t b16 = 0u;
+    uint32_t gk8 = 0u;
+    if (tile < total_tiles) {
+      b16 = tile / grupos_k8;
+      gk8 = tile % grupos_k8;
+      const uint32_t r = (b16 << 4) + tl;
+      int8_t linha[8];
+      int8_6b_patch_lossless::ler_oito_hibrido_int8_6b_patch(
+          peso_i8, eh_p6b, visao_p6b, passo_peso, static_cast<size_t>(r), static_cast<size_t>(gk8) * 8u, linha);
+      uint16_t valores[8];
+      unsigned expoente = 0u;
+      #pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int w = (linha[e] == -128) ? -127 : static_cast<int>(linha[e]);
+        const uint16_t bf16 = static_cast<uint16_t>(__float_as_uint(static_cast<float>(w)) >> 16);
+        valores[e] = bf16;
+        const unsigned exp_e = (bf16 >> 7) & 255u;
+        if (exp_e > expoente) expoente = exp_e;
+      }
+      uint8_t *slot_lds = &lds_144[g_cta][tl * 9u];
+      slot_lds[0] = static_cast<uint8_t>(expoente);
+      #pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        slot_lds[e + 1] = static_cast<uint8_t>(static_cast<int8_t>(mantissa_BF16(valores[e], expoente)));
+      }
+    }
+    __syncthreads();
+    if (tile < total_tiles && tl < 9u) {
+      auto *dst_u4 = reinterpret_cast<uint4 *>(
+          B_out + indice_B(static_cast<int>(desl_coluna_B + (b16 << 4)), static_cast<int>(gk8),
+                           static_cast<int>(k_mat), colunas_unidade) * 9u);
+      const auto *src_u4 = reinterpret_cast<const uint4 *>(lds_144[g_cta]);
+      dst_u4[tl] = src_u4[tl];
+    }
+    __syncthreads();
+  }
 }
 
 /**
@@ -465,6 +697,20 @@ struct PonteirosAnelMoERoteadoE3 {
  * Prepara em um único lançamento 2D (`blockIdx.y = 0 .. num_lotes - 1`) as linhas ativas `A_gu` e `pesos_roti_vram`
  * de todos os lotes agrupados de 8 slots (`M_tile = 256` ou `512`) da camada (`0 B` de formatação de pesos `B` em
  * runtime), publicando `seq_ab_pronto` lote a lote assim que as `gridDim.x` CTAs de cada `blockIdx.y` terminam.
+ *
+ * @param plano plano device dos especialistas roteados cedidos à NPU
+ * @param seq_base_roti sequência inicial do primeiro lote desta onda
+ * @param entrada_x ativação BF16 de entrada do MoE
+ * @param csr_tokens índices de tokens da CSR do roteamento
+ * @param csr_coefs coeficientes escalares da CSR do roteamento
+ * @param erro_moe acumulador de erro do MoE
+ * @param anel_a_gu ponteiros GPU dos slots ativos de `A_roti_gu`
+ * @param pesos_roti_base buffer linear de pesos escalares dos lotes NPU
+ * @param caixas_anel anel de caixas coerentes dos lotes `moe_G8`
+ * @param slots_anel_roti capacidade ativa de slots do anel `moe_roteado`
+ * @param e_cache_ativo capacidade ativa de especialistas montados em `B_pool`
+ * @return void
+ * @llmdoc Indexa `caixas_anel` e `anel_a_gu` por `(seq - 1) % slots_anel_roti` e valida `idx_pool < e_cache_ativo`.
  */
 __global__ __launch_bounds__(256)
 void preparar_A_moe_roteado_camada_E3(
@@ -476,7 +722,9 @@ void preparar_A_moe_roteado_camada_E3(
     const uint32_t *__restrict__ erro_moe,
     PonteirosAnelMoERoteadoE3 anel_a_gu,
     float *__restrict__ pesos_roti_base,
-    CaixaSinalMoERoteadoE3 *__restrict__ caixas_anel) {
+    CaixaSinalMoERoteadoE3 *__restrict__ caixas_anel,
+    uint32_t slots_anel_roti = SLOTS_ANEL_MOE_ROTEADO_E3,
+    uint32_t e_cache_ativo = E_CACHE_MOE_ROTEADO_E3) {
   constexpr uint32_t GRUPOS_CTA = 16u;
   constexpr uint32_t GRUPOS_K = uint32_t(K_SHARED_GU_E3 / 8); // 256
   __shared__ alignas(16) uint8_t lds_144[GRUPOS_CTA][144];
@@ -486,7 +734,7 @@ void preparar_A_moe_roteado_camada_E3(
 
   const uint32_t lote_idx = blockIdx.y;
   const uint64_t seq = seq_base_roti + static_cast<uint64_t>(lote_idx);
-  const uint32_t sl_anel = static_cast<uint32_t>((seq - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+  const uint32_t sl_anel = static_cast<uint32_t>((seq - 1ull) % slots_anel_roti);
   CaixaSinalMoERoteadoE3 *const caixa = &caixas_anel[sl_anel];
 
   const bool abortado = (*erro_moe != 0u);
@@ -505,7 +753,7 @@ void preparar_A_moe_roteado_camada_E3(
   if (threadIdx.x < 8u) {
     const moe_grande::SlotMoENPU sl = plano->slots[base_slot + threadIdx.x];
     lds_slots[threadIdx.x] = sl;
-    const bool pool_invalido = (sl.quantidade > 0u && sl.idx_pool >= E_CACHE_MOE_ROTEADO_E3);
+    const bool pool_invalido = (sl.quantidade > 0u && sl.idx_pool >= e_cache_ativo);
     if (pool_invalido) erro_slot = 4u;
     if (blockIdx.x == 0u) {
       caixa->idx_pool_slot[threadIdx.x] =
@@ -654,6 +902,8 @@ void preparar_A_moe_roteado_camada_E3(
 struct TarefaPonteSwiGLUCPUE3 {
   const uint16_t *c_gu = nullptr;
   uint8_t *a_dn = nullptr;
+  const float *escala_gate = nullptr;
+  const float *escala_up = nullptr;
   uint32_t m_por_grupo = 0u;
   uint32_t num_grupos = 0u;
   std::array<uint32_t, 8> qtd_grp{};
@@ -799,8 +1049,13 @@ inline uint32_t executar_fatia_ponte_swiglu_avx2_e3(
             std::memset(sl, 0, 9u);
             continue;
           }
-          const __m256 gv = _mm256_castsi256_ps(_mm256_slli_epi32(g32, 16));
-          const __m256 uv = _mm256_castsi256_ps(_mm256_slli_epi32(u32, 16));
+          __m256 gv = _mm256_castsi256_ps(_mm256_slli_epi32(g32, 16));
+          __m256 uv = _mm256_castsi256_ps(_mm256_slli_epi32(u32, 16));
+          if (t.escala_gate != nullptr) {
+            const size_t col_gu = static_cast<size_t>(gk0 + gs) * 8u;
+            gv = _mm256_mul_ps(gv, _mm256_loadu_ps(t.escala_gate + col_gu));
+            uv = _mm256_mul_ps(uv, _mm256_loadu_ps(t.escala_up + col_gu));
+          }
           const __m256 yv = _mm256_mul_ps(
               _mm256_div_ps(gv, _mm256_add_ps(um, exp256_swiglu_e3_ps(_mm256_sub_ps(zero_ps, gv)))), uv);
           const __m256i yu = _mm256_castps_si256(yv);
@@ -1014,12 +1269,17 @@ public:
    * @param ptr_erro_preparo latch de erro na caixa coerente
    * @param ptr_seq_a_dn_pronto sequência publicada ao concluir
    * @param seq sequência do macro-slot
+   * @param escala_gate escala host FP32 `[MOE_INTERMEDIARIO]` de `shared_gate_proj` (v2 INT8) ou `nullptr` (v1 MXFP4)
+   * @param escala_up escala host FP32 `[MOE_INTERMEDIARIO]` de `shared_up_proj` (v2 INT8) ou `nullptr` (v1 MXFP4)
    * @return void */
   void submeter_shared(const uint16_t *c_gu, uint8_t *a_dn, uint32_t linhas,
-                       uint32_t *ptr_erro_preparo, uint64_t *ptr_seq_a_dn_pronto, uint64_t seq) {
+                       uint32_t *ptr_erro_preparo, uint64_t *ptr_seq_a_dn_pronto, uint64_t seq,
+                       const float *escala_gate = nullptr, const float *escala_up = nullptr) {
     TarefaPonteSwiGLUCPUE3 t{};
     t.c_gu = c_gu;
     t.a_dn = a_dn;
+    t.escala_gate = escala_gate;
+    t.escala_up = escala_up;
     t.m_por_grupo = linhas;
     t.num_grupos = 1u;
     t.qtd_grp[0] = linhas;
@@ -1117,6 +1377,7 @@ struct DescritorAcumSharedE3 {
   uint32_t num_macros = 0u;
   uint32_t tok_fim[SLOTS_ANEL_SHARED_E3]{};
   const uint16_t *c_dn_gpu[SLOTS_ANEL_SHARED_E3]{};
+  const float *escala_down_gpu = nullptr;
 };
 
 /** Ponteiros GPU por lote dos buffers `C_roti_dn` (`8×8` BF16) do MoE roteado na NPU numa camada. */
@@ -1161,6 +1422,7 @@ __device__ __forceinline__ uint4 empacotar_8_f32_em_bf16_u4_E3(const float (&s)[
  * @param c_dn_roti_vram destino BF16 linear `[num_lotes * 8 * m_tile, OCULTO]` no MALL de `32 MiB`
  * @param erro_moe acumulador de erro do MoE
  * @param prazo_ciclos limite de ciclos de wallclock GPU
+ * @param slots_anel_roti capacidade ativa de slots do anel `moe_roteado`
  * @return void
  * @llmdoc Evita leituras aleatórias `16 B` não-cacheadas via Infinity Fabric durante o gather por token em
  *   `acumular_moe_npu_camada_E3`, preservando igualdade bit a bit (`delta = 0`).
@@ -1174,7 +1436,8 @@ __global__ __launch_bounds__(256, 8) void copiar_C_roti_dn_para_mall_E3(
     uint32_t m_tile_roti,
     uint16_t *__restrict__ c_dn_roti_vram,
     uint32_t *__restrict__ erro_moe,
-    uint64_t prazo_ciclos) {
+    uint64_t prazo_ciclos,
+    uint32_t slots_anel_roti = SLOTS_ANEL_MOE_ROTEADO_E3) {
   using VecU4 = uint32_t __attribute__((ext_vector_type(4)));
   constexpr uint32_t ONDAS_CTA = 8u;
   constexpr uint32_t GRUPOS_CANAIS_C = uint32_t(N_SHARED_DN_E3 / 8);
@@ -1188,7 +1451,7 @@ __global__ __launch_bounds__(256, 8) void copiar_C_roti_dn_para_mall_E3(
   const uint32_t b = blockIdx.y;
   if (b >= num_lotes_roti_submetidos) return;
   const uint64_t seq_b = seq_base_roti + uint64_t(b);
-  const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+  const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % slots_anel_roti);
   CaixaSinalMoERoteadoE3 *const cx = &caixas_roti[sl];
 
   if (threadIdx.x == 0u) {
@@ -1302,12 +1565,19 @@ __global__ __launch_bounds__(256, 8) void copiar_C_roti_dn_para_mall_E3(
  * @param ptr_ctas_acum contador coerente de CTAs concluídas
  * @param erro_moe acumulador de erro do MoE
  * @param prazo_ciclos limite de ciclos de wallclock GPU
+ * @param slots_anel_roti capacidade ativa de slots do anel `moe_roteado`
  * @return void
  * @throws Não lança no device; erros de prazo/NPU marcam `MOE_ROTEADO_NPU_FALHOU` em `erro_moe`.
  * @llmdoc Cada onda (`32` lanes = `256` canais = `512 B` BF16 / `1024 B` FP32 coalescidos) processa um token independente
  *   e salta em 1 ciclo todos os tokens sem escolha na NPU (`k_roti_npu == 0`), mantendo `0 B/lane` de spill (`δ = 0`).
  */
-__global__ __launch_bounds__(256, 12) void acumular_roti_esparso_em_parcelas_E3(
+__global__
+#if defined(__gfx1151__)
+__launch_bounds__(256, 12)
+#else
+__launch_bounds__(256, 8)
+#endif
+void acumular_roti_esparso_em_parcelas_E3(
     uint32_t tokens_total,
     uint32_t tokens_shared_npu,
     const moe_grande::PlanoMoENPU *__restrict__ plano_roti,
@@ -1324,7 +1594,8 @@ __global__ __launch_bounds__(256, 12) void acumular_roti_esparso_em_parcelas_E3(
     uint32_t passo_acum,
     uint32_t *__restrict__ ptr_ctas_acum,
     uint32_t *__restrict__ erro_moe,
-    uint64_t prazo_ciclos) {
+    uint64_t prazo_ciclos,
+    uint32_t slots_anel_roti = SLOTS_ANEL_MOE_ROTEADO_E3) {
   constexpr uint32_t ONDAS_CTA = 8u;
   constexpr uint32_t GRUPOS_CANAIS_C = uint32_t(N_SHARED_DN_E3 / 8);
   constexpr uint32_t COLUNAS = uint32_t(N_SHARED_DN_REAL_E3);
@@ -1344,7 +1615,7 @@ __global__ __launch_bounds__(256, 12) void acumular_roti_esparso_em_parcelas_E3(
       const uint64_t t0 = __builtin_readsteadycounter();
       for (uint32_t b = 0u; b < num_lotes_roti_submetidos; ++b) {
         const uint64_t seq_b = seq_base_roti + uint64_t(b);
-        const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+        const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % slots_anel_roti);
         CaixaSinalMoERoteadoE3 *cx = &caixas_roti[sl];
         uint64_t lido = __scoped_atomic_load_n(&cx->seq_vram_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
         while (lido < seq_b) {
@@ -1448,7 +1719,7 @@ __global__ __launch_bounds__(256, 12) void acumular_roti_esparso_em_parcelas_E3(
         *ptr_ctas_acum = 0u;
         for (uint32_t b = 0u; b < num_lotes_roti_submetidos; ++b) {
           const uint64_t seq_b = seq_base_roti + uint64_t(b);
-          const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+          const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % slots_anel_roti);
           __scoped_atomic_store_n(&caixas_roti[sl].seq_slot_livre, seq_b, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         }
       }
@@ -1482,7 +1753,10 @@ __global__ __launch_bounds__(256, 12) void acumular_roti_esparso_em_parcelas_E3(
  * @param ptr_ctas_acum contador coerente de CTAs concluídas
  * @param erro_moe acumulador de erro do MoE
  * @param prazo_ciclos limite de ciclos de wallclock GPU
+ * @param slots_anel_shared capacidade ativa de macro-slots do anel `shared_expert`
+ * @param slots_anel_roti capacidade ativa de slots do anel `moe_roteado`
  * @return void
+ * @llmdoc Libera `seq_slot_livre` apenas nos slots ativos montados (`slots_anel_shared` e `slots_anel_roti`).
  */
 __global__ __launch_bounds__(256, 8) void acumular_moe_npu_camada_E3(
     uint32_t tokens_total,
@@ -1506,7 +1780,9 @@ __global__ __launch_bounds__(256, 8) void acumular_moe_npu_camada_E3(
     uint16_t *__restrict__ y_moe_npu_bf16,
     uint32_t *__restrict__ ptr_ctas_acum,
     uint32_t *__restrict__ erro_moe,
-    uint64_t prazo_ciclos) {
+    uint64_t prazo_ciclos,
+    uint32_t slots_anel_shared = SLOTS_ANEL_SHARED_E3,
+    uint32_t slots_anel_roti = SLOTS_ANEL_MOE_ROTEADO_E3) {
   using VecU4 = uint32_t __attribute__((ext_vector_type(4)));
   constexpr uint32_t ONDAS_CTA = 8u;
   constexpr uint32_t GRUPOS_CANAIS_C = uint32_t(N_SHARED_DN_E3 / 8);
@@ -1534,7 +1810,7 @@ __global__ __launch_bounds__(256, 8) void acumular_moe_npu_camada_E3(
     if (ok && desc_sh.num_macros > 0u) {
       for (uint32_t m = 0u; m < desc_sh.num_macros; ++m) {
         const uint64_t seq_m = seq_base_shared + uint64_t(m);
-        const uint32_t sl = static_cast<uint32_t>((seq_m - 1ull) % SLOTS_ANEL_SHARED_E3);
+        const uint32_t sl = static_cast<uint32_t>((seq_m - 1ull) % slots_anel_shared);
         CaixaSinalSharedE3 *cx = &caixas_shared[sl];
         uint64_t lido = __scoped_atomic_load_n(&cx->seq_vram_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
         while (lido < seq_m) {
@@ -1554,7 +1830,7 @@ __global__ __launch_bounds__(256, 8) void acumular_moe_npu_camada_E3(
     if (ok && c_dn_roti_vram == nullptr && num_lotes_roti_submetidos > 0u) {
       for (uint32_t b = 0u; b < num_lotes_roti_submetidos; ++b) {
         const uint64_t seq_b = seq_base_roti + uint64_t(b);
-        const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+        const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % slots_anel_roti);
         CaixaSinalMoERoteadoE3 *cx = &caixas_roti[sl];
         uint64_t lido = __scoped_atomic_load_n(&cx->seq_vram_pronto, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
         while (lido < seq_b) {
@@ -1621,6 +1897,13 @@ __global__ __launch_bounds__(256, 8) void acumular_moe_npu_camada_E3(
       float vals_sh[8];
       desempacotar_C_u4_em_f32(raw_sh_cur, vals_sh);
       const uint32_t col_sub = g_sub * 8u;
+      if (desc_sh.escala_down_gpu != nullptr) {
+        const float *const esc_ptr = desc_sh.escala_down_gpu + qg * 32u + col_sub;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+          vals_sh[i] *= esc_ptr[i];
+        }
+      }
       #pragma unroll
       for (uint32_t i = 0u; i < 8u; ++i) {
         lds_sh[onda][r_in][col_sub + i] = w_sh_in * vals_sh[i];
@@ -1709,13 +1992,13 @@ __global__ __launch_bounds__(256, 8) void acumular_moe_npu_camada_E3(
       *ptr_ctas_acum = 0u;
       for (uint32_t m = 0u; m < desc_sh.num_macros; ++m) {
         const uint64_t seq_m = seq_base_shared + uint64_t(m);
-        const uint32_t sl = static_cast<uint32_t>((seq_m - 1ull) % SLOTS_ANEL_SHARED_E3);
+        const uint32_t sl = static_cast<uint32_t>((seq_m - 1ull) % slots_anel_shared);
         __scoped_atomic_store_n(&caixas_shared[sl].seq_slot_livre, seq_m, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
       }
       if (c_dn_roti_vram == nullptr) {
         for (uint32_t b = 0u; b < num_lotes_roti_submetidos; ++b) {
           const uint64_t seq_b = seq_base_roti + uint64_t(b);
-          const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % SLOTS_ANEL_MOE_ROTEADO_E3);
+          const uint32_t sl = static_cast<uint32_t>((seq_b - 1ull) % slots_anel_roti);
           __scoped_atomic_store_n(&caixas_roti[sl].seq_slot_livre, seq_b, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         }
       }

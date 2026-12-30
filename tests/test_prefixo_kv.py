@@ -166,12 +166,12 @@ class TestArvoreRadixBorda(unittest.TestCase):
         self.assertEqual(plano_prefill_reaproveitado(len(prompt_aberto), 2048, 8192), [(2048, 2048)])
         self.assertEqual(base_escolhida(prompt_fechado[:4096] + [9001])[1], 4096)
 
-    def test_esquecer_poupa_o_descendente_fixado(self):
-        """Esquecer um nó recusado apaga os descendentes soltos e mantém, sem pai, o que outra vaga ainda vai restaurar.
+    def test_esquecer_poupa_os_descendentes(self):
+        """Esquecer um nó recusado tira só ele: os descendentes ficam, fixados por outra vaga ou não.
 
         @return None
-        @llmdoc O HOST despeja 1504 e 3008 por falta de páginas e depois guarda 3008 de novo, sem o pai. Uma vaga entra por
-                3008 e o fixa; outra é recusada em 1504. O nó fixado existe no HOST: a primeira linha dele tem de achá-lo.
+        @llmdoc A recusa de 1504 não diz nada sobre 3008 e 4512, que o HOST pode ter. O nó fixado tem de ser achado pela
+                primeira linha da vaga que entrou por ele.
         """
         ids = list(range(100, 100 + 4512))
         nos = [(pos, fnv1a64_ids(ids[:pos])) for pos in (1504, 3008, 4512)]
@@ -182,10 +182,12 @@ class TestArvoreRadixBorda(unittest.TestCase):
                     arvore.registrar(ids[:pos], pos, fnv)
                 arvore.fixar(*nos[fixado])
                 arvore.esquecer_chave(*nos[0])
-                self.assertEqual([arvore.tem(*no) for no in nos], [False, fixado == 1, True])
+                self.assertEqual([arvore.tem(*no) for no in nos], [False, True, True])
                 arvore.restaurar(*nos[fixado])
                 arvore.soltar(*nos[fixado])
-                arvore.esquecer_chave(*nos[fixado])
+                arvore.esquecer_chave(*nos[1])
+                self.assertEqual([arvore.tem(*no) for no in nos], [False, False, True])
+                arvore.esquecer_chave(*nos[2])
                 self.assertEqual(arvore.quantidade_nos, 0)
 
     def test_no_recusado_e_fixado_deixa_de_ser_oferecido(self):

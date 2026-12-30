@@ -131,6 +131,10 @@ struct OpcoesMistral5 {
     bool npu_entrada_maxima=false;
     bool npu_usar_saida=true;
     bool npu_usar_shared=true;
+    uint64_t orcamento_gpu_mb=0ull;
+    double orcamento_ram_gb=0.0;
+    bool multi_residente=false;
+    bool modo_eco=false;
 };
 
 bool g_m5_e3_fechado_limpo=true;
@@ -193,6 +197,7 @@ OpcoesMistral5 ler_opcoes_mistral5(int argc,char** argv) {
     OpcoesMistral5 o;
     bool viu_pesos=false,viu_modo=false,viu_ctx=false,viu_vagas=false,viu_kv=false,viu_prefixo=false;
     bool viu_npu=false,viu_npu_cam=false,viu_npu_dir=false,viu_npu_la=false,viu_npu_out=false,viu_npu_sh=false;
+    bool viu_orc_gpu=false,viu_orc_ram=false,viu_multi_res=false,viu_lote_rota=false,viu_eco=false;
     for(int i=1;i<argc;++i) {
         const std::string arg=argv[i];
         const size_t eq=arg.find('=');
@@ -303,6 +308,40 @@ OpcoesMistral5 ler_opcoes_mistral5(int argc,char** argv) {
                 throw std::runtime_error("mistral5: invalid prefill_NPU_shared: "+v);
             o.npu_usar_shared=(v!="nao");
             viu_npu_sh=true;
+        } else if(k=="orcamento_gpu_mb") {
+            if(viu_orc_gpu || v.empty()) throw std::runtime_error("mistral5: orcamento_gpu_mb= repeated or empty");
+            uint64_t mb=0ull;
+            if(!analisar_u64_estrito(v,mb) || mb<256ull || mb>1048576ull)
+                throw std::runtime_error("mistral5: invalid orcamento_gpu_mb: "+v);
+            o.orcamento_gpu_mb=mb;
+            viu_orc_gpu=true;
+        } else if(k=="orcamento_ram_gb") {
+            if(viu_orc_ram || v.empty()) throw std::runtime_error("mistral5: orcamento_ram_gb= repeated or empty");
+            size_t pos_fim=0u;
+            double rg=0.0;
+            try { rg=std::stod(v,&pos_fim); }
+            catch(const std::exception&) { throw std::runtime_error("mistral5: invalid orcamento_ram_gb: "+v); }
+            if(pos_fim==0u || pos_fim!=v.size() || !std::isfinite(rg) || rg<8.0 || rg>2048.0)
+                throw std::runtime_error("mistral5: orcamento_ram_gb must be between 8 and 2048: "+v);
+            o.orcamento_ram_gb=rg;
+            viu_orc_ram=true;
+        } else if(k=="multi_residente") {
+            if(viu_multi_res || v.empty()) throw std::runtime_error("mistral5: multi_residente= repeated or empty");
+            if(v=="1" || v=="sim" || v=="true") o.multi_residente=true;
+            else if(v=="0" || v=="nao" || v=="false") o.multi_residente=false;
+            else throw std::runtime_error("mistral5: multi_residente accepts 0|1|nao|sim: "+v);
+            viu_multi_res=true;
+        } else if(k=="lote_rota") {
+            if(viu_lote_rota || v.empty()) throw std::runtime_error("mistral5: lote_rota= repeated or empty");
+            if(v!="NPU_entrada" && v!="padrao")
+                throw std::runtime_error("mistral5: invalid lote_rota: "+v);
+            viu_lote_rota=true;
+        } else if(k=="eco_mode" || k=="prefill_NPU_eco") {
+            if(viu_eco || v.empty()) throw std::runtime_error("mistral5: "+k+"= repeated or empty");
+            if(v=="1" || v=="sim" || v=="true" || v=="eco") o.modo_eco=true;
+            else if(v=="0" || v=="nao" || v=="false") o.modo_eco=false;
+            else throw std::runtime_error("mistral5: invalid "+k+": "+v);
+            viu_eco=true;
         } else {
             throw std::runtime_error("mistral5: unknown option: "+k);
         }
@@ -339,9 +378,21 @@ struct BlocoZerosGDPMistral5 {
     void inicializar() {
         const size_t bs = size_t(EstadoVagaMistral5HIP::FLOATS_S_TOTAL) * sizeof(float);
         const size_t bc = size_t(EstadoVagaMistral5HIP::FLOATS_CONV_TOTAL) * sizeof(float);
-        if (hipMalloc(reinterpret_cast<void**>(&s_zeros), bs) != hipSuccess || hipMemset(s_zeros, 0, bs) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&conv_zeros), bc) != hipSuccess || hipMemset(conv_zeros, 0, bc) != hipSuccess) {
+        const hipError_t e_s = hipMalloc(reinterpret_cast<void**>(&s_zeros), bs);
+        if (e_s != hipSuccess) {
+            if (e_s == hipErrorOutOfMemory) (void)hipGetLastError();
             throw std::runtime_error("mistral5: failed to allocate zeroed GDP reset template");
+        }
+        if (hipMemset(s_zeros, 0, bs) != hipSuccess) {
+            throw std::runtime_error("mistral5: failed to zero GDP state reset template");
+        }
+        const hipError_t e_c = hipMalloc(reinterpret_cast<void**>(&conv_zeros), bc);
+        if (e_c != hipSuccess) {
+            if (e_c == hipErrorOutOfMemory) (void)hipGetLastError();
+            throw std::runtime_error("mistral5: failed to allocate zeroed GDP reset template");
+        }
+        if (hipMemset(conv_zeros, 0, bc) != hipSuccess) {
+            throw std::runtime_error("mistral5: failed to zero GDP conv reset template");
         }
     }
 };
@@ -435,9 +486,15 @@ struct PrefixosSalvosMistral5HIP {
         const size_t bs=size_t(BANCOS)*EstadoVagaMistral5HIP::FLOATS_S_TOTAL*sizeof(float);
         const size_t bc=size_t(BANCOS)*EstadoVagaMistral5HIP::FLOATS_CONV_TOTAL*sizeof(float);
         const size_t bo=size_t(BANCOS)*dimensoes_mistral5::OCULTO*sizeof(uint16_t);
-        if(hipMalloc(reinterpret_cast<void**>(&gdp_s),bs)!=hipSuccess ||
-           hipMalloc(reinterpret_cast<void**>(&gdp_conv),bc)!=hipSuccess ||
-           hipMalloc(reinterpret_cast<void**>(&oculto_ultimo),bo)!=hipSuccess) {
+        auto alocar_buf=[](void** ptr,size_t n) -> bool {
+            const hipError_t err=hipMalloc(ptr,n);
+            if(err==hipSuccess) return true;
+            if(err==hipErrorOutOfMemory) (void)hipGetLastError();
+            return false;
+        };
+        if(!alocar_buf(reinterpret_cast<void**>(&gdp_s),bs) ||
+           !alocar_buf(reinterpret_cast<void**>(&gdp_conv),bc) ||
+           !alocar_buf(reinterpret_cast<void**>(&oculto_ultimo),bo)) {
             liberar();
             throw std::runtime_error("mistral5: failed to allocate per-slot prefix snapshot buffers");
         }
@@ -722,6 +779,136 @@ int mapear_visao_bloco_m5(const SessaoVagaMistral5& s,uint32_t pos_base,const in
 }
 
 /**
+ * Calcula deterministicamente os bytes pós-pesos exigidos na GPU pela sessão de atendimento do Mistral 5 Nano
+ * (`ExecutorMistral5HIP` + `ExecutorTorrePixtralHIP` + `BlocoZerosGDPMistral5` + `vagas × (GDP + KV DSA + prefixos)`
+ * + `ArenaPrefillMistral5HIP`).
+ *
+ * @param o opções validadas do motor Mistral 5 Nano
+ * @param pesos pesos residentes importados via ABI
+ * @return uint64_t total determinístico em bytes alinhados a 256 B
+ * @llmdoc Todos os buffers espelham exatamente os `hipMalloc`/`hipHostMalloc` de `ExecutorMistral5HIP`,
+ *   `ExecutorTorrePixtralHIP`, `BlocoZerosGDPMistral5`, `EstadoVagaMistral5HIP`, `PrefixosSalvosMistral5HIP` e
+ *   `ArenaPrefillMistral5HIP`, permitindo recusar cotas `orcamento_gpu_mb` insuficientes antes e depois da alocação.
+ */
+uint64_t estimar_bytes_sessao_gpu_mistral5(const OpcoesMistral5& o,const PesosMistral5GPU& pesos) noexcept {
+    using namespace dimensoes_mistral5;
+    auto al256=[](uint64_t n) noexcept -> uint64_t { return ((n+255ull)/256ull)*256ull; };
+
+    // 1) Plano de triagem da lm_head em ExecutorMistral5HIP
+    uint64_t bytes_triagem=
+        al256(megakernel::mistral5::M5_CABECA_BYTES_PLANO)+
+        al256(uint64_t(VOCABULARIO)*sizeof(megakernel::mistral5::ParLinhaM5))+
+        al256(sizeof(megakernel::mistral5::ColunasCabecaM5));
+    if(!pesos.output_lm_head_int8.pronta()) {
+        bytes_triagem+=al256(uint64_t(VOCABULARIO)*sizeof(float));
+    }
+
+    // 2) Torre de visão Pixtral 30L (pesos + scratch pré-alocado) quando habilitada
+    uint64_t bytes_pixtral=0ull;
+    if(o.imagem_linhas_max>0u) {
+        using namespace dimensoes_pixtral;
+        const uint64_t patches_max=uint64_t(o.imagem_linhas_max)*PATCHES_POR_TOKEN;
+        bytes_pixtral+=al256(BYTES_DADOS_ESPERADOS);
+        bytes_pixtral+=al256(patches_max*ENTRADA_PATCH*sizeof(uint16_t));
+        bytes_pixtral+=2ull*al256(patches_max*sizeof(int32_t));
+        bytes_pixtral+=6ull*al256(patches_max*dimensoes_pixtral::OCULTO*sizeof(uint16_t));
+        bytes_pixtral+=2ull*al256(patches_max*INTERMEDIARIO*sizeof(uint16_t));
+        bytes_pixtral+=al256(uint64_t(o.imagem_linhas_max)*MERGE_ENTRADA*sizeof(uint16_t));
+        bytes_pixtral+=al256(uint64_t(o.imagem_linhas_max)*dimensoes_pixtral::OCULTO*sizeof(uint16_t));
+        bytes_pixtral+=al256(uint64_t(o.imagem_linhas_max)*SAIDA_LLM*sizeof(uint16_t));
+    }
+
+    // 3) Template zerado D2D compartilhado entre vagas
+    const uint64_t bytes_zeros_gdp=
+        al256(uint64_t(EstadoVagaMistral5HIP::FLOATS_S_TOTAL)*sizeof(float))+
+        al256(uint64_t(EstadoVagaMistral5HIP::FLOATS_CONV_TOTAL)*sizeof(float));
+
+    // 4) Estado por vaga: anel de 4 versões GDP + 9 camadas KV/indexador DSA FP8 + scratch M=16 + prefixos opcionais
+    constexpr uint64_t M_VAGA=16ull;
+    const uint64_t ctx=uint64_t(o.contexto);
+    const uint64_t num_pag=ctx/16ull;
+    uint64_t por_vaga=al256(sizeof(megakernel::amostragem::ParamAmostragemDev));
+    por_vaga+=al256(uint64_t(EstadoVagaMistral5HIP::VERSOES_GDP)*EstadoVagaMistral5HIP::FLOATS_S_TOTAL*sizeof(float));
+    por_vaga+=al256(uint64_t(EstadoVagaMistral5HIP::VERSOES_GDP)*EstadoVagaMistral5HIP::FLOATS_CONV_TOTAL*sizeof(float));
+    por_vaga+=al256(num_pag*sizeof(int32_t));
+    const uint64_t kv_camada=
+        2ull*al256(ctx*DSA_DIM_CABECA)+
+        3ull*al256(ctx*sizeof(float))+
+        al256(ctx*DSA_IDX_DIM);
+    por_vaga+=uint64_t(EstadoVagaMistral5HIP::CAMADAS_DSA_TOTAL)*kv_camada;
+    por_vaga+=al256(M_VAGA*WIDE_RESIDUAL_LARGURA*sizeof(uint16_t));
+    por_vaga+=7ull*al256(M_VAGA*OCULTO*sizeof(uint16_t));
+    por_vaga+=2ull*al256(uint64_t(OCULTO)*sizeof(uint16_t));
+    por_vaga+=al256(M_VAGA*DSA_DIM_Q*sizeof(uint16_t));
+    por_vaga+=2ull*al256(M_VAGA*DSA_DIM_CABECA*sizeof(uint16_t));
+    por_vaga+=al256(M_VAGA*(GDP_DIM_Q+GDP_DIM_K+GDP_DIM_V+GDP_DIM_SAIDA)*sizeof(uint16_t));
+    por_vaga+=al256(M_VAGA*(GDP_LINHAS_BETA+GDP_LINHAS_DECAY)*sizeof(uint16_t));
+    por_vaga+=al256(M_VAGA*GDP_DIM_SAIDA*sizeof(uint16_t));
+    por_vaga+=al256(M_VAGA*DSA_IDX_DIM_Q*sizeof(uint16_t));
+    por_vaga+=al256(M_VAGA*DSA_IDX_DIM*sizeof(uint16_t));
+    por_vaga+=al256(M_VAGA*DSA_IDX_CABECAS*sizeof(uint16_t));
+    por_vaga+=al256(M_VAGA*DENSA_INTERMEDIARIO*sizeof(uint16_t));
+    por_vaga+=al256(M_VAGA*EXPERTS*sizeof(float));
+    por_vaga+=al256(M_VAGA*TOPK*sizeof(int32_t));
+    por_vaga+=al256(M_VAGA*TOPK*sizeof(float));
+    por_vaga+=2ull*al256(M_VAGA*MOE_LATENTE*sizeof(uint16_t));
+    por_vaga+=al256(M_VAGA*TOPK*MOE_INTERMEDIARIO*sizeof(uint16_t));
+    por_vaga+=al256(M_VAGA*TOPK*megakernel::mistral5::MOE_W2_PARTES*MOE_LATENTE*sizeof(float));
+    por_vaga+=al256(M_VAGA*megakernel::mistral5::DSA_PEDACOS_DECODE*megakernel::mistral5::DSA_FLOATS_PARCIAL*sizeof(float));
+    por_vaga+=al256(M_VAGA*2ull*OCULTO*sizeof(uint16_t));
+    por_vaga+=2ull*al256(4ull*uint64_t(VOCABULARIO)*sizeof(float));
+    por_vaga+=al256(4ull*sizeof(megakernel::amostragem::EstadoSorteio));
+    por_vaga+=al256(4ull*sizeof(unsigned long long));
+    por_vaga+=al256(4ull*sizeof(int32_t));
+    por_vaga+=al256(4ull*uint64_t(OCULTO/2u)*sizeof(uint32_t));
+    por_vaga+=al256(uint64_t(megakernel::mistral5::M5_CABECA_BLOCOS)*4ull*sizeof(megakernel::mistral5::ParcialCabecaM5));
+    por_vaga+=al256(sizeof(unsigned int));
+    por_vaga+=al256(M_VAGA*sizeof(int32_t));
+    por_vaga+=al256(4ull*sizeof(int32_t));
+    if(o.imagem_linhas_max>0u) {
+        por_vaga+=al256(uint64_t(o.imagem_linhas_max)*OCULTO*sizeof(uint16_t));
+        por_vaga+=al256(M_VAGA*sizeof(int32_t));
+    }
+    if(o.prefixo_por_vaga) {
+        por_vaga+=al256(uint64_t(PrefixosSalvosMistral5HIP::BANCOS)*EstadoVagaMistral5HIP::FLOATS_S_TOTAL*sizeof(float));
+        por_vaga+=al256(uint64_t(PrefixosSalvosMistral5HIP::BANCOS)*EstadoVagaMistral5HIP::FLOATS_CONV_TOTAL*sizeof(float));
+        por_vaga+=al256(uint64_t(PrefixosSalvosMistral5HIP::BANCOS)*OCULTO*sizeof(uint16_t));
+    }
+
+    // 5) Arena compartilhada de prefill WMMA M_MAX=4096 (sempre garantida por montar_sessao_npu)
+    constexpr uint64_t M_AR=ArenaPrefillMistral5HIP::M_MAX;
+    constexpr uint64_t FOLGA_AR=megakernel::mistral5::FOLGA_LINHA_M5;
+    uint64_t bytes_arena=al256(M_AR*WIDE_RESIDUAL_LARGURA*sizeof(uint16_t));
+    bytes_arena+=2ull*al256(M_AR*(OCULTO+FOLGA_AR)*sizeof(uint16_t));
+    bytes_arena+=5ull*al256(M_AR*OCULTO*sizeof(uint16_t));
+    bytes_arena+=al256(M_AR*(GDP_DIM_Q+GDP_DIM_K+GDP_DIM_V+GDP_DIM_SAIDA)*sizeof(uint16_t));
+    bytes_arena+=al256(M_AR*(GDP_LINHAS_BETA+GDP_LINHAS_DECAY)*sizeof(uint16_t));
+    bytes_arena+=al256(M_AR*GDP_DIM_SAIDA*sizeof(uint16_t));
+    bytes_arena+=al256(M_AR*DSA_DIM_Q*sizeof(uint16_t));
+    bytes_arena+=2ull*al256(M_AR*DSA_DIM_CABECA*sizeof(uint16_t));
+    bytes_arena+=al256(M_AR*DSA_IDX_DIM_Q*sizeof(uint16_t));
+    bytes_arena+=al256(M_AR*DSA_IDX_DIM*sizeof(uint16_t));
+    bytes_arena+=al256(M_AR*DSA_IDX_CABECAS*sizeof(uint16_t));
+    bytes_arena+=al256(M_AR*(DENSA_INTERMEDIARIO+FOLGA_AR)*sizeof(uint16_t));
+    bytes_arena+=al256(M_AR*EXPERTS*sizeof(float));
+    bytes_arena+=al256(M_AR*TOPK*sizeof(int32_t));
+    bytes_arena+=al256(M_AR*TOPK*sizeof(float));
+    bytes_arena+=2ull*al256(M_AR*MOE_LATENTE*sizeof(uint16_t));
+    bytes_arena+=al256(M_AR*TOPK*MOE_INTERMEDIARIO*sizeof(uint16_t));
+    bytes_arena+=al256(M_AR*TOPK*MOE_LATENTE*sizeof(float));
+    bytes_arena+=2ull*al256(uint64_t(EXPERTS)*sizeof(uint32_t));
+    bytes_arena+=2ull*al256(uint64_t(ArenaPrefillMistral5HIP::MOE_PASSAS_MAX)*sizeof(uint16_t));
+    bytes_arena+=al256(sizeof(uint32_t));
+    bytes_arena+=al256(uint64_t(ArenaPrefillMistral5HIP::MOE_PASSAS_MAX)*(MOE_INTERMEDIARIO/8u));
+    bytes_arena+=al256(M_AR*TOPK*sizeof(uint16_t));
+    bytes_arena+=al256(M_AR*TOPK*sizeof(uint8_t));
+    bytes_arena+=al256(M_AR*2ull*OCULTO*sizeof(uint16_t));
+    bytes_arena+=2ull*al256(M_AR*sizeof(int32_t));
+
+    return bytes_triagem+bytes_pixtral+bytes_zeros_gdp+uint64_t(o.vagas)*por_vaga+bytes_arena;
+}
+
+/**
  * Executa o laço de atendimento LOTE-MUX v1 (`serve_lote`) do Mistral 5 Nano sobre `ExecutorMistral5HIP`.
  *
  * @param argc contagem de argumentos
@@ -748,6 +935,10 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
         } guarda_prot{protocolo};
 #endif
         const OpcoesMistral5 o=ler_opcoes_mistral5(argc,argv);
+        const bool modo_eco_efetivo=(o.modo_eco || o.npu_entrada_maxima);
+        cadeia_NPU_E3::EscopoMultiResidenteE3 escopo_mr_m5(o.multi_residente);
+        cadeia_NPU_E3::EscopoOrcamentoRamE3 escopo_ram_m5(o.orcamento_ram_gb);
+        cadeia_NPU_E3::EscopoModoEcoEnergiaE3 escopo_eco_m5(modo_eco_efetivo);
         if(hipSetDevice(0)!=hipSuccess) throw std::runtime_error("mistral5: hipSetDevice(0) failed");
 
         if(residentes.quantidade_bancos!=1u || residentes.bancos==nullptr) {
@@ -768,6 +959,37 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
         }
         if(o.delta_e8m0_explicito && pesos.delta_e8m0!=o.delta_e8m0) {
             throw std::runtime_error("mistral5: argv mxfp4_delta_e8m0 differs from the resident");
+        }
+
+        const uint64_t teto_orcamento_bytes=(o.orcamento_gpu_mb>0ull) ? (o.orcamento_gpu_mb<<20) : 0ull;
+        const uint64_t bytes_estimados_sessao=estimar_bytes_sessao_gpu_mistral5(o,pesos);
+        auto exigir_dentro_orcamento_m5=[&](uint64_t bytes_exigidos) {
+            if(teto_orcamento_bytes>0ull && bytes_exigidos>teto_orcamento_bytes) {
+                const uint64_t exigido_mb=(bytes_exigidos+((1ull<<20)-1ull))>>20;
+                throw std::runtime_error(
+                    "mistral5: post-weights GPU session requires "+std::to_string(exigido_mb)+
+                    " MiB (slots="+std::to_string(o.vagas)+", context="+std::to_string(o.contexto)+
+                    "), exceeding orcamento_gpu_mb="+std::to_string(o.orcamento_gpu_mb)+" MiB");
+            }
+        };
+        exigir_dentro_orcamento_m5(bytes_estimados_sessao);
+
+        size_t hip_livre_antes=0u,hip_total_antes=0u;
+        bool tem_hip_antes=false;
+        uint64_t uso_proc_antes=0ull;
+        bool tem_uso_proc_antes=false;
+        if(teto_orcamento_bytes>0ull) {
+            (void)hipDeviceSynchronize();
+            tem_hip_antes=(hipMemGetInfo(&hip_livre_antes,&hip_total_antes)==hipSuccess);
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(_WIN32)
+            try {
+                const auto mem_ini=medir_memoria_processo(luid_do_dispositivo());
+                uso_proc_antes=mem_ini.dxcore_uso_local+mem_ini.dxcore_uso_nao_local;
+                tem_uso_proc_antes=true;
+            } catch(...) {
+                tem_uso_proc_antes=false;
+            }
+#endif
         }
 
         ExecutorMistral5HIP executor(pesos);
@@ -794,23 +1016,46 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
         } guarda_npu_m5{executor};
         executor.configurar_politica_npu(
             o.npu_usar_entrada,o.npu_usar_saida,o.npu_usar_shared,o.npu_mascara_camadas,o.npu_entrada_maxima);
-        executor.montar_sessao_npu(std::filesystem::u8path(o.prefill_npu_diretorio));
+        executor.montar_sessao_npu(std::filesystem::u8path(o.prefill_npu_diretorio),modo_eco_efetivo);
 
 #if !defined(__HIP_DEVICE_COMPILE__)
+        MemoriaProcesso mem_pronta{};
+        bool tem_mem_pronta=false;
         try {
-            const auto mem_pronta=medir_memoria_processo(luid_do_dispositivo());
+            mem_pronta=medir_memoria_processo(luid_do_dispositivo());
+            tem_mem_pronta=true;
             std::fprintf(stderr,"%s\n",memoria_linha("troca_pronta",mem_pronta).c_str());
         } catch(const std::exception& e) {
             std::fprintf(stderr,"MEMORIA_TROCA_AVISO erro=%s\n",e.what());
         }
 #endif
+        if(teto_orcamento_bytes>0ull) {
+            (void)hipDeviceSynchronize();
+            size_t hip_livre_depois=0u,hip_total_depois=0u;
+            const bool tem_hip_depois=(hipMemGetInfo(&hip_livre_depois,&hip_total_depois)==hipSuccess);
+            uint64_t bytes_medidos_sessao=0ull;
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(_WIN32)
+            if(tem_uso_proc_antes && tem_mem_pronta) {
+                const uint64_t uso_proc_depois=mem_pronta.dxcore_uso_local+mem_pronta.dxcore_uso_nao_local;
+                if(uso_proc_depois>uso_proc_antes) bytes_medidos_sessao=uso_proc_depois-uso_proc_antes;
+            }
+#else
+            (void)uso_proc_antes;
+            (void)tem_uso_proc_antes;
+#endif
+            if(bytes_medidos_sessao==0ull && !o.multi_residente &&
+               tem_hip_antes && tem_hip_depois && hip_livre_antes>hip_livre_depois) {
+                bytes_medidos_sessao=uint64_t(hip_livre_antes-hip_livre_depois);
+            }
+            exigir_dentro_orcamento_m5(std::max<uint64_t>(bytes_estimados_sessao,bytes_medidos_sessao));
+        }
 
-        // Linha de prontidão compatível com protocolo_lote.MARCA_PRONTO_LOTE ("serve MTP pronto k=3 ... lote=<N> [prefixo=vaga]")
+        // Linha de prontidão compatível com protocolo_lote.MARCA_PRONTO_LOTE ("serve MTP pronto k=3 ... fim_parcial=1 lote=<N> [prefixo=vaga]")
         if(o.prefixo_por_vaga) {
-            std::fprintf(stderr,"serve MTP pronto k=3 modelo=mistral-5-nano contexto=%u kv_cache=%s delta_e8m0=%d lote=%u prefixo=vaga\n",
+            std::fprintf(stderr,"serve MTP pronto k=3 modelo=mistral-5-nano contexto=%u kv_cache=%s delta_e8m0=%d fim_parcial=1 lote=%u prefixo=vaga\n",
                          o.contexto,o.kv_cache.c_str(),int(pesos.delta_e8m0),o.vagas);
         } else {
-            std::fprintf(stderr,"serve MTP pronto k=3 modelo=mistral-5-nano contexto=%u kv_cache=%s delta_e8m0=%d lote=%u\n",
+            std::fprintf(stderr,"serve MTP pronto k=3 modelo=mistral-5-nano contexto=%u kv_cache=%s delta_e8m0=%d fim_parcial=1 lote=%u\n",
                          o.contexto,o.kv_cache.c_str(),int(pesos.delta_e8m0),o.vagas);
         }
         std::fflush(stderr);
@@ -1089,6 +1334,15 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 if(map_rc<0) {
                     recusar_bloco(motivo_vis); continue;
                 }
+                const uint32_t tokens_arbitro_linha=(ids.size()>=1536u)
+                    ? cadeia_NPU_E3::LIMIAR_TOKENS_M8B_ARBITRO_NPU : 0u;
+                cadeia_NPU_E3::GuardaPrefillNPUMultiprocesso guarda_npu_linha(o.multi_residente,tokens_arbitro_linha);
+                struct DrenarNPULinhaM5 {
+                    const ExecutorMistral5HIP& ex;
+                    EstadoVagaMistral5HIP& vaga;
+                    bool precisa;
+                    ~DrenarNPULinhaM5() { if(precisa) ex.drenar_npu_linha(vaga); }
+                } dreno_npu_linha{executor,s.vaga,guarda_npu_linha.ativa()};
                 for(size_t off=0u;off<ids.size();) {
                     const size_t rem=ids.size()-off;
                     const bool usar_wmma=(rem>=16u);
@@ -1113,7 +1367,8 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                         const bool sincronizar_fim=(off+chunk==ids.size());
                         s.ultimo_token=executor.executar_prefill_bloco(
                             s.vaga,ids.data()+off,chunk,eh_ultimo,
-                            tem_v ? (vis_idx_total.data()+off) : nullptr,guarda_bloco,sincronizar_fim);
+                            tem_v ? (vis_idx_total.data()+off) : nullptr,guarda_bloco,sincronizar_fim,
+                            /*ja_sob_trava_npu=*/true);
                     } else {
                         s.ultimo_token=executor.executar_passo_alvo(
                             s.vaga,ids.data()+off,chunk,
@@ -1258,8 +1513,13 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 // O passo seguinte entra na fila enquanto a resposta viaja; se a requisição acabar aqui, ele é descartado.
                 if(entradas.size()==1u) {
                     auto& s=sessoes[entradas[0].slot];
+                    const auto& r0=saidas[0];
+                    bool viu_token_fim=false;
+                    for(uint32_t k=0u;k<r0.n;++k) {
+                        if(r0.ids[k]==dimensoes_mistral5::TOKEN_FIM) { viu_token_fim=true; break; }
+                    }
                     const uint32_t restante=s.max_saida-1u-(s.vaga.posicao_atual-s.total_prompt);
-                    if(restante>1u && s.ultimo_token!=dimensoes_mistral5::TOKEN_FIM) {
+                    if(restante>1u && !viu_token_fim) {
                         executor.adiantar_passo_mtp(s.vaga,s.ultimo_token,std::min<uint32_t>(restante,4u));
                     }
                 }
@@ -1275,7 +1535,7 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 executor.descartar_passo_adiantado(s.vaga);
                 if(!s.ativa) { responder_recusado_seq(uint32_t(slot),"free slot"); continue; }
                 if(s.recebidos<s.total_prompt) {
-                    responder_recusado_seq(uint32_t(slot),"fim before consuming the prompt"); continue;
+                    s.prefixos.invalidar_acima(s.recebidos);
                 }
                 s.ativa=false;
                 s.imagens.clear();
@@ -1283,7 +1543,7 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 s.linhas_visao_declaradas=0u;
                 s.viu_imagem_pixels=false;
                 s.assinatura_imagens_conferida=false;
-                s.total_prompt=s.recebidos=s.base_reaproveitada=s.guarda_alvo=s.max_saida=0u;
+                s.total_prompt=s.recebidos=s.base_reaproveitada=s.guarda_alvo=s.guarda_fina=s.banco_reaproveitado=s.max_saida=0u;
                 s.ultimo_token=-1;
                 std::fprintf(protocolo,"fim %u\n",uint32_t(slot));
                 std::fflush(protocolo);
@@ -1334,9 +1594,11 @@ extern "C" MK395_M5_EXPORTAR int mk395_motor_executar(const megakernel::host_win
 #else
 #include "../native/gfx1151/sessao_runtime.cpp"
 #include "../native/gfx1151/bitpack_int8_lossless.h"
+#include "../native/gfx1151/int8_6b_patch_lossless.h"
 #include "../native/gfx1151/engram/engram_sincrono.h"
 #include "carregador_pesos.h"
 #include "estado_vaga_qwen_hip.h"
+#include "logprobs_host.h"
 #include "modo_serve.h"
 #include "lote_justaposto.h"
 #include "vigia_lote.h"
@@ -1466,6 +1728,9 @@ struct Opcoes {
     std::string prefill_NPU_saida="auto";      ///< pipeline zero-drain de `out_proj/o_proj` (`auto|nao|parcial|hibrido|misto|antecipado|total|adaptativo`)
     std::string prefill_NPU_hc_baixo="auto";   ///< pipeline zero-drain de `hc_down` (`auto|sim|nao`)
     uint32_t bitpack_int8_mascara=propriedades_modelo::BITPACK_INT8_MASCARA_PADRAO;  ///< `Bitpack-INT8` lossless na `lm_head`
+    uint64_t orcamento_gpu_mb=0ull;   ///< cota pós-pesos de memória GPU para esta sessão em MiB (0 = sem limite explícito)
+    double orcamento_ram_gb=0.0;      ///< degrau cooperativo de RAM do host para BOs XRT em GiB (0 = RAM física instalada)
+    bool multi_residente=false;       ///< modo co-residente multi-modelo (`xrt::hw_context` QoS vazio + trava M8B NPU)
 };
 /** @llmdoc Altura do bloco do prefill grande: a forma dos sub-blocos e da parte fora do M8B. */
 constexpr uint32_t BLOCO_PREFILL_GRANDE=2048;
@@ -1473,6 +1738,20 @@ constexpr uint32_t BLOCO_PREFILL_GRANDE=2048;
 constexpr uint32_t BLOCOS_DISPATCH_PREFILL=80;
 /** @llmdoc CAP do anel de registros da GDN nas formas sintetizadas. */
 constexpr int32_t CAP_GDN=16;
+
+/**
+ * Informa se os pipelines zero-drain da NPU XDNA 2 (`lookahead`, `saida_densa`, `hc_baixo`, `shared_expert`,
+ * `moe_roteado` e `eco`) estão liberados para o modo `gdn_mxfp4` corrente.
+ *
+ * @param o opções validadas do motor
+ * @return bool verdadeiro em qualquer modo do `Qwen4-35B-A3B` (`ENTRADAS_MXFP4_SELETIVO`, inclusive `gdn_mxfp4 == 0`
+ *   Normal 100% INT8), e apenas quando `gdn_mxfp4 != 0` no `Qwen3.8-Flash-Next` (preservando a abertura local de 64 GiB)
+ * @llmdoc Centraliza a habilitação dos 5 pipelines zero-drain da NPU XDNA 2 e da política `eco` entre `ler_opcoes`,
+ *   `ReservaPrefillGrandeHIP`, `resolver_modo_*_NPU` e `criar_plug_prefill_E3`.
+ */
+constexpr bool modo_npu_zero_drain_habilitado(const Opcoes& o) noexcept {
+    return propriedades_modelo::ENTRADAS_MXFP4_SELETIVO || (o.gdn_mxfp4 != 0);
+}
 /**
  * Lê um inteiro decimal sem sinal de uma opção, dentro de uma faixa.
  * @param chave nome da opção, para a mensagem
@@ -1572,29 +1851,6 @@ Opcoes ler_opcoes(int argc,char** argv) {
             o.prefill_NPU_shared=v;
         }
         else if(k=="prefill_NPU_moe_lotes") {
-            if(v=="auto") {
-                o.prefill_NPU_moe_lotes_cod=-1;
-            } else if(v=="eco") {
-                o.prefill_NPU_moe_lotes_cod=-2;
-            } else {
-                constexpr int32_t TETO_LOTES_ROTI = int32_t(
-                    moe_grande::MAX_LOTES_MOE_NPU < cadeia_NPU_E3::SLOTS_ANEL_MOE_ROTEADO_E3
-                        ? moe_grande::MAX_LOTES_MOE_NPU
-                        : cadeia_NPU_E3::SLOTS_ANEL_MOE_ROTEADO_E3);
-                const auto posX = v.find('x');
-                if(posX != std::string::npos) {
-                    const std::string sL = v.substr(0, posX);
-                    const std::string sM = v.substr(posX + 1);
-                    if(sM != "256" && sM != "512")
-                        throw std::runtime_error("prefill_NPU_moe_lotes M_tile suffix accepts only x256 or x512: "+v);
-                    if(sM == "512" && cadeia_NPU_E3::M_MAX_SLOT_MOE_ROTEADO_E3 < 512u)
-                        throw std::runtime_error("prefill_NPU_moe_lotes x512 is unsupported when M_MAX_SLOT_MOE_ROTEADO_E3=256: "+v);
-                    const int32_t nL = int32_t(ler_inteiro_opcao(k,sL,0,int(TETO_LOTES_ROTI)));
-                    o.prefill_NPU_moe_lotes_cod = (nL == 0) ? 0 : ((sM == "512") ? (100 + nL) : nL);
-                } else {
-                    o.prefill_NPU_moe_lotes_cod = int32_t(ler_inteiro_opcao(k,v,0,int(TETO_LOTES_ROTI)));
-                }
-            }
             o.prefill_NPU_moe_lotes=v;
         }
         else if(k=="prefill_NPU_lookahead") {
@@ -1614,7 +1870,50 @@ Opcoes ler_opcoes(int argc,char** argv) {
             o.prefill_NPU_hc_baixo=v;
         }
         else if(k=="bitpack_int8_mascara") o.bitpack_int8_mascara=uint32_t(ler_inteiro_opcao(k,v,0,1));
+        else if(k=="orcamento_gpu_mb") o.orcamento_gpu_mb=ler_inteiro_opcao(k,v,256,1048576);
+        else if(k=="orcamento_ram_gb") {
+            size_t pos_fim=0;
+            try { o.orcamento_ram_gb=std::stod(v,&pos_fim); }
+            catch(const std::exception&) { throw std::runtime_error("invalid value in orcamento_ram_gb: "+v); }
+            if(pos_fim==0 || pos_fim!=v.size() || !std::isfinite(o.orcamento_ram_gb))
+                throw std::runtime_error("invalid value in orcamento_ram_gb: "+v);
+            if(o.orcamento_ram_gb<8.0 || o.orcamento_ram_gb>2048.0)
+                throw std::runtime_error("orcamento_ram_gb must be between 8.0 and 2048.0: "+v);
+        }
+        else if(k=="multi_residente") {
+            if(v=="1" || v=="sim" || v=="true") o.multi_residente=true;
+            else if(v=="0" || v=="nao" || v=="false") o.multi_residente=false;
+            else throw std::runtime_error("multi_residente accepts only 0, 1, nao or sim: "+v);
+        }
+        else if(k=="lote_rota") {
+            if(v!="NPU_entrada" && v!="padrao")
+                throw std::runtime_error("lote_rota accepts only NPU_entrada or padrao: "+v);
+        }
         else throw std::runtime_error("unknown option: "+k);
+    }
+    const auto orcNPUOpt = cadeia_NPU_E3::calcular_orcamento_bo_E3(0, o.orcamento_ram_gb);
+    if(o.prefill_NPU_moe_lotes=="auto") {
+        o.prefill_NPU_moe_lotes_cod=-1;
+    } else if(o.prefill_NPU_moe_lotes=="eco") {
+        o.prefill_NPU_moe_lotes_cod=-2;
+    } else {
+        const int32_t tetoLotesRoti = int32_t(
+            moe_grande::MAX_LOTES_MOE_NPU < orcNPUOpt.slots_roti
+                ? moe_grande::MAX_LOTES_MOE_NPU
+                : orcNPUOpt.slots_roti);
+        const auto posX = o.prefill_NPU_moe_lotes.find('x');
+        if(posX != std::string::npos) {
+            const std::string sL = o.prefill_NPU_moe_lotes.substr(0, posX);
+            const std::string sM = o.prefill_NPU_moe_lotes.substr(posX + 1);
+            if(sM != "256" && sM != "512")
+                throw std::runtime_error("prefill_NPU_moe_lotes M_tile suffix accepts only x256 or x512: "+o.prefill_NPU_moe_lotes);
+            if(sM == "512" && orcNPUOpt.m_max_roti < 512u)
+                throw std::runtime_error("prefill_NPU_moe_lotes x512 is unsupported when active m_max_roti=256: "+o.prefill_NPU_moe_lotes);
+            const int32_t nL = int32_t(ler_inteiro_opcao("prefill_NPU_moe_lotes",sL,0,int(tetoLotesRoti)));
+            o.prefill_NPU_moe_lotes_cod = (nL == 0) ? 0 : ((sM == "512") ? (100 + nL) : nL);
+        } else {
+            o.prefill_NPU_moe_lotes_cod = int32_t(ler_inteiro_opcao("prefill_NPU_moe_lotes",o.prefill_NPU_moe_lotes,0,int(tetoLotesRoti)));
+        }
     }
     for(const char* k:{"modo","pesos","serve_lote","contexto","quente_linhas","prefill_grande","prefill_M8B","prefill_pedaco_M8B",
                        "draft_selecao","gdn_mxfp4","mxfp4_delta_e8m0","lote_prefixo_reaproveitado","lote_adaptativo_streak"})
@@ -1631,39 +1930,40 @@ Opcoes ler_opcoes(int argc,char** argv) {
     if(opcoesNPU%3) throw std::runtime_error("the NPU route requires prefill_NPU, prefill_NPU_camadas and prefill_NPU_diretorio together");
     if(opcoesNPU!=3)
         throw std::runtime_error("the NPU route (prefill_NPU, prefill_NPU_camadas and prefill_NPU_diretorio) is mandatory for Qwen");
-    if(o.prefill_NPU_shared=="sim" && (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || o.gdn_mxfp4==0))
-        throw std::runtime_error("prefill_NPU_shared=sim requires selective MXFP4 fast mode on a supported model");
+    const bool npuZeroDrainDisp = modo_npu_zero_drain_habilitado(o);
+    if(o.prefill_NPU_shared=="sim" && (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || !npuZeroDrainDisp))
+        throw std::runtime_error("prefill_NPU_shared=sim is unsupported for this model/mode combination");
     if((o.prefill_NPU_moe_lotes_cod>0 || o.prefill_NPU_moe_lotes_cod==-2) &&
-       (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || o.gdn_mxfp4==0))
-        throw std::runtime_error("prefill_NPU_moe_lotes>0 or eco requires selective MXFP4 fast mode on a supported model");
+       (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || !npuZeroDrainDisp))
+        throw std::runtime_error("prefill_NPU_moe_lotes>0 or eco is unsupported for this model/mode combination");
     if((o.prefill_NPU_lookahead=="sim" || o.prefill_NPU_lookahead=="conservador" ||
         o.prefill_NPU_lookahead=="agressivo" || o.prefill_NPU_lookahead=="equilibrado" ||
         o.prefill_NPU_lookahead=="maximo" || o.prefill_NPU_lookahead=="cruzado" ||
         o.prefill_NPU_lookahead=="total") &&
-       (!cadeia_NPU_E3::MODELO_SUPORTA_LOOKAHEAD_DENSO_E3 || o.gdn_mxfp4==0))
-        throw std::runtime_error("prefill_NPU_lookahead requires selective MXFP4 fast mode on a supported model");
+       (!cadeia_NPU_E3::MODELO_SUPORTA_LOOKAHEAD_DENSO_E3 || !npuZeroDrainDisp))
+        throw std::runtime_error("prefill_NPU_lookahead is unsupported for this model/mode combination");
     if(o.prefill_NPU_saida!="nao" && o.prefill_NPU_saida!="auto" &&
-       (!cadeia_NPU_E3::MODELO_SUPORTA_SAIDA_DENSA_E3 || o.gdn_mxfp4==0 || o.prefill_NPU_lookahead=="nao"))
-        throw std::runtime_error("prefill_NPU_saida requires prefill_NPU_lookahead active in selective MXFP4 fast mode");
+       (!cadeia_NPU_E3::MODELO_SUPORTA_SAIDA_DENSA_E3 || !npuZeroDrainDisp || o.prefill_NPU_lookahead=="nao"))
+        throw std::runtime_error("prefill_NPU_saida requires prefill_NPU_lookahead active on a supported model/mode");
     if(o.prefill_NPU_hc_baixo=="sim" &&
-       (!cadeia_NPU_E3::MODELO_SUPORTA_HC_BAIXO_E3 || o.gdn_mxfp4==0 || o.prefill_NPU_lookahead=="nao" || o.prefill_NPU_saida=="nao"))
+       (!cadeia_NPU_E3::MODELO_SUPORTA_HC_BAIXO_E3 || !npuZeroDrainDisp || o.prefill_NPU_lookahead=="nao" || o.prefill_NPU_saida=="nao"))
         throw std::runtime_error("prefill_NPU_hc_baixo=sim requires active lookahead and output dense NPU pipelines on a supported model");
-    const bool comSharedOpt = cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 && o.gdn_mxfp4!=0 &&
+    const bool comSharedOpt = cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 && npuZeroDrainDisp &&
         (o.prefill_NPU_shared=="sim" || o.prefill_NPU_shared=="auto");
-    const int32_t lotesMoEEfetivoOpt = (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || o.gdn_mxfp4==0)
+    const int32_t lotesMoEEfetivoOpt = (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || !npuZeroDrainDisp)
         ? 0
         : o.prefill_NPU_moe_lotes_cod;
     const bool comMoERoTiOpt = lotesMoEEfetivoOpt != 0;
-    const bool comLookaheadOpt = cadeia_NPU_E3::MODELO_SUPORTA_LOOKAHEAD_DENSO_E3 && o.gdn_mxfp4!=0 &&
+    const bool comLookaheadOpt = cadeia_NPU_E3::MODELO_SUPORTA_LOOKAHEAD_DENSO_E3 && npuZeroDrainDisp &&
         o.prefill_NPU_lookahead!="nao";
     const bool comSaidaOpt = comLookaheadOpt && cadeia_NPU_E3::MODELO_SUPORTA_SAIDA_DENSA_E3 &&
         o.prefill_NPU_saida!="nao";
     const bool comHCBaixoOpt = comSaidaOpt && cadeia_NPU_E3::MODELO_SUPORTA_HC_BAIXO_E3 &&
         (o.prefill_NPU_hc_baixo=="sim");
-    const bool rotiSoQSAOpt = propriedades_modelo::FLASH_NEXT && (lotesMoEEfetivoOpt == -1);
+    const bool rotiSoQSAOpt = cadeia_NPU_E3::usar_roti_so_qsa_padrao_E3(lotesMoEEfetivoOpt);
     (void)prefill_grande::npu::conferir_artefato_entrada_E3(
         std::filesystem::path(o.prefill_NPU_diretorio),o.prefill_NPU_camadas.size(),comSharedOpt,
-        comLookaheadOpt,comSaidaOpt,comMoERoTiOpt,comHCBaixoOpt,rotiSoQSAOpt);
+        comLookaheadOpt,comSaidaOpt,comMoERoTiOpt,comHCBaixoOpt,rotiSoQSAOpt,orcNPUOpt);
     return o;
 }
 
@@ -1934,7 +2234,7 @@ void adotar_bancos_residentes(Host& h,Plano& plano,const std::vector<uint32_t>& 
     for(size_t i=0;i<h.bancos.size();++i) {
         const auto& r=residentes.bancos[i];
         if(!r.endereco) throw std::runtime_error("resident bank "+h.bancos[i].nome+" without an address");
-        if(h.bancos[i].dtype=="E8M0" && h.bancos[i].camada>=0 && h.bancos[i].camada<int(dimensoes_modelo::CAMADAS)) {
+        if(h.bancos[i].dtype=="E8M0" && h.bancos[i].camada>=0 && h.bancos[i].camada<=int(dimensoes_modelo::CAMADA_MTP)) {
             if(r.bytes<sizeof(mxfp4_delta_e8m0::CabecalhoBancoDeltaE8M0))
                 throw std::runtime_error("resident bank "+h.bancos[i].nome+" smaller than the Delta-E8M0 header");
             mxfp4_delta_e8m0::CabecalhoBancoDeltaE8M0 hdr{};
@@ -1950,6 +2250,62 @@ void adotar_bancos_residentes(Host& h,Plano& plano,const std::vector<uint32_t>& 
             }
             h.bancos[i].bytes_delta_e8m0=bytes_comp_esp;
             plano.bancos[do_plano[i]].bytes_delta_e8m0=bytes_comp_esp;
+        } else if(h.bancos[i].dtype=="E8M0_DENSA") {
+            bool em_delta=false;
+            if(r.bytes>=sizeof(mxfp4_delta_e8m0::CabecalhoBancoDeltaE8M0)) {
+                mxfp4_delta_e8m0::CabecalhoBancoDeltaE8M0 hdr{};
+                HIPW(hipMemcpy(&hdr,reinterpret_cast<const void*>(r.endereco),sizeof(hdr),hipMemcpyDeviceToHost));
+                if(hdr.magica==mxfp4_delta_e8m0::MAGICA_DELTA_E8M0) {
+                    const uint32_t sb_esp=mxfp4_delta_e8m0::contar_superblocos_delta_e8m0(uint32_t(h.bancos[i].bytes));
+                    const size_t bytes_comp_esp=
+                        mxfp4_delta_e8m0::calcular_bytes_banco_delta_e8m0(hdr.num_superblocos,hdr.bytes_fluxo_exc);
+                    if(hdr.bytes_brutos!=h.bancos[i].bytes ||
+                       hdr.num_superblocos!=sb_esp ||
+                       bytes_comp_esp>r.bytes) {
+                        throw std::runtime_error("resident bank "+h.bancos[i].nome+
+                                                 " has an invalid dense Delta-E8M0 header");
+                    }
+                    h.bancos[i].bytes_delta_e8m0=bytes_comp_esp;
+                    plano.bancos[do_plano[i]].bytes_delta_e8m0=bytes_comp_esp;
+                    em_delta=true;
+                }
+            }
+            if(!em_delta && r.bytes!=h.bancos[i].bytes) {
+                throw std::runtime_error("the resident weights use another memory layout (dense E8M0 bank "+
+                                         h.bancos[i].nome+" has "+std::to_string(r.bytes)+" bytes and this engine needs "+
+                                         std::to_string(h.bancos[i].bytes)+")");
+            }
+        } else if(h.bancos[i].dtype=="I8") {
+            uint32_t lin_p6b=0u,col_p6b=0u,passo_p6b=0u;
+            bool em_p6b=false;
+            if(descrever_banco_int8_6b_patch(h.bancos[i],lin_p6b,col_p6b,passo_p6b) &&
+               r.bytes>=sizeof(int8_6b_patch_lossless::CabecalhoBancoInt8Fixo6bPatch)) {
+                int8_6b_patch_lossless::CabecalhoBancoInt8Fixo6bPatch hdr{};
+                HIPW(hipMemcpy(&hdr,reinterpret_cast<const void*>(r.endereco),sizeof(hdr),hipMemcpyDeviceToHost));
+                if(hdr.magica0==int8_6b_patch_lossless::MAGICA_INT8_6B_PATCH_W0 &&
+                   hdr.magica1==int8_6b_patch_lossless::MAGICA_INT8_6B_PATCH_W1) {
+                    const uint64_t total_pesos=uint64_t(lin_p6b)*uint64_t(col_p6b);
+                    const uint32_t grupos64_esp=uint32_t(total_pesos>>6);
+                    const uint32_t sb512_esp=(grupos64_esp+7u)>>3;
+                    if(hdr.linhas!=lin_p6b ||
+                       hdr.colunas!=col_p6b ||
+                       hdr.num_grupos64!=grupos64_esp ||
+                       hdr.num_sb512!=sb512_esp ||
+                       hdr.bytes_logicos!=total_pesos ||
+                       hdr.bytes_totais>r.bytes) {
+                        throw std::runtime_error("resident bank "+h.bancos[i].nome+
+                                                 " has an invalid Int8-6b-Patch header");
+                    }
+                    h.bancos[i].bytes_int8_p6b=hdr.bytes_totais;
+                    plano.bancos[do_plano[i]].bytes_int8_p6b=hdr.bytes_totais;
+                    em_p6b=true;
+                }
+            }
+            if(!em_p6b && r.bytes!=h.bancos[i].bytes) {
+                throw std::runtime_error("the resident weights use another memory layout (bank "+h.bancos[i].nome+" has "+
+                                         std::to_string(r.bytes)+" bytes and this engine needs "+std::to_string(h.bancos[i].bytes)+
+                                         "): stop the resident and load the weights again with the same version");
+            }
         } else if(h.bancos[i].dtype=="U8_BITPACK_I8") {
             const std::string& nome_bp=h.bancos[i].nome;
             if(nome_bp.size()<=8 || nome_bp.compare(nome_bp.size()-8,8,".bitpack")!=0)
@@ -2681,19 +3037,21 @@ struct ReservaPrefillGrandeHIP {
         arena=mk_alocar(h.s,bytes);
         if(!arena) throw std::runtime_error(std::string("arena prefill grande: ")+mk_erro(h.s));
         if(!o.prefill_NPU_diretorio.empty()) {
-            const bool usarShared = cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 && o.gdn_mxfp4!=0 &&
+            const bool npuZeroDrainDisp = modo_npu_zero_drain_habilitado(o);
+            const bool usarShared = cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 && npuZeroDrainDisp &&
                 (o.prefill_NPU_shared=="sim" || o.prefill_NPU_shared=="auto");
-            const int32_t lotesMoERes = (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || o.gdn_mxfp4==0)
+            const int32_t lotesMoERes = (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || !npuZeroDrainDisp)
                 ? 0
                 : o.prefill_NPU_moe_lotes_cod;
             const bool usarMoERoTi = lotesMoERes != 0;
-            const bool usarLookahead = cadeia_NPU_E3::MODELO_SUPORTA_LOOKAHEAD_DENSO_E3 && o.gdn_mxfp4!=0 &&
+            const bool usarLookahead = cadeia_NPU_E3::MODELO_SUPORTA_LOOKAHEAD_DENSO_E3 && npuZeroDrainDisp &&
                 o.prefill_NPU_lookahead!="nao";
             const bool usarSaida = usarLookahead && cadeia_NPU_E3::MODELO_SUPORTA_SAIDA_DENSA_E3 &&
                 o.prefill_NPU_saida!="nao";
             const bool usarHCBaixo = usarSaida && cadeia_NPU_E3::MODELO_SUPORTA_HC_BAIXO_E3 &&
                 (o.prefill_NPU_hc_baixo=="sim");
-            const bool rotiSoQSA = propriedades_modelo::FLASH_NEXT && (o.prefill_NPU_moe_lotes_cod == -1);
+            const auto orcNPURes = cadeia_NPU_E3::calcular_orcamento_bo_E3();
+            const bool rotiSoQSA = cadeia_NPU_E3::usar_roti_so_qsa_padrao_E3(lotesMoERes);
             extrasE3=mk_alocar(h.s,prefill_grande::npu::BYTES_RESERVA_E3);
             if(!extrasE3) throw std::runtime_error(std::string("prefill E3 reservation: ")+mk_erro(h.s));
             std::printf("serve reserve_E3_before_engram=%zu BO_XRT_E3=%zu layers_NPU=%zu lookahead_NPU=%s saida_NPU=%s hc_baixo_NPU=%s shared_expert_NPU=%s moe_roteado_NPU=%s max=%u\n",
@@ -2705,7 +3063,8 @@ struct ReservaPrefillGrandeHIP {
                                                                   usarSaida,
                                                                   usarMoERoTi,
                                                                   usarHCBaixo,
-                                                                  rotiSoQSA),
+                                                                  rotiSoQSA,
+                                                                  orcNPURes),
                 o.prefill_NPU_camadas.size(),
                 usarLookahead ? "yes" : "no",
                 usarSaida ? "yes" : "no",
@@ -2784,26 +3143,38 @@ std::vector<cadeia_NPU_E3::EntradaCamadaBMontagemE3> camadas_B_montagem_E3(const
 }
 
 /**
- * Monta os descritores MXFP4 + `E8M0`/`Delta-E8M0` do `shared_expert` de todas as camadas MoE quando o modelo suporta
- * o pipeline universal RTP na NPU XDNA 2.
+ * Monta os descritores MXFP4 + `E8M0`/`Delta-E8M0` (e os 6 bancos INT8 opcionais do `shared_expert` em checkpoints v2
+ * BF16) de todas as camadas MoE quando o modelo suporta o pipeline universal RTP na NPU XDNA 2.
  * @param plano bancos de pesos reais da sessão, já carregados na GPU
  * @return std::vector<cadeia_NPU_E3::EntradaCamadaSharedMontagemE3> vazio quando o modelo não suporta `shared_expert` E3
  * @throws std::runtime_error banco MoE ausente ou fora do contrato
+ * @llmdoc Aceita tanto `moe.{g,u,d}{w,s}` com `[EXPERTS+1]` (checkpoints v1 e v2 com slot compartilhado) quanto `[EXPERTS]`
+ *   quando `L<cc>.moe.shared_{gate,up,down}_proj.{peso,escala}` estiverem presentes no `plano`.
  */
 std::vector<cadeia_NPU_E3::EntradaCamadaSharedMontagemE3> camadas_shared_montagem_E3(const Plano& plano) {
     if constexpr (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3) {
         (void)plano;
         return {};
     } else {
-        const std::string forma_w=forma_texto({uint64_t(dimensoes_modelo::MOE_LINHAS_ROTEADOR),
-                                               uint64_t(dimensoes_modelo::MOE_INTERMEDIARIO)*dimensoes_modelo::OCULTO/2ull});
-        const std::string forma_s=forma_texto({uint64_t(dimensoes_modelo::MOE_LINHAS_ROTEADOR),
-                                               uint64_t(dimensoes_modelo::MOE_INTERMEDIARIO)*dimensoes_modelo::OCULTO/32ull});
+        const uint64_t bytes_bloco_w=uint64_t(dimensoes_modelo::MOE_INTERMEDIARIO)*dimensoes_modelo::OCULTO/2ull;
+        const uint64_t bytes_bloco_s=uint64_t(dimensoes_modelo::MOE_INTERMEDIARIO)*dimensoes_modelo::OCULTO/32ull;
+        const std::string forma_w=forma_texto({uint64_t(dimensoes_modelo::MOE_LINHAS_ROTEADOR),bytes_bloco_w});
+        const std::string forma_s=forma_texto({uint64_t(dimensoes_modelo::MOE_LINHAS_ROTEADOR),bytes_bloco_s});
+        const std::string forma_w_roti=forma_texto({uint64_t(dimensoes_modelo::EXPERTS),bytes_bloco_w});
+        const std::string forma_s_roti=forma_texto({uint64_t(dimensoes_modelo::EXPERTS),bytes_bloco_s});
         const std::string forma_r=forma_texto({uint64_t(dimensoes_modelo::EXPERTS),
                                                uint64_t(dimensoes_modelo::OCULTO)});
-        const auto exigir_ptr=[&](const std::string& nome,const char* dtype_esp,const std::string& forma_esp) {
+        const std::string forma_sh_gu_p=forma_texto({uint64_t(dimensoes_modelo::MOE_INTERMEDIARIO),
+                                                     uint64_t(dimensoes_modelo::OCULTO)});
+        const std::string forma_sh_gu_s=forma_texto({uint64_t(dimensoes_modelo::MOE_INTERMEDIARIO)});
+        const std::string forma_sh_dn_p=forma_texto({uint64_t(dimensoes_modelo::OCULTO),
+                                                     uint64_t(dimensoes_modelo::MOE_INTERMEDIARIO)});
+        const std::string forma_sh_dn_s=forma_texto({uint64_t(dimensoes_modelo::OCULTO)});
+        const auto exigir_ptr=[&](const std::string& nome,const char* dtype_esp,const std::string& forma_esp,
+                                  const std::string* forma_alt=nullptr) {
             const auto& b=plano.bancos.at(plano.exigir(banco_do_binding(nome)));
-            if(b.classe!="peso" || b.dtype!=dtype_esp || b.forma!=forma_esp || !b.endereco || (b.endereco%16)!=0)
+            const bool forma_ok=(b.forma==forma_esp) || (forma_alt && b.forma==*forma_alt);
+            if(b.classe!="peso" || b.dtype!=dtype_esp || !forma_ok || !b.endereco || (b.endereco%16)!=0)
                 throw std::runtime_error("shared_expert E3 assembly: bank "+nome+" outside contract (dtype="+b.dtype+")");
             return reinterpret_cast<const uint8_t*>(b.endereco);
         };
@@ -2811,26 +3182,47 @@ std::vector<cadeia_NPU_E3::EntradaCamadaSharedMontagemE3> camadas_shared_montage
         saida.reserve(dimensoes_modelo::CAMADAS);
         for(uint32_t c=0;c<dimensoes_modelo::CAMADAS;++c) {
             const std::string pre=prefixo_prefill_grande(c);
-            saida.push_back({
-                c,
-                exigir_ptr(pre+".moe.gw",TIPO_PESO_MOE,forma_w),
-                exigir_ptr(pre+".moe.gs","E8M0",forma_s),
-                exigir_ptr(pre+".moe.uw",TIPO_PESO_MOE,forma_w),
-                exigir_ptr(pre+".moe.us","E8M0",forma_s),
-                exigir_ptr(pre+".moe.dw",TIPO_PESO_MOE,forma_w),
-                exigir_ptr(pre+".moe.ds","E8M0",forma_s),
-                reinterpret_cast<const uint16_t*>(exigir_ptr(pre+".moe.router","BF16",forma_r)),
-            });
+            const bool tem_sh_i8=(plano.indice.find(pre+".moe.shared_gate_proj.peso")!=plano.indice.end());
+            const std::string* alt_w=tem_sh_i8 ? &forma_w_roti : nullptr;
+            const std::string* alt_s=tem_sh_i8 ? &forma_s_roti : nullptr;
+            cadeia_NPU_E3::EntradaCamadaSharedMontagemE3 ent{};
+            ent.camada=c;
+            ent.gate_w=exigir_ptr(pre+".moe.gw",TIPO_PESO_MOE,forma_w,alt_w);
+            ent.gate_s=exigir_ptr(pre+".moe.gs","E8M0",forma_s,alt_s);
+            ent.up_w=exigir_ptr(pre+".moe.uw",TIPO_PESO_MOE,forma_w,alt_w);
+            ent.up_s=exigir_ptr(pre+".moe.us","E8M0",forma_s,alt_s);
+            ent.down_w=exigir_ptr(pre+".moe.dw",TIPO_PESO_MOE,forma_w,alt_w);
+            ent.down_s=exigir_ptr(pre+".moe.ds","E8M0",forma_s,alt_s);
+            ent.roteador_w=reinterpret_cast<const uint16_t*>(exigir_ptr(pre+".moe.router","BF16",forma_r));
+            if(tem_sh_i8) {
+                ent.shared_gate_i8=reinterpret_cast<const int8_t*>(
+                    exigir_ptr(pre+".moe.shared_gate_proj.peso","I8",forma_sh_gu_p));
+                ent.shared_gate_esc=reinterpret_cast<const float*>(
+                    exigir_ptr(pre+".moe.shared_gate_proj.escala","F32_ESCALA",forma_sh_gu_s));
+                ent.shared_up_i8=reinterpret_cast<const int8_t*>(
+                    exigir_ptr(pre+".moe.shared_up_proj.peso","I8",forma_sh_gu_p));
+                ent.shared_up_esc=reinterpret_cast<const float*>(
+                    exigir_ptr(pre+".moe.shared_up_proj.escala","F32_ESCALA",forma_sh_gu_s));
+                ent.shared_down_i8=reinterpret_cast<const int8_t*>(
+                    exigir_ptr(pre+".moe.shared_down_proj.peso","I8",forma_sh_dn_p));
+                ent.shared_down_esc=reinterpret_cast<const float*>(
+                    exigir_ptr(pre+".moe.shared_down_proj.escala","F32_ESCALA",forma_sh_dn_s));
+            }
+            saida.push_back(ent);
         }
         return saida;
     }
 }
 
 /**
- * Resolve a política de lookahead zero-drain nas 40 camadas densas para a sessão E3.
+ * Resolve a política de lookahead zero-drain nas camadas densas para a sessão E3.
+ * @param o opções validadas do motor
+ * @return cadeia_NPU_E3::ModoLookaheadDensoE3 política ativa (`DESLIGADO` quando desabilitada ou modelo/modo sem suporte)
+ * @llmdoc Habilita `TOTAL` por padrão (`auto`) também em `gdn_mxfp4 == 0` no `Qwen4-35B-A3B`.
  */
 cadeia_NPU_E3::ModoLookaheadDensoE3 resolver_modo_lookahead_NPU(const Opcoes& o) {
-    if(!cadeia_NPU_E3::MODELO_SUPORTA_LOOKAHEAD_DENSO_E3 || o.gdn_mxfp4==0 || o.prefill_NPU_lookahead=="nao")
+    if(!cadeia_NPU_E3::MODELO_SUPORTA_LOOKAHEAD_DENSO_E3 || !modo_npu_zero_drain_habilitado(o) ||
+       o.prefill_NPU_lookahead=="nao")
         return cadeia_NPU_E3::ModoLookaheadDensoE3::DESLIGADO;
     if(o.prefill_NPU_lookahead=="conservador")
         return cadeia_NPU_E3::ModoLookaheadDensoE3::CONSERVADOR;
@@ -2848,10 +3240,13 @@ cadeia_NPU_E3::ModoLookaheadDensoE3 resolver_modo_lookahead_NPU(const Opcoes& o)
 }
 
 /**
- * Resolve a política zero-drain de `out_proj / o_proj` nas 40 camadas para a sessão E3.
+ * Resolve a política zero-drain de `out_proj / o_proj` nas camadas densas para a sessão E3.
+ * @param o opções validadas do motor
+ * @return cadeia_NPU_E3::ModoSaidaDensaE3 política ativa (`DESLIGADO` quando `lookahead` ou `saida` estão desligados)
+ * @llmdoc Habilita `ADAPTATIVO` por padrão (`auto`) também em `gdn_mxfp4 == 0` no `Qwen4-35B-A3B`.
  */
 cadeia_NPU_E3::ModoSaidaDensaE3 resolver_modo_saida_NPU(const Opcoes& o) {
-    if(!cadeia_NPU_E3::MODELO_SUPORTA_SAIDA_DENSA_E3 || o.gdn_mxfp4==0 ||
+    if(!cadeia_NPU_E3::MODELO_SUPORTA_SAIDA_DENSA_E3 || !modo_npu_zero_drain_habilitado(o) ||
        o.prefill_NPU_lookahead=="nao" || o.prefill_NPU_saida=="nao")
         return cadeia_NPU_E3::ModoSaidaDensaE3::DESLIGADO;
     if(o.prefill_NPU_saida=="parcial") return cadeia_NPU_E3::ModoSaidaDensaE3::PARCIAL;
@@ -2902,7 +3297,13 @@ std::vector<cadeia_NPU_E3::EntradaCamadaSaidaDensaMontagemE3> camadas_saida_dens
 }
 
 /**
- * Monta os descritores INT8 + MXFP4 das 40 camadas (`30` GDN + `10` QSA) para o pipeline lookahead denso zero-drain.
+ * Monta os descritores INT8 monolíticos (`gdn_mxfp4 == 0`) ou INT8 + MXFP4 (`gdn_mxfp4 != 0`) de todas as camadas
+ * (`GDN` + `QSA`) para o pipeline lookahead denso zero-drain.
+ * @param plano bancos de pesos reais da sessão, já carregados na GPU
+ * @return std::vector<cadeia_NPU_E3::EntradaCamadaLookaheadDensoMontagemE3> descritores por camada
+ * @throws std::runtime_error banco denso ausente, desalinhado ou fora do contrato de `dtype`/forma
+ * @llmdoc No modo Normal (`!plano.gdn_mxfp4`) do `Qwen4-35B-A3B`, referencia `L<cc>.gdn.in_proj.peso` (`[12352, 2048]`)
+ *   e `L<cc>.qsa.entrada.peso` (`[9856, 2048]`) com `peso_mxfp4 = nullptr`.
  */
 std::vector<cadeia_NPU_E3::EntradaCamadaLookaheadDensoMontagemE3> camadas_lookahead_denso_montagem_E3(const Plano& plano) {
     if constexpr (!cadeia_NPU_E3::MODELO_SUPORTA_LOOKAHEAD_DENSO_E3) {
@@ -2964,15 +3365,6 @@ std::vector<cadeia_NPU_E3::EntradaCamadaLookaheadDensoMontagemE3> camadas_lookah
         for(uint32_t c=0;c<dimensoes_modelo::CAMADAS;++c) {
             const bool eh_qsa=(((c+1u)%dimensoes_modelo::INTERVALO_ATENCAO)==0u);
             const std::string pre=prefixo_prefill_grande(c);
-            const std::string nome_i8=pre+(eh_qsa ? ".qsa.entrada_int8.peso" : ".gdn.in_proj_qk.peso");
-            const uint64_t n_i8=eh_qsa
-                ? uint64_t(propriedades_modelo::QSA_LINHAS_INT8_SELETIVO)
-                : uint64_t(propriedades_modelo::GDN_LINHAS_QK_INT8);
-            const auto& b_i8=plano.bancos.at(plano.exigir(banco_do_binding(nome_i8)));
-            if(b_i8.classe!="peso" || b_i8.dtype!="I8" || b_i8.forma!=forma_texto({n_i8,dimensoes_modelo::OCULTO}) ||
-               !b_i8.endereco || b_i8.endereco%256)
-                throw std::runtime_error("lookahead dense E3 assembly: bank "+nome_i8+" outside INT8 contract");
-
             const uint8_t* ptr_npu_b=nullptr;
             if(!eh_qsa) {
                 const auto it_npu=plano.indice.find(pre+".gdn.in_proj_npu_b");
@@ -2984,6 +3376,33 @@ std::vector<cadeia_NPU_E3::EntradaCamadaLookaheadDensoMontagemE3> camadas_lookah
                     ptr_npu_b=reinterpret_cast<const uint8_t*>(b_npu.endereco);
                 }
             }
+            if(!plano.gdn_mxfp4) {
+                const std::string nome_i8=pre+(eh_qsa ? ".qsa.entrada.peso" : ".gdn.in_proj.peso");
+                const uint64_t n_i8=eh_qsa
+                    ? uint64_t(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA)
+                    : uint64_t(dimensoes_modelo::GDN_LINHAS_ENTRADA);
+                const auto& b_i8=plano.bancos.at(plano.exigir(banco_do_binding(nome_i8)));
+                if(b_i8.classe!="peso" || b_i8.dtype!="I8" || b_i8.forma!=forma_texto({n_i8,dimensoes_modelo::OCULTO}) ||
+                   !b_i8.endereco || b_i8.endereco%256)
+                    throw std::runtime_error("lookahead dense E3 assembly: bank "+nome_i8+" outside monolithic INT8 contract");
+                saida.push_back({
+                    c,
+                    eh_qsa,
+                    reinterpret_cast<const int8_t*>(b_i8.endereco),
+                    ptr_npu_b,
+                    nullptr,
+                    nullptr,
+                });
+                continue;
+            }
+            const std::string nome_i8=pre+(eh_qsa ? ".qsa.entrada_int8.peso" : ".gdn.in_proj_qk.peso");
+            const uint64_t n_i8=eh_qsa
+                ? uint64_t(propriedades_modelo::QSA_LINHAS_INT8_SELETIVO)
+                : uint64_t(propriedades_modelo::GDN_LINHAS_QK_INT8);
+            const auto& b_i8=plano.bancos.at(plano.exigir(banco_do_binding(nome_i8)));
+            if(b_i8.classe!="peso" || b_i8.dtype!="I8" || b_i8.forma!=forma_texto({n_i8,dimensoes_modelo::OCULTO}) ||
+               !b_i8.endereco || b_i8.endereco%256)
+                throw std::runtime_error("lookahead dense E3 assembly: bank "+nome_i8+" outside INT8 contract");
 
             const std::string nome_mx_p=pre+(eh_qsa ? ".qsa.entrada.peso" : ".gdn.in_proj.peso");
             const std::string nome_mx_s=pre+(eh_qsa ? ".qsa.entrada.escala" : ".gdn.in_proj.escala");
@@ -3064,15 +3483,18 @@ std::shared_ptr<prefill_grande::npu::CoordenadorPrefillE3> criar_plug_prefill_E3
     for(const auto& banco:plano.bancos) {
         const size_t bytes_fisicos = banco.bytes_delta_e8m0
             ? ((banco.bytes_delta_e8m0 + 255u) / 256u) * 256u
-            : (banco.bytes_bitpack_int8
-                ? ((banco.bytes_bitpack_int8 + 255u) / 256u) * 256u
-                : size_t(banco.bytes));
+            : (banco.bytes_int8_p6b
+                ? ((banco.bytes_int8_p6b + 255u) / 256u) * 256u
+                : (banco.bytes_bitpack_int8
+                    ? ((banco.bytes_bitpack_int8 + 255u) / 256u) * 256u
+                    : size_t(banco.bytes)));
         if(banco.endereco && bytes_fisicos && vistos.insert(banco.endereco).second)
             alocacoes.push_back({h.dono,reinterpret_cast<const void*>(banco.endereco),bytes_fisicos});
     }
-    const bool usarShared = cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 && o.gdn_mxfp4!=0 &&
+    const bool npuZeroDrainDisp = modo_npu_zero_drain_habilitado(o);
+    const bool usarShared = cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 && npuZeroDrainDisp &&
         (o.prefill_NPU_shared=="sim" || o.prefill_NPU_shared=="auto");
-    const int32_t lotesMoE = (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || o.gdn_mxfp4==0)
+    const int32_t lotesMoE = (!cadeia_NPU_E3::MODELO_SUPORTA_SHARED_E3 || !npuZeroDrainDisp)
         ? 0
         : o.prefill_NPU_moe_lotes_cod;
     auto camadasShared = (usarShared || lotesMoE != 0)
@@ -3277,6 +3699,8 @@ int executar_motor(int argc,char** argv,const InterfaceMotor& residentes) {
         } protocolo_guarda{protocolo};
 #endif
         const Opcoes o=ler_opcoes(argc,argv);
+        cadeia_NPU_E3::EscopoMultiResidenteE3 escopo_mr(o.multi_residente);
+        cadeia_NPU_E3::EscopoOrcamentoRamE3 escopo_ram(o.orcamento_ram_gb);
         marcar_memoria_troca("motor_inicio");
         HIPW(hipSetDevice(0));
         hipDeviceProp_t prop{};HIPW(hipGetDeviceProperties(&prop,0));

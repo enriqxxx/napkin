@@ -1,19 +1,80 @@
 /**
- * Modo Turbo da NPU antes da montagem E3: exigido no Windows, pedido ao driver no Linux.
- * Responsabilidades: no Windows, executar o xrt-smi oficial sem shell ou elevação; conferir
- * o modo informado pelo dispositivo; recolher o filho e seus canais antes de
- * retornar, inclusive nas falhas de comando e de leitura.
+ * Modo Turbo da NPU antes da montagem E3: solicitado via `xrt-smi` no Windows e via driver no Linux, com degradação
+ * graciosa quando recusado pelo firmware/bateria/EC OEM e opção de omissão em `--eco-mode`.
+ *
+ * Responsabilidades:
+ * - no Windows, executar o `xrt-smi` oficial sem shell ou elevação, recolhendo o processo filho e seus canais antes de
+ *   retornar, inclusive em falhas de comando e de leitura;
+ * - não abortar `SessaoE3::montar()` caso `xrt-smi configure --pmode turbo` ou a leitura de confirmação seja recusada
+ *   pelo firmware, bateria, EC OEM ou política de privilégio — emitir `Warning:` em `stderr` e prosseguir com a sessão
+ *   XRT válida;
+ * - permitir pular o pedido de modo Turbo quando `--eco-mode` estiver ativo (`pular_turbo`, `EscopoModoEcoEnergiaE3`
+ *   ou `NAPKIN_ECO_MODE=1`).
+ *
  * @package megakernel.gfx1151.NPU.E3
- * @llmdoc Configura sempre e exige leitura de confirmação Turbo, sem opção de desligamento,
- *   repetição, prazo, encerramento forçado ou restauração automática. O modo é
- *   do dispositivo identificado pelo BDF do owner XRT, validado antes de compor
- *   argumentos; não é QoS de contexto, garantia de clocks ou bloqueio de D3.
- *   A saída combinada é limitada em memória, mas drenada integralmente antes
- *   do retorno. O filho usa o diretório oficial AMD como diretório de trabalho,
- *   entrada NUL somente leitura e --batch, sem prompt interativo ou --force.
- *   Nenhuma operação deste arquivo estabelece fence HIP ou XRT.
+ * @llmdoc O modo é do dispositivo identificado pelo BDF do owner XRT, validado estritamente antes de compor argumentos;
+ *   não é QoS de contexto, garantia de clocks ou bloqueio de D3. A saída combinada é limitada em memória, mas drenada
+ *   integralmente antes do retorno. O filho usa o diretório oficial AMD como diretório de trabalho, entrada `NUL`
+ *   somente leitura e `--batch`, sem prompt interativo ou `--force`. Nenhuma operação estabelece fence HIP ou XRT.
  */
 #pragma once
+
+#include <atomic>
+#include <cstdlib>
+
+namespace cadeia_NPU_E3 {
+
+/**
+ * Contador thread-safe de escopos `--eco-mode` ativos que dispensam `xrt-smi configure --pmode turbo`.
+ *
+ * @return std::atomic<uint32_t>& contador global de escopos eco ativos
+ * @llmdoc Permite que `CoordenadorPrefillE3::montar()` sinalize `--eco-mode` sem exigir alteração de assinatura nos
+ *   chamadores intermediários de `exigir_energia_maxima_E3`.
+ */
+inline std::atomic<uint32_t>& contador_escopo_eco_energia_E3() noexcept {
+  static std::atomic<uint32_t> contador{0u};
+  return contador;
+}
+
+/**
+ * Informa se o modo `--eco-mode` está ativo para a configuração de energia da NPU E3.
+ *
+ * @param pular_turbo flag explícita passada pelo chamador
+ * @return bool verdadeiro quando `pular_turbo` é verdadeiro, há um `EscopoModoEcoEnergiaE3` ativo ou `NAPKIN_ECO_MODE=1`
+ * @llmdoc Evita forçar `pmode=turbo` em perfis `< 40 W` (`--eco-mode`).
+ */
+inline bool deve_pular_turbo_energia_E3(bool pular_turbo = false) noexcept {
+  if (pular_turbo) return true;
+  if (contador_escopo_eco_energia_E3().load(std::memory_order_acquire) > 0u) return true;
+  const char* env = std::getenv("NAPKIN_ECO_MODE");
+  return (env != nullptr && env[0] == '1' && env[1] == '\0');
+}
+
+/**
+ * Guarda RAII que marca `--eco-mode` ativo durante `SessaoE3::montar()`.
+ *
+ * @llmdoc Incrementa `contador_escopo_eco_energia_E3()` apenas quando `ativo == true` e reverte no destrutor.
+ */
+class EscopoModoEcoEnergiaE3 final {
+  bool ativo_ = false;
+public:
+  /**
+   * Abre o escopo eco opcional.
+   * @param ativo verdadeiro quando a sessão está montando em `--eco-mode`
+   */
+  explicit EscopoModoEcoEnergiaE3(bool ativo) noexcept : ativo_(ativo) {
+    if (ativo_) contador_escopo_eco_energia_E3().fetch_add(1u, std::memory_order_acq_rel);
+  }
+  EscopoModoEcoEnergiaE3(const EscopoModoEcoEnergiaE3&) = delete;
+  EscopoModoEcoEnergiaE3& operator=(const EscopoModoEcoEnergiaE3&) = delete;
+  /** Encerra o escopo eco opcional. */
+  ~EscopoModoEcoEnergiaE3() {
+    if (ativo_) contador_escopo_eco_energia_E3().fetch_sub(1u, std::memory_order_acq_rel);
+  }
+};
+
+} // namespace cadeia_NPU_E3
+
 #if defined(_WIN32)
 #pragma push_macro("NOMINMAX")
 #ifndef NOMINMAX
@@ -263,26 +324,43 @@ inline void validar_BDF_energia_E3(std::string_view BDF) {
     throw std::invalid_argument("E3 NPU power: PCI device or function out of BDF range");
 }
 
-/** Configura e confirma Turbo antes de adquirir contextos, BOs ou runs E3.
+/** Solicita e confirma Turbo na NPU antes de adquirir contextos, BOs ou runs E3, degradando com `Warning:` se recusado.
  * @param dispositivo owner XRT já aberto, o mesmo que montará os programas E3
+ * @param pular_turbo verdadeiro para omitir `xrt-smi configure --pmode turbo` (ex.: `--eco-mode`)
  * @return void
- * @throws std::exception BDF, CLI, leitura de confirmação ou publicação do recibo recusados
- * @llmdoc Chamado em toda montagem Windows, sem cache ou opt-in. Não restaura
- *   default ao fechar a sessão. O modo confirmado não promete anti-idle nem
- *   clocks máximos; limites térmicos e de energia continuam sob o driver. */
-inline void exigir_energia_maxima_E3(xrt::device& dispositivo) {
+ * @throws std::invalid_argument quando o BDF PCI reportado pelo XRT está fora do formato `dddd:bb:dd.f`
+ * @llmdoc Valida o BDF estritamente antes de qualquer chamada externa. Em `--eco-mode` (`deve_pular_turbo_energia_E3`),
+ *   pula a elevação para Turbo mantendo o perfil de baixa potência da NPU. Caso `xrt-smi configure --pmode turbo` ou a
+ *   confirmação `Power Mode: Turbo` seja recusada pelo firmware, bateria, EC OEM ou falta de privilégio, emite
+ *   `Warning:` em `stderr` e prossegue com a sessão XRT válida sem abortar `SessaoE3::montar()`. */
+inline void exigir_energia_maxima_E3(xrt::device& dispositivo, bool pular_turbo = false) {
   const std::string BDF = dispositivo.get_info<xrt::info::device::bdf>();
   validar_BDF_energia_E3(BDF);
+  if (deve_pular_turbo_energia_E3(pular_turbo)) {
+    std::fprintf(stderr, "RESULTADO NPU E3 power modo_confirmado=eco_mantido BDF=%s origem=eco_mode\n", BDF.c_str());
+    std::fflush(stderr);
+    return;
+  }
   const std::wstring alvo(BDF.begin(), BDF.end());
   const std::wstring configurar = L"configure --batch -d " + alvo + L" --pmode turbo";
   const std::wstring consultar = L"examine --batch -d " + alvo + L" --report platform";
-  (void)executar_controle_energia_E3(configurar.c_str());
-  const auto saida = executar_controle_energia_E3(consultar.c_str());
-  conferir_Turbo_energia_E3(saida);
-  if (std::fwrite(saida.data(), 1, saida.size(), stderr) != saida.size() ||
-      std::fprintf(stderr, "\nRESULTADO NPU E3 power modo_confirmado=turbo BDF=%s origem=xrt-smi escopo=dispositivo restauracao_automatica=nao clocks_maximos_nao_garantidos=sim anti_idle_nao_garantido=sim\n", BDF.c_str()) < 0 ||
-      std::fflush(stderr))
-    throw std::runtime_error("E3 NPU power: Turbo confirmation receipt not publishable");
+  try {
+    (void)executar_controle_energia_E3(configurar.c_str());
+    const auto saida = executar_controle_energia_E3(consultar.c_str());
+    conferir_Turbo_energia_E3(saida);
+    (void)std::fwrite(saida.data(), 1, saida.size(), stderr);
+    std::fprintf(stderr,
+                 "\nRESULTADO NPU E3 power modo_confirmado=turbo BDF=%s origem=xrt-smi escopo=dispositivo "
+                 "restauracao_automatica=nao clocks_maximos_nao_garantidos=sim anti_idle_nao_garantido=sim\n",
+                 BDF.c_str());
+    std::fflush(stderr);
+  } catch (const std::exception& erro) {
+    std::fprintf(stderr,
+                 "Warning: NPU E3 could not enable Turbo power mode via xrt-smi on %s (%s); "
+                 "continuing with current NPU power mode.\n",
+                 BDF.c_str(), erro.what());
+    std::fflush(stderr);
+  }
 }
 
 } // namespace cadeia_NPU_E3
@@ -293,13 +371,25 @@ inline void exigir_energia_maxima_E3(xrt::device& dispositivo) {
 
 namespace cadeia_NPU_E3 {
 
-/** Pede o Turbo ao driver e registra no log o que ele respondeu.
+/** Pede o Turbo ao driver Linux (salvo em `--eco-mode`) e registra no log o que ele respondeu, sem abortar em recusa.
  * @param dispositivo a NPU já aberta
+ * @param pular_turbo verdadeiro para omitir `pedir_turbo()` em `--eco-mode`
  * @return void
- * @llmdoc O driver só aceita a troca de modo de um processo com privilégio de administrador. A recusa não impede o
- *   prefill, que segue no modo em que a NPU está: muda a velocidade, não o resultado. */
-inline void exigir_energia_maxima_E3(xrt::device& dispositivo) {
+ * @llmdoc Em `--eco-mode`, mantém o modo de potência corrente sem pedir Turbo. Fora do `--eco-mode`, se o driver
+ *   `amdxdna` recusar a troca de modo (ex.: falta de privilégio, bateria ou EC OEM), emite `Warning:` em `stderr` e
+ *   prossegue normalmente com a sessão XRT válida. */
+inline void exigir_energia_maxima_E3(xrt::device& dispositivo, bool pular_turbo = false) {
+  if (deve_pular_turbo_energia_E3(pular_turbo)) {
+    std::fprintf(stderr, "RESULTADO NPU E3 power modo_pedido=eco_mantido resposta=skipped\n");
+    std::fflush(stderr);
+    return;
+  }
   const int erro = dispositivo.pedir_turbo();
+  if (erro != 0) {
+    std::fprintf(stderr,
+                 "Warning: NPU E3 could not enable Turbo power mode (%s); continuing with current NPU power mode.\n",
+                 std::strerror(erro));
+  }
   std::fprintf(stderr, "RESULTADO NPU E3 power modo_pedido=turbo resposta=%s\n", erro ? std::strerror(erro) : "ok");
   std::fflush(stderr);
 }

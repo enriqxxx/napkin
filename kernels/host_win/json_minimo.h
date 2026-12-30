@@ -6,7 +6,7 @@
 // Sem dependência externa: o host fino roda no Windows só com C++ padrão e HIP.
 // @package megakernel.host_win
 // @llmdoc Números ficam em double e em texto (inteiros grandes como data_offsets de shards de 3,4 GB cabem exatos no
-//   double até 2^53; `inteiro` confere). Escapes \uXXXX viram '?' (os nomes de tensor e as chaves do config são ASCII).
+//   double até 2^53; `inteiro` confere). Os textos saem em UTF-8, inclusive os que chegam em escapes \uXXXX.
 #pragma once
 #include <cctype>
 #include <cmath>
@@ -106,6 +106,35 @@ private:
     void espaco() { while(i<s.size() && (s[i]==' ' || s[i]=='\n' || s[i]=='\r' || s[i]=='\t')) ++i; }
     /** @param c caractere exigido @return void @throws std::runtime_error ausente */
     void exigir(char c) { espaco(); if(i>=s.size() || s[i]!=c) falhar("expected character"); ++i; }
+    /** @return uint32_t os quatro dígitos hexadecimais de um \uXXXX @throws std::runtime_error truncado ou inválido */
+    uint32_t quatro_hexa() {
+        if(i+4>s.size()) falhar("truncated \\u escape");
+        uint32_t v=0;
+        for(const size_t fim=i+4;i<fim;++i) {
+            const char c=s[i];
+            if(c>='0' && c<='9') v=v*16+uint32_t(c-'0');
+            else if(c>='a' && c<='f') v=v*16+uint32_t(c-'a'+10);
+            else if(c>='A' && c<='F') v=v*16+uint32_t(c-'A'+10);
+            else falhar("invalid \\u escape");
+        }
+        return v;
+    }
+    /** @return std::string o caractere de um \uXXXX, ou do par substituto, em UTF-8 @throws std::runtime_error inválido */
+    std::string escape_unicode() {
+        uint32_t c=quatro_hexa();
+        if(c>=0xDC00 && c<=0xDFFF) falhar("unpaired surrogate");
+        if(c>=0xD800 && c<=0xDBFF) {
+            if(s.compare(i,2,"\\u")!=0) falhar("unpaired surrogate");
+            i+=2;
+            const uint32_t baixo=quatro_hexa();
+            if(baixo<0xDC00 || baixo>0xDFFF) falhar("unpaired surrogate");
+            c=0x10000+((c-0xD800)<<10)+(baixo-0xDC00);
+        }
+        if(c<0x80) return {char(c)};
+        if(c<0x800) return {char(0xC0|c>>6),char(0x80|(c&0x3F))};
+        if(c<0x10000) return {char(0xE0|c>>12),char(0x80|(c>>6&0x3F)),char(0x80|(c&0x3F))};
+        return {char(0xF0|c>>18),char(0x80|(c>>12&0x3F)),char(0x80|(c>>6&0x3F)),char(0x80|(c&0x3F))};
+    }
     /** @return std::string texto entre aspas @throws std::runtime_error malformado */
     std::string texto() {
         exigir('"');
@@ -114,7 +143,7 @@ private:
             if(s[i]=='\\') {
                 if(++i>=s.size()) falhar("truncated escape");
                 const char e=s[i++];
-                if(e=='u') { if(i+4>s.size()) falhar("truncated \\u escape"); i+=4; r+='?'; continue; }
+                if(e=='u') { r+=escape_unicode(); continue; }
                 r+=e=='n' ? '\n' : e=='t' ? '\t' : e=='r' ? '\r' : e=='b' ? '\b' : e=='f' ? '\f' : e;
             } else r+=s[i++];
         }

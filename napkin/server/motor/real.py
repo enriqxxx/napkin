@@ -71,7 +71,9 @@ no mesmo commit do residente.
 
 from __future__ import annotations
 
+import itertools
 import json
+import math
 import os
 import re
 import secrets
@@ -89,21 +91,22 @@ from llm_http_server.contract import (REFUSAL_CONTEXT_EXCEEDED, REFUSAL_ENGINE, 
 from llm_http_server.reasoning import MISTRAL_THINKING_END, THINKING_END
 from llm_http_server.tools import PreparedTools, parse_events, prepare_tools, validate_history
 
+from ...pacote import _modelo_do_catalogo
 from ...variantes import ler_manifesto
 from .base import MODELO_PADRAO, id_no_modo_gdn, interpretar_modo_gdn_mxfp4
 from .bancada_windows import (NOME_GPU, ErroSonda, ErroSondaFechada, PossePOSIX, PosseWindows, SondaPOSIX,
-                              SondaWindows)
+                              SondaWindows, nome_posse_modelo)
 from .cache_trechos import CodificadorMensagens
 from .condutor_lote import CondutorLote, ErroLote, ErroSequenciaLote, conduzir_sequencia, estado_de_lote
 from .paginas_pdf import AVISO_PAGINA_EM_FERRAMENTA, DocumentoPreparado, preparar_pdf
 from .preaquecimento_engram import PreaquecimentoEngram, PreaquecimentoRequisicao, pode_preaquecer
-from .prefixo_kv import plano_prefill_reaproveitado
+from .prefixo_kv import SUBBLOCO_PREFIXO, plano_prefill_reaproveitado
 from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LOGPROBS_MAXIMO, OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, ROTAS_LOTE,
                              TEMPERATURA_MINIMA_ESTOCASTICA, ErroProtocoloLote, ImagemLinha, RecusaLinha,
                              RecusaSequencia, argv_troca_lote, conferir_prontidao_lote, ler_kv_pool_paginas,
-                             ler_lugares_radix, linhas_imagem_max, pedaco_M8B)
-from .visao import (IdsVisao, ImagemPreparada, PromptTokenizado, carregar_tokenizador_texto_comum, chave_identidade,
-                    ids_visao_do_tokenizador, imagem_de_bytes, limpar_cache_imagens, montar_ids_prompt)
+                             ler_lugares_radix, ler_mtp_max_prontidao, linhas_imagem_max, pedaco_M8B)
+from .visao import (IdsVisao, ImagemNoPrompt, ImagemPreparada, PromptTokenizado, carregar_tokenizador_texto_comum,
+                    chave_identidade, ids_visao_do_tokenizador, imagem_de_bytes, limpar_cache_imagens, montar_ids_prompt)
 
 VERSAO_MOTOR = "NAPKIN " + tomllib.loads(
     (Path(__file__).resolve().parents[3] / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
@@ -111,6 +114,8 @@ VERSAO_MOTOR = "NAPKIN " + tomllib.loads(
 MARCA_PRONTO = b"serve MTP pronto k=3 "
 BLOCO_FIM_STDERR = 65536
 BLOCO_EXTERNO = 2048
+PEDACO_PREFILL_MISTRAL5 = 4096
+"""Pedaço em que o motor do Mistral 5 divide a linha de prefill (`M_MAX` do executor): cortar nele não muda as contas."""
 DRAFTS_MTP = 3
 INTERVALO_SINAL_PREPARO_S = 5.0
 # @llmdoc Saída do motor fora do protocolo. Antes de `separar_protocolo` (mk395_host.cpp), todo printf do motor vai ao
@@ -166,7 +171,64 @@ CHAVES_PERFIL_VAGAS = ("motor_dll", "manifesto_referencia", "lote_rota", "lote_p
 # @llmdoc Chaves do topo da configuração que o `napkin serve` grava para outros leitores (`napkin/troca.py` e os
 #   benchmarks). O motor as aceita e não as usa: a biblioteca e o manifesto da troca são os do perfil de vagas.
 CHAVES_DE_OUTROS_LEITORES = ("manifesto_referencia", "motor_dll")
-CHAVES_OPCIONAIS_PERFIL_VAGAS = ("dflash2_pesos", "lote_kv_paginas", "kv_cache", "motor_nativo", "yarn_fator")
+CHAVES_OPCIONAIS_PERFIL_VAGAS = ("dflash2_pesos", "lote_kv_paginas", "kv_cache", "motor_nativo", "yarn_fator",
+                                 "orcamento_gpu_mb", "orcamento_ram_gb", "multi_residente", "quente_linhas")
+
+_TRAVA_CONTADORES_PROCESSO = threading.Lock()
+_CONTADOR_TROCAS_PROCESSO = itertools.count(1)
+_CONTADOR_SECOES_PROCESSO = itertools.count(1)
+
+
+def _proximo_ordinal_troca_processo() -> int:
+    """Devolve um ordinal monotônico por processo para diretórios de troca concorrentes."""
+    with _TRAVA_CONTADORES_PROCESSO:
+        return next(_CONTADOR_TROCAS_PROCESSO)
+
+
+def _proximo_ordinal_secao_processo() -> int:
+    """Devolve um ordinal monotônico por processo para seções de memória compartilhada de visão."""
+    with _TRAVA_CONTADORES_PROCESSO:
+        return next(_CONTADOR_SECOES_PROCESSO)
+
+
+def _validar_orcamento_gpu_mb(valor: object, onde: str) -> int:
+    """Valida `orcamento_gpu_mb` como inteiro positivo em MiB."""
+    if isinstance(valor, bool) or not isinstance(valor, int) or valor < 1:
+        raise ValueError(f"{onde} must be an integer >= 1 MiB: {valor!r}")
+    return int(valor)
+
+
+def _validar_orcamento_ram_gb(valor: object, onde: str) -> int | float:
+    """Valida `orcamento_ram_gb` como número real finito positivo em GiB."""
+    if isinstance(valor, bool) or not isinstance(valor, (int, float)) or not math.isfinite(float(valor)) or float(valor) <= 0:
+        raise ValueError(f"{onde} must be a positive finite number in GiB: {valor!r}")
+    return int(valor) if isinstance(valor, int) or float(valor).is_integer() else float(valor)
+
+
+def _validar_multi_residente(valor: object, onde: str) -> bool:
+    """Valida `multi_residente` como booleano ou inteiro `0`/`1`."""
+    if isinstance(valor, bool):
+        return valor
+    if isinstance(valor, int) and valor in (0, 1):
+        return bool(valor)
+    raise ValueError(f"{onde} accepts only a boolean or 0/1: {valor!r}")
+
+
+def _definir_opcao_argv(argv: list[str], chave: str, valor: str) -> list[str]:
+    """Define ou substitui `chave=valor` em `argv[1:]` preservando a unicidade exigida por `opcoes_argv`."""
+    prefixo = f"{chave}="
+    saida = [argv[0]]
+    substituiu = False
+    for item in argv[1:]:
+        if item.startswith(prefixo):
+            if not substituiu:
+                saida.append(f"{chave}={valor}")
+                substituiu = True
+        else:
+            saida.append(item)
+    if not substituiu:
+        saida.append(f"{chave}={valor}")
+    return saida
 
 _RE_FALTAS = re.compile(r"^engram_leitura_linhas .*?\bfaltas=(\d+)")
 _RE_MTP = re.compile(r"^mtp verificado .*?\bdrafts_aceitos=(\d+)(?: .*?\blimite=(\d+))?")
@@ -259,27 +321,32 @@ class LimiteDosPesosIlegivel(ValueError):
 
 
 def max_posicoes_dos_pesos(pasta_pesos: str) -> int:
-    """Lê o `max_position_embeddings` do `config.json` (ou `params.json` em checkpoints Tekken/Mistral 5) de uma pasta de pesos.
+    """Lê o limite máximo de posições de `config.json` (ou `params.json` em checkpoints Tekken/Mistral) de uma pasta de pesos.
 
     @param pasta_pesos pasta do checkpoint (caminho Windows ou POSIX).
     @return int o limite de posições do modelo de texto: `text_config.max_position_embeddings` quando o `config.json`
-            tem `text_config` (modelos multimodais, como os dois Qwen do catálogo), senão `max_position_embeddings` ou
-            `max_seq_len` do topo (com fallback nativo `1048576` quando um `params.json` Tekken/Mistral 5 não declara
-            chave explícita de contexto).
-    @throws LimiteDosPesosIlegivel `config.json`/`params.json` ilegível (a falha de leitura vai encadeada), JSON
-            inválido ou campo ausente (em `config.json`), não inteiro ou menor que 1.
+            tem `text_config` (modelos multimodais, como os dois Qwen do catálogo), `max_position_embeddings` /
+            `max_seq_len` do topo, ou `1048576` quando um checkpoint Tekken/Mistral possui `params.json` válido sem
+            chave explícita de limite de sequência.
+    @throws LimiteDosPesosIlegivel `config.json` e `params.json` ilegíveis (a falha de leitura vai encadeada), JSON
+            inválido ou campo ausente, não inteiro ou menor que 1.
     @llmdoc Só é lido para perfis acima de CONTEXTO_MAXIMO_VARIAS_VAGAS (`conferir_contexto_do_perfil`), então os
-            perfis de até 262.144 não ganham leitura nem falha nova. Em `config.json` sem valor legível o perfil é
-            recusado; em `params.json` Tekken/Mistral 5 sem chave de contexto vale `CONTEXTO_MAX_NATIVO = 1048576`.
+            perfis de até 262.144 não ganham leitura nem falha nova.
     """
-    pasta = _caminho_leitura_local(pasta_pesos)
-    caminho = pasta / "config.json"
-    eh_params = False
-    if not caminho.is_file() and (pasta / "params.json").is_file():
-        caminho = pasta / "params.json"
-        eh_params = True
+    raiz_pesos = _caminho_leitura_local(pasta_pesos)
+    caminho = raiz_pesos / "config.json"
+    caminho_params = raiz_pesos / "params.json"
+    usando_params = False
     try:
         configuracao = json.loads(caminho.read_text(encoding="utf-8"))
+    except FileNotFoundError as erro_cfg:
+        if not caminho_params.is_file():
+            raise LimiteDosPesosIlegivel("weights config.json unreadable: %s (%s)" % (caminho, erro_cfg)) from erro_cfg
+        try:
+            configuracao = json.loads(caminho_params.read_text(encoding="utf-8"))
+            usando_params = True
+        except (OSError, json.JSONDecodeError) as erro_p:
+            raise LimiteDosPesosIlegivel("weights params.json unreadable: %s (%s)" % (caminho_params, erro_p)) from erro_p
     except OSError as erro:
         raise LimiteDosPesosIlegivel("weights config.json unreadable: %s (%s)" % (caminho, erro)) from erro
     except json.JSONDecodeError as erro:
@@ -288,15 +355,18 @@ def max_posicoes_dos_pesos(pasta_pesos: str) -> int:
     origem = texto if isinstance(texto, dict) else configuracao
     limite = None
     if isinstance(origem, dict):
-        if "max_position_embeddings" in origem:
-            limite = origem.get("max_position_embeddings")
-        elif "max_seq_len" in origem:
-            limite = origem.get("max_seq_len")
-        elif eh_params:
-            return 1048576
+        for chave in ("max_position_embeddings", "max_seq_len", "sliding_window"):
+            cand = origem.get(chave)
+            if not isinstance(cand, bool) and isinstance(cand, int) and cand >= 1:
+                if chave != "sliding_window":
+                    limite = cand
+                    break
+    if limite is None and usando_params and isinstance(configuracao, dict) and isinstance(configuracao.get("dim"), int):
+        return 1048576
     if isinstance(limite, bool) or not isinstance(limite, int) or limite < 1:
-        raise LimiteDosPesosIlegivel("weights config.json without a positive integer max_position_embeddings: %s (%r)"
-                                     % (caminho, limite))
+        alvo = caminho_params if usando_params else caminho
+        raise LimiteDosPesosIlegivel("weights metadata without a positive integer max_position_embeddings: %s (%r)"
+                                     % (alvo, limite))
     return limite
 
 
@@ -492,8 +562,10 @@ def conferir_perfis_vagas(perfis) -> dict:
             raise ValueError("perfis_vagas.%s requires the keys %s and besides them accepts only %s"
                              % (chave, ", ".join(CHAVES_PERFIL_VAGAS), ", ".join(CHAVES_OPCIONAIS_PERFIL_VAGAS)))
         eh_mistral5 = perfil.get("motor_nativo") == "mistral5"
-        if "motor_nativo" in perfil and not eh_mistral5:
-            raise ValueError("perfis_vagas.%s.motor_nativo accepts only 'mistral5': %r" % (chave, perfil["motor_nativo"]))
+        eh_glimmer15 = perfil.get("motor_nativo") == "glimmer15"
+        if "motor_nativo" in perfil and not (eh_mistral5 or eh_glimmer15):
+            raise ValueError("perfis_vagas.%s.motor_nativo accepts only 'mistral5' or 'glimmer15': %r"
+                             % (chave, perfil["motor_nativo"]))
         if perfil[OPCAO_PREFIXO_LOTE] != PREFIXO_POR_VAGA:
             raise ValueError("perfis_vagas.%s.%s accepts only %r: %r"
                              % (chave, OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, perfil[OPCAO_PREFIXO_LOTE]))
@@ -513,6 +585,16 @@ def conferir_perfis_vagas(perfis) -> dict:
             kv_fmt = perfil["kv_cache"]
             if kv_fmt not in ("bf16", "fp8"):
                 raise ValueError("perfis_vagas.%s.kv_cache accepts only 'bf16' or 'fp8': %r" % (chave, kv_fmt))
+        if "orcamento_gpu_mb" in perfil and perfil["orcamento_gpu_mb"] is not None:
+            _validar_orcamento_gpu_mb(perfil["orcamento_gpu_mb"], f"perfis_vagas.{chave}.orcamento_gpu_mb")
+        if "orcamento_ram_gb" in perfil and perfil["orcamento_ram_gb"] is not None:
+            _validar_orcamento_ram_gb(perfil["orcamento_ram_gb"], f"perfis_vagas.{chave}.orcamento_ram_gb")
+        if "multi_residente" in perfil and perfil["multi_residente"] is not None:
+            _validar_multi_residente(perfil["multi_residente"], f"perfis_vagas.{chave}.multi_residente")
+        if "quente_linhas" in perfil and perfil["quente_linhas"] is not None:
+            ql = perfil["quente_linhas"]
+            if isinstance(ql, bool) or not isinstance(ql, int) or ql < 0:
+                raise ValueError(f"perfis_vagas.{chave}.quente_linhas must be an integer >= 0: {ql!r}")
         if perfil["lote_rota"] not in ROTAS_LOTE:
             raise ValueError("perfis_vagas.%s.lote_rota accepts only %s" % (chave, ", ".join(ROTAS_LOTE)))
         pedaco = perfil["lote_pedaco_M8B"]
@@ -528,13 +610,15 @@ def esforcos_do_modelo(familia_ui: str, formato: str) -> tuple[str, ...]:
     """Níveis de raciocínio que o modelo aceita, que o chat e as APIs oferecem.
 
     @param familia_ui `ui_family` do modelo ativo.
-    @param formato `"qwen"` ou `"mistral"`.
+    @param formato `"qwen"`, `"mistral"` ou `"glimmer"`.
     @return tuple[str, ...] níveis, do maior para o menor.
-    @llmdoc No Mistral, a lista é a de `model_settings_builder` do `tekken.json`. Nos Qwen, a que o chat template do
-            checkpoint confere: outro nível é erro do template.
+    @llmdoc No Mistral, a lista é a de `model_settings_builder` do `tekken.json`. No Muse Glimmer 1.5, os 4 níveis de
+            `MAPA_ESFORCO_RACIOCINIO` do `chat_template.jinja`. Nos Qwen, a que o chat template do checkpoint confere.
     """
     if formato == "mistral":
         return ("max", "high", "low")
+    if formato == "glimmer":
+        return ("xhigh", "high", "medium", "low")
     return ("xhigh", "high", "low") if familia_ui == "qwen4-35b-a3b" else ("xhigh", "medium", "low")
 
 
@@ -995,7 +1079,8 @@ class TokenizadorTekkenCheckpoint(VariaveisTemplate):
         """IDs de um texto cru, sem template, com o `<s>` que o modelo espera no começo.
 
         @param texto prompt da conclusão crua.
-        @return list[int] IDs; um especial escrito no texto vira o token dele, e o `<s>` já escrito não se repete.
+        @return list[int] IDs; um especial escrito no texto vira o token dele, menos o `[IMG]`, que continua texto, e o
+                `<s>` já escrito não se repete.
         """
         ids = self._tekken.encode(texto, reconhecer_especiais=True)
         return ids if ids[:1] == [self._tekken.bos_id] else [self._tekken.bos_id] + ids
@@ -1006,6 +1091,131 @@ class TokenizadorTekkenCheckpoint(VariaveisTemplate):
         @return int limite dos IDs aceitos num prompt em IDs.
         """
         return self._tekken.tamanho_vocabulario
+
+
+class TokenizadorGlimmer15Checkpoint(VariaveisTemplate):
+    """Adaptador do `TokenizadorGlimmer15` (ByteLevel BPE 202.048 puro Python) para o contrato de `MotorReal`.
+
+    @llmdoc Carrega `tokenizer.json` do Muse Glimmer 1.5 sem PyTorch nem `transformers`, expondo
+            `eos = set(TOKENS_PARADA_GLIMMER15)`, `ids_prompt`, `preparar_prompt`, `decodificar`,
+            `decodificar_sem_especiais`, `ids_texto` e `tamanho_vocabulario`.
+    """
+
+    formato_ferramentas = "glimmer"
+
+    def __init__(self, pasta_pesos: str, variaveis_template: dict | None = None):
+        """Abre `tokenizer.json` do Muse Glimmer 1.5 e valida as variáveis de raciocínio."""
+        from ...tokenizer_glimmer15 import ID_BOS, TOKENS_PARADA_GLIMMER15, TokenizadorGlimmer15
+
+        self.pasta_pesos = pasta_pesos
+        variaveis = dict(variaveis_template or {})
+        self.variaveis: dict = {}
+        if "enable_thinking" in variaveis:
+            val = variaveis.pop("enable_thinking")
+            if val is not None:
+                if not isinstance(val, bool):
+                    raise ValueError(f"enable_thinking must be a boolean: {val!r}")
+                self.variaveis["enable_thinking"] = val
+        if "reasoning_effort" in variaveis:
+            esf = variaveis.pop("reasoning_effort")
+            if esf is not None:
+                self.variaveis["reasoning_effort"] = esf
+        if variaveis:
+            raise ValueError("unknown template variables: %s" % ", ".join(sorted(variaveis)))
+        self._g15 = TokenizadorGlimmer15(Path(pasta_pesos))
+        self._bos_id = ID_BOS
+        self.eos = set(TOKENS_PARADA_GLIMMER15)
+
+    def ids_prompt(self, mensagens: list[dict], *, variaveis_template: dict | None = None,
+                   ferramentas: list | None = None, prefixo_resposta: str = "") -> list[int]:
+        """Codifica a conversa em IDs Muse Glimmer 1.5 imunes a injeção de controle."""
+        variaveis = self._variaveis_efetivas(variaveis_template)
+        pensar = variaveis.get("enable_thinking") is not False
+        esforco = str(variaveis.get("reasoning_effort") or ("xhigh" if pensar else "low"))
+        ids = self._g15.codificar_conversa(
+            mensagens,
+            ferramentas=ferramentas,
+            adicionar_prompt_geracao=True,
+            esforco_raciocinio=esforco,
+        )
+        if prefixo_resposta:
+            ids.extend(self._g15.codificar(prefixo_resposta, adicionar_bos=False, reconhecer_especiais=True))
+        return ids
+
+    def preparar_prompt(self, mensagens: list[dict], *, variaveis_template: dict | None = None,
+                        ferramentas: list | None = None, prefixo_resposta: str = "") -> PromptTokenizado:
+        """Retorna `PromptTokenizado` com os IDs Muse Glimmer 1.5 e slots multimodais `<|patch|>`."""
+        from ...tokenizer_glimmer15 import ID_IMAGE_END, ID_IMAGE_START, ID_PATCH
+
+        imagens_extraidas: list[ImagemPreparada] = []
+        tokens_midia: list[int] = []
+        for msg in mensagens:
+            conteudo = msg.get("content")
+            if isinstance(conteudo, list):
+                for item in conteudo:
+                    if isinstance(item, dict) and item.get("type") == "image" and isinstance(item.get("imagem"), ImagemPreparada):
+                        img: ImagemPreparada = item["imagem"]
+                        imagens_extraidas.append(img)
+                        tokens_midia.append(img.tokens)
+        variaveis = self._variaveis_efetivas(variaveis_template)
+        pensar = variaveis.get("enable_thinking") is not False
+        esforco = str(variaveis.get("reasoning_effort") or ("xhigh" if pensar else "low"))
+        ids = self._g15.codificar_conversa(
+            mensagens,
+            ferramentas=ferramentas,
+            adicionar_prompt_geracao=True,
+            esforco_raciocinio=esforco,
+            tokens_por_midia=tokens_midia if tokens_midia else None,
+        )
+        if prefixo_resposta:
+            ids.extend(self._g15.codificar(prefixo_resposta, adicionar_bos=False, reconhecer_especiais=True))
+        posicoes_img = []
+        cursor = 0
+        for idx_img, img in enumerate(imagens_extraidas):
+            qtd = img.tokens
+            encontrou = False
+            while cursor <= len(ids) - qtd:
+                tem_delim = (
+                    cursor > 0
+                    and cursor + qtd < len(ids)
+                    and ids[cursor - 1] == ID_IMAGE_START
+                    and ids[cursor + qtd] == ID_IMAGE_END
+                )
+                if tem_delim and ids[cursor] == ID_PATCH and all(t == ID_PATCH for t in ids[cursor:cursor + qtd]):
+                    posicoes_img.append(ImagemNoPrompt(imagem=img, inicio=cursor))
+                    cursor += qtd + 1
+                    encontrou = True
+                    break
+                cursor += 1
+            if not encontrou:
+                raise ValueError(
+                    f"image {idx_img} ({qtd} <|patch|> tokens) not found in tokenized Muse Glimmer 1.5 prompt"
+                )
+        return PromptTokenizado(ids=ids, imagens=tuple(posicoes_img))
+
+    def decodificar(self, ids: list[int]) -> str:
+        """Decodifica IDs gerados."""
+        return self._g15.decodificar(ids, pular_especiais=False)
+
+    def decodificar_sem_especiais(self, ids: list[int]) -> str:
+        """Decodifica IDs omitindo tokens especiais."""
+        return self._g15.decodificar(ids, pular_especiais=True)
+
+    def ids_texto(self, texto: str) -> list[int]:
+        """Codifica texto cru com `<|begin_of_text|>` inicial, reconhecendo especiais exceto placeholders de mídia."""
+        from ...tokenizer_glimmer15 import ID_PATCH, ID_VIDEO
+
+        ids = self._g15.codificar(
+            texto,
+            adicionar_bos=False,
+            reconhecer_especiais=True,
+            ignorar_especiais=(ID_PATCH, ID_VIDEO),
+        )
+        return ids if ids[:1] == [self._bos_id] else [self._bos_id] + ids
+
+    def tamanho_vocabulario(self) -> int:
+        """Tamanho total do vocabulário Muse Glimmer 1.5 (`202.048`)."""
+        return self._g15.tamanho_vocabulario
 
 
 class TokenizadorCru:
@@ -1551,21 +1761,26 @@ class TravaGPU:
     @llmdoc Usa `PosseWindows` no Windows e `PossePOSIX` (ou arquivo explícito em testes) no POSIX.
     """
 
-    def __init__(self, caminho: str | None = None):
+    def __init__(self, caminho: str | None = None, *, identificador_posse: str | None = None):
         """Prepara a posse sem abrir o recurso.
 
-        @param caminho Caminho opcional de isolamento dos testes (None usa a trava global da GPU).
+        @param caminho Caminho opcional de isolamento dos testes (None usa a trava nomeada global ou por modelo).
+        @param identificador_posse Identificador opcional do modelo para escopar em `Global\\MK395.RESIDENT.<id>`.
         @return None
-        @llmdoc No POSIX, `caminho=None` usa `PossePOSIX(NOME_GPU)` em `$XDG_RUNTIME_DIR/napkin/`.
+        @llmdoc Com `identificador_posse` informado e `caminho=None`, cada modelo co-residente toma a sua própria
+                trava nomeada (`PosseWindows` ou `PossePOSIX`), permitindo `2+` objetos `MotorReal` no mesmo processo
+                Python sem `BancadaOcupada`. Sem `identificador_posse`, mantém `NOME_GPU` retrocompatível.
         """
-        self.caminho = caminho if caminho is not None else NOME_GPU
+        nome_posse = nome_posse_modelo(identificador_posse)
+        self.caminho = caminho if caminho is not None else nome_posse
         self._arquivo = None
         self._posse = None
         if os.name == 'nt':
-            nome = NOME_GPU if caminho is None else NOME_GPU + '.' + os.path.normcase(os.path.abspath(caminho)).replace('\\', '/')
+            nome = (nome_posse if caminho is None
+                    else NOME_GPU + '.' + os.path.normcase(os.path.abspath(caminho)).replace('\\', '/'))
             self._posse = PosseWindows(nome)
         elif caminho is None:
-            self._posse = PossePOSIX(NOME_GPU)
+            self._posse = PossePOSIX(nome_posse)
 
     @property
     def tomada(self) -> bool:
@@ -1624,7 +1839,8 @@ class TravaGPU:
 class CanalResidente:
     """Canal de controle do residente: uma linha JSON ASCII por pedido e por resposta.
 
-    @llmdoc O leitor JSON do residente troca escapes \\u por '?', então todo pedido vai em ASCII.
+    @llmdoc `ensure_ascii=True` mantém cada pedido em uma linha ASCII pura; o leitor JSON do residente decodifica
+            escapes `\\uXXXX` (inclusive pares substitutos) para UTF-8.
     """
 
     def __init__(self, arquivo):
@@ -2190,7 +2406,8 @@ def identificar_modelo_ativo(pasta_pesos: str, motor_dll: str | None, vagas: int
     @param gdn_mxfp4_modo Código `gdn_mxfp4` (0=INT8 padrão, 1..6=modo `-fast` W4A16).
     @return Dicionário estruturado descrevendo o modelo ativo (`id`, `nome`, arquitetura, dimensões, pesos, DLL e modo GDN).
     @llmdoc Lê `<pasta_pesos>/config.json` apenas uma vez na inicialização do `MotorReal`, sem tocar GPU nem
-            alterar o SHA-256 de `motor-real.json`. Família fora das conhecidas leva o nome da pasta dos pesos.
+            alterar o SHA-256 de `motor-real.json`. Família fora das conhecidas leva o `api_id` que o catálogo dá
+            ao nome da pasta dos pesos, ou o próprio nome da pasta quando o catálogo não o lista.
             Quando `gdn_mxfp4_modo != 0`, o `id` e o `nome` recebem o sufixo `-fast` mantendo `familia_ui` na base.
             Pasta de uma variante importada (`napkin-import.json`) dá o `id` da variante, com `familia_ui` do modelo base.
     """
@@ -2221,6 +2438,9 @@ def identificar_modelo_ativo(pasta_pesos: str, motor_dll: str | None, vagas: int
     else:
         id_base = _nome_e_pasta_caminho(pasta_pesos)[0]
     familia_ui = id_base.lower().replace(" ", "-")
+    do_catalogo = _modelo_do_catalogo(familia_ui)
+    if do_catalogo is not None:
+        id_base = do_catalogo["api_id"]
     variante = ler_manifesto(caminho_cfg.parent)
     if variante is not None:
         id_base, familia_ui = variante["api_id"], variante["base"]
@@ -2259,6 +2479,11 @@ class MotorReal(Engine):
     """
 
     def __init__(self, configuracao: str | dict | None = None, *, compartilhado: str | None = None,
+                 registro_residente: str | os.PathLike | None = None,
+                 identificador_posse: str | None = None,
+                 orcamento_gpu_mb: int | None = None,
+                 orcamento_ram_gb: int | float | None = None,
+                 multi_residente: bool | int | None = None,
                  diretorio_trocas: str = "dados/motor_real",
                  variaveis_template: dict | None = None, liberar_apos_ocioso_s: float | None = 300.0,
                  intervalo_cessao_s: float | None = None,
@@ -2306,17 +2531,55 @@ class MotorReal(Engine):
             campos = dict(configuracao)
         elif configuracao is not None:
             raise ValueError("configuracao must be a JSON path or a dict")
-        explicitos = {"compartilhado": compartilhado, "variaveis_template": variaveis_template,
-                      "vagas": vagas, "perfis_vagas": perfis_vagas}
+        explicitos = {
+            "compartilhado": compartilhado,
+            "registro_residente": str(registro_residente) if registro_residente is not None else None,
+            "identificador_posse": identificador_posse,
+            "orcamento_gpu_mb": orcamento_gpu_mb,
+            "orcamento_ram_gb": orcamento_ram_gb,
+            "multi_residente": multi_residente,
+            "variaveis_template": variaveis_template,
+            "vagas": vagas,
+            "perfis_vagas": perfis_vagas,
+        }
         campos.update({k: v for k, v in explicitos.items() if v is not None})
         conhecidos = set(explicitos) | {"diretorio_trocas", "liberar_apos_ocioso_s", "intervalo_cessao_s",
                                         *CHAVES_DE_OUTROS_LEITORES}
         desconhecidos = set(campos) - conhecidos
         if desconhecidos:
             raise ValueError("unknown configuration fields: %s" % ", ".join(sorted(desconhecidos)))
-        if not campos.get("compartilhado"):
-            raise ValueError("MotorReal requires `compartilhado` (the resident load registry)")
-        self.registro = ler_registro_compartilhado(campos["compartilhado"])
+        reg_especifico = campos.get("registro_residente")
+        reg_compartilhado = campos.get("compartilhado")
+        if reg_especifico and reg_compartilhado and os.path.abspath(str(reg_especifico)) != os.path.abspath(str(reg_compartilhado)):
+            if registro_residente is not None and compartilhado is None:
+                caminho_registro = str(reg_especifico)
+            elif compartilhado is not None and registro_residente is None:
+                caminho_registro = str(reg_compartilhado)
+            else:
+                raise ValueError("conflicting `registro_residente` and `compartilhado` paths")
+        else:
+            caminho_registro = str(reg_especifico or reg_compartilhado or "")
+        if not caminho_registro:
+            raise ValueError("MotorReal requires `compartilhado` or `registro_residente` (the resident load registry)")
+        self.caminho_registro_residente = caminho_registro
+        self.registro = ler_registro_compartilhado(caminho_registro)
+        posse_cfg = campos.get("identificador_posse")
+        if posse_cfg is not None and not isinstance(posse_cfg, str):
+            raise ValueError("identificador_posse must be a string or None: %r" % (posse_cfg,))
+        nome_posse_modelo(posse_cfg)
+        self.identificador_posse = posse_cfg.strip() if isinstance(posse_cfg, str) and posse_cfg.strip() else None
+        self.orcamento_gpu_mb = (
+            _validar_orcamento_gpu_mb(campos["orcamento_gpu_mb"], "orcamento_gpu_mb")
+            if campos.get("orcamento_gpu_mb") is not None else None
+        )
+        self.orcamento_ram_gb = (
+            _validar_orcamento_ram_gb(campos["orcamento_ram_gb"], "orcamento_ram_gb")
+            if campos.get("orcamento_ram_gb") is not None else None
+        )
+        self.multi_residente = (
+            _validar_multi_residente(campos["multi_residente"], "multi_residente")
+            if campos.get("multi_residente") is not None else None
+        )
         self.diretorio_trocas = Path(campos.get("diretorio_trocas", diretorio_trocas)).resolve()
         ocioso = campos.get("liberar_apos_ocioso_s", liberar_apos_ocioso_s)
         self.liberar_apos_ocioso_s = None if ocioso is None else float(ocioso)
@@ -2355,6 +2618,11 @@ class MotorReal(Engine):
         self._condutor = None
         self._sessao_lote = None
         self._abertura_lote = None
+        # Verdadeiro quando o `shut_down` deixou a trava da GPU tomada: a ociosidade e a cessão só voltam a soltá-la
+        # depois que uma troca nova abre.
+        self._trava_retida = False
+        # Posto pelo coordenador do serviço de vários modelos: refaz a cota e devolve a configuração nova, ou None.
+        self.refazer_cota: Callable[[], Path | None] | None = None
         self._ativas_lote = 0
         self._secoes_imagem = 0
         # Contadores do prefixo por vaga das trocas em lote já encerradas (o condutor vivo soma os dele no estado).
@@ -2379,6 +2647,10 @@ class MotorReal(Engine):
         self._detalhe = {"mode": MODO_LOTE, "session": "absent", "switch": None,
                          "resident_pid": self.registro["identidade_servidor_controle"]["PID"],
                          "contaminated": None, "last_error": None, "stderr": None, "gpu_lock": False,
+                         "lock_id": nome_posse_modelo(self.identificador_posse),
+                         "multi_resident": bool(self.multi_residente),
+                         "gpu_budget_mb": self.orcamento_gpu_mb,
+                         "ram_budget_gb": self.orcamento_ram_gb,
                          "release_after_idle_s": self.liberar_apos_ocioso_s,
                          "yield_interval_s": self.intervalo_cessao_s, "yield": None,
                          "batch_route": self.rota_lote, "batch_removed_options": self._opcoes_retiradas_lote}
@@ -2390,6 +2662,9 @@ class MotorReal(Engine):
             rota_lote=self.rota_lote,
             gdn_mxfp4_modo=opcoes_troca["gdn_mxfp4"],
         )
+        # Sem `kv_cache=` no argv, o motor do Glimmer usa FP8 e os do Qwen, BF16.
+        self._modelo_ativo["kv_cache"] = opcoes_troca.get(
+            "kv_cache", "fp8" if self._motor_nativo == "glimmer15" else "bf16")
         self.modelo = self._modelo_ativo["id"]
         self.capabilities = Capabilities(
             slots=self.capacidade, max_context=self.contexto_max,
@@ -2405,7 +2680,8 @@ class MotorReal(Engine):
         if esforco is not None and esforco not in self.capabilities.thinking_efforts:
             raise ValueError("variaveis_template: reasoning_effort %r outside %s"
                              % (esforco, "/".join(self.capabilities.thinking_efforts)))
-        self._trava_gpu = trava_gpu if trava_gpu is not None else TravaGPU()
+        self._trava_gpu = (trava_gpu if trava_gpu is not None
+                           else TravaGPU(identificador_posse=self.identificador_posse))
         self._garantir_trava()
         self._agendar_liberacao()
 
@@ -2507,8 +2783,10 @@ class MotorReal(Engine):
         @llmdoc Nunca envia `encerrar`: o residente continua com os pesos. Para
                 o vigia da cessão antes de liberar e fecha a sonda se ela tiver `fechar`, que é terminal: a troca nova
                 pedida depois do `shut_down()` é recusada com BancadaOcupada e o motivo "queue probe closed". Recusa
-                com ErroResidente se ainda houver vaga ocupada. Fecha as vistas do Engram (E16), se abertas, só depois
-                de liberar a troca.
+                com ErroResidente se ainda houver vaga ocupada, salvo no serviço de vários modelos (`multi_residente`)
+                quando só restam vagas de pedidos cancelados: ali a troca é abandonada (`_descartar_lote`), porque quem
+                descarrega o modelo para o residente logo em seguida, e a trava fica tomada até
+                `soltar_trava_residente_parado`. Fecha as vistas do Engram (E16), se abertas, só depois de liberar a troca.
         """
         self._parar_vigia.set()
         fechar_sonda = getattr(self._sonda_fila, "fechar", None)
@@ -2516,11 +2794,33 @@ class MotorReal(Engine):
             fechar_sonda()
         with self._trava_lote:
             self._cancelar_temporizador()
-            final = self._liberar_lote()
+            if (self.multi_residente and not self._ativas_lote
+                    and self._condutor is not None and self._condutor.ocupadas()):
+                self._trava_retida = True
+                self._descartar_lote(self._condutor)
+                self._fechar_preaquecimento()
+                limpar_cache_imagens()
+                return None
+            try:
+                final = self._liberar_lote()
+            except ErroResidente:
+                # Com requisição ou vaga em curso a troca continua aberta, e a liberação por ociosidade ainda vale.
+                self._trava_retida = self._sessao_lote is None and not self._ativas_lote
+                raise
             self._fechar_preaquecimento()
             self._soltar_trava()
             limpar_cache_imagens()
             return final
+
+    def soltar_trava_residente_parado(self) -> None:
+        """Solta a trava da GPU de um motor já encerrado cujo residente terminou.
+
+        @return None
+        @llmdoc Só para quem confirmou a saída do processo do residente: com ele, some a dúvida sobre o estado da GPU que
+                faz o `shut_down()` manter a trava. Sem efeito se ela já foi solta.
+        """
+        with self._trava_lote:
+            self._soltar_trava()
 
     # ------------------------------------------------------------------ internos
 
@@ -2541,6 +2841,7 @@ class MotorReal(Engine):
         @llmdoc Só sem troca aberta: a troca usa a GPU do residente.
         """
         self._trava_gpu.soltar()
+        self._trava_retida = False
         self._atualizar(detalhe={"gpu_lock": False})
 
     def _obter_tokenizador(self):
@@ -2553,20 +2854,24 @@ class MotorReal(Engine):
         """
         if self._tokenizador is None:
             pasta = Path(self.pasta_pesos)
-            if (pasta / "tekken.json").is_file() and not (pasta / "tokenizer.json").is_file():
+            if self._motor_nativo == "glimmer15":
+                self._tokenizador = TokenizadorGlimmer15Checkpoint(self.pasta_pesos, self.variaveis_template)
+            elif (pasta / "tekken.json").is_file() and not (pasta / "tokenizer.json").is_file():
                 self._tokenizador = TokenizadorTekkenCheckpoint(self.pasta_pesos, self.variaveis_template)
             else:
                 self._tokenizador = TokenizadorCheckpoint(self.pasta_pesos, self.variaveis_template)
         return self._tokenizador
 
     def _formato_modelo(self) -> str:
-        """Formato de tags de raciocínio e chamadas de ferramenta do modelo (`"qwen"` ou `"mistral"`).
+        """Formato de tags de raciocínio e chamadas de ferramenta do modelo (`"qwen"`, `"mistral"` ou `"glimmer"`).
 
-        @return str `"mistral"` para checkpoints Tekken v15 / motor nativo Mistral 5; `"qwen"` nos demais.
+        @return str `"glimmer"` para Muse Glimmer 1.5, `"mistral"` para Tekken v15 / Mistral 5, `"qwen"` nos demais.
         """
         tok = self._tokenizador
-        if tok is not None and getattr(tok, "formato_ferramentas", None) in ("qwen", "mistral"):
+        if tok is not None and getattr(tok, "formato_ferramentas", None) in ("qwen", "mistral", "glimmer"):
             return str(tok.formato_ferramentas)
+        if self._motor_nativo == "glimmer15":
+            return "glimmer"
         if self._motor_nativo == "mistral5":
             return "mistral"
         if self.pasta_pesos and (Path(self.pasta_pesos) / "tekken.json").is_file() and not (
@@ -2630,7 +2935,13 @@ class MotorReal(Engine):
             self._atualizar(detalhe={"yield": None})
         self._garantir_trava()
         self._trocas += 1
-        rotulo = "servidor-http-%s-%d" % (time.strftime("%Y%m%d-%H%M%S"), self._trocas)
+        ordinal_proc = _proximo_ordinal_troca_processo()
+        sufixo_rotulo = (
+            "%s-%d-%d" % (re.sub(r"[^A-Za-z0-9_.-]+", "_", self.identificador_posse), self._trocas, ordinal_proc)
+            if self.identificador_posse
+            else ("%d" % self._trocas if ordinal_proc == self._trocas else "%d-%d" % (self._trocas, ordinal_proc))
+        )
+        rotulo = "servidor-http-%s-%s" % (time.strftime("%Y%m%d-%H%M%S"), sufixo_rotulo)
         caminho = self.diretorio_trocas / rotulo / "stderr-HOST.bin"
         sessao = SessaoTroca(self._obter_transporte(), self.registro, self.motor_dll_lote, self.argv_lote, caminho,
                              rotulo, PRAZO_CONTROLE_S)
@@ -2656,7 +2967,12 @@ class MotorReal(Engine):
                 texto tokenizado como veio, ou os próprios IDs.
         """
         tokenizador = self._obter_tokenizador()
-        preparo = prepare_tools(pedido, format_=self._formato_modelo())
+        fmt_mod = self._formato_modelo()
+        if fmt_mod == "glimmer":
+            from ...tokenizer_glimmer15 import preparar_ferramentas_glimmer15
+            preparo = preparar_ferramentas_glimmer15(pedido)
+        else:
+            preparo = prepare_tools(pedido, format_=fmt_mod)
         cru = pedido.get("prompt")
         if cru is not None:
             if isinstance(cru, str):
@@ -2665,6 +2981,15 @@ class MotorReal(Engine):
             fora = next((i for i in cru if type(i) is not int or not 0 <= i < limite), None)
             if fora is not None:
                 raise ValueError("prompt token id outside the vocabulary (0 to %d): %r" % (limite - 1, fora))
+            if fmt_mod == "mistral":
+                from .tokenizador_tekken import ID_IMG
+                if ID_IMG in cru:
+                    raise ValueError("prompt token id %d is an image token, and a raw prompt has no images" % ID_IMG)
+            elif fmt_mod == "glimmer":
+                from ...tokenizer_glimmer15 import ID_PATCH, ID_VIDEO
+                midia_cru = next((i for i in cru if i in (ID_PATCH, ID_VIDEO)), None)
+                if midia_cru is not None:
+                    raise ValueError("prompt token id %d is a media token, and a raw prompt has no media" % midia_cru)
             return list(cru), None, preparo, False
         variaveis = variaveis_da_geracao(pedido.get("template_variables"), preparo)
         opcoes = {"variaveis_template": variaveis, "ferramentas": preparo.tools, "prefixo_resposta": preparo.prefix}
@@ -2775,11 +3100,13 @@ class MotorReal(Engine):
                                                          "smaller images" % (tokens_imagem, self.imagem_linhas_max))
 
     def formato_visao(self) -> str:
-        """Formato de pré-processamento de imagem do modelo servido (`"pixtral"` para Mistral 5; `"qwen"` nos demais).
+        """Formato de pré-processamento de imagem do modelo servido (`"vit_g14"`, `"pixtral"` ou `"qwen"`).
 
-        @return str `"pixtral"` ou `"qwen"`.
+        @return str `"vit_g14"`, `"pixtral"` ou `"qwen"`.
         @llmdoc Consultado por `prepare_media` e por `_tokenizar_pedido`.
         """
+        if self._motor_nativo == "glimmer15":
+            return "vit_g14"
         return "pixtral" if self._formato_modelo() == "mistral" else "qwen"
 
     def _publicar_imagens(self, prompt: _PromptPreparado, base: int) -> tuple[SecaoMemoria | None, tuple]:
@@ -2806,7 +3133,7 @@ class MotorReal(Engine):
             if partes:
                 with self._trava_lote:
                     self._secoes_imagem += 1
-                    ordinal = self._secoes_imagem
+                ordinal = _proximo_ordinal_secao_processo()
                 prefixo_secao = "Local\\mk395-visao" if os.name == "nt" else "mk395-visao"
                 secao = self._obter_transporte().criar_secao_memoria(
                     "%s-%d-%d" % (prefixo_secao, os.getpid(), ordinal), partes)
@@ -2858,6 +3185,33 @@ class MotorReal(Engine):
                           "start slower" % texto_falha(erro), file=sys.stderr, flush=True)
             return self._preaquecimento_engram
 
+    def _disparar_preaquecimento_tabela_fundo(self) -> None:
+        """Dispara o aquecimento sequencial em segundo plano da tabela Engram inteira se sobrar RAM física suficiente.
+
+        @return None
+        @llmdoc Chamado logo após a sessão do lote ficar pronta (pesos, BOs XRT e arenas já alocados). Consulta a RAM
+                física livre real (`memoria_host_livre()`) e só aquece a tabela quando couber inteira com >= 12 GiB de
+                margem livre; cede o NVMe sempre que houver requisição ativa (`self._ativas_lote > 0`). Qualquer falha
+                de consulta ou E/S é puramente consultiva e nunca afeta a prontidão da sessão.
+        """
+        if not self._preaquece_engram:
+            return
+        try:
+            from .preaquecimento_engram import aquecimento_tabela_habilitado_env
+            if not aquecimento_tabela_habilitado_env():
+                return
+            from ...plataforma import memoria_host_livre
+            ram_livre = int(memoria_host_livre())
+            aquecedor = self._obter_preaquecimento()
+            if aquecedor is None:
+                return
+            fn = getattr(aquecedor, "iniciar_aquecimento_tabela_em_fundo", None)
+            if callable(fn):
+                fn(ram_livre_bytes=ram_livre, esta_ocupado=lambda: self._ativas_lote > 0)
+        except Exception as erro:
+            print("napkin: background Engram table warmup skipped (%s)" % texto_falha(erro),
+                  file=sys.stderr, flush=True)
+
     def _fechar_preaquecimento(self) -> None:
         """Fecha as vistas do pré-aquecimento Engram, se abertas.
 
@@ -2906,10 +3260,11 @@ class MotorReal(Engine):
         @llmdoc Falha da liberação não sobe (não há quem a receba numa thread de temporizador): `_liberar_lote` já a
                 registrou em `state()`, e a trava da GPU continua tomada porque o estado da GPU é desconhecido. Só
                 libera sem requisição nem vaga ocupada: a última requisição a sair reagenda; a vaga de uma sequência
-                cancelada, que o condutor ainda conclui sem requisição nenhuma, reagenda aqui mesmo.
+                cancelada, que o condutor ainda conclui sem requisição nenhuma, reagenda aqui mesmo. A trava retida pelo
+                `shut_down` não sai por aqui: o temporizador pode já ter disparado quando ele começa.
         """
         with self._trava_lote:
-            if self._ativas_lote:
+            if self._ativas_lote or self._trava_retida:
                 return
             if self._condutor is not None and self._condutor.ocupadas():
                 self._agendar_liberacao()
@@ -2996,7 +3351,7 @@ class MotorReal(Engine):
         @return str|None motivo da cessão feita, ou None quando nada mudou.
         @llmdoc Sem troca nem trava não consulta nada. Com requisição em curso, abertura da troca em andamento ou vaga
                 ocupada (`CondutorLote.ocupadas()`, que conta também a vaga que ainda conclui o protocolo), a cessão
-                espera o próximo tique. A sonda roda fora da trava do lote, para não segurar requisições. Motor que
+                espera o próximo tique; a trava retida pelo `shut_down` não é cedida. A sonda roda fora da trava do lote, para não segurar requisições. Motor que
                 saiu entre requisições é liberado também, para o erro aparecer em `state()` sem esperar o próximo
                 pedido. A cessão publica `real_engine.yield`.
         """
@@ -3011,7 +3366,7 @@ class MotorReal(Engine):
         if motivo is None:
             return None
         with self._trava_lote:
-            if (self._ativas_lote or self._abertura_lote is not None
+            if (self._ativas_lote or self._trava_retida or self._abertura_lote is not None
                     or (self._condutor is not None and self._condutor.ocupadas())):
                 return None
             try:
@@ -3047,6 +3402,12 @@ class MotorReal(Engine):
         if self._motor_nativo == "mistral5":
             self.argv_lote = argv_troca_lote(base, self.capacidade, perfil["lote_rota"], kv_cache=perfil["kv_cache"])
             self.pedaco_lote = perfil["lote_pedaco_M8B"]
+        elif self._motor_nativo == "glimmer15":
+            self.argv_lote = argv_troca_lote(base, self.capacidade, perfil["lote_rota"], perfil["lote_pedaco_M8B"],
+                                             dflash2_pesos=perfil.get("dflash2_pesos"),
+                                             lote_kv_paginas=perfil.get("lote_kv_paginas"),
+                                             kv_cache=perfil.get("kv_cache"))
+            self.pedaco_lote = perfil["lote_pedaco_M8B"]
         else:
             if opcoes.get("prefill_grande") != str(BLOCO_EXTERNO):
                 raise ValueError("batch profile manifest requires prefill_grande=2048")
@@ -3056,6 +3417,26 @@ class MotorReal(Engine):
                                              kv_cache=perfil.get("kv_cache"),
                                              yarn_fator=perfil.get("yarn_fator"))
             self.pedaco_lote = pedaco_M8B(opcoes_argv(self.argv_lote))
+        if perfil.get("quente_linhas") is not None and self._motor_nativo not in ("mistral5", "glimmer15"):
+            self.argv_lote = _definir_opcao_argv(self.argv_lote, "quente_linhas", str(int(perfil["quente_linhas"])))
+        orc_gpu_efetivo = (self.orcamento_gpu_mb if self.orcamento_gpu_mb is not None
+                           else perfil.get("orcamento_gpu_mb"))
+        if orc_gpu_efetivo is not None:
+            self.orcamento_gpu_mb = _validar_orcamento_gpu_mb(orc_gpu_efetivo, "orcamento_gpu_mb")
+            self.argv_lote = _definir_opcao_argv(self.argv_lote, "orcamento_gpu_mb", str(self.orcamento_gpu_mb))
+        orc_ram_efetivo = (self.orcamento_ram_gb if self.orcamento_ram_gb is not None
+                           else perfil.get("orcamento_ram_gb"))
+        if orc_ram_efetivo is not None:
+            self.orcamento_ram_gb = _validar_orcamento_ram_gb(orc_ram_efetivo, "orcamento_ram_gb")
+            texto_ram = (str(int(self.orcamento_ram_gb)) if float(self.orcamento_ram_gb).is_integer()
+                         else f"{self.orcamento_ram_gb:g}")
+            self.argv_lote = _definir_opcao_argv(self.argv_lote, "orcamento_ram_gb", texto_ram)
+        multi_efetivo = (self.multi_residente if self.multi_residente is not None
+                         else perfil.get("multi_residente"))
+        if multi_efetivo is not None:
+            self.multi_residente = _validar_multi_residente(multi_efetivo, "multi_residente")
+            self.argv_lote = _definir_opcao_argv(self.argv_lote, "multi_residente",
+                                                 "1" if self.multi_residente else "0")
         self.imagem_linhas_max = linhas_imagem_max(self.argv_lote)
         self.motor_dll_lote = perfil["motor_dll"]
         self.rota_lote = perfil["lote_rota"]
@@ -3207,23 +3588,41 @@ class MotorReal(Engine):
                 raise ErroResidente("batch session released before admission")
             desde_stderr = sessao.tamanho_stderr()
             publicar = (lambda base: self._publicar_imagens(prompt, base)) if prompt.imagens else None
-            sequencia = condutor.admitir(id_requisicao, prompt.ids, prompt.maximo,
-                                         preaquecimento.admitir if preaquecimento is not None else None,
-                                         chave=prompt.chave, publicar=publicar,
-                                         temperatura=prompt.temperatura, top_p=prompt.top_p,
-                                         top_k=prompt.top_k, seed=prompt.seed, ignorar_eos=prompt.ignorar_eos,
-                                         # `logprobs: 0` pede só o token gerado, que o motor devolve junto do mais provável.
-                                         logprobs=0 if prompt.logprobs is None else max(1, prompt.logprobs),
-                                         usar_prefixo=prompt.usar_prefixo)
+            admissao = condutor.admitir_com_sinais(
+                id_requisicao, prompt.ids, prompt.maximo,
+                preaquecimento.admitir if preaquecimento is not None else None,
+                chave=prompt.chave, publicar=publicar, temperatura=prompt.temperatura, top_p=prompt.top_p,
+                top_k=prompt.top_k, seed=prompt.seed, ignorar_eos=prompt.ignorar_eos,
+                # `logprobs: 0` pede só o token gerado, que o motor devolve junto do mais provável.
+                logprobs=0 if prompt.logprobs is None else max(1, prompt.logprobs),
+                usar_prefixo=prompt.usar_prefixo)
+            while sequencia is None:
+                try:
+                    next(admissao)
+                except StopIteration as fim:
+                    sequencia = fim.value
+                else:
+                    yield {"type": "phase", "phase": "reading", "progress": 0.0}
             fmt = self._formato_modelo()
-            fim_rac = MISTRAL_THINKING_END if fmt == "mistral" else THINKING_END
+            fim_rac = MISTRAL_THINKING_END if fmt == "mistral" else ("<|eom|>" if fmt == "glimmer" else THINKING_END)
             tokenizador = self._obter_tokenizador()
             eventos = conduzir_sequencia(condutor, sequencia, TokenizadorCru(tokenizador) if prompt.cru else tokenizador,
                                          prompt.paradas, anti_loop=prompt.anti_loop,
-                                         thinking_budget=prompt.thinking_budget, raciocinio_aberto=prompt.raciocinio,
+                                         thinking_budget=prompt.thinking_budget,
+                                         raciocinio_aberto=prompt.raciocinio,
                                          fim_raciocinio=fim_rac, logprobs=prompt.logprobs)
             if not prompt.cru:
-                eventos = parse_events(eventos, prompt.preparo, prompt.raciocinio, format_=fmt)
+                if fmt == "glimmer":
+                    from dataclasses import replace as _replace_preparo
+                    from ...tokenizer_glimmer15 import traduzir_eventos_glimmer15
+                    eventos = parse_events(
+                        traduzir_eventos_glimmer15(eventos, prompt.preparo),
+                        _replace_preparo(prompt.preparo, prefix=""),
+                        False,
+                        format_="qwen",
+                    )
+                else:
+                    eventos = parse_events(eventos, prompt.preparo, prompt.raciocinio, format_=fmt)
             for evento in eventos:
                 if preaquecimento is not None and evento.get("type") == "phase" and evento.get("phase") == "generating":
                     preaquecimento.encerrar()
@@ -3318,6 +3717,22 @@ class MotorReal(Engine):
                 raise BancadaOcupada(str(erro))
             raise ErroResidente("the engine did not start: %s" % texto_falha(erro))
 
+    def _aplicar_cota_refeita(self) -> None:
+        """Troca a cota de memória da próxima sessão pela que o coordenador calcula com a memória livre de agora.
+
+        @return None
+        @throws ValueError configuração refeita inválida; OSError ilegível.
+        @llmdoc Sem coordenador, ou quando ele não refaz a cota, a sessão abre com a que está em vigor.
+        """
+        caminho = self.refazer_cota() if self.refazer_cota is not None else None
+        if caminho is None:
+            return
+        campos = json.loads(Path(caminho).read_text(encoding="utf-8"))
+        self.orcamento_gpu_mb = campos.get("orcamento_gpu_mb")
+        self.orcamento_ram_gb = campos.get("orcamento_ram_gb")
+        self._iniciar_perfil_lote(conferir_perfis_vagas(campos["perfis_vagas"]))
+        self._atualizar(detalhe={"gpu_budget_mb": self.orcamento_gpu_mb, "ram_budget_gb": self.orcamento_ram_gb})
+
     def _abrir_lote(self, abertura: dict) -> None:
         """Abre a troca em lote com a DLL do perfil, espera a prontidão, confere `lote=<N>` e sobe o condutor.
 
@@ -3330,13 +3745,15 @@ class MotorReal(Engine):
         """
         sessao = None
         try:
+            self._aplicar_cota_refeita()
             sessao = self._nova_sessao()
             sessao.esperar_pronto(PRONTIDAO_S)
             try:
                 conferir_prontidao_lote(sessao.linha_pronto(), self.capacidade)
-                # O Mistral 5 não tem árvore Radix: cada vaga reaproveita só o próprio prefixo.
-                lugares_radix = 0 if self._motor_nativo == "mistral5" else ler_lugares_radix(sessao.linha_pronto())
+                # Mistral 5 e Muse Glimmer 1.5 não usam árvore Radix Engram: cada vaga reaproveita o próprio prefixo.
+                lugares_radix = 0 if self._motor_nativo in ("mistral5", "glimmer15") else ler_lugares_radix(sessao.linha_pronto())
                 kv_pool_vivo = ler_kv_pool_paginas(sessao.linha_pronto())
+                mtp_max_pronto = ler_mtp_max_prontidao(sessao.linha_pronto())
                 opcoes = opcoes_argv(self.argv_lote)
                 paginas_pedidas = opcoes.get("lote_kv_paginas")
                 if paginas_pedidas is not None and kv_pool_vivo != int(paginas_pedidas):
@@ -3349,15 +3766,29 @@ class MotorReal(Engine):
                 self._atualizar(detalhe={"session": "absent", "contaminated": final.get("contaminado")})
                 sessao = None
                 raise
+            if mtp_max_pronto is not None:
+                limite_mtp = mtp_max_pronto
+            elif self._motor_nativo == "glimmer15":
+                limite_mtp = 16
+            elif self._motor_nativo == "mistral5":
+                limite_mtp = 4
+            else:
+                limite_mtp = 8 if opcoes.get("dflash2_pesos") else 4
             condutor = CondutorLote(sessao.comando_bruto, self.capacidade, self._obter_tokenizador().eos,
                                     nome="mk395-condutor-lote-%s" % sessao.troca,
                                     capacidade_linha=self.pedaco_lote,
-                                    fatiar_prefill_com_decode=self._motor_nativo != "mistral5",
+                                    fatia_prefill_com_decode=(PEDACO_PREFILL_MISTRAL5 if self._motor_nativo == "mistral5"
+                                                              else SUBBLOCO_PREFIXO),
                                     lugares_radix=lugares_radix,
-                                    guarda_no_bloco=self._motor_nativo == "mistral5")
+                                    guarda_no_bloco=self._motor_nativo in ("mistral5", "glimmer15"),
+                                    prefixo_sem_deslocamento=self._motor_nativo == "mistral5",
+                                    limite_mtp_lote=limite_mtp,
+                                    fim_em_leitura=("fim_parcial=1" in sessao.linha_pronto().split()))
             with self._trava_lote:
                 self._sessao_lote, self._condutor = sessao, condutor
+                self._trava_retida = False
             self._atualizar("idle", {"session": "ready", "last_error": None, "kv_pool_paginas": kv_pool_vivo})
+            self._disparar_preaquecimento_tabela_fundo()
         except BaseException as erro:
             abertura["erro"] = erro
             if sessao is not None:
@@ -3387,11 +3818,12 @@ class MotorReal(Engine):
         self._marcar_erro("batch: %s" % texto_falha(erro))
 
     def _descartar_lote(self, condutor) -> None:
-        """Fecha a troca de um condutor em falha (chamado com a trava do lote).
+        """Abandona a troca de um condutor (chamado com a trava do lote).
 
-        @param condutor condutor atual, já em falha.
+        @param condutor condutor atual, já em falha ou só com vagas de pedidos cancelados (`shut_down`).
         @return None
-        @llmdoc Caminho de falha: fecha pipes e canal sem esperar o motor; o residente retém a troca e registra a
+        @llmdoc No segundo caso o fechamento espera a resposta da linha em curso, e a linha seguinte encontra o canal
+                fechado e para o condutor. Fecha pipes e canal sem esperar o motor; o residente retém a troca e registra a
                 contaminação, que aparece no detalhe quando o recibo final chega. No lote, `recusado <motivo>` não
                 derruba a troca (o condutor usa `comando_bruto`). Os prefixos por vaga morrem com a troca (`erro`).
         """

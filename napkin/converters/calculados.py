@@ -205,6 +205,19 @@ def _fp8(a: int, z: int, dados: list[np.ndarray]) -> np.ndarray:
     return VALORES_FP8[dados[0]] * dados[1]
 
 
+def _fp8_em_blocos(linhas: int, colunas: int) -> Callable:
+    """Conta do FP8 com uma escala por bloco de linhas e colunas, como a Qwen publica.
+
+    @param linhas Linhas de cada bloco. @param colunas Colunas de cada bloco.
+    @return Callable Conta.
+    @llmdoc O nome `weight_scale_inv` é o inverso da escala usada para quantizar: na volta ele multiplica o código.
+    """
+    def calcular(a: int, z: int, dados: list[np.ndarray]) -> np.ndarray:
+        escalas = np.repeat(dados[1][np.arange(a, z) // linhas - a // linhas], colunas, axis=1)
+        return VALORES_FP8[dados[0]] * escalas[:, :dados[0].shape[1]]
+    return calcular
+
+
 def _int4_por_linha(a: int, z: int, dados: list[np.ndarray]) -> np.ndarray:
     """Conta do INT4 do compressed-tensors.
 
@@ -341,6 +354,16 @@ def desquantizar(fonte, brutos: dict[str, Bruto], config: dict) -> dict[str, Bru
                 raise ValueError(f"{nome} has a scale of shape {list(escala.forma)}, which is not supported")
             escala = Parte(replace(escala, forma=(quantas, 1)), int(quantas > 1))
             incluir(modulo, "F8_E4M3", bruto.colunas, [parte(nome), escala], _fp8)
+        elif peca == "weight" and bruto.tipo == "F8_E4M3" and tem("weight_scale_inv"):
+            escala, bloco = comuns[f"{modulo}.weight_scale_inv"], quant.get("weight_block_size")
+            if not bloco:
+                raise ValueError(f"{nome} is FP8 with one scale per block, and the config.json has no weight_block_size")
+            linhas, colunas = map(int, bloco)
+            if escala.forma != (-(-bruto.linhas // linhas), -(-bruto.colunas // colunas)):
+                raise ValueError(f"{nome} has shape {list(bruto.forma)} and scales of shape {list(escala.forma)}, which do not "
+                                 f"fit blocks of {linhas} x {colunas}")
+            incluir(modulo, "F8_E4M3", bruto.colunas, [parte(nome), parte(f"{modulo}.weight_scale_inv", linhas)],
+                    _fp8_em_blocos(linhas, colunas))
         elif peca == "weight_packed" and bruto.tipo == "I32":
             bits = {(g.get("weights") or {}).get("num_bits") for g in (quant.get("config_groups") or {}).values()
                     if (g.get("format") or quant.get("format")) == "pack-quantized"}

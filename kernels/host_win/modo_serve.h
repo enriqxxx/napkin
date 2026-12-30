@@ -264,12 +264,41 @@ struct PoolPaginasQSAServe {
     virtual const std::vector<int32_t>& tabela_vaga(uint32_t vaga) const=0;
 };
 
-/** Resultado de uma verificação adaptativa B1 T = 8 (100% δ = 0). */
+/**
+ * Topologia de árvore `M = 8` em C++ puro na fronteira HOST (`modo_serve.h`), espelhando `lote_real_m16::TopologiaArvoreM8`
+ * sem exigir cabeçalhos HIP nas unidades de teste de CPU.
+ */
+struct TopologiaArvoreM8Serve {
+    std::array<int32_t, 8> pai{{-1, 0, 1, 2, 3, 4, 5, 6}};
+    std::array<int32_t, 8> profundidade{{0, 1, 2, 3, 4, 5, 6, 7}};
+    std::array<std::array<int32_t, 8>, 8> anc_prof{};
+    std::array<int32_t, 8> slot_pilha_gdn{{-1, -1, -1, -1, -1, -1, -1, -1}};
+    std::array<int32_t, 8> fonte_pilha_gdn{{-1, 0, 0, 0, 0, 0, 0, 0}};
+    int32_t eh_arvore = 0;
+};
+
+/** Preenche `TopologiaArvoreM8Serve` com a cadeia linear canônica `0 -> 1 -> ... -> 7` (`eh_arvore = 0`). */
+inline TopologiaArvoreM8Serve topologia_linear_m8_serve() noexcept {
+    TopologiaArvoreM8Serve t{};
+    for (size_t i = 0; i < 8u; ++i) {
+        t.pai[i] = int32_t(i) - 1;
+        t.profundidade[i] = int32_t(i);
+        for (size_t r = 0; r < 8u; ++r) t.anc_prof[i][r] = (r <= i) ? int32_t(r) : -1;
+        t.slot_pilha_gdn[i] = -1;
+        t.fonte_pilha_gdn[i] = (i == 0u) ? -1 : 0;
+    }
+    t.eh_arvore = 0;
+    return t;
+}
+
+/** Resultado de uma verificação adaptativa B1 T = 8 (linear ou em árvore `top-2`, 100% δ = 0). */
 struct ResultadoVerifyAdaptativoB1 {
     std::array<int32_t, 8> greedy{};
     std::array<int32_t, 8> saidas{};
-    int32_t bonus = 0;          ///< 0..7 drafts aceitos
-    int32_t comprometidos = 1;  ///< min(bonus + 1, limite_n) em 1..8
+    std::array<int32_t, 8> caminho_vencedor{{0, 1, 2, 3, 4, 5, 6, 7}};
+    int32_t bonus = 0;                ///< 0..7 drafts aceitos ao longo do caminho vencedor
+    int32_t comprometidos = 1;        ///< min(bonus + 1, limite_n) em 1..8
+    bool dflash2_encadeado = false;   ///< verdadeiro se a injeção SWA + próximo DFlash2 já foram encadeados na GPU
 };
 
 /**
@@ -333,6 +362,28 @@ struct ExecutorAdaptativoB1Serve {
         uint64_t destino_hidden_ancora,
         const megakernel::amostragem::ConfigAmostragemReq* amostragem = nullptr) = 0;
     /**
+     * Executa verify em árvore `M = 8` (`top-2` ou cadeia linear, `100% δ = 0`), compacta estados recorrentes/KV ao
+     * longo de `caminho_vencedor`, opcionalmente encadeia na GPU o próximo passo `DFlash2` (`0,00 ms` de vão host-GPU)
+     * e enfileira o re-draft MTP (`R = n` quando `redraft_ancora_completa`, senão `R = n - 1`).
+     */
+    virtual ResultadoVerifyAdaptativoB1 executar_verify_arvore_t8(
+        const std::array<int64_t, 8>& tokens,
+        const TopologiaArvoreM8Serve& topologia,
+        const std::array<int64_t, 2>& contexto_engram,
+        int32_t posicao,
+        const std::vector<ControleGDN>& controles_gdn,
+        int32_t limite_n,
+        uint64_t destino_hidden_ancora,
+        const megakernel::amostragem::ConfigAmostragemReq* amostragem = nullptr,
+        struct ExecutorDFlash2Serve* dflash2_encadear = nullptr,
+        bool redraft_ancora_completa = false) {
+        (void)topologia;
+        (void)dflash2_encadear;
+        (void)redraft_ancora_completa;
+        return executar_verify_t8(tokens, contexto_engram, posicao, controles_gdn, limite_n, destino_hidden_ancora,
+                                  amostragem);
+    }
+    /**
      * Espera o re-draft e a cópia da âncora que o último executar_verify_t8 deixou na fila.
      * @return void
      * @throws std::runtime_error erro HIP
@@ -357,9 +408,9 @@ struct ExecutorDFlash2Serve {
     virtual bool recuar_swa(int32_t nova_pos) = 0;
     /** Informa se o DFlash2 está atualmente em modo ativo (`DFLASH2_ATIVO`). */
     virtual bool usar_dflash2() const = 0;
-    /** Informa se o controlador pode ativar no passo atual (sonda imediata do Passo 1 ou `streak_alta >= 2`). */
+    /** Informa se o controlador pode ativar no passo atual conforme `streak_abertura` / `streak_reentrada` configurados. */
     virtual bool pode_ativar_passo(int32_t streak_alta) const = 0;
-    /** Ativa `DFLASH2_ATIVO` na sonda do Passo 1 ou por streak e descarrega taps pendentes no anel SWA. */
+    /** Ativa `DFLASH2_ATIVO` na sonda de abertura ou por streak configurado e descarrega taps pendentes no anel SWA. */
     virtual void ativar_por_streak() = 0;
     /** Retorna verdadeiro se o anel SWA-2048 + taps pendentes terminam exatamente em `pos_esperada` sem lacunas. */
     virtual bool contexto_alinhado(int32_t pos_esperada) const = 0;
@@ -374,6 +425,32 @@ struct ExecutorDFlash2Serve {
     /** Propõe 7 IDs via HIP Graph DFlash2 (`T = 8`, MXFP4 + cabeça podada Top-16 + CandidateSelector). */
     virtual void propor_bloco_t8(int32_t ancora_id, int32_t pos_bloco, int32_t* propostas_out,
                                  const std::function<void()>& durante_gpu = {}) = 0;
+    /** Propõe 7 IDs e a topologia dinâmica de árvore `M = 8` (`1×8`, `5+2` ou `4+2+2` `top-2`). */
+    virtual void propor_arvore_t8(int32_t ancora_id, int32_t pos_bloco, int32_t* propostas_out,
+                                  TopologiaArvoreM8Serve& topologia_out,
+                                  const std::function<void()>& durante_gpu = {}) {
+        topologia_out = topologia_linear_m8_serve();
+        propor_bloco_t8(ancora_id, pos_bloco, propostas_out, durante_gpu);
+    }
+    /**
+     * Encadeia diretamente na GPU, atrás do verify `T = 8` e antes da espera na CPU, a ponte de cursor SWA-2048,
+     * `grafo_ctx_exec_` e `grafo_propor_exec_` para o próximo passo (`0,00 ms` de vão host-GPU).
+     */
+    virtual bool encadear_pos_verify_gpu(int32_t /*pos_verify*/, const void* /*sai_verify_dev*/) { return false; }
+    /** Sincroniza o estado SWA-2048 no HOST após confirmar os `n_acc` tokens de um verify que encadeou DFlash2 na GPU. */
+    virtual void confirmar_injecao_encadeada(int32_t pos_ctx, int32_t n_acc, int32_t /*prox_ancora*/) {
+        injetar_contexto_pos_verify(pos_ctx, n_acc);
+    }
+    /** Coleta em `~0,00 ms` a árvore `M = 8` já calculada pelo encadeamento GPU pós-verify, se casar com `(ancora_id, pos_bloco)`. */
+    virtual bool coletar_arvore_encadeada_t8(int32_t /*ancora_id*/, int32_t /*pos_bloco*/, int32_t* /*propostas_out*/,
+                                             TopologiaArvoreM8Serve& /*topologia_out*/,
+                                             const std::function<void()>& /*durante_gpu*/ = {}) {
+        return false;
+    }
+    /** Descarta eventual proposta DFlash2 pré-encadeada na GPU quando o próximo passo muda de rota ou encerra. */
+    virtual void descartar_proposta_encadeada() noexcept {}
+    /** Indica se a topologia atual tem profundidade máxima incapaz de superar o limiar de saída do DFlash2 (ex.: `4+2+2`). */
+    virtual bool topologia_garante_saida(const TopologiaArvoreM8Serve& /*topologia*/) const noexcept { return false; }
     /** Atualiza a máquina de histerese após um passo DFlash2 com `tokens_comprometidos` (`1..8`). */
     virtual void registrar_passo_dflash2(int32_t tokens_comprometidos) = 0;
     /** Atualiza o cooldown de reabilitação da histerese após um passo MTP3 (`T = 4`). */
@@ -709,6 +786,28 @@ struct ExecutorServe {
      * @llmdoc Só estado HOST; a abertura já lançada termina na fila.
      */
     virtual int32_t descartar_abertura_verify() noexcept { return 0; }
+    /** Configura os buffers `[8, 5*H]` BF16 de captura dos 5 taps HC do DFlash2 por vaga ativa do executor (`1..4`). */
+    virtual void configurar_taps_dflash2_lote(uint16_t* const* taps_vagas, size_t n_vagas) {
+        (void)taps_vagas;
+        (void)n_vagas;
+    }
+    /** Devolve o endereço GPU `[9]` I32 do resumo do verify privado desta vaga (`V == 1`), ou `nullptr`. */
+    virtual int32_t* endereco_resumo_verify_device() const noexcept { return nullptr; }
+    /** Vincula nos executores conjuntos (`V >= 2`) os ponteiros `resumo_verify` de cada vaga participante. */
+    virtual void configurar_resumos_verify_lote(int32_t* const* resumos_vagas, size_t n_vagas) {
+        (void)resumos_vagas;
+        (void)n_vagas;
+    }
+    /** Indica se o executor do verify suporta o grafo dedicado de decode `M = 1` real (`M_ATIVOS = 1` com publicação PLE fundida). */
+    virtual bool suporta_modo_m1_real() const noexcept { return false; }
+    /** Seleciona o grafo `M = 1` real (`M_ATIVOS = 1`) para o próximo lançamento do verify (consumido uma única vez). */
+    virtual void definir_modo_m1_proximo(bool ativo) noexcept { (void)ativo; }
+    /** Enfileira na GPU a redução `log-softmax` FP64 + `top-k` e a cópia D2H de `184 B` (`PacoteLogprobsGPU`) sem ler `VOCAB * 4 B`. */
+    virtual bool enfileirar_logprobs_gpu(uint32_t k, PacoteLogprobsGPU* destino_host) {
+        (void)k;
+        (void)destino_host;
+        return false;
+    }
 };
 
 /** Buffers do programa que o laço escreve ou lê por nome. */
@@ -956,6 +1055,13 @@ struct ExecutorPrefillGrandeServe {
         throw std::runtime_error("prefix guard inside a line not implemented in this large prefill executor");
     }
     /**
+     * Pede que o próximo `executar` omita a captura dos 5 taps HC do DFlash2 quando o bloco é intermediário e sua cauda
+     * ficará inteiramente fora da janela final SWA-2048 do prompt.
+     * @param suprimir verdadeiro omite a captura apenas na próxima chamada de `executar`
+     * @return void
+     */
+    virtual void suprimir_taps_dflash2_proximo(bool suprimir) noexcept { (void)suprimir; }
+    /**
      * Libera o resíduo depois de seus consumidores terminarem.
      * @return void
      * @throws std::runtime_error publicação ou consumidor ainda pendente
@@ -1084,6 +1190,7 @@ struct AreaFixadaDecodeMTP {
     int32_t redraft_tokens[3]{};                              ///< tokens do re-draft
     int32_t redraft_comprimentos[3]{};                        ///< comprimentos do re-draft
     float draft_hidden[REDRAFT_LARGURA_HIDDEN]{};             ///< hidden alvo da âncora (entrada do primeiro draft)
+    PacoteLogprobsGPU logprobs_fixado{};                      ///< pacote compacto de 184 B de log-probabilidades calculado na GPU
 };
 static_assert(offsetof(AreaFixadaDecodeMTP,verify_bonus)==offsetof(AreaFixadaDecodeMTP,verify_argmax)+16u &&
               offsetof(AreaFixadaDecodeMTP,verify_saidas)==offsetof(AreaFixadaDecodeMTP,verify_argmax)+20u,
@@ -1289,7 +1396,7 @@ class LacoServeMTP {
      */
     void anotar_prompt(const std::vector<int64_t>& tokens) {
         if(cabecaTextoPendente_) for(const auto t:tokens) promptTexto_.push_back(int32_t(t));
-        for(const auto t:tokens) historicoTokens_.push_back(int32_t(t));
+        for(const auto t:tokens) indiceLookup_.anexar(int32_t(t));
     }
     /**
      * Refaz a cauda guiada no primeiro `mtp` da requisição.
@@ -1341,6 +1448,7 @@ class LacoServeMTP {
 public:
     struct PrefixoGuardado {
         int32_t posicao=0;                                          ///< G; 0 = nenhum prefixo válido
+        bool draft_pronto=true;                                     ///< falso quando o prefill omitiu o KV do draft (`logprobs > 0`)
         std::vector<int32_t> ids;                                   ///< ids [0, G)
         AssinaturaMultimodal assinatura;                            ///< deslocamento do RoPE e imagens antes de G
         uint64_t fnv=0;                                             ///< fnv1a64_prefixo(ids, assinatura)
@@ -1348,6 +1456,10 @@ public:
         std::vector<float> anterior;                                ///< hidden alvo da linha G − 1
         std::vector<std::vector<std::array<int32_t,3>>> controles;  ///< ControlesGDN::Camada::estado do alvo M1
     };
+    /** Indica se a requisição aberta omite o preparo do KV do draft MTP (`logprobs > 0` gera apenas por `passo` `M = 1`). */
+    bool draft_prefill_omitido() const noexcept { return amostragem_.logprobs > 0u; }
+    /** Indica se o prefixo guardado localmente nesta vaga possui o KV do draft MTP preparado. */
+    bool draft_prefixo_guardado_pronto() const noexcept { return prefixo_.posicao > 0 && prefixo_.draft_pronto; }
 private:
     PrefixoGuardado prefixo_;
     GuardaPrefixoServe* guardaPrefixo_=nullptr;
@@ -1377,7 +1489,8 @@ private:
     uint32_t totalRequisicao_=0;
     uint32_t maximoRequisicao_=0;
     megakernel::amostragem::ConfigAmostragemReq amostragem_{};
-    std::vector<int32_t> historicoTokens_;
+    IndiceLookupRolanteO1 indiceLookup_;
+    bool slotAncoraMtpPronto_=false;
     int32_t streakAlta_=0;
     int32_t lookupCooldown_=0;
 
@@ -1500,11 +1613,15 @@ private:
         std::fill(anterior_.begin(),anterior_.end(),0.0f);
         linhaAnteriorNaGPU_=-1;
         promptTexto_.clear();cabecaTextoPendente_=true;
-        historicoTokens_.clear();
+        indiceLookup_.limpar();
+        slotAncoraMtpPronto_=false;
         filaVerificada_.limpar();
         streakAlta_=0;
         lookupCooldown_=0;
-        if(dflash2B1_) dflash2B1_->resetar_requisicao();
+        if(dflash2B1_) {
+            dflash2B1_->descartar_proposta_encadeada();
+            dflash2B1_->resetar_requisicao();
+        }
     }
     /**
      * HIDDEN-NA-GPU: traz para o anterior_ do HOST a linha do hidden do verify que os drafts unidos copiariam na GPU.
@@ -1550,8 +1667,9 @@ private:
      * @throws std::runtime_error: forma/contexto ou token fora do vocabulário
      * @llmdoc Só HOST, antes de qualquer escrita.
      */
-    void conferir_bloco_alvo(const std::vector<int64_t>& tokens,int32_t posicao) const {
-        if(tokens.size()!=a4_.b.M || posicao<0 || int64_t(posicao)+a4_.b.M>contexto_maximo_)
+    void conferir_bloco_alvo(const std::vector<int64_t>& tokens,int32_t posicao,bool modoM1=false) const {
+        const size_t esp=modoM1 ? 1u : size_t(a4_.b.M);
+        if(tokens.size()!=esp || posicao<0 || int64_t(posicao)+int64_t(esp)>contexto_maximo_)
             throw std::runtime_error("target block beyond the shape/context");
         for(auto t:tokens) validar_token(t);
     }
@@ -1737,17 +1855,24 @@ private:
                 if (parte.size() != tokens.size()) throw std::runtime_error("prefix guard inside a line split in two calls");
                 prefillGrande_->definir_guarda_no_bloco(&guardasNoBloco_);
             }
+            const bool suprimirTapsDF2 = (totalRequisicao_ > 0u) &&
+                (int64_t(posicaoParte) + int64_t(parte.size()) + 2048ll <= int64_t(totalRequisicao_));
+            prefillGrande_->suprimir_taps_dflash2_proximo(suprimirTapsDF2);
             const auto resultado = prefillGrande_->executar(requisicoes_ - 1,parte,posicaoParte,
                 a1_.gdn,paginas,contexto_,proxima_,pularCabecaParte);
             if (resultado.linhas != parte.size() || !resultado.residuoHC)
                 throw std::runtime_error("large MTP prefill residual outside the contract");
             if (!pularCabecaParte || resultado.argmax != -1) validar_token(resultado.argmax);
-            if (dflash2B1_) {
+            if (dflash2B1_ && !suprimirTapsDF2) {
                 const int32_t tailLen = std::min<int32_t>(int32_t(parte.size()), 2048);
                 const int32_t posTail = posicaoParte + int32_t(parte.size()) - tailLen;
                 dflash2B1_->injetar_contexto_prefill(posTail, tailLen);
             }
-            draftPendente_ = {true,pularCabecaParte,std::move(subblocos),resultado.residuoHC,posicaoParte,parte.size()};
+            if (draft_prefill_omitido() && !guardasNoBloco_.fim.linhas) {
+                fechar_bloco_prefill();
+            } else {
+                draftPendente_ = {true,pularCabecaParte,std::move(subblocos),resultado.residuoHC,posicaoParte,parte.size()};
+            }
             argmax = resultado.argmax;
             inicioParte = fimParte;
         }
@@ -1816,6 +1941,14 @@ public:
      */
     void concluir_draft_prefill_pendente() {
         if (estacionados_.empty() && !draftPendente_.ativo) return;
+        if (draft_prefill_omitido()) {
+            estacionados_.clear();
+            if (draftPendente_.ativo) {
+                draftPendente_.ativo = false;
+                fechar_bloco_prefill();
+            }
+            return;
+        }
         std::vector<DraftPrefillEstacionado> estacionados;
         estacionados.swap(estacionados_);
         const bool pendente = draftPendente_.ativo;
@@ -1851,7 +1984,7 @@ private:
      *   (fechar_bloco_prefill). As entradas do draft são as mesmas, então o KV do draft sai com os mesmos bits.
      */
     bool estacionar_draft_prefill_pendente() {
-        if (!estacionamentoLiberado_ || !draftPendente_.ativo ||
+        if (draft_prefill_omitido() || !estacionamentoLiberado_ || !draftPendente_.ativo ||
             estacionados_.size() >= residuosEstacionados_.size())
             return false;
         const uint64_t bytes = uint64_t(draftPendente_.tokens) * LARGURA_HIDDEN * sizeof(float);
@@ -1907,7 +2040,7 @@ private:
      * @llmdoc As transições M1 (cauda do contexto, anel da GDN, transicao_m1) concluem antes o lote pendente.
      */
     std::vector<int32_t> mtp(int32_t ancora,int32_t posicao,int32_t limite) {
-        if(posicao<1 || limite<1 || limite>4 || posicao>=contexto_maximo_)
+        if(posicao<1 || limite<1 || limite>8 || posicao>=contexto_maximo_)
             throw std::runtime_error("MTP request outside the context/limit");
         validar_token(ancora);
         conferir_alcance(int64_t(posicao)+ZERAGEM_FOLGA_MTP,"MTP step");
@@ -1915,8 +2048,10 @@ private:
         if(!transicao.cauda_contexto && !transicao.anel_gdn) return mtp_em_lote(ancora,posicao,limite);
         std::fprintf(stderr,"mtp transition_m1 position=%d reason=%s w=%d cap=%d\n",posicao,
                      transicao.cauda_contexto ? "tail_context" : "ring_gdn",transicao.w,cap_);
+        slotAncoraMtpPronto_=false;
+        if(dflash2B1_) dflash2B1_->descartar_proposta_encadeada();
         const int32_t id=passo(ancora,posicao);
-        historicoTokens_.push_back(ancora);
+        indiceLookup_.anexar(ancora);
         if(dflash2B1_ && !dflash2B1_->usar_dflash2()) dflash2B1_->registrar_passo_mtp3();
         return {id};
     }
@@ -1958,7 +2093,7 @@ private:
         sincronizar_gdn(a1_,a4_);
         for(int32_t j=0;j<n;++j) {
             contexto_={contexto_[1],entradas[size_t(j)]};
-            historicoTokens_.push_back(int32_t(entradas[size_t(j)]));
+            indiceLookup_.anexar(int32_t(entradas[size_t(j)]));
         }
         proxima_+=n;
     }
@@ -2079,35 +2214,50 @@ private:
      *   (ENGRAM-FLUXO-DECODE): o lote dos drafts já concluiu e ninguém lê o nível quente em voo.
      */
     void verificar_em_lote(const std::vector<int64_t>& tokens,int32_t posicao,bool publicarNoVerify,bool entradasAntecipadas,
-                           bool logitsInteiros) {
+                           bool logitsInteiros,bool modoM1=false,uint32_t logprobsK=0u,bool* logprobsNaGPU=nullptr) {
         Alvo& a=a4_;
-        conferir_bloco_alvo(tokens,posicao);
+        conferir_bloco_alvo(tokens,posicao,modoM1);
         if(redraftAdiado_) throw std::runtime_error("verify with a deferred re-draft not consumed by the drafts");
         a.ex.preparar_engram_bloco_no_fluxo(tokens,contexto_);
-        lancar_verify(tokens,posicao,publicarNoVerify,entradasAntecipadas,logitsInteiros);
+        lancar_verify(tokens,posicao,publicarNoVerify,entradasAntecipadas,logitsInteiros,modoM1,logprobsK,logprobsNaGPU);
     }
     /**
      * Lança o verify com o Engram já na fila e espera o fim do lote.
      *
-     * @param tokens âncora e as três propostas (validadas)
+     * @param tokens âncora e propostas (ou apenas a âncora quando `modoM1` é verdadeiro)
      * @param posicao posição da âncora
-     * @param publicarNoVerify true quando n = num_bonus + 1 por construção (limite 4)
+     * @param publicarNoVerify true quando n = num_bonus + 1 por construção (limite 4, ou `modoM1` com `n = 1`)
      * @param entradasAntecipadas true quando as entradas que não dependem das propostas já estão na fila
-     * @param logitsInteiros true quando o chamador vai ler os logits da âncora
+     * @param logitsInteiros true quando o chamador precisa dos logits completos da âncora (`logprobs`)
+     * @param modoM1 true para selecionar o grafo `M = 1` real (`M_ATIVOS = 1`)
+     * @param logprobsK `k` (`1..20`) para enfileirar `PacoteLogprobsGPU` (`184 B`) na GPU (`0` = desligado)
+     * @param logprobsNaGPU recebe `true` se o pacote de `184 B` foi enfileirado na GPU
      * @return void
      * @throws std::runtime_error: enfileiramento recusado ou falha do dispositivo
      */
     void lancar_verify(const std::vector<int64_t>& tokens,int32_t posicao,bool publicarNoVerify,bool entradasAntecipadas,
-                       bool logitsInteiros) {
+                       bool logitsInteiros,bool modoM1=false,uint32_t logprobsK=0u,bool* logprobsNaGPU=nullptr) {
         Alvo& a=a4_;
         auto& area=loteDecode_->area();
+        if(logprobsNaGPU) *logprobsNaGPU=false;
         std::fill_n(area.verify_token_i32,AreaFixadaDecodeMTP::MAXIMO_TOKEN,0);
-        for(size_t j=0;j<tokens.size();++j) { area.verify_token_i32[j]=int32_t(tokens[j]);area.verify_espelho_i64[j]=tokens[j]; }
+        if(modoM1) {
+            for(size_t j=0;j<AreaFixadaDecodeMTP::LINHAS_VERIFY;++j) {
+                area.verify_token_i32[j]=int32_t(tokens[0]);
+                area.verify_espelho_i64[j]=tokens[0];
+            }
+        } else {
+            for(size_t j=0;j<tokens.size();++j) {
+                area.verify_token_i32[j]=int32_t(tokens[j]);
+                area.verify_espelho_i64[j]=tokens[j];
+            }
+        }
         if(!entradasAntecipadas) preencher_entradas_verify(a,posicao);
-        const bool publicacaoFundida=publicarNoVerify && a.ex.suporta_publicacao_verify_fundida();
+        const bool publicacaoFundida=publicarNoVerify && (modoM1 || a.ex.suporta_publicacao_verify_fundida());
         enfileirar_no_lote([&] {
             constexpr size_t LINHAS=AreaFixadaDecodeMTP::LINHAS_VERIFY;
             if(!entradasAntecipadas) enfileirar_entradas_verify(a);
+            a.ex.definir_modo_m1_proximo(modoM1);
             a.ex.definir_publicar_no_verify_proximo(publicacaoFundida);
             auto amostragem=megakernel::amostragem::montar_param_amostragem(amostragem_,uint64_t(posicao));
             amostragem.logits_inteiros=logitsInteiros ? 1u : 0u;
@@ -2119,6 +2269,10 @@ private:
                 a.ex.enfileirar_leitura(a.b.argmax->buffer,area.verify_argmax,LINHAS*4);
                 a.ex.enfileirar_leitura(bonus_.buffer,&area.verify_bonus,4);
                 a.ex.enfileirar_leitura(tokens_.buffer,area.verify_saidas,LINHAS*4);
+            }
+            if(logprobsK>0u) {
+                const bool ok=a.ex.enfileirar_logprobs_gpu(logprobsK,&area.logprobs_fixado);
+                if(logprobsNaGPU) *logprobsNaGPU=ok;
             }
             if(publicarNoVerify && !publicacaoFundida) a.ex.enfileirar_publicacao_ple(nullptr);
         });
@@ -2222,37 +2376,38 @@ private:
      * Verifica se o passo atual em B1 solo atende todas as invariantes físicas para o verify adaptativo T = 8 (δ = 0).
      *
      * @param posicao posição da âncora
-     * @param limite limite pedido pelo protocolo (precisa ser 4)
-     * @param restantes_saida saída: limite máximo de tokens a comprometer (<= 8)
+     * @param limite limite pedido pelo protocolo (`5..8`; com `<= 4` o passo `M = 4` já cobre todo o teto)
+     * @param restantes_saida saída: limite máximo de tokens a comprometer (`<= 8`)
      * @return bool verdadeiro se o anel GDN (w <= 8 em cap = 16), contexto, alcance e saldo da requisição permitem T = 8
-     * @llmdoc Nunca especula além de maximoRequisicao_ nem toca páginas fora de alcanceAberto_.
+     * @llmdoc Nunca especula além de maximoRequisicao_ nem roda verify `M = 8` quando `limite <= 4`.
      */
     bool pode_adaptativo_t8(int32_t posicao,int32_t limite,int32_t& restantes_saida) const {
-        if(!passoSolo_ || limite!=4 || cap_<16) return false;
+        if(!passoSolo_ || limite<5 || limite>8 || cap_<16) return false;
         if(!maximoRequisicao_ || int64_t(posicao)+8>=int64_t(contexto_maximo_)) return false;
         if(alcanceAberto_ && int64_t(posicao)+9>=int64_t(alcanceAberto_)) return false;
         const int64_t rest=int64_t(totalRequisicao_)+int64_t(maximoRequisicao_)-1-int64_t(posicao);
-        if(rest<6) return false;
+        const int64_t piso_rest=(dflash2B1_ && dflash2B1_->usar_dflash2()) ? 4 : 6;
+        if(rest<piso_rest) return false;
         for(const auto& cam:a4_.gdn.camadas) {
             if(cam.estado.empty() || cam.estado[0][1]+8>cap_) return false;
         }
-        restantes_saida=int32_t(std::min<int64_t>(8,rest));
+        restantes_saida=int32_t(std::min<int64_t>(std::min<int32_t>(8,limite),rest));
         return true;
     }
     /**
-     * Executa um passo adaptativo B1 com verify T = 8 (âncora + 7 propostas, VALU δ = 0) e bufferização transparente
-     * de tokens excedentes em filaVerificada_.
+     * Executa um passo adaptativo B1 com verify T = 8 (linear ou em árvore `top-2`, VALU `100% δ = 0`), alimenta o KV do
+     * MTP durante passos DFlash2 (`R = n ∈ 1..8`) e encadeia na GPU o próximo passo DFlash2 (`0,00 ms` de vão host-GPU).
      *
      * @param ancora último id gerado
      * @param posicao posição da âncora
-     * @param limite limite do protocolo (4)
-     * @param limite_t8 máximo a comprometer (6..8)
+     * @param limite limite do protocolo (`5..8`)
+     * @param limite_t8 máximo a comprometer (`<= min(8, limite)`)
      * @param lk resultado pré-computado do Prompt Lookup (se encontrou, pula 100% os 7 drafts neurais!)
-     * @param usar_dflash2 sem Lookup, propõe com o DFlash2 em vez dos drafts neurais
-     * @return std::vector<int32_t> primeiros min(n, limite) tokens (excedentes ficam em filaVerificada_)
+     * @param usar_dflash2 sem Lookup, propõe árvore `M = 8` com o DFlash2 em vez dos drafts neurais
+     * @return std::vector<int32_t> primeiros `min(n, limite)` tokens (com `limite = 8`, entrega todos os `1..8` de uma vez)
      * @throws std::runtime_error divergência CORPO64 ou falha HIP
      * @llmdoc Mantém 100% δ = 0 contra B1 verify-m4: atualiza Draft KV para todas as linhas aceitas, copia o hidden da
-     *   próxima âncora para a4_.hidden[0] e deixa o estado do motor idêntico ao de um passo T = 4 normal.
+     *   próxima âncora para `a4_.hidden[0]` e deixa o estado do motor pronto para qualquer transição `B_ativo: 1 <-> 2..4`.
      */
     std::vector<int32_t> executar_passo_adaptativo_t8(int32_t ancora,int32_t posicao,int32_t limite,int32_t limite_t8,
                                                       const ResultadoLookupDraft& lk,bool usar_dflash2) {
@@ -2260,9 +2415,11 @@ private:
         if(loteDecode_->aberto()) loteDecode_->concluir();
         auto& area=loteDecode_->area();
         const uint64_t base_hid_a4=a4_.ex.endereco_dispositivo(a4_.hidden.buffer);
+        const bool slot_ancora_ja_pronto=std::exchange(slotAncoraMtpPronto_,false);
 
-        // 1) Atualiza KV do draft para re-draft adiado e sobrepõe na CPU os controles GDN + aquecimento Engram da âncora.
+        // 1) Obtém as 7 propostas e a topologia (linear ou árvore top-2), sobrepondo controles GDN + aquecimento Engram.
         std::array<int32_t,7> props{};
+        TopologiaArvoreM8Serve topologia=topologia_linear_m8_serve();
         std::vector<ControleGDN> controles;
         controles.reserve(a4_.gdn.camadas.size());
         const auto preparar_cpu=[&]() {
@@ -2278,13 +2435,19 @@ private:
         const bool usou_lookup=lk.encontrou && lk.quantidade>=7;
         const bool usou_dflash2=!usou_lookup && usar_dflash2;
         if(usou_lookup) {
-            gravar_slot_ancora_lookup(ancora,posicao);
+            if(dflash2B1_) dflash2B1_->descartar_proposta_encadeada();
+            if(!slot_ancora_ja_pronto) gravar_slot_ancora_lookup(ancora,posicao);
             for(int j=0;j<7;++j) props[size_t(j)]=lk.propostas[size_t(j)];
             preparar_cpu();
         } else if(usou_dflash2) {
-            gravar_slot_ancora_lookup(ancora,posicao);
-            dflash2B1_->propor_bloco_t8(ancora,posicao,props.data(),preparar_cpu);
+            const bool coletou=dflash2B1_->coletar_arvore_encadeada_t8(ancora,posicao,props.data(),topologia,preparar_cpu);
+            if(!coletou) {
+                dflash2B1_->descartar_proposta_encadeada();
+                if(!slot_ancora_ja_pronto) gravar_slot_ancora_lookup(ancora,posicao);
+                dflash2B1_->propor_arvore_t8(ancora,posicao,props.data(),topologia,preparar_cpu);
+            }
         } else {
+            if(dflash2B1_) dflash2B1_->descartar_proposta_encadeada();
             if(redraftAdiado_>0) {
                 adaptativoB1_->executar_redraft(area.redraft_tokens,area.redraft_comprimentos,redraftAdiado_,base_hid_a4);
                 redraftAdiado_=0;
@@ -2297,36 +2460,69 @@ private:
         }
         for(int j=0;j<7;++j) validar_token(props[size_t(j)]);
 
-        // 2) Monta o vetor de entradas T = 8 (controles GDN já calculados em paralelo com o draft).
+        // 2) Monta o vetor de entradas T = 8 em ordem DFS (nó 0 = âncora, nós 1..7 = propostas).
         std::array<int64_t,8> entradas{};
         entradas[0]=ancora;
         for(int j=0;j<7;++j) entradas[size_t(j+1)]=props[size_t(j)];
 
-        // 3) Executa verify T = 8 + publicação PLE/GDN + re-draft das (n-1) linhas aceitas + cópia da âncora para a4_.hidden[0].
-        const auto res=adaptativoB1_->executar_verify_t8(entradas,contexto_,posicao,controles,limite_t8,base_hid_a4,
-                                                         amostragem_.ativa() ? &amostragem_ : nullptr);
+        // 3) Verifica se o próximo passo DFlash2 já pode ser encadeado diretamente na GPU antes da sincronização CPU.
+        const int64_t pos_prox_max=int64_t(posicao)+int64_t(limite_t8);
+        const int64_t rest_apos_max=int64_t(totalRequisicao_)+int64_t(maximoRequisicao_)-1-pos_prox_max;
+        const bool pode_encadear_df2=usou_dflash2 && dflash2B1_ &&
+            !dflash2B1_->topologia_garante_saida(topologia) &&
+            (pos_prox_max+8<int64_t(contexto_maximo_)) &&
+            (!alcanceAberto_ || pos_prox_max+9<int64_t(alcanceAberto_)) &&
+            (rest_apos_max>=4);
 
-        // 4) Valida CORPO64 estrito nas 8 posições: maior logit em T = 0, sorteio da posição em T > 0.
-        for(int j=0;j<8;++j) validar_escolha(res.greedy[size_t(j)],posicao+j);
-        int32_t prefixo=0;
-        while(prefixo<7 && entradas[size_t(prefixo+1)]==res.greedy[size_t(prefixo)]) ++prefixo;
-        if(prefixo!=res.bonus) throw std::runtime_error("adaptive T=8 CORPO64 diverged from the verified prefix");
-        for(int32_t j=0;j<8;++j)
-            if(res.saidas[size_t(j)]!=(j<=res.bonus ? res.greedy[size_t(j)] : -1))
+        const auto res=adaptativoB1_->executar_verify_arvore_t8(
+            entradas,topologia,contexto_,posicao,controles,limite_t8,base_hid_a4,
+            amostragem_.ativa() ? &amostragem_ : nullptr,
+            pode_encadear_df2 ? dflash2B1_ : nullptr,
+            /*redraft_ancora_completa=*/usou_dflash2);
+
+        // 4) Valida CORPO64 estrito nas 8 posições ao longo da topologia da árvore (degenera para linear quando pai[i]=i-1).
+        for(int j=0;j<8;++j) validar_escolha(res.greedy[size_t(j)],posicao+topologia.profundidade[size_t(j)]);
+        if(res.caminho_vencedor[0]!=0)
+            throw std::runtime_error("adaptive T=8 tree winner path does not start at root 0");
+        int32_t u=0;
+        int32_t prof_esp=0;
+        while(prof_esp<7) {
+            int32_t filho_aceito=-1;
+            for(int32_t v=u+1;v<8;++v) {
+                if(topologia.pai[size_t(v)]==u && entradas[size_t(v)]==res.greedy[size_t(u)]) {
+                    filho_aceito=v;
+                    break;
+                }
+            }
+            if(filho_aceito<0) break;
+            ++prof_esp;
+            u=filho_aceito;
+            if(res.caminho_vencedor[size_t(prof_esp)]!=u)
+                throw std::runtime_error("adaptive T=8 tree winner path diverged from verified child");
+        }
+        if(prof_esp!=res.bonus) throw std::runtime_error("adaptive T=8 CORPO64 diverged from the verified prefix");
+        for(int32_t d=0;d<8;++d) {
+            const int32_t esp=(d<=res.bonus) ? res.greedy[size_t(res.caminho_vencedor[size_t(d)])] : -1;
+            if(res.saidas[size_t(d)]!=esp)
                 throw std::runtime_error("tokens CORPO64 adaptive T=8 mismatch");
+        }
         const int32_t n=std::min(res.bonus+1,limite_t8);
         if(n!=res.comprometidos) throw std::runtime_error("adaptive T=8 committed count differs");
 
-        // 5) Avança estado lógico HOST (GDN, contexto Engram, posição, histórico, hidden na GPU em linha 0).
+        // 5) Avança estado lógico HOST ao longo de `caminho_vencedor[0..n-1]` (GDN, Engram, posição, Lookup O(1), hidden[0]).
         for(auto& cam:a4_.gdn.camadas) cam.estado[0]=controle_gdn_depois(cam.atual[0],n,8,cap_);
         sincronizar_gdn(a1_,a4_);
+        bool tem_eos=false;
         for(int32_t j=0;j<n;++j) {
-            contexto_={contexto_[1],entradas[size_t(j)]};
-            historicoTokens_.push_back(int32_t(entradas[size_t(j)]));
+            const int64_t tok_cam=entradas[size_t(res.caminho_vencedor[size_t(j)])];
+            contexto_={contexto_[1],tok_cam};
+            indiceLookup_.anexar(int32_t(tok_cam));
+            if(res.saidas[size_t(j)]==eos_) tem_eos=true;
         }
         proxima_+=n;
         linhaAnteriorNaGPU_=0;
         redraftAdiado_=0;
+        slotAncoraMtpPronto_=usou_dflash2;
 
         if(usou_lookup) {
             lookupCooldown_=(res.bonus<=1) ? 1 : 0;
@@ -2334,22 +2530,29 @@ private:
             --lookupCooldown_;
         }
         streakAlta_=(res.bonus>=5) ? (streakAlta_+1) : 0;
+        const int32_t entregar=std::min(n,limite);
         if(dflash2B1_) {
-            dflash2B1_->injetar_contexto_pos_verify(posicao,n);
+            if(res.dflash2_encadeado) {
+                dflash2B1_->confirmar_injecao_encadeada(posicao,n,res.saidas[size_t(n-1)]);
+            } else {
+                dflash2B1_->injetar_contexto_pos_verify(posicao,n);
+            }
             if(usou_dflash2) {
                 dflash2B1_->registrar_passo_dflash2(n);
                 if(!dflash2B1_->usar_dflash2()) streakAlta_=0;
             } else {
                 dflash2B1_->registrar_passo_mtp3();
             }
+            if(res.dflash2_encadeado && (!dflash2B1_->usar_dflash2() || tem_eos || n>entregar)) {
+                dflash2B1_->descartar_proposta_encadeada();
+            }
         }
 
-        std::fprintf(stderr,"mtp adaptativo_t8 posicao=%d origem=%s aceitos=%d comprometidos=%d limite_t8=%d%s\n",
-                     posicao,usou_lookup ? "lookup" : (usou_dflash2 ? "dflash2" : "neural"),res.bonus,n,limite_t8,
-                     marca_sequencia_stderr());
+        std::fprintf(stderr,"mtp adaptativo_t8 posicao=%d origem=%s arvore=%d aceitos=%d comprometidos=%d limite_t8=%d%s\n",
+                     posicao,usou_lookup ? "lookup" : (usou_dflash2 ? "dflash2" : "neural"),
+                     int(topologia.eh_arvore),res.bonus,n,limite_t8,marca_sequencia_stderr());
 
-        // 6) Entrega os primeiros min(n, limite) tokens e guarda o excedente em filaVerificada_.
-        const int32_t entregar=std::min(n,limite);
+        // 6) Entrega os primeiros min(n, limite) tokens (com limite=8 entrega 100% num único aceitos_lote).
         std::vector<int32_t> ret(res.saidas.begin(),res.saidas.begin()+entregar);
         if(n>entregar) {
             filaVerificada_.ancoraEsperada=res.saidas[size_t(entregar-1)];
@@ -2357,7 +2560,9 @@ private:
             filaVerificada_.tokens.assign(res.saidas.begin()+entregar,res.saidas.begin()+n);
         } else {
             filaVerificada_.limpar();
-            antecipar_drafts_seguintes(ret,limite);
+            if(!res.dflash2_encadeado || !dflash2B1_ || !dflash2B1_->usar_dflash2()) {
+                antecipar_drafts_seguintes(ret,std::min<int32_t>(limite,4));
+            }
         }
         return ret;
     }
@@ -2390,12 +2595,13 @@ private:
         int32_t limite_t8=0;
         if(pode_adaptativo_t8(posicao,limite,limite_t8)) {
             const ResultadoLookupDraft lk7=(lookupCooldown_==0)
-                ? buscar_lookup_ngram(historicoTokens_,ancora,7,min_ngram_lookup_b1(),8,vocab_)
+                ? indiceLookup_.consultar(ancora,7,min_ngram_lookup_b1(),8,vocab_)
                 : ResultadoLookupDraft{};
             const bool tem_lk7=(lk7.encontrou && lk7.quantidade>=7);
             bool usar_df2=false;
             if(dflash2B1_) {
                 if(!dflash2B1_->contexto_alinhado(posicao)) {
+                    dflash2B1_->descartar_proposta_encadeada();
                     dflash2B1_->sair_ativo_sem_penalidade();
                 } else {
                     if(!tem_lk7 && !dflash2B1_->usar_dflash2() && dflash2B1_->pode_ativar_passo(streakAlta_))
@@ -2403,17 +2609,21 @@ private:
                     usar_df2=dflash2B1_->usar_dflash2();
                 }
             }
-            const bool usar_neural=!usar_df2 && (streakAlta_>=adaptativoStreakLimiar_);
+            const bool usar_neural=(dflash2B1_==nullptr) && (streakAlta_>=adaptativoStreakLimiar_);
             if(tem_lk7 || usar_df2 || usar_neural)
                 return executar_passo_adaptativo_t8(ancora,posicao,limite,limite_t8,lk7,usar_df2);
         }
+
+        if(dflash2B1_) dflash2B1_->descartar_proposta_encadeada();
+        const bool slot_ancora_ja_pronto=std::exchange(slotAncoraMtpPronto_,false);
+        const int32_t limite_m4=std::min<int32_t>(limite,4);
 
         // A abertura antecipada só serve ao verify desta vaga sozinha: se outra entrou no passo, os drafts são refeitos.
         const bool antecipados=antecipados_.ativos && antecipados_.ancora==ancora && antecipados_.posicao==posicao &&
                                (!antecipados_.abertura || passoSolo_);
         if(antecipados_.ativos && !antecipados) concluir_lote_decode();
         // Com a abertura na fila, o resto do verify vai atrás dela já: só o Engram espera as propostas no HOST.
-        const bool adiantado=antecipados && antecipados_.abertura && limite==4 && adiantar_verify_seguinte(ancora,posicao);
+        const bool adiantado=antecipados && antecipados_.abertura && limite_m4==4 && adiantar_verify_seguinte(ancora,posicao);
         antecipados_={};
         const DesistenciaEngram desistencia{a4_.ex,*loteDecode_};
         if(!antecipados) a4_.ex.antecipar_engram_bloco({int64_t(ancora)},contexto_);
@@ -2423,10 +2633,10 @@ private:
         bool usouLookupPasso=false;
         const int32_t minNgramB1=min_ngram_lookup_b1();
         if(!antecipados && passoSolo_ && lookupCooldown_==0) {
-            const auto lk3=buscar_lookup_ngram(historicoTokens_,ancora,3,minNgramB1,8,vocab_);
+            const auto lk3=indiceLookup_.consultar(ancora,3,minNgramB1,8,vocab_);
             if(lk3.encontrou && lk3.quantidade>=3) {
                 if(loteDecode_->aberto()) loteDecode_->concluir();
-                gravar_slot_ancora_lookup(ancora,posicao);
+                if(!slot_ancora_ja_pronto) gravar_slot_ancora_lookup(ancora,posicao);
                 propostas={lk3.propostas[0],lk3.propostas[1],lk3.propostas[2]};
                 usouLookupPasso=true;
             }
@@ -2436,7 +2646,7 @@ private:
             propostas=concluir_drafts();
             // Em lote B2..B4, só substitui propostas por Lookup com N-gram longo de altíssima confiança (N >= 7).
             if(!passoSolo_ && lookupCooldown_==0) {
-                const auto lk3=buscar_lookup_ngram(historicoTokens_,ancora,3,lookupMinNgramLote_,8,vocab_);
+                const auto lk3=indiceLookup_.consultar(ancora,3,lookupMinNgramLote_,8,vocab_);
                 if(lk3.encontrou && lk3.quantidade>=3) {
                     propostas={lk3.propostas[0],lk3.propostas[1],lk3.propostas[2]};
                     usouLookupPasso=true;
@@ -2444,14 +2654,14 @@ private:
             }
         }
         const std::vector<int64_t> entradas{ancora,propostas[0],propostas[1],propostas[2]};
-        const bool publicarNoVerify=limite==4;
+        const bool publicarNoVerify=limite_m4==4;
         if(adiantado) concluir_verify_adiantado(entradas,posicao);
         else verificar_em_lote(entradas,posicao,publicarNoVerify,antecipados,false);
         const std::vector<int32_t> greedy(area.verify_argmax,area.verify_argmax+AreaFixadaDecodeMTP::LINHAS_VERIFY);
         for(size_t j=0;j<greedy.size();++j) validar_escolha(greedy[j],posicao+int32_t(j));
         const int32_t bonus=area.verify_bonus;
         std::vector<int32_t> saidas(area.verify_saidas,area.verify_saidas+AreaFixadaDecodeMTP::LINHAS_VERIFY);
-        const int32_t n=conferir_CORPO64(entradas,greedy,bonus,saidas,limite);
+        const int32_t n=conferir_CORPO64(entradas,greedy,bonus,saidas,limite_m4);
         if(usouLookupPasso) lookupCooldown_=(bonus==0) ? 1 : 0;
         else if(lookupCooldown_>0) --lookupCooldown_;
         streakAlta_=(bonus==3) ? (streakAlta_+1) : 0;
@@ -2475,8 +2685,8 @@ private:
             if(avulso) enfileirar_redraft_avulso(n-1);
         });
         if(adiar) redraftAdiado_=n-1;
-        auto r=fechar_passo_mtp(entradas,bonus,std::move(saidas),n,posicao,limite);
-        antecipar_drafts_seguintes(r,limite);
+        auto r=fechar_passo_mtp(entradas,bonus,std::move(saidas),n,posicao,limite_m4);
+        antecipar_drafts_seguintes(r,limite_m4);
         return r;
     }
     /**
@@ -2516,14 +2726,15 @@ private:
         const int32_t ancora=gerados.back(),posicao=proxima_;
         if(passoSolo_) {
             int32_t lim_t8=0;
-            const bool quer_t8=pode_adaptativo_t8(posicao,4,lim_t8);
+            const bool quer_t8=pode_adaptativo_t8(posicao,8,lim_t8);
             const bool df2_prox=dflash2B1_ && dflash2B1_->contexto_alinhado(posicao) &&
                                 (dflash2B1_->usar_dflash2() || dflash2B1_->pode_ativar_passo(streakAlta_));
-            if(quer_t8 && (streakAlta_>=adaptativoStreakLimiar_ || df2_prox)) return;
+            const bool neural_prox=(dflash2B1_==nullptr) && (streakAlta_>=adaptativoStreakLimiar_);
+            if(quer_t8 && (neural_prox || df2_prox)) return;
             if(lookupCooldown_==0) {
                 const int32_t minNgramLk=min_ngram_lookup_b1();
                 const int32_t qtdMin=quer_t8 ? 7 : 3;
-                const auto lk=buscar_lookup_ngram(historicoTokens_,ancora,qtdMin,minNgramLk,8,vocab_);
+                const auto lk=indiceLookup_.consultar(ancora,qtdMin,minNgramLk,8,vocab_);
                 if(lk.encontrou && lk.quantidade>=qtdMin) return;
             }
         }
@@ -2850,6 +3061,7 @@ public:
         if (!noBloco) guardaPrefixo_->guardar();
         else if (!daFronteira && fimEmEspera_) guardaPrefixo_->promover_espera();
         novo.posicao = posicao;
+        novo.draft_pronto = !draft_prefill_omitido();
         novo.ids = ids;
         novo.assinatura = multimodal_.assinatura(uint32_t(posicao));
         novo.fnv = fnv1a64_prefixo(ids, novo.assinatura);
@@ -2891,6 +3103,8 @@ public:
             throw std::runtime_error("radix resume outside the contract (registration, open request or pending work)");
         if (!externo.posicao || externo.ids.size() != size_t(externo.posicao))
             throw std::runtime_error("radix resume with incomplete metadata");
+        if (!externo.draft_pronto && !draft_prefill_omitido())
+            throw std::runtime_error("radix prefix without draft KV resumed in speculative mode");
         concluir_lote_decode();
         materializar_anterior();
         for (auto* a:{&a1_,&a4_}) a->gdn.preparar(a->ls,int32_t(a->b.M),cap_);
@@ -2912,11 +3126,15 @@ public:
         linhaAnteriorNaGPU_ = -1;
         cabecaTextoPendente_ = true;
         promptTexto_.assign(externo.ids.begin(),externo.ids.end());
-        historicoTokens_.assign(externo.ids.begin(),externo.ids.end());
+        indiceLookup_.sincronizar_prefixo(externo.ids.data(),externo.ids.size());
+        slotAncoraMtpPronto_ = false;
         filaVerificada_.limpar();
         streakAlta_=0;
         lookupCooldown_=0;
-        if(dflash2B1_) dflash2B1_->resetar_requisicao();
+        if(dflash2B1_) {
+            dflash2B1_->descartar_proposta_encadeada();
+            dflash2B1_->resetar_requisicao();
+        }
         prefixo_ = PrefixoGuardado{};
         std::fprintf(stderr,"prefix_KV resumed_radix position=%d fnv=%016llx request=%llu\n",externo.posicao,
                      (unsigned long long)externo.fnv,(unsigned long long)(requisicoes_-1));
@@ -2942,6 +3160,8 @@ public:
             throw std::runtime_error("prefix resume outside the contract (registration, open request or pending work)");
         if (!prefixo_.posicao || posicao!=prefixo_.posicao || fnv!=prefixo_.fnv)
             throw std::runtime_error("resume outside the saved prefix: position or ids hash differ");
+        if (!prefixo_.draft_pronto && !draft_prefill_omitido())
+            throw std::runtime_error("saved prefix without draft KV resumed in speculative mode");
         concluir_lote_decode();
         materializar_anterior();
         for (auto* a:{&a1_,&a4_}) a->gdn.preparar(a->ls,int32_t(a->b.M),cap_);
@@ -2965,11 +3185,15 @@ public:
         linhaAnteriorNaGPU_ = -1;
         cabecaTextoPendente_ = true;
         promptTexto_.assign(prefixo_.ids.begin(),prefixo_.ids.end());
-        historicoTokens_.assign(prefixo_.ids.begin(),prefixo_.ids.end());
+        indiceLookup_.sincronizar_prefixo(prefixo_.ids.data(),prefixo_.ids.size());
+        slotAncoraMtpPronto_ = false;
         filaVerificada_.limpar();
         streakAlta_=0;
         lookupCooldown_=0;
-        if(dflash2B1_) dflash2B1_->recuar_swa(posicao);
+        if(dflash2B1_) {
+            dflash2B1_->descartar_proposta_encadeada();
+            dflash2B1_->recuar_swa(posicao);
+        }
         std::fprintf(stderr,"prefix_KV resumed position=%d fnv=%016llx request=%llu\n",posicao,
                      (unsigned long long)fnv,(unsigned long long)(requisicoes_-1));
         std::fflush(stderr);
@@ -3162,6 +3386,7 @@ public:
      *   esperados aqui (concluir_pendente).
      */
     void concluir_lote_decode() {
+        if(dflash2B1_) dflash2B1_->descartar_proposta_encadeada();
         if(adaptativoB1_) adaptativoB1_->concluir_pendente();
         if(antecipados_.ativos && redraftAdiado_)
             throw std::runtime_error("early drafts with a deferred re-draft outside the launch");
@@ -3259,19 +3484,22 @@ public:
      * Atende uma linha `passo` do prompt: o token que sobra na cauda, pelo prefill grande.
      * @param token token da posição
      * @param posicao posição na requisição
-     * @return std::string resposta `argmax <id>[ logprobs=...]`
+     * @param pularCabeca verdadeiro nos passos intermediários de uma cauda < 16 tokens (omite finalHC + lm_head)
+     * @return std::string resposta `argmax <id>[ logprobs=...]` ou `argmax omitido`
      * @throws RecusaProtocolo primeira linha de uma requisição fora da ordem, do contexto ou do vocabulário
      * @throws std::runtime_error linha fora da ordem com a requisição aberta ou falha do dispositivo
      * @llmdoc O bloco de uma linha preserva M-RoPE e os 5 taps HC, e só o prefill grande devolve logits.
      */
-    std::string atender_passo(int32_t token,int32_t posicao) {
+    std::string atender_passo(int32_t token,int32_t posicao,bool pularCabeca=false) {
         const bool recusavel=preparar_linha_prompt(false);
         validar_recusavel(recusavel,[&] { validar_token(token);validar_posicao_prompt(posicao,1); });
         if(!aberta_) abrir();
         else conferir_alcance(posicao,"single-token step");
         const std::vector<int64_t> tokens{token};
         anotar_prompt(tokens);
-        return resposta_argmax_prefill(bloco_prefill_grande(tokens,posicao));
+        const int32_t id=bloco_prefill_grande(tokens,posicao,pularCabeca);
+        if(!pularCabeca) return resposta_argmax_prefill(id);
+        return id==-1 ? "argmax omitido" : "argmax "+std::to_string(id);
     }
     /**
      * Atende uma linha `passo` da geração: um token por vez, com log-probabilidades se a requisição as pediu.
@@ -3292,37 +3520,54 @@ public:
         if(posicao!=proxima_ || posicao>=contexto_maximo_) throw std::runtime_error("position out of order in the generation step");
         validar_token(ancora);
         conferir_alcance(int64_t(posicao)+ZERAGEM_FOLGA_MTP,"generation step");
+        slotAncoraMtpPronto_=false;
         const auto transicao=transicao_m1(posicao);
         if(transicao.cauda_contexto || transicao.anel_gdn) {
             const int32_t id=passo(ancora,posicao);
-            historicoTokens_.push_back(ancora);
+            indiceLookup_.anexar(ancora);
             return resposta_argmax_prefill(id);
         }
         concluir_lote_decode();
         a4_.ex.antecipar_engram_bloco({int64_t(ancora)},contexto_);
-        const std::vector<int64_t> entradas(AreaFixadaDecodeMTP::LINHAS_VERIFY,int64_t(ancora));
+        const bool modoM1=a4_.ex.suporta_modo_m1_real();
+        const std::vector<int64_t> entradas(modoM1 ? 1u : AreaFixadaDecodeMTP::LINHAS_VERIFY,int64_t(ancora));
         const bool comLogprobs=amostragem_.logprobs>0u;
-        verificar_em_lote(entradas,posicao,false,false,comLogprobs);
+        bool logprobsNaGPU=false;
+        verificar_em_lote(entradas,posicao,/*publicarNoVerify=*/modoM1,false,comLogprobs,modoM1,
+                          comLogprobs ? amostragem_.logprobs : 0u,&logprobsNaGPU);
         auto& area=loteDecode_->area();
         const std::vector<int32_t> greedy(area.verify_argmax,area.verify_argmax+AreaFixadaDecodeMTP::LINHAS_VERIFY);
-        for(size_t j=0;j<greedy.size();++j) validar_escolha(greedy[j],posicao+int32_t(j));
-        const std::vector<int32_t> saidas(area.verify_saidas,area.verify_saidas+AreaFixadaDecodeMTP::LINHAS_VERIFY);
-        const int32_t n=conferir_CORPO64(entradas,greedy,area.verify_bonus,saidas,1);
+        int32_t n=1;
+        if(modoM1) {
+            validar_escolha(greedy[0],posicao);
+            if(area.verify_bonus!=0 || area.verify_saidas[0]!=greedy[0])
+                throw std::runtime_error("M=1 decode summary outside the contract");
+        } else {
+            for(size_t j=0;j<greedy.size();++j) validar_escolha(greedy[j],posicao+int32_t(j));
+            const std::vector<int32_t> saidas(area.verify_saidas,area.verify_saidas+AreaFixadaDecodeMTP::LINHAS_VERIFY);
+            n=conferir_CORPO64(entradas,greedy,area.verify_bonus,saidas,1);
+        }
         std::string resposta="argmax "+std::to_string(greedy[0]);
         if(comLogprobs) {
-            logitsAncora_.resize(size_t(dimensoes_modelo::VOCABULARIO));
-            a4_.ex.ler_logits_verify(logitsAncora_.data(),logitsAncora_.size());
-            resposta+=montar_campo_logprobs(logitsAncora_.data(),logitsAncora_.size(),greedy[0],amostragem_.logprobs);
+            if(logprobsNaGPU) {
+                resposta+=formatar_pacote_logprobs_gpu(area.logprobs_fixado,greedy[0],amostragem_.logprobs,size_t(vocab_));
+            } else {
+                logitsAncora_.resize(size_t(dimensoes_modelo::VOCABULARIO));
+                a4_.ex.ler_logits_verify(logitsAncora_.data(),logitsAncora_.size());
+                resposta+=montar_campo_logprobs(logitsAncora_.data(),logitsAncora_.size(),greedy[0],amostragem_.logprobs);
+            }
         }
         if(dflash2B1_) {
             dflash2B1_->sair_ativo_sem_penalidade();
             dflash2B1_->injetar_contexto_pos_verify(posicao,n);
         }
         linhaAnteriorNaGPU_=n-1;
-        enfileirar_no_lote([&] {
-            area.publicacao_bonus=n-1;
-            a4_.ex.enfileirar_publicacao_ple(&area.publicacao_bonus);
-        });
+        if(!modoM1) {
+            enfileirar_no_lote([&] {
+                area.publicacao_bonus=n-1;
+                a4_.ex.enfileirar_publicacao_ple(&area.publicacao_bonus);
+            });
+        }
         avancar_estado_verify(entradas,n);
         return resposta;
     }
@@ -3330,13 +3575,15 @@ public:
      * Atende um passo MTP da vaga.
      * @param ancora último id gerado
      * @param posicao posição da âncora
-     * @param limite máximo de tokens a comprometer (1..4)
+     * @param limite máximo de tokens a comprometer (1..8)
      * @return std::string ` <n> <ids...>`, os n ids gerados
-     * @throws std::runtime_error requisição fechada, posição fora da ordem ou falha do dispositivo
+     * @throws std::runtime_error requisição fechada, posição fora da ordem, modo logprobs sem KV draft ou falha do dispositivo
      * @llmdoc Os tokens que um passo de T = 8 já verificou além do limite saem da fila, sem tocar o dispositivo.
      */
     std::string atender_mtp(int32_t ancora,int32_t posicao,int32_t limite) {
         if(!aberta_) throw std::runtime_error("MTP requires a prefill in the same request");
+        if(draft_prefill_omitido())
+            throw std::runtime_error("MTP speculative step requested on a logprobs request without draft KV");
         concluir_draft_prefill_pendente();
         std::vector<int32_t> ids;
         auto& fila=filaVerificada_;
@@ -3347,7 +3594,7 @@ public:
             if(dflash2B1_ && !dflash2B1_->usar_dflash2()) dflash2B1_->registrar_passo_mtp3();
             if(fila.tokens.empty()) {
                 fila.limpar();
-                antecipar_drafts_seguintes(ids,limite);
+                antecipar_drafts_seguintes(ids,std::min<int32_t>(limite,4));
             } else {
                 fila.ancoraEsperada=ids.back();
                 fila.posicaoEsperada=posicao+int32_t(ids.size());
@@ -3373,10 +3620,13 @@ public:
         concluir_draft_prefill_pendente();
         concluir_lote_decode();
         linhaAnteriorNaGPU_=-1;
+        slotAncoraMtpPronto_=false;
         aberta_=false;alcanceAberto_=0;totalRequisicao_=0;maximoRequisicao_=0;
         definir_amostragem({});
         poolPaginas_->liberar_vaga(vagaPool_);
-        filaVerificada_.limpar();historicoTokens_.clear();streakAlta_=0;lookupCooldown_=0;
+        filaVerificada_.limpar();
+        if(!prefixo_.posicao) indiceLookup_.limpar();
+        streakAlta_=0;lookupCooldown_=0;
         if(dflash2B1_) dflash2B1_->encerrar_requisicao();
         limpar_multimodal();
     }

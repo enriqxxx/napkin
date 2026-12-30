@@ -1,5 +1,5 @@
 /**
- * Cabeça do alvo no verify M = 4·V, V ∈ 1..4: triagem de 2 bits e refino INT8 exato das linhas que ainda podem ganhar.
+ * Cabeça do alvo no verify M = 4·V, V ∈ 1..4: triagem estatística de 2 bits (`CABECA_Z_ALVO = 8`) e refino INT8 exato das linhas cuja cota alcança o corte.
  *
  * Responsabilidades:
  * - estimar todos os logits em WMMA com 2 a 4 vagas e no verify de oito tokens; com uma vaga, a triagem é a de dois estágios em VALU;
@@ -8,8 +8,11 @@
  * - gravar argmax e verificação MTP a partir da saída do refino ou do sorteio com cortes.
  *
  * @package megakernel.native.gfx1151.lote_real_m16
- * @llmdoc O corte de cada token é a pontuação exata da linha de maior estimativa, refeita por todo grupo do refino. O refino lê a
- *   `lm_head` INT8 residente; além dela, a cabeça só guarda o plano de 2 bits e a estatística das linhas.
+ * @llmdoc O corte de cada token é a pontuação exata da linha de maior estimativa, refeita por todo grupo do refino. A cota de poda da triagem
+ *   (`logit_estimado + z * s_rho * norma_x` com `CABECA_Z_ALVO = 8` em `cabeca_dois_bits_m16.h`, janela `8σ` sem divergência medida nos
+ *   43.884 passos de referência) é estatística — não um limite superior determinístico de Cauchy-Schwarz. O refino lê a `lm_head` INT8
+ *   residente com os mesmos bits da cabeça inteira nas unidades retidas, e os kernels de verificação MTP preservam `δ = 0` exato em relação
+ *   a essa avaliação da cabeça do alvo.
  */
 #pragma once
 #include <hip/hip_runtime.h>
@@ -35,36 +38,66 @@ static_assert(CABECA_UNIDADES_VIA * 32 == CABECA_UNIDADES && f3s::CAB_RU == CABE
 struct SorteioDoParM16 {
     megakernel::amostragem::SorteioDaLinha base;  ///< sorteio da linha `2 i`, igual em toda a onda
 
-    /** @param metade `0` = linha `2 i`, `1` = linha `2 i + 1` @param token token @return float ruído do token */
+    /**
+     * Gera o ruído Gumbel determinístico do token na linha `2 i + metade`.
+     *
+     * @param metade `0` = linha `2 i`, `1` = linha `2 i + 1`
+     * @param token identificador da linha do vocabulário
+     * @return float ruído do token
+     * @llmdoc Desloca `posicao` por `metade` para manter sequências RNG independentes por posição lógica.
+     */
     __device__ __forceinline__ float ruido(int metade, uint32_t token) const {
         megakernel::amostragem::SorteioDaLinha s = base;
         s.posicao += uint64_t(metade);
         return megakernel::amostragem::ruido_sorteio(s, token);
     }
-    /** @param z logit @param r saída de `ruido` @return float pontuação */
+
+    /**
+     * Converte logit e ruído Gumbel na pontuação comparável da linha.
+     *
+     * @param z logit estimado ou exato
+     * @param r saída de `ruido`
+     * @return float pontuação para `u6_chave`
+     * @llmdoc Em `T = 0` devolve o próprio `z` sem perturbação estocástica.
+     */
     __device__ __forceinline__ float pontos(float z, float r) const { return megakernel::amostragem::pontos_sorteio(base, z, r); }
 };
 
-/** Grupos de 256 threads da triagem em WMMA: três por WGP, que é o que a ativação na LDS deixa. */
+/** Grupos de 256 threads da triagem em WMMA em 20 WGPs: três por WGP, que é o que a ativação na LDS deixa. */
 inline constexpr uint32_t CABECA_GRUPOS_WMMA = 60u;
 
 /**
- * Triagem de 2 bits por WMMA 16×16×16 INT8, para 2 a 4 vagas e para o verify de oito tokens.
+ * Grupos de lançamento de `cabeca_triagem_wmma_lote_m16` dimensionados aos WGPs ativos.
+ *
+ * @return uint32_t `CABECA_GRUPOS_WMMA` (`60`) quando `wgps >= 20`, ou `max(16, 3 * wgps)` quando `wgps < 20`
+ * @throws std::invalid_argument se `NAPKIN_SIMULAR_WGPS` for inválida
+ * @throws std::runtime_error se a consulta HIP falhar
+ * @llmdoc Mantém `60` CTAs idênticas no `gfx1151` (`wgps == 20`), `24` no `gfx1150` (`8` WGPs) e piso `16` em `gfx1152`
+ *   para que `gridDim.x >= M` (`M <= 16` em `V = 1..4`) sempre dedique ao menos um CTA por token em `x_f16`.
+ */
+inline uint32_t cabeca_grupos_wmma_atual_m16() {
+    const uint32_t wgps = megakernel::topologia_wgp::wgps_dispositivo_atual();
+    return wgps < 20u ? std::max<uint32_t>(16u, std::min(CABECA_GRUPOS_WMMA, 3u * wgps)) : CABECA_GRUPOS_WMMA;
+}
+
+/**
+ * Triagem estatística de 2 bits por WMMA 16×16×16 INT8, para 2 a 4 vagas e para o verify de oito tokens.
  *
  * @tparam V vagas do conjunto (2..4 -> M = 4·V tokens)
  * @param plano níveis e colunas exatas da `lm_head`
  * @param par estatística, bytes_par_dois_bits(VOCABULARIO)
  * @param colunas colunas exatas
  * @param x ativação BF16 [4·V][OCULTO]
- * @param z janela em desvios-padrão
+ * @param z janela estatística em desvios-padrão (`CABECA_Z_ALVO = 8`)
  * @param linhas donos dos tokens, com um número par de linhas por pedido
- * @param cotas saída [CABECA_UNIDADES][4·V]: maior cota superior de cada par de linhas
+ * @param cotas saída [CABECA_UNIDADES][4·V]: maior cota estatística (`logit + z * s_rho * norma_x`) de cada par de linhas
  * @param melhor saída [4·V]: `chave << 32 | ~linha` da maior estimativa (começa em `INT32_MIN` nas duas metades; o refino reinicia)
  * @param x_f16 destino opcional [4·V][OCULTO/2] de `x` em pares F16, para o refino em VALU
  * @return void
  * @llmdoc Grade (CABECA_GRUPOS_WMMA) × 256. A mesma conta de cabeca_triagem_valu_m16<M, 2>, com 16 linhas por onda: a via `l` tem os níveis da
  *   linha `l % 16`, metade das colunas em cada metade da onda, e recebe os tokens `2 i + l / 16`. As colunas exatas entram numa
- *   multiplicação BF16. As leituras vão um quarto de ladrilho à frente da conta.
+ *   multiplicação BF16, e a cota `fmaf(z * p.s_rho, norma_x[i], logit)` implementa a poda estatística `z`-sigma de
+ *   `cabeca_dois_bits_m16.h` (não Cauchy-Schwarz determinístico). As leituras vão um quarto de ladrilho à frente da conta.
  */
 template <int V>
 __global__ void __launch_bounds__(256) cabeca_triagem_wmma_lote_m16(const uint8_t* __restrict__ plano,
@@ -209,6 +242,7 @@ __global__ void __launch_bounds__(256) cabeca_triagem_wmma_lote_m16(const uint8_
  * @param unidade unidade desta via, ou negativa para nenhuma
  * @param corte chave do corte de cada token
  * @return uint32_t bit `l` ligado = a unidade da via `l` precisa de refino
+ * @llmdoc Retém toda unidade cuja cota estatística `8σ` em `cotas` seja maior ou igual ao valor exato `corte[m]` de ao menos um token.
  */
 template <int M>
 __device__ __forceinline__ uint32_t unidades_vivas(const float* __restrict__ cotas, int unidade, const int32_t (&corte)[M]) {
@@ -472,7 +506,7 @@ __global__ void __launch_bounds__(256) cabeca_refino_wmma_lote_m16(const uint8_t
  * @llmdoc Grid (CABECA_GRUPOS) × 256. Cada via soma fatias de 32 colunas em ordem crescente, e a borboleta junta as fatias. A primeira volta do
  *   laço dá o corte, e a unidade de cada volta vai para a L2 de uma vez, antes da conta, que a lê em série.
  */
-template <int V, bool BITPACK = false>
+template <int V, bool BITPACK = false, int M_ATIVOS = TOKENS_POR_VAGA * V>
 __global__ void __launch_bounds__(256) cabeca_refino_valu_lote_m16(const uint8_t* __restrict__ peso_int8,
                                                                    const float* __restrict__ escala,
                                                                    const uint32_t* __restrict__ x_f16,
@@ -483,7 +517,8 @@ __global__ void __launch_bounds__(256) cabeca_refino_valu_lote_m16(const uint8_t
                                                                    unsigned int* __restrict__ ticket,
                                                                    f3s::ResultadoCabeca* __restrict__ saida) {
     static_assert(V >= 1 && V <= 2, "cabeca_refino_valu_lote_m16: V in 1..2");
-    constexpr int M = TOKENS_POR_VAGA * V;
+    static_assert(M_ATIVOS == TOKENS_POR_VAGA * V || (V == 1 && M_ATIVOS == 1), "supported M_ATIVOS");
+    constexpr int M = M_ATIVOS;
     constexpr int K = dimensoes_modelo::OCULTO;
     constexpr int V_BORB = f3s::CAB_RU * M;
     constexpr int FPL = K / 32;
@@ -661,11 +696,37 @@ __global__ void __launch_bounds__(256) cabeca_refino_valu_lote_m16(const uint8_t
  *   recebe os argmax até a primeira diferença, inclusive, e -1 depois dela; a última posição só recebe o seu argmax se todas
  *   as propostas valerem. mtp_num_bonus é o índice do último token gravado, e mtp_proximo_token é esse token.
  */
-template <int V>
+template <int V, int M_ATIVOS = TOKENS_POR_VAGA * V>
 __global__ void __launch_bounds__(32) argmax_verificar_mtp_triagem_lote_m16(
     BancoVagasVerifyM16<V> banco,
     const f3s::ResultadoCabeca* __restrict__ saida,
     int32_t* __restrict__ resumo_dev = nullptr) {
+    static_assert(M_ATIVOS == TOKENS_POR_VAGA * V || (V == 1 && M_ATIVOS == 1), "supported M_ATIVOS");
+    if constexpr (V == 1 && M_ATIVOS == 1) {
+        if (threadIdx.x == 0u) {
+            const int32_t arg0 = u6_coluna_finita(saida[0].chave, saida[0].id);
+            banco.vagas[0].argmax[0] = arg0;
+            banco.vagas[0].mtp_tokens[0] = arg0;
+            banco.vagas[0].mtp_tokens[1] = -1;
+            banco.vagas[0].mtp_tokens[2] = -1;
+            banco.vagas[0].mtp_tokens[3] = -1;
+            banco.vagas[0].mtp_num_bonus[0] = 0;
+            banco.vagas[0].mtp_proximo_token[0] = arg0;
+            int32_t* const r0 = banco.vagas[0].resumo_verify ? banco.vagas[0].resumo_verify : resumo_dev;
+            if (r0) {
+                r0[0] = arg0;
+                r0[1] = -1;
+                r0[2] = -1;
+                r0[3] = -1;
+                r0[4] = 0;
+                r0[5] = arg0;
+                r0[6] = -1;
+                r0[7] = -1;
+                r0[8] = -1;
+            }
+        }
+        return;
+    }
     const uint32_t v = blockIdx.x;
     const uint32_t lane = threadIdx.x;
     if (lane < uint32_t(TOKENS_POR_VAGA)) {
@@ -703,8 +764,10 @@ __global__ void __launch_bounds__(32) argmax_verificar_mtp_triagem_lote_m16(
         saidas[TOKENS_POR_VAGA - 1u] = bonus;
         banco.vagas[v].mtp_num_bonus[0] = bonus_idx;
         banco.vagas[v].mtp_proximo_token[0] = saidas[bonus_idx];
-        if (resumo_dev) {
-            int32_t* r = resumo_dev + size_t(v) * 9u;
+        int32_t* const r = banco.vagas[v].resumo_verify
+            ? banco.vagas[v].resumo_verify
+            : (resumo_dev ? (resumo_dev + size_t(v) * 9u) : nullptr);
+        if (r) {
             for (uint32_t p = 0u; p < uint32_t(TOKENS_POR_VAGA); ++p) r[p] = argm[p];
             r[4] = bonus_idx;
             for (uint32_t p = 0u; p < uint32_t(TOKENS_POR_VAGA); ++p) r[5u + p] = saidas[p];
@@ -723,11 +786,37 @@ __global__ void __launch_bounds__(32) argmax_verificar_mtp_triagem_lote_m16(
  * @return void
  * @llmdoc Grid `(V) × 32`. Preserva integralmente o contrato downstream de `argmax_verificar_mtp_triagem_lote_m16<V>`.
  */
-template <int V>
+template <int V, int M_ATIVOS = TOKENS_POR_VAGA * V>
 __global__ void __launch_bounds__(32) consolidar_verificar_estocastico_lote_m16(
     BancoVagasVerifyM16<V> banco,
     const int32_t* __restrict__ saida_tokens,
     int32_t* __restrict__ resumo_dev = nullptr) {
+    static_assert(M_ATIVOS == TOKENS_POR_VAGA * V || (V == 1 && M_ATIVOS == 1), "supported M_ATIVOS");
+    if constexpr (V == 1 && M_ATIVOS == 1) {
+        if (threadIdx.x == 0u) {
+            const int32_t arg0 = saida_tokens[0];
+            banco.vagas[0].argmax[0] = arg0;
+            banco.vagas[0].mtp_tokens[0] = arg0;
+            banco.vagas[0].mtp_tokens[1] = -1;
+            banco.vagas[0].mtp_tokens[2] = -1;
+            banco.vagas[0].mtp_tokens[3] = -1;
+            banco.vagas[0].mtp_num_bonus[0] = 0;
+            banco.vagas[0].mtp_proximo_token[0] = arg0;
+            int32_t* const r0 = banco.vagas[0].resumo_verify ? banco.vagas[0].resumo_verify : resumo_dev;
+            if (r0) {
+                r0[0] = arg0;
+                r0[1] = -1;
+                r0[2] = -1;
+                r0[3] = -1;
+                r0[4] = 0;
+                r0[5] = arg0;
+                r0[6] = -1;
+                r0[7] = -1;
+                r0[8] = -1;
+            }
+        }
+        return;
+    }
     const uint32_t v = blockIdx.x;
     const uint32_t lane = threadIdx.x;
     if (lane < uint32_t(TOKENS_POR_VAGA)) {
@@ -763,8 +852,10 @@ __global__ void __launch_bounds__(32) consolidar_verificar_estocastico_lote_m16(
         saidas[TOKENS_POR_VAGA - 1u] = bonus;
         banco.vagas[v].mtp_num_bonus[0] = bonus_idx;
         banco.vagas[v].mtp_proximo_token[0] = saidas[bonus_idx];
-        if (resumo_dev) {
-            int32_t* r = resumo_dev + size_t(v) * 9u;
+        int32_t* const r = banco.vagas[v].resumo_verify
+            ? banco.vagas[v].resumo_verify
+            : (resumo_dev ? (resumo_dev + size_t(v) * 9u) : nullptr);
+        if (r) {
             for (uint32_t p = 0u; p < uint32_t(TOKENS_POR_VAGA); ++p) r[p] = argm[p];
             r[4] = bonus_idx;
             for (uint32_t p = 0u; p < uint32_t(TOKENS_POR_VAGA); ++p) r[5u + p] = saidas[p];

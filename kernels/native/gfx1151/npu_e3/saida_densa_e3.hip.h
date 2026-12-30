@@ -24,6 +24,8 @@
 #pragma once
 
 #include "denso_lookahead_e3.hip.h"
+#include "../mxfp4_delta_e8m0.h"
+#include "../int8_6b_patch_lossless.h"
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -139,8 +141,13 @@ constexpr uint32_t canais_saida_densa_E3(
   }
 }
 
-/** Bytes totais dos BOs XRT do pipeline de saída densa (`2 × 16` slots `A`, `2 × 16` slots `C` e `40 × 2` bancos `B`). */
-inline size_t bytes_BO_saida_densa_E3(const Forma &forma_metade_k_total) {
+/** Bytes totais dos BOs XRT do pipeline de saída densa (`METADES_K × slots_anel` slots `A`/`C` e `40 × METADES_K` bancos `B`).
+ * @param forma_metade_k_total forma validada da metade `K = 2048` integral de saída
+ * @param slots_anel quantidade ativa de slots do anel coerente (`8` em 64/48 GB, `16` em 128 GB)
+ * @return size_t bytes arredondados a 64 KiB
+ * @llmdoc Contabiliza apenas os `slots_anel` efetivamente montados no orçamento adaptativo da sessão. */
+inline size_t bytes_BO_saida_densa_E3(const Forma &forma_metade_k_total,
+                                      uint32_t slots_anel = SLOTS_ANEL_SAIDA_DENSA_E3) {
   const auto arredondar = [](size_t bytes) { return ((bytes + 65535u) / 65536u) * 65536u; };
   const size_t cap_A =
       arredondar(static_cast<size_t>(forma_metade_k_total.linhas) * forma_metade_k_total.reducao / 8u * 9u);
@@ -149,7 +156,7 @@ inline size_t bytes_BO_saida_densa_E3(const Forma &forma_metade_k_total) {
   const size_t cap_C =
       arredondar(static_cast<size_t>(forma_metade_k_total.linhas) * forma_metade_k_total.colunas * 2u);
   return size_t(METADES_K_SAIDA_DENSA_E3) *
-         (size_t(SLOTS_ANEL_SAIDA_DENSA_E3) * (cap_A + cap_C) + size_t(dimensoes_modelo::CAMADAS) * cap_B);
+         (size_t(slots_anel) * (cap_A + cap_C) + size_t(dimensoes_modelo::CAMADAS) * cap_B);
 }
 
 /** Ponteiros GPU imutáveis de `gdn.out_proj` ou `qsa.o_proj` de uma camada para pré-formatação na montagem E3. */
@@ -184,6 +191,9 @@ __global__ __launch_bounds__(256) inline void preparar_B_saida_W8_metadeK_E3(
   const size_t grupos_k8 = static_cast<size_t>(forma.reducao / 8);
   const size_t total = static_cast<size_t>(forma.colunas) * grupos_k8;
   const size_t passo_peso = leiaute_densas::passo_linha_int8(static_cast<uint64_t>(k_fonte));
+  const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(pesos);
+  int8_6b_patch_lossless::VisaoInt8Fixo6bPatch visao_p6b{};
+  if (eh_p6b) visao_p6b = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(pesos);
   for (size_t item = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        item < total;
        item += static_cast<size_t>(gridDim.x) * blockDim.x) {
@@ -196,8 +206,10 @@ __global__ __launch_bounds__(256) inline void preparar_B_saida_W8_metadeK_E3(
       for (int i = 0; i < 9; ++i) destino[i] = 0u;
       continue;
     }
-    const int8_t *linha = pesos + static_cast<size_t>(col) * passo_peso + static_cast<size_t>(desl_k) +
-                          static_cast<size_t>(gk8) * 8u;
+    int8_t linha[8];
+    int8_6b_patch_lossless::ler_oito_hibrido_int8_6b_patch(
+        pesos, eh_p6b, visao_p6b, passo_peso, static_cast<size_t>(col),
+        static_cast<size_t>(desl_k) + static_cast<size_t>(gk8) * 8u, linha);
     uint16_t valores[8];
     unsigned expoente = 0u;
     #pragma unroll
@@ -236,6 +248,9 @@ __global__ __launch_bounds__(256) inline void preparar_B_saida_MXFP4_metadeK_E3(
   const size_t desl_g32 = static_cast<size_t>(desl_k >> 5);
   const size_t passo_ladrilho_fonte = leiaute_densas::passo_ladrilho_mxfp4(static_cast<uint64_t>(k_fonte));
   const size_t total = static_cast<size_t>(forma.colunas) * grupos_k8;
+  const bool eh_delta = (*reinterpret_cast<const uint32_t *>(escala_e8m0) == mxfp4_delta_e8m0::MAGICA_DELTA_E8M0);
+  mxfp4_delta_e8m0::VisaoDeltaE8M0 visao_s{};
+  if (eh_delta) visao_s = mxfp4_delta_e8m0::abrir_visao_delta_e8m0(escala_e8m0);
 
   for (size_t item = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        item < total;
@@ -254,7 +269,9 @@ __global__ __launch_bounds__(256) inline void preparar_B_saida_MXFP4_metadeK_E3(
     const size_t g32_fonte = desl_g32 + static_cast<size_t>(gk8 >> 2);
     const size_t sub4 = static_cast<size_t>(gk8 & 3u) << 2;
 
-    const uint32_t e8m0 = uint32_t(escala_e8m0[(tile_abs * grupos_k32_fonte + g32_fonte) * 16u + l16_abs]);
+    const uint32_t idx_s = static_cast<uint32_t>((tile_abs * grupos_k32_fonte + g32_fonte) * 16u + l16_abs);
+    const uint32_t e8m0 = eh_delta ? mxfp4_delta_e8m0::ler_escala_delta_e8m0(visao_s, idx_s)
+                                   : uint32_t(escala_e8m0[idx_s]);
     const float esc = e8m0 ? __uint_as_float(e8m0 << 23) : __uint_as_float(0x00400000u);
     const uint32_t empacotados = *reinterpret_cast<const uint32_t *>(
         peso_mxfp4 + tile_abs * passo_ladrilho_fonte + g32_fonte * 256u + l16_abs * 16u + sub4);
@@ -544,6 +561,9 @@ __global__ __launch_bounds__(256) inline void preparar_B_hc_baixo_W8_fatiaK_E3(
   const size_t grupos_k8 = static_cast<size_t>(forma.reducao / 8);
   const size_t total = static_cast<size_t>(forma.colunas) * grupos_k8;
   const size_t passo_peso = leiaute_densas::passo_linha_int8(static_cast<uint64_t>(k_fonte));
+  const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(pesos);
+  int8_6b_patch_lossless::VisaoInt8Fixo6bPatch visao_p6b{};
+  if (eh_p6b) visao_p6b = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(pesos);
   for (size_t item = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        item < total;
        item += static_cast<size_t>(gridDim.x) * blockDim.x) {
@@ -556,8 +576,10 @@ __global__ __launch_bounds__(256) inline void preparar_B_hc_baixo_W8_fatiaK_E3(
       for (int i = 0; i < 9; ++i) destino[i] = 0u;
       continue;
     }
-    const int8_t *linha = pesos + static_cast<size_t>(col) * passo_peso + static_cast<size_t>(desl_k) +
-                          static_cast<size_t>(gk8) * 8u;
+    int8_t linha[8];
+    int8_6b_patch_lossless::ler_oito_hibrido_int8_6b_patch(
+        pesos, eh_p6b, visao_p6b, passo_peso, static_cast<size_t>(col),
+        static_cast<size_t>(desl_k) + static_cast<size_t>(gk8) * 8u, linha);
     uint16_t valores[8];
     unsigned expoente = 0u;
     #pragma unroll

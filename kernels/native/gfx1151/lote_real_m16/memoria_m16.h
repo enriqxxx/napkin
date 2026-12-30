@@ -105,7 +105,126 @@ struct PonteirosVagaVerifyM16 {
     int32_t* mtp_tokens;                ///< mtp.tokens I32 [4]
     int32_t* mtp_num_bonus;             ///< mtp.num_bonus I32 [1]
     int32_t* mtp_proximo_token;         ///< mtp.proximo_token I32 [1]
+    int32_t* resumo_verify;             ///< opcional I32 [9] próprio da vaga para leitura D2H única de 36 B em V=1..4
 };
+
+/**
+ * Ponteiros de destino dos taps brutos DFlash2 BF16 por vaga no verify em lote (`V ∈ 1..4`).
+ *
+ * @tparam V número de vagas do conjunto (`1..4`, ou `2` nas duas metades de `T = 8` em `B_ativo == 1`)
+ * @llmdoc Cada `dst[v]` aponta para `taps_brutos + tap_idx * OCULTO` da vaga `v` (com passo `5 * OCULTO` entre os
+ *   `TOKENS_POR_VAGA` tokens locais da vaga), ou `nullptr` quando a vaga não captura tap DFlash2.
+ */
+template <int V>
+struct BancoTapsVerifyM16 {
+    uint16_t* dst[V]{};
+};
+
+/** Quantidade de nós do verify adaptativo T = 8 (raiz âncora + 7 propostas em cadeia linear ou árvore top-2). */
+inline constexpr int ADAPT_ARVORE_NOS = 8;
+/** Slots de pilha de estado `S[32]` da GDN para ramificações em árvore M = 8 (toda árvore de 8 nós usa <= 4 slots). */
+inline constexpr int ADAPT_GDN_PILHA_SLOTS = 4;
+
+/**
+ * Topologia topológica/DFS de uma árvore especulativa M = 8 (degenera identicamente para cadeia linear quando
+ * `pai[i] == i - 1` e `eh_arvore == 0`).
+ *
+ * @llmdoc Compartilhada entre host (`modo_serve.h` / `ExecutorAdaptativoB1HIP`), seletor GPU (`kernels_dflash2.h`) e
+ *   kernels de verify adaptativo (`adaptativo_b1.h`). Para preservar `δ = 0` também sob amostragem estocástica nos
+ *   kernels WMMA de pares `(2*i, 2*i + 1)`, as topologias emitidas pelo seletor garantem `profundidade[2*i + 1] ==
+ *   profundidade[2*i] + 1` em todos os 4 pares.
+ */
+struct TopologiaArvoreM8 {
+    int32_t eh_arvore = 0;                                         ///< 0 = cadeia linear 1×8; 1 = árvore ramificada
+    int32_t pai[ADAPT_ARVORE_NOS] = {-1, 0, 1, 2, 3, 4, 5, 6};    ///< pai[0] = -1; 0 <= pai[m] < m para m >= 1
+    int32_t profundidade[ADAPT_ARVORE_NOS] = {0, 1, 2, 3, 4, 5, 6, 7};  ///< distância da raiz 0..7
+    int32_t anc_prof[ADAPT_ARVORE_NOS][ADAPT_ARVORE_NOS]{};        ///< anc_prof[m][r] = ancestral de m na prof r
+    int32_t slot_pilha_gdn[ADAPT_ARVORE_NOS] = {-1, -1, -1, -1, -1, -1, -1, -1};   ///< slot 0..3 onde salvar S[32]
+    int32_t fonte_pilha_gdn[ADAPT_ARVORE_NOS] = {-1, -1, -1, -1, -1, -1, -1, -1};  ///< slot 0..3 de onde restaurar S
+};
+
+/**
+ * Preenche `TopologiaArvoreM8` a partir de um vetor `pai_in[8]` (`pai_in[0] == -1`, `0 <= pai_in[m] < m`), calculando
+ * profundidades, tabela de ancestrais `anc_prof[m][r]` e alocação determinística de slots da pilha GDN (`0..3`).
+ *
+ * @param pai_in vetor de 8 pais em ordem topológica
+ * @param out estrutura `TopologiaArvoreM8` preenchida
+ * @return bool verdadeiro se `pai_in` forma uma árvore válida de 8 nós dentro de `ADAPT_GDN_PILHA_SLOTS`
+ * @llmdoc Função `__host__ __device__` livre de alocação. Um nó `u` só aloca slot de pilha quando possui ao menos um
+ *   filho não adjacente `v > u + 1` (`pai_in[v] == u`), reciclando o slot logo após o último filho desse nó.
+ */
+__host__ __device__ __forceinline__ bool montar_topologia_arvore_m8_de_pais(const int32_t* pai_in,
+                                                                            TopologiaArvoreM8& out) noexcept {
+    if (!pai_in || pai_in[0] != -1) return false;
+    bool linear = true;
+    for (int m = 1; m < ADAPT_ARVORE_NOS; ++m) {
+        if (pai_in[m] < 0 || pai_in[m] >= m) return false;
+        if (pai_in[m] != m - 1) linear = false;
+    }
+    out.eh_arvore = linear ? 0 : 1;
+    for (int m = 0; m < ADAPT_ARVORE_NOS; ++m) {
+        out.pai[m] = pai_in[m];
+        out.slot_pilha_gdn[m] = -1;
+        out.fonte_pilha_gdn[m] = -1;
+        for (int r = 0; r < ADAPT_ARVORE_NOS; ++r) out.anc_prof[m][r] = -1;
+    }
+    out.profundidade[0] = 0;
+    out.anc_prof[0][0] = 0;
+    for (int m = 1; m < ADAPT_ARVORE_NOS; ++m) {
+        const int p = pai_in[m];
+        const int d = out.profundidade[p] + 1;
+        if (d < 1 || d >= ADAPT_ARVORE_NOS) return false;
+        out.profundidade[m] = d;
+        for (int r = 0; r < d; ++r) out.anc_prof[m][r] = out.anc_prof[p][r];
+        out.anc_prof[m][d] = m;
+    }
+    if (linear) return true;
+
+    uint32_t ultimo_salto_nib = 0xFFFFFFFFu;
+    for (int v = 1; v < ADAPT_ARVORE_NOS; ++v) {
+        if (pai_in[v] != v - 1) {
+            const uint32_t sh = uint32_t(pai_in[v]) * 4u;
+            ultimo_salto_nib = (ultimo_salto_nib & ~(0xFu << sh)) | (uint32_t(v) << sh);
+        }
+    }
+    uint32_t slots_ocupados = 0u;
+    for (int u = 0; u < ADAPT_ARVORE_NOS; ++u) {
+        if (u >= 1 && pai_in[u] != u - 1) {
+            const int p = pai_in[u];
+            const int sl = out.slot_pilha_gdn[p];
+            if (sl < 0 || sl >= ADAPT_GDN_PILHA_SLOTS) return false;
+            out.fonte_pilha_gdn[u] = sl;
+            if (int((ultimo_salto_nib >> (uint32_t(p) * 4u)) & 0xFu) == u) {
+                slots_ocupados &= ~(1u << uint32_t(sl));
+            }
+        }
+        const uint32_t us_u = (ultimo_salto_nib >> (uint32_t(u) * 4u)) & 0xFu;
+        if (us_u != 0xFu && int(us_u) > u) {
+            int livre = -1;
+            for (int s = 0; s < ADAPT_GDN_PILHA_SLOTS; ++s) {
+                if ((slots_ocupados & (1u << uint32_t(s))) == 0u) {
+                    livre = s;
+                    break;
+                }
+            }
+            if (livre < 0) return false;
+            slots_ocupados |= (1u << uint32_t(livre));
+            out.slot_pilha_gdn[u] = livre;
+        }
+    }
+    return true;
+}
+
+/**
+ * Inicializa `TopologiaArvoreM8` com a cadeia linear padrão `pai[m] = m - 1` (`eh_arvore = 0`).
+ *
+ * @param out estrutura `TopologiaArvoreM8` a preencher
+ * @return void
+ */
+__host__ __device__ __forceinline__ void preencher_topologia_linear_m8(TopologiaArvoreM8& out) noexcept {
+    constexpr int32_t pais_lin[ADAPT_ARVORE_NOS] = {-1, 0, 1, 2, 3, 4, 5, 6};
+    (void)montar_topologia_arvore_m8_de_pais(pais_lin, out);
+}
 
 /**
  * Conjunto fixo de V vagas e parâmetros compartilhados do passo verify em lote.
@@ -124,9 +243,9 @@ struct BancoVagasVerifyM16 {
     float mscale_yarn = 1.0f;           ///< fator atenção YaRN em cos/sin rotacionados (1.0f = nativo δ = 0)
 };
 
-/** Entradas de CustosMoE usadas com V vagas: uma por slot possível e a do total, em blocos inteiros de 4 (um uint4). */
-template <int V>
-inline constexpr int ENTRADAS_CUSTO_MOE = (TOKENS_POR_VAGA * V * f3moe::TOPK + 1 + 1 + 3) / 4 * 4;
+/** Entradas de CustosMoE usadas com V vagas e TOKENS_VAGA tokens/vaga: uma por slot possível e a do total, em blocos inteiros de 4 (um uint4). */
+template <int V, int TOKENS_VAGA = TOKENS_POR_VAGA>
+inline constexpr int ENTRADAS_CUSTO_MOE = (TOKENS_VAGA * V * f3moe::TOPK + 1 + 1 + 3) / 4 * 4;
 
 /**
  * Custo acumulado dos slots do MoE, escrito no final de moe_roteador_topk_fundido_lote_m16.
@@ -200,6 +319,11 @@ struct ArenaVerifyM16 {
     float* moe_y_slot;          ///< F32 [16*11][2560]
 
     uint32_t* cabeca_x_f16;     ///< U32 [16][1280] (ativação F16 permutada para f3s::calcular_unidade_int8)
+    float* tri_cotas_dev;       ///< F32 [16][VOCABULARIO / 2] cotas da triagem 2-bit compartilhadas entre executores
+
+    void* logprobs_parcial_dev; ///< scratch ParcialLogprobsGPU [BLOCOS_LOGPROBS_GPU] (64 KiB reservados na ArenaM8B)
+    uint32_t* logprobs_ticket_dev; ///< contador atômico ultimo_bloco do top-k logprobs GPU (zerado na criação)
+    void* logprobs_out_dev;     ///< PacoteLogprobsGPU [1] (184 B, 4 KiB alinhados reservados na ArenaM8B)
 
     uint64_t bytes_usados;      ///< total efetivo reservado dentro da ArenaM8B
 };
@@ -278,6 +402,12 @@ inline ArenaVerifyM16 fatiar_arena_verify_m16(uint64_t base, uint64_t capacidade
     a.moe_y_slot = reinterpret_cast<float*>(reservar(M * uint64_t(f3moe::LINHAS_TOKEN) * H, sizeof(float)));
 
     a.cabeca_x_f16 = reinterpret_cast<uint32_t*>(reservar(M * (H / 2u), sizeof(uint32_t)));
+    a.tri_cotas_dev = reinterpret_cast<float*>(
+        reservar(M * uint64_t(dimensoes_modelo::VOCABULARIO / 2u), sizeof(float)));
+
+    a.logprobs_parcial_dev = reinterpret_cast<void*>(reservar(65536u, sizeof(uint8_t)));
+    a.logprobs_ticket_dev = reinterpret_cast<uint32_t*>(reservar(64u, sizeof(uint32_t)));
+    a.logprobs_out_dev = reinterpret_cast<void*>(reservar(4096u, sizeof(uint8_t)));
 
     a.bytes_usados = desl;
     return a;

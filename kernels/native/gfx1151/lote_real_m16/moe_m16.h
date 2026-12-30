@@ -25,16 +25,46 @@
  */
 #pragma once
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include "aquecer_codigo.h"
+#include "lancamento_m16.h"
 #include "memoria_m16.h"
+#include "../f3_gdn/gdn_w8a16.h"
 #include "../f3_moe/moe_w4a16_device.h"
+#include "../f3_qsahc/qsahc_device.h"
 #include "../f3_saida/w8a16_device.h"
+#include "../int8_6b_patch_lossless.h"
 #include "../modelos/propriedades_modelo.h"
 #include "../mxfp4_delta_e8m0.h"
+#include "../topologia_wgp.h"
 
 namespace megakernel::lote_real_m16 {
+
+/** Pesos opcionais W8A16 INT8 por canal do especialista compartilhado (presentes em checkpoints v2; nulos em v1 MXFP4). */
+struct PesosSharedInt8M16 {
+    const int8_t* gate_peso = nullptr;
+    const float* gate_escala = nullptr;
+    const int8_t* up_peso = nullptr;
+    const float* up_escala = nullptr;
+    const int8_t* down_peso = nullptr;
+    const float* down_escala = nullptr;
+
+    /**
+     * Indica se todos os 6 bancos INT8 do especialista compartilhado estão vinculados.
+     *
+     * @return bool verdadeiro quando os 3 pares `(peso, escala)` são não nulos
+     * @llmdoc Usado pelo lançador para saltar o slot `COMPARTILHADO` no MXFP4 e despachar o caminho W8A16 dedicado.
+     */
+    __host__ __device__ constexpr bool ativo() const noexcept {
+        return gate_peso != nullptr && gate_escala != nullptr &&
+               up_peso != nullptr && up_escala != nullptr &&
+               down_peso != nullptr && down_escala != nullptr;
+    }
+};
 
 /** No Qwen4 (OCULTO <= 2048), gate+up e down cabem nos 64 KiB de LDS e saem num lançamento só (moe_fundido_lote_m16);
  *  no Flash-Next (OCULTO = 2560), x não cabe na LDS e são dois lançamentos. */
@@ -61,17 +91,19 @@ inline constexpr uint32_t GRADE_MOE = 100u;
  * Custo de um passo de ladrilhos do slot, com o do gate+up nos 16 bits baixos e o do down nos 16 altos.
  *
  * @tparam V número de vagas do conjunto (1..4)
- * @param n tokens do slot (1..4·V)
+ * @tparam TOKENS_POR_VAGA_MOE tokens por vaga no passo MoE (`4` no verify padrão, `1` no draft MTP e no decode `M = 1`)
+ * @param n tokens do slot (`1 .. TOKENS_POR_VAGA_MOE * V`)
  * @return uint32_t custo relativo; 16 é o de um token
  * @llmdoc Ajustado ao tempo por item do Qwen4 na placa (gfx1151). De 1 a 4 tokens o passo é quase todo leitura dos
  *   pesos; de 5 a 8, a ativação é recarregada na LDS a cada meia linha; acima de 8 no VALU, são duas metades.
  */
-template <int V>
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA>
 __device__ __forceinline__ uint32_t moe_custo_slot(uint32_t n) {
+    constexpr int M_MAX = TOKENS_POR_VAGA_MOE * V;
     const auto ate8 = [](uint32_t m) -> uint32_t { return (25u + 2u * m) | ((12u + 3u * m) << 16); };
-    if (V == 1 || n <= 4u) return (15u + n) | ((15u + n) << 16);
+    if (M_MAX <= 4 || n <= 4u) return (15u + n) | ((15u + n) << 16);
     if (n <= 8u) return ate8(n);
-    if constexpr (MOE_WMMA<V>) return 41u | (36u << 16);
+    if constexpr (MOE_WMMA<V> && M_MAX > 8) return 41u | (36u << 16);
     else return ate8(8u) + ate8(n - 8u);
 }
 
@@ -119,15 +151,16 @@ __device__ __forceinline__ uint2 moe_prefixo_duplo(uint2 v, uint2 (&lds)[ONDAS],
  *   custos->ate[s] é a soma dos custos dos slots anteriores a s; depois do último slot, é o total. Com MOE_FUNDIDO não há
  *   custo: a mesma área é a FilaMoE, que sai zerada.
  */
-template <int M, int V>
+template <int M, int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA>
 __device__ __forceinline__ void moe_topk_tabela_custos(const float* __restrict__ logits, f3moe::TabelaSlots* __restrict__ tab,
                                                        CustosMoE* __restrict__ custos) {
     using namespace f3moe;
     constexpr int ONDAS = 8, VIAS = 32 * ONDAS, POR_VIA = N_EXPERTS / 32;
-    static_assert(N_EXPERTS % VIAS == 0 && TOPK <= 32 && M * TOPK <= VIAS && ENTRADAS_CUSTO_MOE<V> <= VIAS, "one work-group covers the step");
-    static_assert(V == 0 || M == TOKENS_POR_VAGA * V, "the verify step has four tokens per slot");
+    constexpr int ENTRADAS_CUSTO = ENTRADAS_CUSTO_MOE<V, TOKENS_POR_VAGA_MOE>;
+    static_assert(N_EXPERTS % VIAS == 0 && TOPK <= 32 && M * TOPK <= VIAS && ENTRADAS_CUSTO <= VIAS, "one work-group covers the step");
+    static_assert(V == 0 || M == TOKENS_POR_VAGA_MOE * V, "M must match TOKENS_POR_VAGA_MOE * V");
     const auto custear = [](uint32_t n_tok) __attribute__((always_inline)) -> uint32_t {
-        if constexpr (V > 0) return moe_custo_slot<V>(n_tok);
+        if constexpr (V > 0) return moe_custo_slot<V, TOKENS_POR_VAGA_MOE>(n_tok);
         else return 0u;
     };
     __shared__ uint32_t mascara[N_EXPERTS];  // tokens que escolheram o expert
@@ -222,11 +255,11 @@ __device__ __forceinline__ void moe_topk_tabela_custos(const float* __restrict__
     }
     const uint32_t n = antes.x & 0xffffu, base = antes.x >> 16;
     if constexpr (V > 0 && MOE_FUNDIDO) {
-        constexpr int PALAVRAS = 4 + ENTRADAS_CUSTO_MOE<V>;  // o bilhete, a reserva e os contadores
+        constexpr int PALAVRAS = 4 + ENTRADAS_CUSTO;  // o bilhete, a reserva e os contadores
         static_assert(PALAVRAS <= VIAS, "one work-group clears the queue");
         if (tid < PALAVRAS) reinterpret_cast<uint32_t*>(custos)[tid] = 0u;
     } else if constexpr (V > 0) {
-        if (uint32_t(tid) >= n && tid < ENTRADAS_CUSTO_MOE<V>)
+        if (uint32_t(tid) >= n && tid < ENTRADAS_CUSTO)
             custos->ate[tid] = uint32_t(tid) == n ? antes.y : antes.y + custear(uint32_t(M));
     }
     if (tid == 0) {
@@ -272,14 +305,17 @@ __device__ __forceinline__ void moe_topk_tabela_custos(const float* __restrict__
  *   slot sai da contagem das entradas que não passam do início da fatia, lidas de uma vez pela wave. No WMMA, o corte
  *   cai em blocos de LINHAS_WMMA_MOE linhas.
  */
-template <int V, uint32_t PASSOS, int FASE, class Executar>
+template <int V, uint32_t PASSOS, int FASE, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA, class Executar>
 __device__ __forceinline__ void moe_percorrer_fatia(const CustosMoE* __restrict__ custos,
-                                                    const f3moe::TabelaSlots* __restrict__ tab, const Executar& executar) {
-    constexpr uint32_t ENTRADAS = uint32_t(ENTRADAS_CUSTO_MOE<V>), BLOCOS = ENTRADAS / 4u;
+                                                    const f3moe::TabelaSlots* __restrict__ tab, const Executar& executar,
+                                                    uint32_t subtrair_shared = 0u) {
+    constexpr uint32_t ENTRADAS = uint32_t(ENTRADAS_CUSTO_MOE<V, TOKENS_POR_VAGA_MOE>), BLOCOS = ENTRADAS / 4u;
     constexpr uint32_t PASSOS_WMMA = LINHAS_WMMA_MOE * PASSOS / uint32_t(FASE == 0 ? f3moe::INTER : f3moe::OCULTO);
+    constexpr bool USA_WMMA = MOE_WMMA<V> && (TOKENS_POR_VAGA_MOE * V > 8);
     const auto parte = [](uint32_t par) -> uint32_t { return FASE == 0 ? (par & 0xffffu) : (par >> 16); };
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t total = parte(custos->ate[ENTRADAS - 1u]) * PASSOS;
+    const uint32_t n_roteados = subtrair_shared ? (tab->n_slots - subtrair_shared) : ENTRADAS;
+    const uint32_t total = parte(custos->ate[subtrair_shared ? n_roteados : (ENTRADAS - 1u)]) * PASSOS;
     const uint32_t inicio = blockIdx.x * total / gridDim.x, fim = (blockIdx.x + 1u) * total / gridDim.x;
     const uint32_t limite = inicio / PASSOS;
     uint32_t s = 0u;
@@ -294,10 +330,11 @@ __device__ __forceinline__ void moe_percorrer_fatia(const CustosMoE* __restrict_
     }
 #pragma unroll 1
     for (--s;; ++s) {
+        if (s >= n_roteados) break;
         const uint32_t antes = parte(custos->ate[s]), comeco = antes * PASSOS;
         if (comeco >= fim) break;
         const f3moe::Slot* sl = &tab->slot[s];
-        const uint32_t grao = MOE_WMMA<V> && sl->n_tok > 8u ? PASSOS_WMMA : 1u;
+        const uint32_t grao = USA_WMMA && sl->n_tok > 8u ? PASSOS_WMMA : 1u;
         const uint32_t custo = (parte(custos->ate[s + 1u]) - antes) * grao;
         const uint32_t p0 = inicio > comeco ? (inicio - comeco + custo - 1u) / custo : 0u;
         const uint32_t p1 = min(PASSOS / grao, (fim - comeco + custo - 1u) / custo);
@@ -504,7 +541,7 @@ __device__ __forceinline__ void moe_pontuar_linha_roteador_m16(const uint4* w, c
  *   o último bloco executa moe_topk_tabela_custos lendo logits direto do GL2 em registradores. O fim roda num bloco só,
  *   por isso o código dele vai para a L2 logo no início (CodigoAquecido).
  */
-template <int V>
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA>
 __global__ void __launch_bounds__(256) moe_roteador_topk_fundido_lote_m16(const uint16_t* __restrict__ x,
                                                                           const uint16_t* __restrict__ router,
                                                                           const uint16_t* __restrict__ shared_gate,
@@ -513,7 +550,7 @@ __global__ void __launch_bounds__(256) moe_roteador_topk_fundido_lote_m16(const 
                                                                           f3moe::TabelaSlots* __restrict__ tab,
                                                                           CustosMoE* __restrict__ custos,
                                                                           uint4* __restrict__ x_fp16) {
-    constexpr int M = TOKENS_POR_VAGA * V;
+    constexpr int M = TOKENS_POR_VAGA_MOE * V;
     constexpr int H = f3moe::OCULTO;
     constexpr int KT = 256;
     constexpr int FATIAS = H / KT;
@@ -565,7 +602,7 @@ __global__ void __launch_bounds__(256) moe_roteador_topk_fundido_lote_m16(const 
     codigo.soltar();
     if (!f3s::ultimo_bloco(ticket, &ultimo)) return;
 
-    moe_topk_tabela_custos<M, V>(logits, tab, custos);
+    moe_topk_tabela_custos<M, V, TOKENS_POR_VAGA_MOE>(logits, tab, custos);
 }
 
 /**
@@ -656,14 +693,17 @@ __device__ __forceinline__ void moe_carregar_x_fatia256_wmma(uint4 (*dst)[32],
  *   (moe_percorrer_fatia). Cada linha de saída é somada sempre na mesma ordem, seja qual for o corte (δ = 0). O código vai
  *   para a L2 logo no início (CodigoAquecido).
  */
-template <int V>
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA>
 __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::BancoExperts b,
                                                                     const f3moe::TabelaSlots* __restrict__ tab,
                                                                     const CustosMoE* __restrict__ custos,
                                                                     const uint4* __restrict__ x_fp16,
-                                                                    _Float16* __restrict__ h) {
+                                                                    _Float16* __restrict__ h,
+                                                                    uint32_t subtrair_shared = 0u) {
     using Geo = f3moe::Geometria<f3moe::OCULTO, f3moe::INTER, 8>;  // L = 8, T = 10, W = 4, N_LAD = 160
     constexpr int NB = f3moe::OCULTO / 8;  // 320
+    constexpr int M_MAX = TOKENS_POR_VAGA_MOE * V;
+    constexpr int J_ATE4 = (M_MAX < 4) ? M_MAX : 4;
 
     static_assert(Geo::T % 2 == 0, "Geo::T must be even for half-row K/2 in VALU 5..8");
     __shared__ __attribute__((aligned(16))) union {
@@ -671,7 +711,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
         uint4 v8_meia[8][NB / 2];   // 20.480 B / 16.384 B (VALU 5..8 meia-linha K/2 transposta L = 8, 0 B extras)
         uint4 wm[2][16][32];        // 16.384 B (WMMA n >= 9 streaming KT = 256 buffer duplo em V >= 3)
     } lds;
-    const CodigoAquecido<CARGAS_CODIGO_GU<V>> codigo;
+    const CodigoAquecido<CARGAS_CODIGO_GU<(M_MAX <= 4) ? 1 : V>> codigo;
 
     static_assert((f3moe::BYTES_ESCALA % 256) == 0, "BYTES_ESCALA must be a multiple of 256 for Delta-E8M0");
     constexpr uint32_t NUM_SB_MOE = (uint32_t(f3moe::N_EXPERTS + 1) * uint32_t(f3moe::BYTES_ESCALA)) / 256u;
@@ -681,7 +721,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
     const int lado = lane & 7;
     const int sub = lane >> 3;
 
-    moe_percorrer_fatia<V, PASSOS_MOE_GU, 0>(custos, tab, [&](const f3moe::Slot* sl, int passo_ini, int passo_fim) __attribute__((always_inline)) {
+    moe_percorrer_fatia<V, PASSOS_MOE_GU, 0, TOKENS_POR_VAGA_MOE>(custos, tab, [&](const f3moe::Slot* sl, int passo_ini, int passo_fim) __attribute__((always_inline)) {
         const int expert = sl->expert;
         const uint32_t base = sl->base;
         const int n_total = int(sl->n_tok);
@@ -689,7 +729,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
         const uint8_t* uw = b.up_w + size_t(expert) * f3moe::BYTES_PESO;
         const uint32_t exp_w32_s = __builtin_amdgcn_readfirstlane(uint32_t(expert) * uint32_t(f3moe::BYTES_ESCALA / 32));
 
-        if (V == 1 || n_total <= 4) {
+        if (M_MAX <= 4 || n_total <= 4) {
             // VALU anel (n <= 4): cópia direta x_fp16 -> lds.v4, zero BF16->FP16.
             moe_carregar_x_transposto_l8(lds.v4, x_fp16, sl->tok, n_total);
             __syncthreads();
@@ -710,8 +750,10 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
             for (int it = passo_ini; it < passo_fim; ++it) {
                 const bool ha_prox = (it + 1 < passo_fim);
                 const uint32_t off_w_prox = off_w + PASSO_W_IT;
-                float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float ag[J_ATE4];
+                float au[J_ATE4];
+#pragma unroll
+                for (int j = 0; j < J_ATE4; ++j) { ag[j] = 0.0f; au[j] = 0.0f; }
                 const auto pf_u = mxfp4_delta_e8m0::preparar_onda32_lote_delta_e8m0<NUM_SB_MOE, Geo::T>(
                     b.up_s, exp_w32_s + __builtin_amdgcn_readfirstlane(off_w >> 9));
                 // Cadeia gate: enquanto consome v[q], já dispara up do mesmo ladrilho no mesmo v[q] (SMEM pf_u em voo).
@@ -723,7 +765,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
                     v[q] = f3moe::carregar_peso(uw + Geo::desl_passo(lad, q) + off_w);
                     const int desl_lds = moe_grupo_lds<8>(q, lado);
 #pragma unroll
-                    for (int j = 0; j < 4; ++j)
+                    for (int j = 0; j < J_ATE4; ++j)
                         if (j < n_total) ag[j] = fmaf(moe_produto_grupo_passo<8>(pp, &lds.v4[j][desl_lds]), fg, ag[j]);
                     __builtin_amdgcn_sched_barrier(0);
                 }
@@ -743,13 +785,13 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
                     if (ha_prox) v[q] = f3moe::carregar_peso(gw + Geo::desl_passo(lad + uint32_t(f3moe::ONDAS), q) + off_w_prox);
                     const int desl_lds = moe_grupo_lds<8>(q, lado);
 #pragma unroll
-                    for (int j = 0; j < 4; ++j)
+                    for (int j = 0; j < J_ATE4; ++j)
                         if (j < n_total) au[j] = fmaf(moe_produto_grupo_passo<8>(pp, &lds.v4[j][desl_lds]), fu, au[j]);
                     __builtin_amdgcn_sched_barrier(0);
                 }
                 const int pos_perm = f3moe::posicao_permutada(ln);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < J_ATE4; ++j) {
                     if (j < n_total) {
                         const float vgt = f3moe::somar_grupo<8>(ag[j]);
                         const float vut = f3moe::somar_grupo<8>(au[j]);
@@ -768,7 +810,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
                 ln += f3moe::ONDAS * Geo::W;
             }
             __syncthreads();
-        } else if constexpr (V > 1) {
+        } else if constexpr (M_MAX > 4) {
             if (!MOE_WMMA<V> || n_total <= 8) {
                 // VALU anel K/2 (5..8 tokens, e metades de 8 acima disso): 2 meias-linhas na LDS de 20/16 KiB com T/2
                 // cargas de peso em voo simultâneo e PrefetchOnda32DeltaE8M0 assíncrono em SMEM (δ = 0).
@@ -930,7 +972,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
                 }
             }
         }
-    });
+    }, subtrair_shared);
     codigo.soltar();
 }
 
@@ -948,18 +990,27 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
  *   só as linhas de h que o maior slot da variante usa de uma vez: 4 com uma vaga, 8 no VALU e 16 no WMMA. O código vai
  *   para a L2 logo no início (CodigoAquecido).
  */
-template <int V>
-__global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(6)))
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA>
+__global__ void __launch_bounds__(128)
+#if defined(__gfx1151__)
+__attribute__((amdgpu_waves_per_eu(6)))
+#else
+__attribute__((amdgpu_waves_per_eu(4)))
+#endif
 moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
                                                                  const f3moe::TabelaSlots* __restrict__ tab,
                                                                  const CustosMoE* __restrict__ custos,
                                                                  const _Float16* __restrict__ h,
-                                                                 float* __restrict__ y_slot) {
+                                                                 float* __restrict__ y_slot,
+                                                                 uint32_t subtrair_shared = 0u) {
     using Geo = f3moe::Geometria<f3moe::INTER, f3moe::OCULTO, 4>;  // L = 4, T = 5, W = 8, N_LAD = 320
     constexpr int NB = f3moe::INTER / 8;  // 80 (Flash-Next) ou 64 (Qwen4)
+    constexpr int M_MAX = TOKENS_POR_VAGA_MOE * V;
+    constexpr int J_ATE4 = (M_MAX < 4) ? M_MAX : 4;
+    constexpr int LINHAS_LDS = (MOE_WMMA<V> && M_MAX > 8) ? 16 : (M_MAX <= 4 ? 4 : 8);
 
-    __shared__ __attribute__((aligned(16))) uint4 lds[MOE_WMMA<V> ? 16 : V == 1 ? 4 : 8][NB];
-    const CodigoAquecido<V == 1 ? 3 : 7> codigo;
+    __shared__ __attribute__((aligned(16))) uint4 lds[LINHAS_LDS][NB];
+    const CodigoAquecido<M_MAX <= 4 ? 3 : 7> codigo;
 
     static_assert((f3moe::BYTES_ESCALA % 256) == 0, "BYTES_ESCALA must be a multiple of 256 for Delta-E8M0");
     constexpr uint32_t NUM_SB_MOE = (uint32_t(f3moe::N_EXPERTS + 1) * uint32_t(f3moe::BYTES_ESCALA)) / 256u;
@@ -969,23 +1020,23 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
     const int lado = lane & 3;
     const int sub = lane >> 2;
 
-    moe_percorrer_fatia<V, PASSOS_MOE_DOWN, 1>(custos, tab, [&](const f3moe::Slot* sl, int passo_ini, int passo_fim) __attribute__((always_inline)) {
+    moe_percorrer_fatia<V, PASSOS_MOE_DOWN, 1, TOKENS_POR_VAGA_MOE>(custos, tab, [&](const f3moe::Slot* sl, int passo_ini, int passo_fim) __attribute__((always_inline)) {
         const int expert = sl->expert;
         const uint32_t base = sl->base;
         const int n_total = int(sl->n_tok);
         const uint8_t* dw = b.down_w + size_t(expert) * f3moe::BYTES_PESO;
         const uint32_t exp_w32_s = __builtin_amdgcn_readfirstlane(uint32_t(expert) * uint32_t(f3moe::BYTES_ESCALA / 32));
 
-        if (V == 1 || n_total <= 4) {
+        if (M_MAX <= 4 || n_total <= 4) {
             // VALU anel (n <= 4).
             const uint4* hm = reinterpret_cast<const uint4*>(h + size_t(base) * f3moe::INTER);
             for (int k = int(threadIdx.x); k < n_total * NB; k += 128)
                 lds[k / NB][moe_posicao_lds<4>(uint32_t(k % NB))] = hm[k];
             __syncthreads();
 
-            float cf[4];
+            float cf[J_ATE4];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) cf[j] = (j < n_total) ? sl->coef[j] : 0.0f;
+            for (int j = 0; j < J_ATE4; ++j) cf[j] = (j < n_total) ? sl->coef[j] : 0.0f;
 
             constexpr uint32_t PASSO_S_IT = uint32_t(f3moe::ONDAS * Geo::T) * 32u;
             const uint32_t lad_ini = uint32_t(passo_ini * f3moe::ONDAS + onda);
@@ -1004,7 +1055,9 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
                 const bool ha_prox = (it + 1 < passo_fim);
                 lad += uint32_t(f3moe::ONDAS);
                 off_s += PASSO_S_IT;
-                float ad[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float ad[J_ATE4];
+#pragma unroll
+                for (int j = 0; j < J_ATE4; ++j) ad[j] = 0.0f;
                 mxfp4_delta_e8m0::PrefetchOnda32DeltaE8M0<NUM_SB_MOE, Geo::T> pf_d_prox{};
                 if (ha_prox) {
                     pf_d_prox = mxfp4_delta_e8m0::preparar_onda32_lote_delta_e8m0<NUM_SB_MOE, Geo::T>(
@@ -1018,12 +1071,12 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
                     if (ha_prox) vd[q] = f3moe::carregar_peso(dw + Geo::desl_ladrilho(lad, q) + uint32_t(lane) * 16u);
                     const int desl_lds = moe_grupo_lds<4>(q, lado);
 #pragma unroll
-                    for (int j = 0; j < 4; ++j)
+                    for (int j = 0; j < J_ATE4; ++j)
                         if (j < n_total) ad[j] = fmaf(moe_produto_grupo_passo<4>(pd, &lds[j][desl_lds]), fd, ad[j]);
                     __builtin_amdgcn_sched_barrier(0);
                 }
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < J_ATE4; ++j) {
                     if (j < n_total) {
                         const float val = f3moe::somar_grupo<4>(ad[j]);
                         if (lado == 0) y_slot[size_t(base + j) * f3moe::OCULTO + ln] = cf[j] * val;
@@ -1036,7 +1089,7 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
                 ln += f3moe::ONDAS * Geo::W;
             }
             __syncthreads();
-        } else if constexpr (V > 1) {
+        } else if constexpr (M_MAX > 4) {
             if (!MOE_WMMA<V> || n_total <= 8) {
                 // VALU anel (5..8 tokens, e metades de 8 acima disso): h inteiro na LDS + pré-carga it + 1.
                 constexpr uint32_t PASSO_S_IT = uint32_t(f3moe::ONDAS * Geo::T) * 32u;
@@ -1154,7 +1207,7 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
                 __syncthreads();
             }
         }
-    });
+    }, subtrair_shared);
     codigo.soltar();
 }
 
@@ -1165,14 +1218,16 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
  * @llmdoc A LDS do grupo guarda x inteiro (4 KiB por token) e depois h, uma parte por onda, com as linhas de um bloco de
  *   tokens. A grade ocupa os 128 KiB de LDS de cada um dos 20 WGPs com 1, 2 e 4 vagas.
  */
-template <int V>
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA>
 struct FormaMoEFundido {
-    static constexpr int ONDAS = V <= 2 ? 4 : 8;              ///< ondas por grupo de trabalho
-    static constexpr int BLOCO = V == 1 ? 4 : 8;              ///< tokens calculados por passada sobre os pesos
-    static constexpr int BLOCOS = V <= 2 ? 1 : 2;             ///< passadas no slot com todos os tokens
-    static constexpr int LINHAS_X = V <= 2 ? 4 * V : 16;      ///< linhas de x na LDS
-    static constexpr uint32_t GRADE = V <= 2 ? 80u : 40u;     ///< grupos de trabalho do lançamento
-    static constexpr int CARGAS_CODIGO = V == 1 ? 8 : 11;  ///< cargas de 4 KiB que cobrem o código
+    static constexpr int M = TOKENS_POR_VAGA_MOE * V;
+    static constexpr int ONDAS = M <= 8 ? 4 : 8;                                                    ///< ondas por grupo de trabalho
+    static constexpr int BLOCO = M == 1 ? 1 : (M == 2 ? 2 : (M <= 4 ? 4 : 8));                      ///< tokens calculados por passada sobre os pesos
+    static constexpr int BLOCOS = M <= 8 ? 1 : 2;                                                   ///< passadas no slot com todos os tokens
+    static constexpr int LINHAS_X = M == 1 ? 1 : (M == 2 ? 2 : (M <= 4 ? 4 : (M <= 8 ? 8 : 16)));   ///< linhas de x na LDS (potência de 2 >= M)
+    static constexpr int PALAVRAS_TOK = (M + 3) / 4;                                                ///< palavras uint32_t de sl.tok usadas
+    static constexpr uint32_t GRADE = M <= 8 ? 80u : 40u;                                           ///< grupos de trabalho do lançamento
+    static constexpr int CARGAS_CODIGO = M <= 4 ? 8 : 11;                                           ///< cargas de 4 KiB que cobrem o código
 };
 
 /** Cabeçalho de um slot e os seus tokens, lidos pela via escalar. */
@@ -1232,14 +1287,16 @@ __device__ __forceinline__ int moe_contagem_opaca(int n) {
  *   é somada inteira por uma onda, na ordem dos kernels separados (δ = 0). Gate e up dividem o mesmo laço, para o código
  *   ser menor.
  */
-template <int V>
-__global__ void __launch_bounds__(FormaMoEFundido<V>::ONDAS * 32) moe_fundido_lote_m16(f3moe::BancoExperts b,
-                                                                                       const f3moe::TabelaSlots* __restrict__ tab,
-                                                                                       FilaMoE* __restrict__ fila,
-                                                                                       const uint4* __restrict__ x_fp16,
-                                                                                       _Float16* __restrict__ h,
-                                                                                       float* __restrict__ y_slot) {
-    using Forma = FormaMoEFundido<V>;
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA>
+__global__ void __launch_bounds__((FormaMoEFundido<V, TOKENS_POR_VAGA_MOE>::ONDAS * 32))
+moe_fundido_lote_m16(f3moe::BancoExperts b,
+                     const f3moe::TabelaSlots* __restrict__ tab,
+                     FilaMoE* __restrict__ fila,
+                     const uint4* __restrict__ x_fp16,
+                     _Float16* __restrict__ h,
+                     float* __restrict__ y_slot,
+                     uint32_t subtrair_shared = 0u) {
+    using Forma = FormaMoEFundido<V, TOKENS_POR_VAGA_MOE>;
     using GeoG = f3moe::Geometria<f3moe::OCULTO, f3moe::INTER, 8>;
     using GeoD = f3moe::Geometria<f3moe::INTER, f3moe::OCULTO, 4>;
     constexpr int NBX = f3moe::OCULTO / 8, NBH = f3moe::INTER / 8, T = GeoG::T, TD = GeoD::T, BT = Forma::BLOCO;
@@ -1263,11 +1320,11 @@ __global__ void __launch_bounds__(FormaMoEFundido<V>::ONDAS * 32) moe_fundido_lo
         if (lane == 0u) __hip_atomic_fetch_add(&fila->prontos[s], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     };
     uint32_t seguinte = pedir();
-    const uint32_t slots = __builtin_bit_cast(mxfp4_delta_e8m0::PtrConstU32DeltaE8M0, tab)[0];
+    const uint32_t slots = __builtin_bit_cast(mxfp4_delta_e8m0::PtrConstU32DeltaE8M0, tab)[0] - subtrair_shared;
     const uint32_t total_g = slots * LG, total = total_g + slots * LD;
 
     // Trecho de um bilhete: slot, peso (4 KiB por onda) e posição das escalas.
-    SlotEscalar<V> prox{};
+    SlotEscalar<Forma::PALAVRAS_TOK> prox{};
     uint32_t s_prox = 0u, l_prox = 0u, w32_prox = 0u;
     const uint8_t* w_prox = b.gate_w;
     const auto localizar = [&](uint32_t t) __attribute__((always_inline)) {
@@ -1275,7 +1332,7 @@ __global__ void __launch_bounds__(FormaMoEFundido<V>::ONDAS * 32) moe_fundido_lo
         const uint32_t i = gu ? t : t - total_g;
         s_prox = gu ? i / LG : i / LD;
         l_prox = gu ? i % LG : i % LD;
-        prox = SlotEscalar<V>::ler(tab, s_prox);
+        prox = SlotEscalar<Forma::PALAVRAS_TOK>::ler(tab, s_prox);
         w_prox = (gu ? b.gate_w : b.down_w) + size_t(prox.expert) * f3moe::BYTES_PESO + l_prox * uint32_t(T * 512);
         w32_prox = prox.expert * E32 + l_prox * uint32_t(T);
     };
@@ -1283,7 +1340,7 @@ __global__ void __launch_bounds__(FormaMoEFundido<V>::ONDAS * 32) moe_fundido_lo
     uint32_t e[T];
     mxfp4_delta_e8m0::PrefetchOnda32DeltaE8M0<NUM_SB_MOE, T> pf{};
 
-    for (uint32_t i = threadIdx.x; i < uint32_t(4 * V * NBX); i += THREADS) {
+    for (uint32_t i = threadIdx.x; i < uint32_t(Forma::M * NBX); i += THREADS) {
         lds.x[i / uint32_t(NBX)][moe_posicao_lds<8>(i % uint32_t(NBX))] = x_fp16[i];
     }
     uint32_t t = __builtin_amdgcn_readfirstlane(seguinte);
@@ -1300,7 +1357,7 @@ __global__ void __launch_bounds__(FormaMoEFundido<V>::ONDAS * 32) moe_fundido_lo
         const int lado = int(lane & 7u), sub = int(lane >> 3);
         float g[Forma::BLOCOS][BT];
         uint32_t anterior = ~0u;
-        SlotEscalar<V> sl = prox;
+        SlotEscalar<Forma::PALAVRAS_TOK> sl = prox;
         uint32_t s = s_prox, l = l_prox, w32 = w32_prox;
 #pragma unroll 1
         for (uint32_t meia = 0u;; meia ^= 1u) {
@@ -1338,7 +1395,7 @@ __global__ void __launch_bounds__(FormaMoEFundido<V>::ONDAS * 32) moe_fundido_lo
                 const uint4* xj[BT];
 #pragma unroll
                 for (int j = 0; j < BT; ++j) {
-                    const uint32_t quatro = Forma::BLOCOS > 1 && bloco > 0 ? sl.tok[(BT + j) / 4 % V] : sl.tok[j / 4];
+                    const uint32_t quatro = Forma::BLOCOS > 1 && bloco > 0 ? sl.tok[(BT + j) / 4 % Forma::PALAVRAS_TOK] : sl.tok[j / 4];
                     xj[j] = &lds.x[(quatro >> (8 * (j & 3))) & uint32_t(Forma::LINHAS_X - 1)][lado];
                 }
                 float a[BT];
@@ -1393,7 +1450,7 @@ __global__ void __launch_bounds__(FormaMoEFundido<V>::ONDAS * 32) moe_fundido_lo
 #pragma unroll 1
     for (;;) {
         seguinte = pedir();
-        const SlotEscalar<V> sl = prox;
+        const SlotEscalar<Forma::PALAVRAS_TOK> sl = prox;
         const uint32_t s = s_prox, l = l_prox;
         const int n_total = int(sl.n_tok);
         // Só espera na troca de slot: todo o gate+up dele tem de estar em h.
@@ -1453,33 +1510,415 @@ __global__ void __launch_bounds__(FormaMoEFundido<V>::ONDAS * 32) moe_fundido_lo
 }
 
 /**
- * Lança os experts do MoE de uma camada: o kernel fundido no Qwen4, os dois separados no Flash-Next.
+ * Calcula `gate_proj` e `up_proj` em INT8 W8A16 (`[INTER, OCULTO]` contíguo) com `SwiGLU` em FP32 (`silu(g) * u`) para
+ * todos os `M = 4·V` tokens do especialista compartilhado, sem LDS e sem spill.
  *
- * @tparam V número de vagas do conjunto (1..4)
- * @tparam Checar função que recebe o nome do lançamento e lança exceção se ele falhou
- * @param fluxo fluxo HIP do passo (ou da captura do grafo)
- * @param banco banco de experts da camada
- * @param arena arena do verify, com a tabela, a divisão do trabalho e x já escritos pelo roteador
- * @param checar conferência chamada depois de cada lançamento
+ * @tparam V número de vagas do conjunto (`1..4`)
+ * @param gate_peso banco INT8 `[INTER, OCULTO]` de `shared_gate_proj.peso` (passo contíguo `OCULTO`)
+ * @param gate_escala banco FP32 `[INTER]` de `shared_gate_proj.escala`
+ * @param up_peso banco INT8 `[INTER, OCULTO]` de `shared_up_proj.peso` (passo contíguo `OCULTO`)
+ * @param up_escala banco FP32 `[INTER]` de `shared_up_proj.escala`
+ * @param x ativação BF16 `[4·V, OCULTO]` (`arena.hc_mix`)
+ * @param swiglu_f32 destino FP32 `[4·V, INTER]` (`arena.bloco_saida`, ocioso durante o bloco MoE)
  * @return void
- * @throws std::runtime_error pela conferência, se um lançamento falhar
+ * @llmdoc Grade `(INTER / 8) × 256` (`8` ondas por CTA, `1` linha `0..INTER-1` de `gate` e `up` por onda). Antecipa
+ *   os pesos da fatia `fi + 1` com cargas não-temporais (`512` colunas por fatia) e reutiliza a ativação BF16 de cada
+ *   token entre `gate` e `up` na mesma passada, mantendo `0` B de LDS e `0` B de spill em `V = 1..4`.
  */
-template <int V, class Checar>
-inline void lancar_experts_moe_m16(hipStream_t fluxo, const f3moe::BancoExperts& banco, const ArenaVerifyM16& arena, const Checar& checar) {
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA>
+__global__ void __launch_bounds__(256) moe_shared_gate_up_w8a16_slot_m16(const int8_t* __restrict__ gate_peso,
+                                                                         const float* __restrict__ gate_escala,
+                                                                         const int8_t* __restrict__ up_peso,
+                                                                         const float* __restrict__ up_escala,
+                                                                         const uint16_t* __restrict__ x,
+                                                                         float* __restrict__ swiglu_f32) {
+    constexpr int M = TOKENS_POR_VAGA_MOE * V;
+    constexpr int K = f3moe::OCULTO;
+    constexpr int N = f3moe::INTER;
+    static_assert(K % 512 == 0 && N % 8 == 0, "shared_expert gate/up requires K multiple of 512 and INTER multiple of 8");
+    constexpr int FATIAS = K / 512;
+
+    const bool eh_p6b_g = int8_6b_patch_lossless::eh_banco_int8_6b_patch(gate_peso);
+    const bool eh_p6b_u = int8_6b_patch_lossless::eh_banco_int8_6b_patch(up_peso);
+    const auto vis_g = eh_p6b_g ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(gate_peso)
+                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+    const auto vis_u = eh_p6b_u ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(up_peso)
+                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+
+    const int tid = int(threadIdx.x);
+    const int onda = tid >> 5;
+    const int lane = tid & 31;
+    const int ln = int(blockIdx.x) * 8 + onda;
+    if (ln >= N) return;
+
+    float acc_g[M], acc_u[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        acc_g[m] = 0.0f;
+        acc_u[m] = 0.0f;
+    }
+
+    const uint32_t idx16_base = uint32_t(ln) * uint32_t(K >> 4) + uint32_t(lane);
+    const auto* ptr_wg = reinterpret_cast<const f3_gdn::v4i32*>(gate_peso + size_t(ln) * size_t(K)) + lane;
+    const auto* ptr_wu = reinterpret_cast<const f3_gdn::v4i32*>(up_peso + size_t(ln) * size_t(K)) + lane;
+    f3_gdn::v4i32 wg_prox{};
+    f3_gdn::v4i32 wu_prox{};
+    int8_6b_patch_lossless::PacoteBase16Int8P6B pct_g_prox{};
+    int8_6b_patch_lossless::PacoteBase16Int8P6B pct_u_prox{};
+    if (eh_p6b_g) pct_g_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_g, idx16_base);
+    else wg_prox = f3_gdn::carregar_peso<true>(ptr_wg);
+    if (eh_p6b_u) pct_u_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_u, idx16_base);
+    else wu_prox = f3_gdn::carregar_peso<true>(ptr_wu);
+    const float esc_g = gate_escala[ln];
+    const float esc_u = up_escala[ln];
+
+#pragma unroll 1
+    for (int fi = 0; fi < FATIAS; ++fi) {
+        const f3_gdn::v4i32 wgv = wg_prox;
+        const f3_gdn::v4i32 wuv = wu_prox;
+        const auto pct_g_cur = pct_g_prox;
+        const auto pct_u_cur = pct_u_prox;
+        if (fi + 1 < FATIAS) {
+            const int desl_w = (fi + 1) * 32;
+            if (eh_p6b_g) pct_g_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_g, idx16_base + uint32_t(desl_w));
+            else wg_prox = f3_gdn::carregar_peso<true>(ptr_wg + desl_w);
+            if (eh_p6b_u) pct_u_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_u, idx16_base + uint32_t(desl_w));
+            else wu_prox = f3_gdn::carregar_peso<true>(ptr_wu + desl_w);
+        }
+        float wgf[16], wuf[16];
+        if (eh_p6b_g) {
+            int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
+                vis_g, pct_g_cur, idx16_base + uint32_t(fi * 32), wgf);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int sh = 24 - 8 * (j & 3);
+                wgf[j] = float(int32_t(uint32_t(wgv[j >> 2]) << sh) >> 24);
+            }
+        }
+        if (eh_p6b_u) {
+            int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
+                vis_u, pct_u_cur, idx16_base + uint32_t(fi * 32), wuf);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int sh = 24 - 8 * (j & 3);
+                wuf[j] = float(int32_t(uint32_t(wuv[j >> 2]) << sh) >> 24);
+            }
+        }
+        const int desl_x = fi * 64 + 2 * lane;
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const uint4* px = reinterpret_cast<const uint4*>(x + size_t(m) * size_t(K)) + desl_x;
+            const uint4 x0 = px[0];
+            const uint4 x1 = px[1];
+            float xf[16];
+            f3_qsahc::bf16x8_para_f32(x0, xf);
+            f3_qsahc::bf16x8_para_f32(x1, xf + 8);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                acc_g[m] = __builtin_fmaf(wgf[j], xf[j], acc_g[m]);
+                acc_u[m] = __builtin_fmaf(wuf[j], xf[j], acc_u[m]);
+            }
+            if ((m & 3) == 3) __builtin_amdgcn_sched_barrier(0);
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const float g = f3_qsahc::soma_wave32(acc_g[m]) * esc_g;
+        const float u = f3_qsahc::soma_wave32(acc_u[m]) * esc_u;
+        if (lane == 0) {
+            swiglu_f32[size_t(m) * size_t(N) + size_t(ln)] = (g / (1.0f + expf(-g))) * u;
+        }
+    }
+}
+
+/**
+ * Calcula `down_proj` em INT8 W8A16 (`[OCULTO, INTER]` contíguo ou `Int8-6b-Patch` `0 ULP`) sobre o `SwiGLU` FP32 do
+ * especialista compartilhado, pondera por `tab->slot[slots - 1].coef[t]` e grava diretamente na fatia `y_slot` do
+ * último slot, sem spill.
+ *
+ * @tparam V número de vagas do conjunto (`1..4`)
+ * @tparam TOKENS_POR_VAGA_MOE tokens por vaga (`4` no verify padrão, `1` no decode `M = 1`)
+ * @param down_peso banco INT8 ou `Int8-6b-Patch` `[OCULTO, INTER]` de `shared_down_proj.peso` (passo contíguo `INTER`)
+ * @param down_escala banco FP32 `[OCULTO]` de `shared_down_proj.escala`
+ * @param swiglu_f32 intermediário FP32 `[M, INTER]` produzido por `moe_shared_gate_up_w8a16_slot_m16`
+ * @param tab `TabelaSlots` unificada do passo (o especialista compartilhado ocupa `tab->slot[tab->n_slots - 1]`)
+ * @param y_slot destino FP32 `[n_compactos, OCULTO]` consumido por `hc_combinar_normar_pos_moe_lote_m16`
+ * @return void
+ * @llmdoc Avança em fatias de `128` colunas (`32` lanes × `4` elementos, compatível tanto com `INTER = 512` no Qwen4
+ *   quanto com `INTER = 640` no Flash-Next), com pré-carga da fatia seguinte, `0` B de LDS e `0` B de spill.
+ */
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA>
+__global__ void __launch_bounds__(256) moe_shared_w8a16_slot_m16(const int8_t* __restrict__ down_peso,
+                                                                 const float* __restrict__ down_escala,
+                                                                 const float* __restrict__ swiglu_f32,
+                                                                 const f3moe::TabelaSlots* __restrict__ tab,
+                                                                 float* __restrict__ y_slot) {
+    constexpr int M = TOKENS_POR_VAGA_MOE * V;
+    constexpr int K = f3moe::INTER;
+    constexpr int N = f3moe::OCULTO;
+    constexpr int R = (M <= 8) ? 2 : 1;
+    static_assert(K % 128 == 0 && N % (8 * R) == 0, "shared_expert down requires INTER multiple of 128");
+    constexpr int FATIAS = K / 128;
+
+    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(down_peso);
+    const auto vis_d = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(down_peso)
+                              : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+
+    const int tid = int(threadIdx.x);
+    const int onda = tid >> 5;
+    const int lane = tid & 31;
+    const int linha0 = (int(blockIdx.x) * 8 + onda) * R;
+    if (linha0 >= N) return;
+
+    const uint32_t idx_slot = tab->n_slots - 1u;
+    const f3moe::Slot& sl = tab->slot[idx_slot];
+    const uint32_t base_slot = sl.base;
+    float coef[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) coef[m] = sl.coef[m];
+
+    float acc[R][M];
+    const int32_t* ptr_wd[R];
+    uint32_t idx4_base[R];
+    int32_t wd_prox[R];
+    float esc_d[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int ln = linha0 + r;
+        idx4_base[r] = uint32_t(ln) * uint32_t(K >> 2) + uint32_t(lane);
+        ptr_wd[r] = reinterpret_cast<const int32_t*>(down_peso + size_t(ln) * size_t(K)) + lane;
+        wd_prox[r] = eh_p6b ? int8_6b_patch_lossless::ler_quatro_int8_6b_patch(vis_d, idx4_base[r])
+                            : __builtin_nontemporal_load(ptr_wd[r]);
+        esc_d[r] = down_escala[ln];
+#pragma unroll
+        for (int m = 0; m < M; ++m) acc[r][m] = 0.0f;
+    }
+
+#pragma unroll 1
+    for (int fi = 0; fi < FATIAS; ++fi) {
+        int32_t wdv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) wdv[r] = wd_prox[r];
+        if (fi + 1 < FATIAS) {
+            const int desl_w = (fi + 1) * 32;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                wd_prox[r] = eh_p6b
+                                 ? int8_6b_patch_lossless::ler_quatro_int8_6b_patch(vis_d, idx4_base[r] + uint32_t(desl_w))
+                                 : __builtin_nontemporal_load(ptr_wd[r] + desl_w);
+            }
+        }
+        float wdf[R][4];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint32_t u = uint32_t(wdv[r]);
+            wdf[r][0] = float(int32_t(u << 24) >> 24);
+            wdf[r][1] = float(int32_t(u << 16) >> 24);
+            wdf[r][2] = float(int32_t(u << 8) >> 24);
+            wdf[r][3] = float(int32_t(u) >> 24);
+        }
+        const int desl_x = fi * 32 + lane;
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float4 xv = reinterpret_cast<const float4*>(swiglu_f32 + size_t(m) * size_t(K))[desl_x];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                acc[r][m] = __builtin_fmaf(wdf[r][0], xv.x, acc[r][m]);
+                acc[r][m] = __builtin_fmaf(wdf[r][1], xv.y, acc[r][m]);
+                acc[r][m] = __builtin_fmaf(wdf[r][2], xv.z, acc[r][m]);
+                acc[r][m] = __builtin_fmaf(wdf[r][3], xv.w, acc[r][m]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int ln = linha0 + r;
+        const float esc = esc_d[r];
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float s = f3_qsahc::soma_wave32(acc[r][m]);
+            if (lane == 0) {
+                y_slot[size_t(base_slot + uint32_t(m)) * size_t(N) + size_t(ln)] = (s * esc) * coef[m];
+            }
+        }
+    }
+}
+
+/**
+ * Lança `moe_roteador_topk_fundido_lote_m16` e, quando `shared_int8.ativo()`, co-lança imediatamente ao lado dele com
+ * `OrdemM16::JUNTO` (`hipExtAnyOrderLaunch`) o `moe_shared_gate_up_w8a16_slot_m16` (ocupando os WGPs ociosos durante a
+ * cauda `ultimo_bloco` do roteador, pois `shared_gate_up` só lê `hc_mix` e grava `swiglu_f32`).
+ *
+ * @tparam V número de vagas do conjunto (`1..4`)
+ * @tparam TOKENS_POR_VAGA_MOE tokens por vaga (`4` no verify, `1` no draft MTP e no decode `M = 1`)
+ * @tparam Checar função que valida o lançamento HIP
+ * @param fluxo stream HIP
+ * @param hc_mix ativação BF16 `[M, OCULTO]`
+ * @param router peso `moe.router` BF16 `[N_EXPERTS, OCULTO]`
+ * @param shared_gate peso `moe.shared_gate` BF16 `[OCULTO]`
+ * @param moe_logits buffer intermediário FP32 `[M, LINHAS_ROUTER]`
+ * @param ticket contador `ultimo_bloco` zerado
+ * @param moe_tabela `TabelaSlots` destino
+ * @param moe_custos `CustosMoE` / `FilaMoE` destino
+ * @param moe_x_fp16 ativação FP16 permutada `[M, OCULTO/8]` destino
+ * @param swiglu_f32 buffer FP32 `[M, INTER]` destino do `shared_gate_up` (nulo quando `!shared_int8.ativo()`)
+ * @param checar validador chamado após cada lançamento
+ * @param shared_int8 pesos opcionais INT8 do especialista compartilhado
+ * @return void
+ */
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA, class Checar>
+inline void lancar_roteador_moe_puro_m16(hipStream_t fluxo,
+                                         const uint16_t* hc_mix,
+                                         const uint16_t* router,
+                                         const uint16_t* shared_gate,
+                                         float* moe_logits,
+                                         unsigned int* ticket,
+                                         f3moe::TabelaSlots* moe_tabela,
+                                         CustosMoE* moe_custos,
+                                         uint4* moe_x_fp16,
+                                         float* swiglu_f32,
+                                         const Checar& checar,
+                                         const PesosSharedInt8M16& shared_int8 = {}) {
+    hipLaunchKernelGGL((moe_roteador_topk_fundido_lote_m16<V, TOKENS_POR_VAGA_MOE>),
+                       dim3(uint32_t(f3moe::N_EXPERTS / 8 + 1)), dim3(256), 0, fluxo,
+                       hc_mix, router, shared_gate, moe_logits, ticket, moe_tabela, moe_custos, moe_x_fp16);
+    checar("moe_roteador_topk_fundido");
+    if (shared_int8.ativo()) {
+        constexpr uint32_t GRADE_GU = uint32_t(f3moe::INTER / 8);
+        const hipError_t e_gu = lancar_kernel_m16(
+            OrdemM16::JUNTO, moe_shared_gate_up_w8a16_slot_m16<V, TOKENS_POR_VAGA_MOE>,
+            dim3(GRADE_GU), dim3(256), fluxo,
+            shared_int8.gate_peso, shared_int8.gate_escala, shared_int8.up_peso, shared_int8.up_escala,
+            hc_mix, swiglu_f32);
+        if (e_gu != hipSuccess) {
+            (void)hipGetLastError();
+            throw std::runtime_error(std::string("moe_shared_gate_up_w8a16_slot_m16: ") + hipGetErrorString(e_gu));
+        }
+        checar("moe_shared_gate_up_w8a16_slot");
+    }
+}
+
+/**
+ * Sobrecarga de `lancar_roteador_moe_puro_m16` operando diretamente sobre `ArenaVerifyM16`.
+ *
+ * @tparam V número de vagas do conjunto (`1..4`)
+ * @tparam TOKENS_POR_VAGA_MOE tokens por vaga (`4` no verify, `1` no decode `M = 1`)
+ * @tparam Checar validador HIP
+ * @param fluxo stream HIP
+ * @param router peso `moe.router` BF16
+ * @param shared_gate peso `moe.shared_gate` BF16
+ * @param ticket contador `ultimo_bloco`
+ * @param arena arena fatiada do verify
+ * @param checar validador chamado após cada lançamento
+ * @param shared_int8 pesos opcionais INT8 do especialista compartilhado
+ * @return void
+ */
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA, class Checar>
+inline void lancar_roteador_moe_m16(hipStream_t fluxo,
+                                    const uint16_t* router,
+                                    const uint16_t* shared_gate,
+                                    unsigned int* ticket,
+                                    const ArenaVerifyM16& arena,
+                                    const Checar& checar,
+                                    const PesosSharedInt8M16& shared_int8 = {}) {
+    lancar_roteador_moe_puro_m16<V, TOKENS_POR_VAGA_MOE>(
+        fluxo, arena.hc_mix, router, shared_gate, arena.moe_logits, ticket,
+        arena.moe_tabela, arena.moe_custos, arena.moe_x_fp16, arena.bloco_saida, checar, shared_int8);
+}
+
+/**
+ * Lança os experts MXFP4 do MoE (`moe_fundido` no Qwen4, `gate_up + down` híbridos no Flash-Next) e, quando
+ * `shared_int8.ativo()`, co-lança `moe_shared_w8a16_slot_m16` com `OrdemM16::JUNTO` (em paralelo na fatia disjunta do
+ * último slot de `y_slot`, drenado pela barreira de `hc_combinar_normar_pos_moe_lote_m16`).
+ *
+ * @tparam V número de vagas do conjunto (`1..4`)
+ * @tparam TOKENS_POR_VAGA_MOE tokens por vaga (`4` no verify, `1` no draft MTP e no decode `M = 1`)
+ * @tparam Checar função que valida o lançamento HIP
+ * @param fluxo stream HIP
+ * @param banco banco de experts MXFP4 da camada
+ * @param moe_tabela `TabelaSlots` escrita pelo roteador
+ * @param moe_custos `CustosMoE` / `FilaMoE` escrita pelo roteador
+ * @param moe_x_fp16 ativação FP16 permutada escrita pelo roteador
+ * @param moe_h buffer FP16 intermediário dos experts
+ * @param moe_y_slot buffer FP32 `[n_compactos, OCULTO]` de saída por slot
+ * @param swiglu_f32 buffer FP32 `[M, INTER]` já escrito por `moe_shared_gate_up_w8a16_slot_m16`
+ * @param checar validador chamado após cada lançamento
+ * @param shared_int8 pesos opcionais INT8 do especialista compartilhado
+ * @return void
+ */
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA, class Checar>
+inline void lancar_experts_moe_puro_m16(hipStream_t fluxo,
+                                        const f3moe::BancoExperts& banco,
+                                        const f3moe::TabelaSlots* moe_tabela,
+                                        CustosMoE* moe_custos,
+                                        const uint4* moe_x_fp16,
+                                        _Float16* moe_h,
+                                        float* moe_y_slot,
+                                        const float* swiglu_f32,
+                                        const Checar& checar,
+                                        const PesosSharedInt8M16& shared_int8 = {}) {
+    const uint32_t wgps = megakernel::topologia_wgp::wgps_dispositivo_atual();
+    const bool usar_shared_i8 = shared_int8.ativo();
+    const uint32_t sub_sh = usar_shared_i8 ? 1u : 0u;
     if constexpr (MOE_FUNDIDO) {
-        using Forma = FormaMoEFundido<V>;
-        hipLaunchKernelGGL((moe_fundido_lote_m16<V>), dim3(Forma::GRADE), dim3(uint32_t(Forma::ONDAS) * 32u), 0, fluxo,
-                           banco, arena.moe_tabela, reinterpret_cast<FilaMoE*>(arena.moe_custos), arena.moe_x_fp16, arena.moe_h,
-                           arena.moe_y_slot);
+        using Forma = FormaMoEFundido<V, TOKENS_POR_VAGA_MOE>;
+        const uint32_t grade_fundido =
+            (wgps == 20u) ? Forma::GRADE : std::max(1u, (Forma::M <= 8 ? 4u : 2u) * wgps);
+        hipLaunchKernelGGL((moe_fundido_lote_m16<V, TOKENS_POR_VAGA_MOE>), dim3(grade_fundido),
+                           dim3(uint32_t(Forma::ONDAS) * 32u), 0, fluxo,
+                           banco, moe_tabela, reinterpret_cast<FilaMoE*>(moe_custos), moe_x_fp16,
+                           moe_h, moe_y_slot, sub_sh);
         checar("moe_fundido");
     } else {
-        hipLaunchKernelGGL((moe_gate_up_hibrido_lote_m16<V>), dim3(GRADE_MOE), dim3(128), 0, fluxo,
-                           banco, arena.moe_tabela, arena.moe_custos, arena.moe_x_fp16, arena.moe_h);
+        const uint32_t mult_wgp = megakernel::topologia_wgp::tem_mall_32mb_atual() ? 5u : 4u;
+        const uint32_t grade_hibrido = std::max(1u, mult_wgp * wgps);
+        hipLaunchKernelGGL((moe_gate_up_hibrido_lote_m16<V, TOKENS_POR_VAGA_MOE>), dim3(grade_hibrido), dim3(128), 0, fluxo,
+                           banco, moe_tabela, moe_custos, moe_x_fp16, moe_h, sub_sh);
         checar("moe_gate_up_hibrido");
-        hipLaunchKernelGGL((moe_down_hibrido_lote_m16<V>), dim3(GRADE_MOE), dim3(128), 0, fluxo,
-                           banco, arena.moe_tabela, arena.moe_custos, arena.moe_h, arena.moe_y_slot);
+        hipLaunchKernelGGL((moe_down_hibrido_lote_m16<V, TOKENS_POR_VAGA_MOE>), dim3(grade_hibrido), dim3(128), 0, fluxo,
+                           banco, moe_tabela, moe_custos, moe_h, moe_y_slot, sub_sh);
         checar("moe_down_hibrido");
     }
+    if (usar_shared_i8) {
+        constexpr int M = TOKENS_POR_VAGA_MOE * V;
+        constexpr int R_DOWN = (M <= 8) ? 2 : 1;
+        constexpr uint32_t GRADE_DN = uint32_t(f3moe::OCULTO / (8 * R_DOWN));
+        const hipError_t e_dn = lancar_kernel_m16(
+            OrdemM16::JUNTO, moe_shared_w8a16_slot_m16<V, TOKENS_POR_VAGA_MOE>, dim3(GRADE_DN), dim3(256), fluxo,
+            shared_int8.down_peso, shared_int8.down_escala, swiglu_f32,
+            moe_tabela, moe_y_slot);
+        if (e_dn != hipSuccess) {
+            (void)hipGetLastError();
+            throw std::runtime_error(std::string("moe_shared_w8a16_slot_m16: ") + hipGetErrorString(e_dn));
+        }
+        checar("moe_shared_w8a16_slot");
+    }
+}
+
+/**
+ * Sobrecarga de `lancar_experts_moe_puro_m16` operando sobre `ArenaVerifyM16` (exige que `lancar_roteador_moe_m16` já
+ * tenha sido chamado na camada para pré-computar `arena.bloco_saida` quando `shared_int8.ativo()`).
+ *
+ * @tparam V número de vagas do conjunto (1..4)
+ * @tparam TOKENS_POR_VAGA_MOE tokens por vaga (`4` no verify, `1` no decode `M = 1`)
+ * @tparam Checar função que valida cada lançamento
+ * @param fluxo fluxo HIP do passo
+ * @param banco banco de experts MXFP4 da camada
+ * @param arena arena do verify
+ * @param checar validador HIP
+ * @param shared_int8 pesos opcionais INT8 por canal do especialista compartilhado
+ * @return void
+ */
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA, class Checar>
+inline void lancar_experts_moe_m16(hipStream_t fluxo, const f3moe::BancoExperts& banco, const ArenaVerifyM16& arena,
+                                   const Checar& checar, const PesosSharedInt8M16& shared_int8 = {}) {
+    lancar_experts_moe_puro_m16<V, TOKENS_POR_VAGA_MOE>(
+        fluxo, banco, arena.moe_tabela, arena.moe_custos, arena.moe_x_fp16,
+        arena.moe_h, arena.moe_y_slot, arena.bloco_saida, checar, shared_int8);
 }
 
 }  // namespace megakernel::lote_real_m16

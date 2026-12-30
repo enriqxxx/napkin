@@ -9,9 +9,12 @@
 //        o_proj INT8, q_norm/k_norm/iq_norm/ik_norm em F32;
 //      - HC (attn e mlp de cada camada, mixer final do MTP): down+inject INT8 [324][10240] (mixer: só o down, 320),
 //        up INT8 [10240][320] com a linha r·2560 + d do checkpoint gravada em d·4 + r (escala na mesma ordem), norma F32;
-//      - MoE do target: seis bancos MXFP4 ladrilhados [513] (`Lii.moe.gw/gs/uw/us/dw/ds`), router BF16 [512][2560] e
-//        shared_expert_gate BF16 [2560] em bancos próprios;
-//      - MTP: experts BF16 → INT8 por canal empilhados [513][N][K] + escala [513][N];
+//      - MoE do target: seis bancos MXFP4 ladrilhados [513] (`Lii.moe.gw/gs/uw/us/dw/ds`), bancos INT8 por canal do
+//        `shared_expert` quando o checkpoint traz BF16 (`v2`: `Lii.moe.shared_{gate,up,down}_proj.{peso,escala}`),
+//        router BF16 [512][2560] e shared_expert_gate BF16 [2560] em bancos próprios;
+//      - MTP: experts BF16 → MXFP4 ladrilhados [EXPERTS+1] (`mtp.moe.{gw,gs,uw,us,dw,ds}`, incluindo `mtp.shared_expert`
+//        no slot `EXPERTS`), e densas `mtp.fc_{embedding,hidden}` + `mtp.qsa.{entrada,o_proj}` em MXFP4 N16×K32
+//        (`U8_MXFP4_DENSA` + `E8M0_DENSA`) nos modos Normal e `--fast`;
 //      - o resto 2D BF16 (embedding, lm_head, fc do MTP, PLE key/value…) INT8 por canal; vetores fora dos contratos
 //        e I64 seguem como vêm, cada um no seu banco;
 //   2. transformar o cru de um tensor nos bytes do destino (INT8 por canal da int8_canal/v2, BF16 → F32, permutação
@@ -49,9 +52,10 @@ struct Banco {
     uint64_t bytes=0;
     int camada=-1;
     uint64_t endereco=0;
-    uint64_t bytes_delta_e8m0=0;    ///< > 0 quando o banco E8M0 MoE já reside comprimido em Delta-E8M0 na VRAM
+    uint64_t bytes_delta_e8m0=0;    ///< > 0 quando o banco `E8M0` / `E8M0_DENSA` já reside comprimido em Delta-E8M0 na VRAM
     uint64_t bytes_uteis=0;         ///< bytes sem a folga entre linhas (alinhados a 256 B); igual a bytes nos bancos contínuos
     uint64_t bytes_bitpack_int8=0;  ///< > 0 quando o banco `U8_BITPACK_I8` reside comprimido em Bitpack-INT8 na VRAM
+    uint64_t bytes_int8_p6b=0;      ///< > 0 quando o banco `I8` reside comprimido in-place em `Int8-6b-Patch` (`0 ULP`) na VRAM
 };
 
 /** Tensor do checkpoint (cabeçalho safetensors). */
@@ -62,7 +66,7 @@ struct TensorCru {
 };
 
 /** Transformação de um tensor na carga. */
-enum class Transformacao { BRUTO, INT8_CANAL, BF16_F32, MXFP4_PESO, MXFP4_ESCALA, MXFP4_DENSA_BF16 };
+enum class Transformacao { BRUTO, INT8_CANAL, BF16_F32, MXFP4_PESO, MXFP4_ESCALA, MXFP4_DENSA_BF16, MXFP4_EXPERT_BF16 };
 
 /** Destino de um tensor: banco(s), deslocamento e transformação. */
 struct Destino {
@@ -172,6 +176,74 @@ inline bool descrever_banco_bitpack_int8(const Banco& b,uint32_t& linhas,uint32_
     classe_bit=1u;
     const uint64_t bytes_esp=((uint64_t(linhas)*uint64_t(passo_bruto)+255ull)/256ull)*256ull;
     return b.bytes==bytes_esp && (colunas%32u)==0u && ((uint64_t(linhas)*uint64_t(colunas))%512ull)==0ull;
+}
+
+/**
+ * Classifica um banco `I8` residente elegível à compressão sem perda in-place `Int8-6b-Patch` (`0 ULP`, `δ = 0`).
+ *
+ * @param b banco de peso do `Plano`
+ * @param linhas saída: linhas lógicas `N` extraídas de `b.forma`
+ * @param colunas saída: colunas lógicas `K` extraídas de `b.forma` (`K % 64 == 0`)
+ * @param passo_bruto saída: passo em bytes entre linhas no banco `I8` bruto (`b.bytes / linhas`)
+ * @return bool verdadeiro exclusivamente para os bancos `I8` elegíveis do tronco e `global.hc_final.hc_down.peso`
+ * @llmdoc Exclui `global.lm_head.peso`, `global.embed_tokens.peso`, `global.draft.*`, `mtp.*` e `*.hc_up.peso` (`K <= 320`).
+ */
+inline bool descrever_banco_int8_6b_patch(const Banco& b,uint32_t& linhas,uint32_t& colunas,
+                                          uint32_t& passo_bruto) noexcept {
+    linhas=0u;colunas=0u;passo_bruto=0u;
+    if(b.classe!="peso" || b.dtype!="I8" || b.bytes==0ull) return false;
+    bool nome_elegivel=false;
+    if(b.camada==-1) {
+        nome_elegivel=(b.nome=="global.hc_final.hc_down.peso");
+    } else if(b.camada>=0 && b.camada<int(dimensoes_modelo::CAMADAS)) {
+        const auto p=b.nome.find('.');
+        if(p!=std::string::npos && b.nome[0]=='L') {
+            const std::string resto=b.nome.substr(p+1u);
+            nome_elegivel=(resto=="moe.shared_gate_proj.peso" ||
+                           resto=="moe.shared_up_proj.peso" ||
+                           resto=="moe.shared_down_proj.peso" ||
+                           resto=="hc_attn.hc_down.peso" ||
+                           resto=="hc_mlp.hc_down.peso" ||
+                           resto=="ple.key_proj.peso" ||
+                           resto=="ple.value_proj.peso" ||
+                           resto=="gdn.in_proj.peso" ||
+                           resto=="gdn.in_proj_qk.peso" ||
+                           resto=="gdn.in_proj_ab.peso" ||
+                           resto=="gdn.out_proj.peso" ||
+                           resto=="qsa.entrada.peso" ||
+                           resto=="qsa.entrada_int8.peso" ||
+                           resto=="qsa.o_proj.peso");
+        }
+    }
+    if(!nome_elegivel) return false;
+    if(b.forma.size()<6u || b.forma.front()!='[' || b.forma.back()!=']') return false;
+    const auto virg=b.forma.find(',');
+    if(virg==std::string::npos) return false;
+    auto ler_u32_limpo=[](std::string s,uint32_t& out) -> bool {
+        size_t a=0u,z=s.size();
+        while(a<z && s[a]==' ') ++a;
+        while(z>a && s[z-1u]==' ') --z;
+        if(a>=z) return false;
+        uint64_t val=0ull;
+        for(size_t i=a;i<z;++i) {
+            if(s[i]<'0' || s[i]>'9') return false;
+            val=val*10ull+uint64_t(s[i]-'0');
+            if(val>0xFFFFFFFFull) return false;
+        }
+        out=uint32_t(val);
+        return out>0u;
+    };
+    uint32_t lin=0u,col=0u;
+    if(!ler_u32_limpo(b.forma.substr(1u,virg-1u),lin) ||
+       !ler_u32_limpo(b.forma.substr(virg+1u,b.forma.size()-virg-2u),col))
+        return false;
+    if((col%64u)!=0u || (b.bytes%uint64_t(lin))!=0ull) return false;
+    const uint64_t passo64=b.bytes/uint64_t(lin);
+    if(passo64<uint64_t(col) || passo64>0xFFFFFFFFull) return false;
+    linhas=lin;
+    colunas=col;
+    passo_bruto=uint32_t(passo64);
+    return true;
 }
 
 /**
@@ -426,7 +498,8 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
         ATN_DC=uint64_t(dimensoes_modelo::ATENCAO_DIM_CABECA);
     const bool entradas_mx=propriedades_modelo::ENTRADAS_MXFP4 && gdn_mxfp4_modo!=0;
     const bool entradas_sel=propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && gdn_mxfp4_modo!=0;
-    const bool mtp_qsa_out_mx=propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4 && gdn_mxfp4_modo!=0;
+    const bool mtp_mx=propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4;
+    const bool qsa_out_tronco_mx=propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4 && gdn_mxfp4_modo!=0;
     std::smatch g;
     if(std::regex_match(resto,g,re_in)) {
         const std::string parte=g[1];
@@ -460,7 +533,7 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
         const std::string parte=g[1];
         const uint64_t n=parte=="q_proj" ? ATN_Q_PORTA : parte=="indexer.index_qk_proj" ? IDX_LIN : ATN_KV;
         exigir_forma(x,"BF16",{n,H});
-        if((entradas_mx && cam>=0) || (mtp_qsa_out_mx && cam==int(CAMADA_MTP))) {
+        if((entradas_mx && cam>=0) || (mtp_mx && cam==int(CAMADA_MTP))) {
             d=destino_mxfp4_densa(p,pre+".qsa.entrada",QSA_ENTRADA_LINHAS,H,entrada.at(parte),cam);
         } else if(entradas_sel && cam>=0 && cam<int(CAMADA_MTP)) {
             if(parte=="k_proj") d=destino_int8(p,pre+".qsa.entrada_int8",uint64_t(propriedades_modelo::QSA_LINHAS_INT8_SELETIVO),H,ATN_DIM,cam);
@@ -474,8 +547,9 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
     }
     if(resto=="self_attn.o_proj.weight") {
         exigir_forma(x,"BF16",{H,ATN_DIM});
-        d=mtp_qsa_out_mx && cam>=0 ? destino_mxfp4_densa(p,pre+".qsa.o_proj",H,ATN_DIM,0,cam)
-                                   : destino_int8(p,pre+".qsa.o_proj",H,ATN_DIM,0,cam);
+        const bool o_proj_mx = (cam==int(CAMADA_MTP)) ? mtp_mx : (qsa_out_tronco_mx && cam>=0);
+        d=o_proj_mx ? destino_mxfp4_densa(p,pre+".qsa.o_proj",H,ATN_DIM,0,cam)
+                    : destino_int8(p,pre+".qsa.o_proj",H,ATN_DIM,0,cam);
         return true;
     }
     if(std::regex_match(resto,g,re_nq)) {
@@ -512,7 +586,9 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
  * @return Plano
  * @throws std::runtime_error: número de shards diferente de 131, modo inválido, tensor fora das classes conhecidas,
  *   forma inesperada ou banco fundido sem todas as partes
- * @llmdoc Experts do target: U8 obrigatório, formas [640,1280]/[640,80] (gate, up) e [2560,320]/[2560,20] (down). O
+ * @llmdoc Experts roteados do target: U8 obrigatório, formas [640,1280]/[640,80] (gate, up) e [2560,320]/[2560,20]
+ *   (down); `shared_expert` do target aceita U8+escala (`v1`) ou BF16 cru (`v2`, gerando bancos INT8 por canal +
+ *   slot MXFP4 ladrilhado). O
  *   estado do decode segue a conta do F6 (KV, GDN e conv da forma do gfx942) até a frente do estado ReplaySSM/QSA
  *   paginada: os buffers de estado do emissor são alocados pelo host a partir do manifesto do MKG1, não daqui.
  *   Ao fim, confere que cada banco fundido recebeu todas as linhas (soma dos bytes dos destinos = tamanho).
@@ -523,7 +599,7 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
         throw std::runtime_error("gdn_mxfp4="+std::to_string(gdn_mxfp4_modo)+" is not a mode of this model");
     const bool entradas_mx=propriedades_modelo::ENTRADAS_MXFP4 && gdn_mxfp4_modo!=0;
     const bool entradas_sel=propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && gdn_mxfp4_modo!=0;
-    const bool mtp_qsa_out_mx=propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4 && gdn_mxfp4_modo!=0;
+    const bool mtp_mx=propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4;
     std::vector<std::filesystem::path> shards;
     for(const auto& e:std::filesystem::directory_iterator(pasta_cabecalhos))
         if(e.path().extension()==".safetensors") shards.push_back(e.path());
@@ -532,6 +608,14 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
     std::vector<TensorCru> todos;
     for(const auto& s:shards) { auto v=ler_cabecalho(s); todos.insert(todos.end(),v.begin(),v.end()); }
     std::sort(todos.begin(),todos.end(),[](const TensorCru& a,const TensorCru& b){ return a.nome<b.nome; });
+    bool shared_tronco_bf16=false;
+    for(const auto& t:todos) {
+        if(t.dtype=="BF16" && t.nome.rfind("model.language_model.layers.",0)==0 &&
+           t.nome.find(".mlp.shared_expert.gate_proj.weight")!=std::string::npos) {
+            shared_tronco_bf16=true;
+            break;
+        }
+    }
     Plano p;
     p.gdn_mxfp4_modo=gdn_mxfp4_modo;
     p.gdn_mxfp4=(gdn_mxfp4_modo!=0);
@@ -579,22 +663,37 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
             const uint32_t ex=e[2].matched ? uint32_t(std::stoul(e[2])) : EXPERT_COMPARTILHADO;
             const std::string mat=e[3];const bool escala=e[4]=="weight_scale";
             if(ex>EXPERT_COMPARTILHADO) throw std::runtime_error("expert outside 0.."+std::to_string(EXPERT_COMPARTILHADO-1)+": "+x.nome);
-            if(x.dtype=="U8") {  // target: MXFP4 cru do Quark -> ladrilho da F3
+            if(x.dtype=="U8") {  // target/MTP: MXFP4 cru do Quark -> ladrilho da F3
                 constexpr uint64_t MOE_I=uint64_t(dimensoes_modelo::MOE_INTERMEDIARIO);
                 const uint64_t linhas=mat=="down" ? HC_H : MOE_I,k=mat=="down" ? MOE_I : HC_H;
                 const std::vector<uint64_t> esperada={linhas,escala ? k/32 : k/2};
-                if(x.forma!=esperada || cam==int(CAMADA_MTP)) throw std::runtime_error("MXFP4 expert with unexpected shape: "+x.nome);
+                if(x.forma!=esperada || cam<0 || cam>int(CAMADA_MTP)) throw std::runtime_error("MXFP4 expert with unexpected shape: "+x.nome);
                 const uint64_t bloco=linhas*(escala ? k/32 : k/2);
+                const bool omitir_slot_sh_w=(shared_tronco_bf16 && !escala && cam>=0 && cam<int(CAMADA_MTP));
+                const uint64_t n_blocos=omitir_slot_sh_w ? uint64_t(dimensoes_modelo::EXPERTS) : EXPERTS_BLOCOS;
                 d.t=escala ? Transformacao::MXFP4_ESCALA : Transformacao::MXFP4_PESO;
-                d.banco=p.banco("peso",pre+".moe."+mat[0]+(escala ? "s" : "w"),escala ? "E8M0" : TIPO_PESO_MOE,EXPERTS_BLOCOS*bloco,
-                                "["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(bloco)+"]",cam);
+                d.banco=p.banco("peso",pre+".moe."+mat[0]+(escala ? "s" : "w"),escala ? "E8M0" : TIPO_PESO_MOE,n_blocos*bloco,
+                                "["+std::to_string(n_blocos)+", "+std::to_string(bloco)+"]",cam);
                 d.desl=uint64_t(ex)*bloco;d.lanes=mat=="down" ? L_DOWN : L_GATE_UP;
-            } else if(x.dtype=="BF16" && !escala && x.forma.size()==2) {  // MTP: BF16 -> INT8 por canal
-                const uint64_t n=x.forma[0],k=x.forma[1];
-                d.t=Transformacao::INT8_CANAL;
-                d.banco=p.banco("peso",pre+".moe."+mat+".peso","I8",EXPERTS_BLOCOS*n*k,"["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(n)+", "+std::to_string(k)+"]",cam);
-                d.banco_escala=p.banco("peso",pre+".moe."+mat+".escala","F32_ESCALA",EXPERTS_BLOCOS*n*4,"["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(n)+"]",cam);
-                d.desl=uint64_t(ex)*n*k;d.desl_escala=uint64_t(ex)*n*4;d.passo=k;
+            } else if(cam>=0 && cam<int(CAMADA_MTP) && !e[2].matched && x.dtype=="BF16" && !escala && x.forma.size()==2) {
+                constexpr uint64_t MOE_I=uint64_t(dimensoes_modelo::MOE_INTERMEDIARIO);
+                const uint64_t linhas=mat=="down" ? HC_H : MOE_I,k=mat=="down" ? MOE_I : HC_H;
+                exigir_forma(x,"BF16",{linhas,k});
+                p.tensores.push_back({x,destino_int8_com_passo(p,pre+".moe.shared_"+mat+"_proj",linhas,k,0,cam,k)});
+                continue;
+            } else if(cam>=0 && cam<=int(CAMADA_MTP) && x.dtype=="BF16" && !escala && x.forma.size()==2) {
+                constexpr uint64_t MOE_I=uint64_t(dimensoes_modelo::MOE_INTERMEDIARIO);
+                const uint64_t linhas=mat=="down" ? HC_H : MOE_I,k=mat=="down" ? MOE_I : HC_H;
+                exigir_forma(x,"BF16",{linhas,k});
+                const uint64_t bloco_w=linhas*(k/2u),bloco_s=linhas*(k/32u);
+                d.t=Transformacao::MXFP4_EXPERT_BF16;
+                d.banco=p.banco("peso",pre+".moe."+mat[0]+"w",TIPO_PESO_MOE,EXPERTS_BLOCOS*bloco_w,
+                                "["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(bloco_w)+"]",cam);
+                d.banco_escala=p.banco("peso",pre+".moe."+mat[0]+"s","E8M0",EXPERTS_BLOCOS*bloco_s,
+                                       "["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(bloco_s)+"]",cam);
+                d.desl=uint64_t(ex)*bloco_w;
+                d.desl_escala=uint64_t(ex)*bloco_s;
+                d.lanes=mat=="down" ? L_DOWN : L_GATE_UP;
             } else throw std::runtime_error("expert with unexpected dtype: "+x.nome+" "+x.dtype);
         } else if(resto=="mlp.gate.weight") {
             exigir_forma(x,"BF16",{uint64_t(dimensoes_modelo::EXPERTS),HC_H});
@@ -602,9 +701,9 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
         } else if(resto=="mlp.shared_expert_gate.weight") {
             exigir_forma(x,"BF16",{1,HC_H});
             d.banco=p.banco("peso",pre+".moe.shared_gate","BF16",x.bytes,forma_texto({HC_H}),cam);
-        } else if(x.dtype=="BF16" && x.forma.size()==2) {  // _eh_int8: todo BF16 2D fora do router/shared_gate (densas FC do MTP em MXFP4 com entradas_mx)
+        } else if(x.dtype=="BF16" && x.forma.size()==2) {  // _eh_int8: todo BF16 2D fora do router/shared_gate (densas FC do MTP sempre em MXFP4 com mtp_mx)
             const std::string nome_sem=sem_weight(resto);
-            if(mtp_qsa_out_mx && cam==int(CAMADA_MTP) && (nome_sem=="fc_embedding" || nome_sem=="fc_hidden")) {
+            if(mtp_mx && cam==int(CAMADA_MTP) && (nome_sem=="fc_embedding" || nome_sem=="fc_hidden")) {
                 d=destino_mxfp4_densa(p,pre+"."+nome_sem,x.forma[0],x.forma[1],0,cam);
             } else if(cam<0) {  // embed_tokens e lm_head: linhas contínuas, lidas por kernels próprios
                 d=destino_int8_com_passo(p,pre+"."+nome_sem,x.forma[0],x.forma[1],0,cam,x.forma[1]);
@@ -625,6 +724,10 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
             cobertos[d.banco]+=n_pad*(x.forma[1]/2);
             cobertos[d.banco_escala]+=n_pad*(x.forma[1]/32);
         }
+        else if(d.t==Transformacao::MXFP4_EXPERT_BF16) {
+            cobertos[d.banco]+=x.forma[0]*(x.forma[1]/2);
+            cobertos[d.banco_escala]+=x.forma[0]*(x.forma[1]/32);
+        }
         else if(d.t==Transformacao::BF16_F32) cobertos[d.banco]+=x.bytes*2;
         else cobertos[d.banco]+=x.bytes;
     }
@@ -643,6 +746,12 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
                 const std::string ab=bk.nome.substr(0,bk.nome.size()-19)+".gdn.in_proj_ab.escala";
                 (void)p.exigir(ab);
                 esperado_coberto+=linhas_ab*(HC_H/32);
+            }
+        }
+        if(shared_tronco_bf16) {
+            const auto& bk=p.bancos[b];
+            if(bk.dtype=="E8M0" && bk.camada>=0 && bk.camada<int(CAMADA_MTP)) {
+                esperado_coberto+=bk.bytes_uteis/EXPERTS_BLOCOS;
             }
         }
         if((esperado_coberto+255)/256*256!=p.bancos[b].bytes_uteis)
@@ -718,7 +827,7 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
 }
 
 /**
- * INT8 por canal de uma matriz BF16 (regra de modelo/quantizacao_mx.py::quantizar_int8_por_canal).
+ * INT8 por canal de uma matriz BF16 (escala F32 exata `amax / 127`, sem ceifamento de canais de ativação).
  *
  * @param bf16 elementos BF16 [n, k]
  * @param n linhas (canais de saída)
@@ -728,8 +837,9 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
  * @param escala recebe F32 [n]
  * @return void
  * @throws std::runtime_error: valor não finito
- * @llmdoc escala = amax(|linha|) / 127 em F32 (linha zero: 1,0); q = nearbyint(v / escala) no arredondamento padrão
- *   (meio para o par, como torch.round), limitado a [-127, 127]. Linhas repartidas entre as threads do host.
+ * @llmdoc `escala = amax(|linha|) / 127` em F32 (linha zero: `1,0`); `q = nearbyint(v / escala)` no arredondamento
+ *   meio-para-o-par limitado a `[-127, 127]`, ocupando `100%` da faixa de 8 bits sem ceifar outliers de canais de alta
+ *   variância (`q_proj`, `k_proj`, `gdn`, `hc`, `lm_head`, `shared_expert`). Linhas repartidas entre as threads do host.
  */
 inline void quantizar_int8_canal(const uint16_t* bf16,uint64_t n,uint64_t k,uint64_t passo,int8_t* q,float* escala) {
     const uint32_t nt=std::max(1u,std::min(16u,std::thread::hardware_concurrency()));
@@ -737,19 +847,36 @@ inline void quantizar_int8_canal(const uint16_t* bf16,uint64_t n,uint64_t k,uint
     auto faixa=[&](uint64_t a,uint64_t z) {
         for(uint64_t r=a;r<z;++r) {
             const uint16_t* l=bf16+r*k;
-            float amax=0;
+            float amax=0.0f;
+            bool linha_finita=true;
             for(uint64_t j=0;j<k;++j) {
-                const uint32_t b=uint32_t(l[j])<<16;float v;std::memcpy(&v,&b,4);
-                if(!std::isfinite(v)) nao_finito=true;
-                amax=std::max(amax,std::fabs(v));
+                const uint32_t b=uint32_t(l[j])<<16;
+                float v;
+                std::memcpy(&v,&b,4);
+                if(!std::isfinite(v)) { nao_finito=true; linha_finita=false; }
+                const float av=std::fabs(v);
+                if(av>amax) amax=av;
             }
-            const float s=amax>0 ? amax/127.0f : 1.0f;
+            int8_t* const dst_q=q+r*passo;
+            if(!linha_finita || amax==0.0f) {
+                escala[r]=1.0f;
+                std::memset(dst_q,0,size_t(passo));
+                continue;
+            }
+            const float s=amax/127.0f;
+            if(!std::isfinite(s) || s<=0.0f) {
+                escala[r]=1.0f;
+                std::memset(dst_q,0,size_t(passo));
+                continue;
+            }
             escala[r]=s;
             for(uint64_t j=0;j<k;++j) {
-                const uint32_t b=uint32_t(l[j])<<16;float v;std::memcpy(&v,&b,4);
-                q[r*passo+j]=int8_t(std::min(127.0f,std::max(-127.0f,std::nearbyint(v/s))));
+                const uint32_t b=uint32_t(l[j])<<16;
+                float v;
+                std::memcpy(&v,&b,4);
+                dst_q[j]=int8_t(std::min(127.0f,std::max(-127.0f,__builtin_nearbyintf(v/s))));
             }
-            std::memset(q+r*passo+k,0,size_t(passo-k));
+            std::memset(dst_q+k,0,size_t(passo-k));
         }
     };
     std::vector<std::thread> ts;
@@ -760,7 +887,7 @@ inline void quantizar_int8_canal(const uint16_t* bf16,uint64_t n,uint64_t k,uint
 }
 
 /**
- * Quantiza uma matriz BF16 em MXFP4 denso por bloco de 32 elementos ao longo de K (OCP MXFP4: E2M1 + escala E8M0).
+ * Quantiza uma matriz BF16 em MXFP4 denso por bloco de 32 elementos ao longo de K (OCP MXFP4: E2M1 + escala E8M0 ótima por MSE).
  *
  * @param bf16 elementos BF16 [linhas, k]
  * @param linhas linhas da matriz
@@ -769,13 +896,17 @@ inline void quantizar_int8_canal(const uint16_t* bf16,uint64_t n,uint64_t k,uint
  * @param saida_escala recebe U8 [linhas, k/32] com a escala E8M0 de cada bloco de 32
  * @return void
  * @throws std::runtime_error: k não múltiplo positivo de 32 ou valor BF16 não finito
- * @llmdoc Para cada bloco de 32 elementos: se max_abs == 0, grava escala 0 e 16 bytes zero; caso contrário escolhe o
- *   menor expoente E8M0 tal que max_abs / 2^(e8m0-127) <= 6,0 (limitado a [0, E8M0_MAXIMO_KERNEL]) e arredonda cada
- *   elemento dividido pela escala para o código E2M1 mais próximo com empate para o código par (ties-to-even),
- *   canonicalizando -0,0 (0x8) para +0,0 (0x0) sempre que mag == 0.
+ * @llmdoc Para cada bloco de 32 elementos: se `max_abs == 0`, grava escala 0 e 16 bytes zero; caso contrário calcula
+ *   `e8m0_ceil` (menor expoente sem saturação, limitado a `[0, E8M0_MAXIMO_KERNEL]`) e avalia `e8m0_ceil` contra
+ *   `e8m0_ceil - 1` quando `max_abs <= 7,25 * 2^(e8m0_ceil - 1 - 127)` (faixa de salto de oitava onde abaixo de
+ *   `7,0 * esc` a reconstrução do outlier `3,0 * esc_ceil == 6,0 * esc` é idêntica e os demais 31 pesos ganham grade `2x` mais fina
+ *   sem ceifamento destrutivo de canais de alta variância), quantizando aos níveis E2M1 com empate para o código par
+ *   (ties-to-even, canonicalizando `-0,0 -> +0,0`) e escolhendo o candidato de menor erro quadrático `sum_i (x_i - q_i)^2`
+ *   (em empate prefere `e8m0_ceil`).
  */
 inline void quantizar_bf16_mxfp4_bloco32(const uint16_t* bf16,uint64_t linhas,uint64_t k,
                                          std::vector<uint8_t>& saida_peso,std::vector<uint8_t>& saida_escala) {
+    static constexpr float NIVEIS_E2M1[8]={0.0f,0.5f,1.0f,1.5f,2.0f,3.0f,4.0f,6.0f};
     if(!k || k%32!=0)
         throw std::runtime_error("quantizar_bf16_mxfp4_bloco32 requires k to be a positive multiple of 32: k="+std::to_string(k));
     const uint64_t blocos_k=k/32;
@@ -786,8 +917,9 @@ inline void quantizar_bf16_mxfp4_bloco32(const uint16_t* bf16,uint64_t linhas,ui
     const uint32_t nt=linhas<64 ? 1u : std::max(1u,std::min(16u,std::thread::hardware_concurrency()));
     std::atomic<bool> nao_finito{false};
     auto faixa=[&](uint64_t a,uint64_t z) {
-        float x[32];
-        uint8_t c[32];
+        float x[32]{};
+        uint8_t melhor_c[32]{};
+        uint8_t cand_c[32]{};
         for(uint64_t r=a;r<z;++r) {
             const uint16_t* linha_bf16=bf16+r*k;
             uint8_t* linha_peso=saida_peso.data()+r*bytes_linha;
@@ -795,17 +927,18 @@ inline void quantizar_bf16_mxfp4_bloco32(const uint16_t* bf16,uint64_t linhas,ui
             for(uint64_t g=0;g<blocos_k;++g) {
                 const uint16_t* bloco=linha_bf16+g*32;
                 float max_abs=0.0f;
+                bool bloco_finito=true;
                 for(uint32_t i=0;i<32;++i) {
                     const uint32_t bits=uint32_t(bloco[i])<<16;
                     float v;
                     std::memcpy(&v,&bits,4);
-                    if(!std::isfinite(v)) nao_finito=true;
+                    if(!std::isfinite(v)) { nao_finito=true; bloco_finito=false; }
                     x[i]=v;
                     const float av=std::fabs(v);
                     if(av>max_abs) max_abs=av;
                 }
                 uint8_t* dst_peso=linha_peso+g*16;
-                if(max_abs==0.0f) {
+                if(!bloco_finito || max_abs==0.0f) {
                     linha_escala[g]=0;
                     std::memset(dst_peso,0,16);
                     continue;
@@ -813,26 +946,55 @@ inline void quantizar_bf16_mxfp4_bloco32(const uint16_t* bf16,uint64_t linhas,ui
                 uint32_t bits_max=0;
                 std::memcpy(&bits_max,&max_abs,4);
                 const int exp_max=int((bits_max>>23)&0xFFu)-127;
-                const int exp_s=(max_abs>6.0f*std::ldexp(1.0f,exp_max-2)) ? (exp_max-1) : (exp_max-2);
-                const uint8_t e8m0=uint8_t(std::clamp(exp_s+127,0,int(E8M0_MAXIMO_KERNEL)));
-                linha_escala[g]=e8m0;
-                const float inv_esc=std::ldexp(1.0f,127-int(e8m0));
-                for(uint32_t i=0;i<32;++i) {
-                    const float v=x[i]*inv_esc;
-                    const uint8_t sinal=(v<0.0f) ? 8u : 0u;
-                    const float av=std::fabs(v);
-                    uint8_t mag=7u;
-                    if(av<=0.25f) mag=0u;
-                    else if(av<0.75f) mag=1u;
-                    else if(av<=1.25f) mag=2u;
-                    else if(av<1.75f) mag=3u;
-                    else if(av<=2.5f) mag=4u;
-                    else if(av<3.5f) mag=5u;
-                    else if(av<=5.0f) mag=6u;
-                    c[i]=(mag==0u) ? 0u : uint8_t(sinal|mag);
+                const int exp_s_ceil=(max_abs>6.0f*std::ldexp(1.0f,exp_max-2)) ? (exp_max-1) : (exp_max-2);
+                const uint8_t e8m0_ceil=uint8_t(std::clamp(exp_s_ceil+127,0,int(E8M0_MAXIMO_KERNEL)));
+                uint8_t cands[2]={
+                    e8m0_ceil,
+                    uint8_t(e8m0_ceil>0u ? (e8m0_ceil-1u) : 0u)
+                };
+                const uint32_t n_cands=(cands[1]!=cands[0]) ? 2u : 1u;
+
+                uint8_t melhor_e8m0=e8m0_ceil;
+                float melhor_mse=INFINITY;
+                for(uint32_t ci=0;ci<n_cands;++ci) {
+                    const uint8_t cand=cands[ci];
+                    const float esc=std::ldexp(1.0f,int(cand)-127);
+                    if(ci>0u && max_abs>7.25f*esc) continue;
+                    const float inv_esc=std::ldexp(1.0f,127-int(cand));
+                    float mse=0.0f;
+                    for(uint32_t i=0;i<32;++i) {
+                        const float v=x[i]*inv_esc;
+                        const uint8_t sinal=(v<0.0f) ? 8u : 0u;
+                        const float av=std::fabs(v);
+                        uint8_t mag=7u;
+                        if(av<=0.25f) mag=0u;
+                        else if(av<0.75f) mag=1u;
+                        else if(av<=1.25f) mag=2u;
+                        else if(av<1.75f) mag=3u;
+                        else if(av<=2.5f) mag=4u;
+                        else if(av<3.5f) mag=5u;
+                        else if(av<=5.0f) mag=6u;
+                        cand_c[i]=(mag==0u) ? 0u : uint8_t(sinal|mag);
+                        const float q_abs=NIVEIS_E2M1[mag]*esc;
+                        const float q_val=(sinal!=0u) ? -q_abs : q_abs;
+                        const float diff=x[i]-q_val;
+                        mse+=diff*diff;
+                    }
+                    if(mse<melhor_mse) {
+                        melhor_mse=mse;
+                        melhor_e8m0=cand;
+                        std::memcpy(melhor_c,cand_c,32);
+                    }
                 }
+                if(!std::isfinite(melhor_mse)) {
+                    nao_finito=true;
+                    linha_escala[g]=0;
+                    std::memset(dst_peso,0,16);
+                    continue;
+                }
+                linha_escala[g]=melhor_e8m0;
                 for(uint32_t b=0;b<16;++b) {
-                    dst_peso[b]=uint8_t((c[2*b]&0xFu)|((c[2*b+1]&0xFu)<<4));
+                    dst_peso[b]=uint8_t((melhor_c[2*b]&0xFu)|((melhor_c[2*b+1]&0xFu)<<4));
                 }
             }
         }
@@ -1013,6 +1175,17 @@ void transformar_tensor(const TensorCru& x,const Destino& d,const uint8_t* cru,A
             }
             quantizar_bf16_mxfp4_bloco32(fonte_bf16,n_pad,k,area.saida,area.escala_u8);
             ladrilhar_densa_mxfp4_n16(area.saida.data(),area.escala_u8.data(),n_pad,k,d.passo,area.permutada,area.escala_permutada_u8);
+            subir(d.banco,d.desl,area.permutada.data(),area.permutada.size());
+            subir(d.banco_escala,d.desl_escala,area.escala_permutada_u8.data(),area.escala_permutada_u8.size());
+            return;
+        }
+        case Transformacao::MXFP4_EXPERT_BF16: {
+            const uint64_t linhas=x.forma[0],k=x.forma[1];
+            quantizar_bf16_mxfp4_bloco32(reinterpret_cast<const uint16_t*>(cru),linhas,k,area.saida,area.escala_u8);
+            area.permutada.resize(area.saida.size());
+            area.escala_permutada_u8.resize(area.escala_u8.size());
+            ladrilhar_bloco(area.saida.data(),linhas,k,d.lanes,false,area.permutada.data());
+            ladrilhar_bloco(area.escala_u8.data(),linhas,k,d.lanes,true,area.escala_permutada_u8.data());
             subir(d.banco,d.desl,area.permutada.data(),area.permutada.size());
             subir(d.banco_escala,d.desl_escala,area.escala_permutada_u8.data(),area.escala_permutada_u8.size());
             return;

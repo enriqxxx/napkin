@@ -1,15 +1,59 @@
 # NAPKIN benchmarks
 
 How fast NAPKIN reads a prompt and writes an answer on an AMD Ryzen AI Max+ 395, in **tokens per second**.
-This page has the current version, **v2.9.0**, including native Linux (`93 W`), Windows 11 (`93 W` Cold, Hot and Follow-up),
-**`--eco-mode` (`< 40 W`) with live GPU/SoC temperatures and fan speed**, and what changed from `v2.8.0`.
+This page covers **`Qwen4-35B-A3B v2` in v2.10.0** (Windows 11 `93 W` symmetric `A-B-B-A` Normal vs `--fast` and official `HumanEval`), alongside the full three-model **v2.9.0** suites on native Linux (`93 W`), Windows 11 (`93 W` Cold, Hot and Follow-up) and
+**`--eco-mode` (`< 40 W`) with live GPU/SoC temperatures and fan speed**, plus what changed from `v2.8.0`.
 The earlier versions are in the [history](benchmarks/HISTORY.md).
 
+- [Qwen4-35B-A3B v2 (Windows 11, 93 W A-B-B-A & HumanEval): Normal vs `--fast`](#qwen4-35b-a3b-v2-windows-11-93-w-a-b-b-a--humaneval-normal-vs---fast)
 - [Speed of v2.9.0 (Native Linux, 93 W)](#speed-of-v290-native-linux-93-w)
 - [Windows 11 (93 W): Cold, Hot, Follow-up (+100 tokens) and B=4](#windows-11-93-w-cold-hot-follow-up-100-tokens-and-b4)
 - [Eco mode (`--eco-mode`, 36 W cap): Speed, Thermals & Acoustics](#eco-mode---eco-mode-36-w-cap-speed-thermals--acoustics)
 - [What changed from v2.8.0](#what-changed-from-v280)
 - [How the numbers were measured](#how-the-numbers-were-measured)
+
+---
+
+## Qwen4-35B-A3B v2 (Windows 11, 93 W A-B-B-A & HumanEval): Normal vs `--fast`
+
+Measured on **Windows 11** (`93 W` SPL/sPPT/fPPT via `com_93w.sh`, Ryzen AI Max+ 395 128 GB / 64 GB UMA, ROCm 10.3, XRT `32.0.20102.4480`, **XDNA 2 NPU active on all 40 layers in both modes**) over the **`v2` checkpoint** (`shared_expert` preserved in BF16 on disk and run in per-channel `INT8` on GPU / lossless `bfp16ebs8` on NPU, direct `FP32 -> FP8` Engram LUT, `100% MXFP4 + Delta-E8M0` MTP, `Int8-6b-Patch` `0 ULP` in Normal and MSE-optimal `E8M0` in `--fast`).
+
+Each throughput cell below is the median of two symmetric **4-leg `A-B-B-A`** runs (`A1 -> B1 -> B2 -> A2`, comparing the Frentes 1–4 `v2` baseline against the complete Frente 5 `δ = 0` engine, with `NAPKIN_PREAQUECER_TABELA_ENGRAM=0` so **Cold** and **Hot** Engram states are measured independently without background prefetch):
+
+- **Prefill Cold:** Windows file cache purged before resident load (`cached_tokens = 0`, Engram read from NVMe).
+- **Prefill Hot:** Engram pages warm in Windows standby RAM, **no KV prefix reuse** (`cached_tokens = 0`).
+- **100% `δ = 0` greedy parity:** both Normal and `--fast` matched token-for-token (`SHA-256` identical) across intra-arm and inter-arm `T = 0` Prose, `T = 0` Code, and `M = 1 / logprobs` checks.
+
+### Symmetric 4-Leg `A-B-B-A` Summary (`93 W`, Windows 11, `Qwen4-35B-A3B v2`)
+
+| Metric (mean of Prose & Code unless noted) | Normal (`gdn_mxfp4=0`, 100% NPU INT8)<br>v2 Base → **v2 + Frente 5** | `--fast` (`gdn_mxfp4=3`, 100% NPU)<br>v2 Base → **v2 + Frente 5** |
+| :--- | :---: | :---: |
+| **Resident GPU weights (`VRAM`)** | 19.53 → **19.14 GiB** (`−2.00%` / `−400 MiB`) | 19.02 → **18.63 GiB** (`−2.05%` / `−400 MiB`) |
+| **Pinned XRT NPU host RAM (`BO_XRT_E3`, 128 GB)** | **12.49 GiB** (`4.77 GiB` on 64 GB · `3.72 GiB` on 48 GB) | **12.49 GiB** (`−8.44 GiB` vs v2.9.0 `20.93 GiB`) |
+| **Prefill Cold · 4,096 tokens** (`Prose / Code`) | 3,475 → **3,618 tok/s** (`+4.10%`; `3,490 / 3,745`) | 3,590 → **3,617 tok/s** (`+0.74%`; `3,530 / 3,703`) |
+| **Prefill Cold · 8,192 tokens** (`Prose / Code`) | 3,771 → **3,906 tok/s** (`+3.57%`; `3,772 / 4,040`) | 3,883 → **3,917 tok/s** (`+0.86%`; `3,786 / 4,048`) |
+| **Prefill Cold · 16,384 tokens** (`Prose / Code`) | 3,977 → **4,039 tok/s** (`+1.56%`; `4,024 / 4,054`) | 4,006 → **3,989 tok/s** (`−0.41%`; `3,962 / 4,016`) |
+| **Prefill Cold · 32,768 tokens** (`Prose / Code`) | 3,906 → **4,025 tok/s** (`+3.04%`; `4,014 / 4,036`) | 3,981 → **3,992 tok/s** (`+0.27%`; `3,966 / 4,017`) |
+| **Prefill Hot · 4,096 tokens** (`Prose / Code`) | 4,224 → **4,418 tok/s** (`+4.59%`; `4,449 / 4,386`) | 4,352 → **4,390 tok/s** (`+0.86%`; `4,424 / 4,356`) |
+| **Prefill Hot · 8,192 tokens** (`Prose / Code`) | 4,478 → **4,577 tok/s** (`+2.20%`; **`4,583`** `/ 4,571`) | 4,499 → **4,550 tok/s** (`+1.14%`; **`4,560`** `/ 4,540`) |
+| **Prefill Hot · 16,384 tokens** (`Prose / Code`) | 4,362 → **4,432 tok/s** (`+1.61%`; `4,440 / 4,425`) | 4,410 → **4,376 tok/s** (`−0.78%`; `4,346 / 4,405`) |
+| **Prefill Hot · 32,768 tokens** (`Prose / Code`) | 4,140 → **4,213 tok/s** (`+1.75%`; `4,249 / 4,176`) | 4,252 → **4,199 tok/s** (`−1.23%`; `4,228 / 4,170`) |
+| **Follow-up `+100` after `32k` (`client / engine TTFT`)** | `154.8 →` **`146.9 ms`** (`112.1 ms` engine) | **`144.2 ms`** (`111.5 ms` engine) |
+| **`M = 1 / logprobs` (`top_logprobs=5`, `Prose / Code`)** | 41.86 → **58.68 tok/s** (**`+40.18%`**; `56.03 /` **`61.31`**) | 45.13 → **61.10 tok/s** (**`+35.39%`**; `58.51 /` **`63.69`**) |
+| **`B = 1` Decode `T = 0` (`Prose / Code`)** | **119.91 / 172.79 tok/s** (`146.34` mean) | **126.44 / 173.57 tok/s** (`150.00` mean) |
+| **`B = 1` Decode `T = 0.7, top_p = 0.95` (`Prose / Code`)** | **96.66 / 140.17 tok/s** (`118.41` mean) | **111.25 / 151.01 tok/s** (`131.13` mean) |
+| **`B = 4` Concurrent (`2 Prose + 2 Code`, total)** | **205.72 tok/s** (`215.66` peak leg) | **225.80 tok/s** (`236.34` peak leg) |
+
+### Official `HumanEval` Accuracy (`164` Problems, `temperature = 0`, Clean Resident)
+
+| Configuration (`Qwen4-35B-A3B`, `max_tokens = 2048`, thinking off) | Passed / 164 | Pass@1 (`%`) | Aggregate `4`-Slot Throughput |
+| :--- | :---: | :---: | :---: |
+| `v2.9.0 --fast` (`shared_expert` MXFP4, double-rounded Engram LUT, max-abs E8M0) | `151 / 164` | `92.07%` | — |
+| **`v2 + Frente 5 --fast`** (`shared_expert` INT8 + direct `FP32->FP8` Engram + MSE `E8M0`) | **`153 / 164`** (`+2`) | **`93.29%`** | **`308.3 tok/s`** (`130.7 s`, `0` truncated) |
+| `v2.9.0 Normal` (`shared_expert` MXFP4, double-rounded Engram LUT) | `154 / 164` | `93.90%` | — |
+| **`v2 + Frente 5 Normal`** (`shared_expert` INT8 + direct `FP32->FP8` Engram + `Int8-6b-Patch` `0 ULP`) | **`156 / 164`** (`+2`) | **`95.12%`** | **`294.5 tok/s`** (`140.5 s`, `0` truncated) |
+
+---
 
 ## Speed of v2.9.0 (Native Linux, 93 W)
 
@@ -111,7 +155,7 @@ Measured on **Windows 11** (`93 W` SPL/sPPT/fPPT, `--fast`, `temperature 0`, thi
 
 ## Eco mode (`--eco-mode`, 36 W cap): Speed, Thermals & Acoustics
 
-`--eco-mode` caps package power under 40 W (**36 W** SPL/sPPT/fPPT, **35.0 W** sustained median — **−62% power** vs 93 W) while shifting extra MoE and dense projections onto the **~0.5 W XDNA 2 NPU** across all three engines. Measured on Windows 11 with live ADL2 PMLog and `xrt-smi` telemetry during sustained 16k and 32k prefill:
+On Windows 11 with G-Helper, `--eco-mode` caps package power under 40 W (**36 W** SPL/sPPT/fPPT, **35.0 W** sustained median — **−62% power** vs 93 W) while shifting extra MoE and dense projections onto the **~0.5 W XDNA 2 NPU** across all three engines. On native Linux it only shifts the work, with no power cap ([requirements](docs/GUIDE.md#eco-mode---eco-mode)). Measured on Windows 11 with live ADL2 PMLog and `xrt-smi` telemetry during sustained 16k and 32k prefill:
 
 ### Thermals, Power & Acoustics (`93 W` vs `--eco-mode 36 W`)
 
@@ -140,15 +184,24 @@ At **38% of the power**, Qwen4-35B-A3B still sustains **2,429 tok/s** prefill (*
 
 ## What changed from v2.8.0
 
-Direct comparison against the published **v2.8.0** HTTP `93 W` baseline ([benchmark history](benchmarks/HISTORY.md#v280-the-three-models-at-93-w)), in **tokens per second**:
+Comparison against the published **v2.8.0** HTTP `93 W` baseline ([benchmark history](benchmarks/HISTORY.md#v280-the-three-models-at-93-w)), in **tokens per second**. The two sides of the prefill rows ran like this:
+
+| | v2.8.0 | v2.9.0 |
+| :--- | :--- | :--- |
+| **System** | Windows 11 | Windows 11 and native Linux |
+| **NPU** | Not used (`--fast --no-npu`) | Active |
+| **Engram table (Qwen models)** | Cold: out of the Windows file cache before the model loads | Cold in the `4k`, `8k` and `32k` rows; warm in the `256k` row |
+| **Runs, `4k` to `32k`** | Median of three prompts | One run on Windows, median of three on Linux |
+
+A warm Engram cache alone makes the prefill of the Qwen models faster, so the warm numbers of the sections above have no gain against v2.8.0. On Linux the cold rows read the Engram table from a USB SSD, and a cold run depends on the disk and the system, so they have no gain either. At `256k` the state of the cache hardly matters: Qwen4-35B-A3B reads `3,392` warm and `3,395` cold. Mistral 5 Nano has no Engram table.
 
 **Qwen3.8-Flash-Next**
 
 | Metric | v2.8.0 (Win 93 W) | v2.9.0 (Win 93 W) | v2.9.0 (Linux 93 W) | Gain vs v2.8.0 |
 | :--- | ---: | ---: | ---: | :---: |
-| Reading, 4k prompt | 1,682 | **2,090** | **2,004** | +24% Win / +19% Linux |
-| Reading, 8k prompt | 1,726 | **2,243** | **2,168** | +30% Win / +26% Linux |
-| Reading, 32k prompt | 1,749 | **2,122** | **2,094** | +21% Win / +20% Linux |
+| Reading, 4k prompt, cold Engram | 1,682 | **1,877** | 1,628 | +12% Win |
+| Reading, 8k prompt, cold Engram | 1,726 | **2,008** | 1,793 | +16% Win |
+| Reading, 32k prompt, cold Engram | 1,749 | **2,085** | 2,107 | +19% Win |
 | Reading, 256k prompt | 1,524 | — | **1,777** | +17% Linux |
 | Decode, prose (`B=1`) | 50.9 | **58.5** | 51.8 | +15% Win / +2% Linux |
 | Decode, code (`B=1`) | 75.7 | **79.1** | **77.9** | +4% Win / +3% Linux |
@@ -158,9 +211,9 @@ Direct comparison against the published **v2.8.0** HTTP `93 W` baseline ([benchm
 
 | Metric | v2.8.0 (Win 93 W) | v2.9.0 (Win 93 W) | v2.9.0 (Linux 93 W) | Gain vs v2.8.0 |
 | :--- | ---: | ---: | ---: | :---: |
-| Reading, 4k prompt | 3,417 | **4,454** | **4,505** | +30% Win / +32% Linux |
-| Reading, 8k prompt | 3,500 | **4,583** | **4,596** | +31% Win / +31% Linux |
-| Reading, 32k prompt | 3,507 | **4,282** | **4,333** | +22% Win / +24% Linux |
+| Reading, 4k prompt, cold Engram | 3,417 | **3,598** | 3,142 | +5% Win |
+| Reading, 8k prompt, cold Engram | 3,500 | **3,896** | 3,304 | +11% Win |
+| Reading, 32k prompt, cold Engram | 3,507 | **4,075** | 4,024 | +16% Win |
 | Reading, 256k prompt | 2,986 | — | **3,392** | +14% Linux |
 | Decode, prose (`B=1`) | 108.7 | **123.1** | 92.7 | +13% Win |
 | Decode, code (`B=1`) | 183.4 | 176.6 | 182.7 | −4% Win / same Linux |
@@ -179,12 +232,12 @@ Direct comparison against the published **v2.8.0** HTTP `93 W` baseline ([benchm
 | Four requests together, mixed | 150.7 | **153.5** | **152.2** | +2% Win / +1% Linux |
 
 - **Where the gain comes from:**
-  - **All three models now run full-layer zero-drain XDNA 2 NPU pipelines during prefill.** In v2.8.0 the NPU only covered part of layer 0 on Qwen and was unused on Mistral. In v2.9.0, Qwen4-35B-A3B and Qwen3.8-Flash-Next offload dense input projections, shared experts and QSA-window routed MoE batches across every layer; Mistral 5 Nano runs a Wave-576 lock-free quantizer and zero-drain NPU pipeline covering GDP, dense FFN, shared experts and 75% of DSA `wq` (100% in `--eco-mode`).
+  - **All three models now run full-layer zero-drain XDNA 2 NPU pipelines during prefill.** In v2.8.0 the NPU only covered part of layer 0 on Qwen and was unused on Mistral, and the baseline above ran with `--no-npu`. In v2.9.0, Qwen4-35B-A3B and Qwen3.8-Flash-Next offload dense input projections, shared experts and QSA-window routed MoE batches across every layer; Mistral 5 Nano runs a Wave-576 lock-free quantizer and zero-drain NPU pipeline covering GDP, dense FFN, shared experts and 75% of DSA `wq` (100% in `--eco-mode`).
   - **Flash-Next host memory optimization (`−7.07 GiB`):** sizing the shared/routed rings to the exact working window and allocating routed-MoE NPU pools only on QSA-active layers cut `BO_XRT_E3` from `19.12` to `12.05 GiB`, unlocking native `4 × 65,536` BF16 concurrent serving.
   - **Low-latency HTTP serving:** `TCP_NODELAY` + SSE flush in `llm-http-server`, persistent Engram prewarm pool, and fast Tekken/vision paths trimmed client-side TTFT overhead.
   - **Native Linux NPU support:** `amdxdna` userptr shared buffers (`xrt_linux.h`), firmware `1.1.2.65` support, and automatic VRAM→RAM overflow (`memoria_transbordo_linux.h`) bring full NPU prefill to native Linux.
 - **Output parity notes:**
-  - **Qwen4-35B-A3B** with `--fast` writes different text than v2.8.0 because additional dense projections moved from INT8 to MXFP4 ([layer layout](ARCHITECTURE.md#3-weight-precision-layout-normal-vs---fast)). Normal mode keeps those layers in INT8. We have not published accuracy benchmarks for this change.
+  - **Qwen4-35B-A3B** with `--fast` writes different text than v2.8.0 because additional dense projections moved from INT8 to MXFP4 ([layer layout](ARCHITECTURE.md#3-weight-precision-layout-normal-vs---fast)); Normal mode keeps those layers in INT8. Official `164`-problem HumanEval accuracy for both modes in `v2.10.0` (`v2`) is reported in the [first section above](#official-humaneval-accuracy-164-problems-temperature--0-clean-resident).
   - Note that the Windows `v2.9.0` `B=1`/`B=4` battery uses English prose and Code prompts only, while the `v2.8.0` and Linux `v2.9.0` suites include JSON, Code, Math and Prose.
 
 ---

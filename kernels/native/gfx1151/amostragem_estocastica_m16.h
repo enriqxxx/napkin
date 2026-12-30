@@ -263,6 +263,66 @@ __device__ __forceinline__ int32_t reduzir_max_cta_256(float val, int32_t id,
 }
 
 /**
+ * Acumula `+1` por lane ativa em `dst[balde]` via descascamento intra-wave em lockstep (`ballot_w32`, zero colisões
+ * entre lanes da mesma wave32 em LDS ou VRAM).
+ *
+ * @param dst histograma de destino (`uint32_t[256]` em LDS ou memória global)
+ * @param balde índice do balde (`0..255`) da lane
+ * @param ativo verdadeiro nas lanes que participam da contagem
+ * @return void
+ * @llmdoc Todas as 32 lanes percorrem `while (pend != 0u)` de forma uniforme na wave, garantindo `__shfl` sempre sobre
+ *   lane fonte ativa (`l0 = __ffs(pend) - 1`).
+ */
+__device__ __forceinline__ void acumular_hist_onda_sorteio(unsigned int* dst, uint32_t balde, bool ativo) {
+    const uint32_t lane = threadIdx.x & 31u;
+    uint32_t pend = __builtin_amdgcn_ballot_w32(ativo);
+    while (pend != 0u) {
+        const uint32_t l0 = uint32_t(__ffs(int(pend)) - 1);
+        const uint32_t b = __shfl(balde, int(l0), 32);
+        const uint32_t eq = pend & __builtin_amdgcn_ballot_w32(balde == b);
+        if (lane == l0) {
+            atomicAdd(&dst[b], uint32_t(__builtin_popcount(eq)));
+        }
+        pend &= ~eq;
+    }
+}
+
+/**
+ * Acumula `q` (`uint64_t` em ponto fixo `2^24`) por lane ativa em `dst[balde]` via descascamento intra-wave em lockstep
+ * (`ballot_w32`, soma inteira `100%` associativa e zero colisões intra-wave em LDS ou VRAM).
+ *
+ * @param dst vetor de massas (`unsigned long long[256]` em LDS ou memória global)
+ * @param balde índice do balde (`0..255`) da lane
+ * @param q massa em ponto fixo `2^24` da lane
+ * @param ativo verdadeiro nas lanes que participam da soma
+ * @return void
+ * @llmdoc Preserva associatividade exata `uint64_t` (`δ = 0`) independentemente do escalonamento das waves.
+ */
+__device__ __forceinline__ void acumular_massa_onda_sorteio(unsigned long long* dst,
+                                                            uint32_t balde,
+                                                            uint64_t q,
+                                                            bool ativo) {
+    const uint32_t lane = threadIdx.x & 31u;
+    uint32_t pend = __builtin_amdgcn_ballot_w32(ativo && q > 0ull);
+    while (pend != 0u) {
+        const uint32_t l0 = uint32_t(__ffs(int(pend)) - 1);
+        const uint32_t b = __shfl(balde, int(l0), 32);
+        const uint32_t eq = pend & __builtin_amdgcn_ballot_w32(balde == b);
+        uint64_t v = ((eq >> lane) & 1u) ? q : 0ull;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint32_t lo = __shfl_xor(uint32_t(v & 0xFFFFFFFFull), off, 32);
+            const uint32_t hi = __shfl_xor(uint32_t(v >> 32u), off, 32);
+            v += (uint64_t(hi) << 32u) | uint64_t(lo);
+        }
+        if (lane == l0 && v > 0ull) {
+            atomicAdd(&dst[b], static_cast<unsigned long long>(v));
+        }
+        pend &= ~eq;
+    }
+}
+
+/**
  * Reduz uma soma inteira `uint64_t` exata entre as 256 threads do CTA (8 waves32) via LDS (100% associativa).
  *
  * @param soma soma local da thread
@@ -391,9 +451,7 @@ __device__ inline int32_t amostrar_nucleo_m16(const Fonte& fonte, const ParamAmo
             for (uint32_t i = tid; i < total; i += 256u) {
                 const uint32_t tk = fonte.token(i);
                 const uint32_t ch = chave_ord_u32_amostragem(logits[tk]);
-                if ((ch & masc) == pref) {
-                    atomicAdd(&lds_balde.hist[(ch >> shift) & 0xFFu], 1u);
-                }
+                acumular_hist_onda_sorteio(lds_balde.hist, (ch >> shift) & 0xFFu, (ch & masc) == pref);
             }
             __syncthreads();
             if (tid == 0u) {
@@ -449,11 +507,9 @@ __device__ inline int32_t amostrar_nucleo_m16(const Fonte& fonte, const ParamAmo
                     const uint32_t tk = fonte.token(i);
                     const float z = logits[tk];
                     const uint32_t ch = chave_ord_u32_amostragem(z);
-                    if (ch >= limiar_k && (ch & masc) == pref) {
-                        const unsigned long long q =
-                            static_cast<unsigned long long>(uint64_t(expf((z - max_z) * inv_t) * ESCALA_MASSA + 0.5f));
-                        if (q > 0ull) atomicAdd(&lds_balde.massa_u64[(ch >> shift) & 0xFFu], q);
-                    }
+                    const bool ok = (ch >= limiar_k) && ((ch & masc) == pref);
+                    const uint64_t q = ok ? uint64_t(expf((z - max_z) * inv_t) * ESCALA_MASSA + 0.5f) : 0ull;
+                    acumular_massa_onda_sorteio(lds_balde.massa_u64, (ch >> shift) & 0xFFu, q, ok);
                 }
                 __syncthreads();
                 if (tid == 0u) {

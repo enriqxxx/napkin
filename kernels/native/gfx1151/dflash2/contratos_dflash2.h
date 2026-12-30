@@ -85,7 +85,7 @@ inline constexpr bool BLOCO_CAUSAL_DF2 = !MODELO_FLASH_NEXT;
 /** Base RoPE NeoX do proponente (`10_000` no Flash-Next, `10_000_000` no Qwen4). */
 inline constexpr float ROPE_THETA_DF2 = MODELO_FLASH_NEXT ? 10000.0f : 10000000.0f;
 /** Passo log2 da frequência RoPE (`-log2(theta) / (head_dim / 2)`). */
-inline constexpr float ROPE_PASSO_LOG2_DF2 = MODELO_FLASH_NEXT ? -0.207621652f : -0.363337891f;
+inline constexpr float ROPE_PASSO_LOG2_DF2 = MODELO_FLASH_NEXT ? -0.207621652f : -0.363335885f;
 /** Modo de captura dos 5 taps: `true` = média FP32 dos 4 ramos HC pós-MoE (Flash-Next); `false` = `hc_mix` (Qwen4). */
 inline constexpr bool TAP_MODO_HC_MEAN_DF2 = MODELO_FLASH_NEXT;
 
@@ -195,15 +195,15 @@ struct ControlePassoDFlash2Dev {
 /**
  * Estado da máquina reativa `DFlash2 ↔ MTP3` guiada por streak de alta confiança.
  *
- * @llmdoc Política calibrada pelos tempos reais medidos na LPDDR5X do Ryzen AI Max+ 395 (85 W):
- *   - `MTP3_AGUARDANDO` (inicial): executa MTP3 (`T=4`) sem passos cegos de abertura nem sondas em prosa;
+ * @llmdoc Política parametrizada por `ConfigHistereseDFlash2` conforme o breakeven físico do modelo alvo:
+ *   - `MTP3_AGUARDANDO` (inicial): executa MTP3 (`T=4`) sem passos cegos de abertura nem sondas em texto livre;
  *     os 5 taps HC são acumulados de forma preguiçosa (cópia D2D leve) e descarregados em lote único ao ativar.
- *   - `DFLASH2_ATIVO`: ativado por `ativar_por_streak()` na sonda de abertura quando `streakAlta >= 1` (após `1`
- *     passo MTP3 `3/3`, com corte em `1` passo se `comprometidos <= 2`) e nas reentradas seguintes quando
- *     `streakAlta >= 2` (substituindo o draft neural `T=8` de ~12,8 ms pelo DFlash2 MXFP4 de ~3,5 ms). Permanece
- *     ativo enquanto `AL >= al_min` (4,30) sobre a janela deslizante (`janela_min = 4`), saindo na sonda de abertura
- *     se o 1º passo tiver `comprometidos <= 2`, após `baixos_saida = 2` passos seguidos `<= 2` ou quando `AL < al_min`
- *     ao completar `janela_min`, com backoff exponencial `16 → 32 → 64 → 96`.
+ *   - `DFLASH2_ATIVO`: ativado por `ativar_por_streak()` na sonda de abertura quando `streakAlta >= streak_abertura`
+ *     (com corte em `1` passo se `comprometidos <= piso_sonda_inicial`) e nas reentradas seguintes quando
+ *     `streakAlta >= streak_reentrada` (substituindo o draft neural sequencial `T=8` pelo DFlash2 MXFP4 paralelo).
+ *     Permanece ativo enquanto `AL >= al_min` sobre a janela deslizante (`janela_min`), saindo na sonda inicial se o
+ *     1º passo tiver `comprometidos <= piso_sonda_inicial`, após `baixos_saida` passos seguidos `<= piso_passo_baixo`
+ *     ou quando `AL < al_min` ao completar `janela_min`, com backoff exponencial `cooldown_base → ... → cooldown_max`.
  *   - Rewind SWA-2048: `recuar_swa(nova_pos)` atualiza o cursor lógico em O(1) dentro de `JANELA_SWA_DF2`.
  */
 enum class ModoEspeculacaoDF2 : int32_t {
@@ -213,11 +213,15 @@ enum class ModoEspeculacaoDF2 : int32_t {
 
 /** Configuração imutável da política reativa `DFlash2 ↔ MTP3`. */
 struct ConfigHistereseDFlash2 {
-    float al_min = 4.30f;          ///< Corte físico de breakeven na LPDDR5X do 395 (`passo_T8 / passo_T4 ≈ 1,39×`)
-    int32_t janela_min = 4;        ///< Mínimo de passos em `DFLASH2_ATIVO` antes de avaliar `AL < al_min`
-    int32_t baixos_saida = 2;      ///< Passos consecutivos com `comprometidos <= 2` para saída imediata
-    int32_t cooldown_base = 16;    ///< Passos MTP3 mínimos de espera após rebaixamento (backoff exponencial 16→32→64→96)
-    int32_t cooldown_max = 96;     ///< Teto de passos MTP3 de espera após rebaixamentos consecutivos em prosa/texto livre
+    float al_min = 4.30f;               ///< Corte físico de breakeven na LPDDR5X (`passo_T8 / passo_T4 * AL_MTP3`)
+    int32_t janela_min = 4;             ///< Mínimo de passos em `DFLASH2_ATIVO` antes de avaliar `AL < al_min`
+    int32_t baixos_saida = 2;           ///< Passos consecutivos com `comprometidos <= piso_passo_baixo` para saída imediata
+    int32_t cooldown_base = 16;         ///< Passos MTP3 mínimos de espera após rebaixamento (backoff exponencial)
+    int32_t cooldown_max = 96;          ///< Teto de passos MTP3 de espera após rebaixamentos consecutivos em texto livre
+    int32_t streak_abertura = 1;        ///< Passos MTP3 `3/3` consecutivos exigidos na sonda de abertura da requisição
+    int32_t streak_reentrada = 2;       ///< Passos MTP3 `3/3` consecutivos exigidos nas reentradas após cooldown
+    int32_t piso_sonda_inicial = 2;     ///< Na sonda de abertura, sai em 1 passo se `comprometidos <= piso_sonda_inicial`
+    int32_t piso_passo_baixo = 2;       ///< Limiar `comprometidos <= piso_passo_baixo` contabilizado em `baixos_seguidos_`
 };
 
 /**
@@ -278,10 +282,8 @@ public:
     }
 
     /**
-     * Indica se o controlador pode ativar `DFLASH2_ATIVO` no passo corrente: na abertura da requisição
-     * (`sonda_abertura_pendente_ == true`) basta `1` passo MTP3 com `3/3` (`streak_alta >= 1`, evitando passo cego
-     * em prosa e evitando bloqueio de cooldown na escolha do esquema inicial); nas reentradas posteriores exige
-     * `streak_alta >= 2`.
+     * Indica se o controlador pode ativar `DFLASH2_ATIVO` no passo corrente conforme `streak_abertura` na abertura
+     * (`sonda_abertura_pendente_ == true`) e `streak_reentrada` nas reentradas posteriores.
      *
      * @param streak_alta contagem de passos MTP3 consecutivos com aceitação máxima (`3/3`)
      * @return bool true quando fora de cooldown e autorizado pelo limiar de streak vigente
@@ -289,12 +291,13 @@ public:
      *   em `registrar_passo_dflash2`) julga a permanência imediata.
      */
     bool pode_ativar_passo(int32_t streak_alta) const noexcept {
-        return pode_ativar_por_streak() && (sonda_abertura_pendente_ ? (streak_alta >= 1) : (streak_alta >= 2));
+        return pode_ativar_por_streak() &&
+               (sonda_abertura_pendente_ ? (streak_alta >= cfg_.streak_abertura) : (streak_alta >= cfg_.streak_reentrada));
     }
 
     /**
-     * Ativa `DFLASH2_ATIVO` na sonda de abertura pós-prefill ou reativamente quando o MTP3 entra em zona de alta
-     * previsibilidade (`streakAlta >= 2`) e o período de cooldown pós-rebaixamento já expirou.
+     * Ativa `DFLASH2_ATIVO` na sonda de abertura pós-prefill ou reativamente quando o MTP3 atinge o limiar configurado
+     * (`cfg_.streak_abertura` ou `cfg_.streak_reentrada`) e o período de cooldown pós-rebaixamento já expirou.
      *
      * @return void
      * @llmdoc Consome `sonda_abertura_pendente_` e reinicia a janela deslizante de avaliação de `AL`.
@@ -383,17 +386,19 @@ public:
      *
      * @param tokens_comprometidos quantidade de tokens aceitos + bônus neste passo (`1..8`)
      * @return ModoEspeculacaoDF2 estado resultante (`DFLASH2_ATIVO` ou `MTP3_AGUARDANDO`)
-     * @llmdoc Sai imediatamente na sonda de abertura (`em_sonda_abertura_`) se o 1º passo comprometer `<= 2` tokens,
-     *   nas demais janelas se houver `baixos_saida` (2) passos seguidos `<= 2`, ou se `AL < al_min` após `janela_min`
-     *   (4) passos; acima de `al_min`, permanece em `DFLASH2_ATIVO` com janela deslizante.
+     * @llmdoc Sai imediatamente na sonda de abertura (`em_sonda_abertura_`) se o 1º passo comprometer
+     *   `<= cfg_.piso_sonda_inicial` tokens, nas demais janelas se houver `cfg_.baixos_saida` passos seguidos
+     *   `<= cfg_.piso_passo_baixo`, ou se `AL < cfg_.al_min` após `cfg_.janela_min` passos; acima de `cfg_.al_min`,
+     *   permanece em `DFLASH2_ATIVO` com janela deslizante.
      */
     ModoEspeculacaoDF2 registrar_passo_dflash2(int32_t tokens_comprometidos) noexcept {
         ++passos_janela_;
         tokens_janela_ += tokens_comprometidos;
-        baixos_seguidos_ = (tokens_comprometidos <= 2) ? (baixos_seguidos_ + 1) : 0;
+        baixos_seguidos_ = (tokens_comprometidos <= cfg_.piso_passo_baixo) ? (baixos_seguidos_ + 1) : 0;
 
         if (modo_ == ModoEspeculacaoDF2::DFLASH2_ATIVO) {
-            const bool falha_sonda_inicial = (em_sonda_abertura_ && passos_janela_ == 1 && tokens_comprometidos <= 2);
+            const bool falha_sonda_inicial =
+                (em_sonda_abertura_ && passos_janela_ == 1 && tokens_comprometidos <= cfg_.piso_sonda_inicial);
             em_sonda_abertura_ = false;
             const bool queda_brusca = baixos_seguidos_ >= cfg_.baixos_saida;
             const bool janela_cheia = passos_janela_ >= cfg_.janela_min;

@@ -940,17 +940,16 @@ class TestesMotorReal(unittest.TestCase):
         self.assertEqual(eventos[-1]["reason"], "tool_call")
 
     def test_chamada_cortada_por_max_tokens_cai_para_texto(self):
-        """Chamada sem fechar no fim volta como texto, com motivo max_tokens e diagnóstico no `fim`.
+        """Chamada sem fechar no fim não chega ao cliente, nem como texto; o `fim` traz max_tokens e o diagnóstico.
 
         @return None
-        @llmdoc O texto devolvido é exatamente o que o motor gerou.
         """
         self.residente.resposta = CHAMADA_LER
         motor = self.criar()
         eventos = list(motor.generate(pedido(tools=FERRAMENTAS_REAL, max_tokens=20)))
         self.assertEqual(eventos[-1]["reason"], "max_tokens", eventos[-1])
-        self.assertEqual(texto_de(eventos), CHAMADA_LER[:20])
-        self.assertEqual(eventos[-1]["tool_diagnostics"], ["call cut by the output limit"])
+        self.assertEqual(texto_de(eventos), "")
+        self.assertEqual(eventos[-1]["tool_diagnostics"], ["truncated_tool_call"])
         self.assertFalse(any(e["type"] == "tool_call" for e in eventos))
 
     def test_contar_tokens_com_ferramentas(self):

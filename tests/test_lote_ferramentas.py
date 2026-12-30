@@ -146,14 +146,12 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
         fim_b = resultados["b"][-1]
         self.assertEqual(chamadas_de(resultados["b"]), [("ler", {"caminho": "/b", "linhas": "3"})])
         self.assertEqual((fim_b["reason"], tmr.texto_de(resultados["b"])), ("tool_call", PREENCHIMENTO.rstrip()))
-        self.assertEqual(len(fim_b["tool_diagnostics"]), 1)
-        self.assertIn("'ler'", fim_b["tool_diagnostics"][0])
+        self.assertEqual(fim_b["tool_diagnostics"], ["unknown_function"])
 
         fim_c = resultados["c"][-1]
         self.assertEqual(chamadas_de(resultados["c"]), [("buscar", {"termo": "vagas"})])
         self.assertEqual(fim_c["reason"], "tool_call")
-        self.assertEqual(fim_c["tool_diagnostics"],
-                         ["call of function 'buscar' discarded: the request accepts at most one call"])
+        self.assertEqual(fim_c["tool_diagnostics"], ["parallel_call_rejected"])
 
         fim_d = resultados["d"][-1]
         self.assertEqual(chamadas_de(resultados["d"]), [])
@@ -312,8 +310,7 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
         self.assertEqual([(linha["status"], linha["reason"]) for linha in registro.linhas],
                          [(200, "tool_call"), (200, "tool_call")])
         diagnosticos = [linha.get("tool_diagnostics") for linha in registro.linhas]
-        self.assertEqual(sorted(diagnosticos, key=lambda d: d is None),
-                         [["call of function 'buscar' discarded: the request accepts at most one call"], None])
+        self.assertEqual(sorted(diagnosticos, key=lambda d: d is None), [["parallel_call_rejected"], None])
         self.assertTrue(all(linha["slot"] in range(4) for linha in registro.linhas), registro.linhas)
         self.assertEqual(len(self.residente.trocas), 1)
 
@@ -342,7 +339,11 @@ class TestesFerramentasLoteSimulado(unittest.TestCase):
         self.motor.condutor.parar(tl.PRAZO_S)
 
     def test_contagem_e_geracao_com_ferramentas(self):
-        """Ferramentas e prefixo forçado entram no prompt; a contagem é igual ao `tokens_prompt` da geração."""
+        """Ferramentas e prefixo forçado entram no prompt; a contagem é igual ao `tokens_prompt` da geração.
+
+        @llmdoc A saída simulada nunca traz a chamada: com a ferramenta livre é uma resposta em texto; com a ferramenta
+                obrigatória, termina em `invalid_tool_call`.
+        """
         escolha = {"type": "specific", "name": "ler"}
         sem = self.motor.count_tokens(tl.pedido_lote("leia", "s"))
         com = self.motor.count_tokens(tl.pedido_lote("leia", "s", tools=tmr.FERRAMENTAS_REAL))
@@ -350,13 +351,13 @@ class TestesFerramentasLoteSimulado(unittest.TestCase):
                                                             tool_choice=escolha))
         self.assertLess(sem, com)
         self.assertLess(com, forcada)
-        for extra, esperado in (({"tools": tmr.FERRAMENTAS_REAL}, com),
-                                ({"tools": tmr.FERRAMENTAS_REAL, "tool_choice": escolha}, forcada)):
+        for extra, esperado, fim in (
+                ({"tools": tmr.FERRAMENTAS_REAL}, com, ("end", "end_turn")),
+                ({"tools": tmr.FERRAMENTAS_REAL, "tool_choice": escolha}, forcada, ("error", "invalid_tool_call"))):
             with self.subTest(escolha="tool_choice" in extra):
                 eventos = list(self.motor.generate(tl.pedido_lote("leia", "s", **extra)))
                 self.assertEqual(eventos[0]["prompt_tokens"], esperado)
-                self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
-                self.assertEqual(eventos[-1]["reason"], "end_turn")
+                self.assertEqual((eventos[-1]["type"], eventos[-1]["reason"]), fim, eventos[-1])
                 self.assertEqual(chamadas_de(eventos), [])
 
     def test_historico_e_recusas(self):

@@ -2,9 +2,9 @@
 
 Responsabilidades:
 - Decodificar a imagem recebida (`imagem_de_bytes`) só com o decodificador do Pillow do formato declarado,
-  conferir pelo cabeçalho (antes de decodificar os pixels) formato, quadros, modo, área e os tokens da imagem contra o
-  orçamento do pedido, e convertê-la em RGB de 8 bits, como o `decode_image(mode=RGB)` do torchvision que o
-  processador oficial usa para imagem em base64 (sem aplicar a orientação EXIF).
+  conferir pelo cabeçalho (antes de decodificar os pixels, já considerando a orientação EXIF) formato, quadros, modo,
+  área e os tokens da imagem contra o orçamento do pedido, e convertê-la em RGB de 8 bits com transposição EXIF
+  (`ImageOps.exif_transpose`), alinhada ao `load_image` do `transformers`, ao `mistral-common` e ao `vLLM`.
 - Reproduzir o processador de imagem oficial do checkpoint (`Qwen2VLImageProcessorFast` do transformers, configurado
   pelo `preprocessor_config.json` do Qwen4-35B-A3B): `smart_resize` em múltiplos de 32 entre 65.536 e 16.777.216
   pixels, reamostragem bicúbica com antialias sobre uint8, normalização (x − 127,5) / 127,5 em float32 e patches
@@ -94,6 +94,8 @@ PIXTRAL_MAX_LADO = 1540
 """Maior lado aceito pelo processador Pixtral (1540 = 55 × 28)."""
 PIXTRAL_LARGURA_PATCH = CANAIS * PIXTRAL_PATCH * PIXTRAL_PATCH
 """Valores por patch no Pixtral: 3 × 14 × 14 = 588."""
+VITG14_LARGURA_PATCH = CANAIS * PATCH_TEMPORAL * PIXTRAL_PATCH * PIXTRAL_PATCH
+"""Valores por patch na torre ViT-G/14 do Muse Glimmer 1.5: 2 × 3 × 14 × 14 = 1176."""
 PIXTRAL_MEDIA = (0.48145466, 0.4578275, 0.40821073)
 """Média CLIP oficial usada pela torre Pixtral (após escala 1/255)."""
 PIXTRAL_DESVIO = (0.26862954, 0.26130258, 0.27577711)
@@ -127,7 +129,8 @@ class ErroImagem(MediaError):
 class ImagemPreparada:
     """Imagem já redimensionada, com a grade e o hash de conteúdo, pronta para virar `pixel_values`.
 
-    @llmdoc Guarda o RGB uint8 redimensionado (H×W×3, contíguo), que determina os `pixel_values` bit a bit; os
+    @llmdoc Guarda o RGB redimensionado (H×W×3, contíguo; uint8, ou float32 na imagem reduzida ou ampliada do formato
+            `"pixtral"`), que determina os `pixel_values` bit a bit; os
             `pixel_values` em float32 (4 bytes por valor, cada patch repetido 2 vezes) são gerados sob demanda, por
             faixa de blocos, para não ocupar 8 vezes a memória da imagem. `repr` e igualdade usam a grade e o hash:
             a chave do prompt preparado do motor (`_chave_pedido`, `repr` do pedido) distingue imagens diferentes.
@@ -193,6 +196,19 @@ class ImagemPreparada:
         if self.rgb is None:
             raise ValueError("header-only image (token count) has no pixel_values")
         _t, h, w = self.grade
+        if self.formato == "vit_g14":
+            media_g15, desvio_g15 = np.float32(MEDIA_NORMALIZACAO), np.float32(DESVIO_NORMALIZACAO)
+            for linha_p in range(h):
+                faixa_rgb = self.rgb[linha_p * PIXTRAL_PATCH:(linha_p + 1) * PIXTRAL_PATCH]
+                norm = (faixa_rgb.astype(np.float32) - media_g15) / desvio_g15
+                # Ordem oficial `MuseGlimmerImageProcessor` + `visao_vitg14_g15.h`: patches em varredura raster `(h, w)`
+                # e cada patch `[14, 14, 3]` disposto em `(tempo=2, canal=3, py=14, px=14)` (`1176` floats).
+                patch_cyx = norm.reshape(PIXTRAL_PATCH, w, PIXTRAL_PATCH, CANAIS).transpose(1, 3, 0, 2)
+                temporal_tcyx = np.broadcast_to(
+                    patch_cyx[:, np.newaxis, :, :, :], (w, PATCH_TEMPORAL, CANAIS, PIXTRAL_PATCH, PIXTRAL_PATCH)
+                )
+                yield np.ascontiguousarray(temporal_tcyx).reshape(w, VITG14_LARGURA_PATCH)
+            return
         if self.formato == "pixtral":
             media_p = np.asarray(PIXTRAL_MEDIA, dtype=np.float32).reshape(1, 1, 3)
             desvio_p = np.asarray(PIXTRAL_DESVIO, dtype=np.float32).reshape(1, 1, 3)
@@ -328,7 +344,10 @@ def _preparar_hash_e_bf16(imagem: ImagemPreparada) -> tuple[bytes, bytes | None]
     """
     import numpy as np
 
-    largura_patch = PIXTRAL_LARGURA_PATCH if imagem.formato == "pixtral" else LARGURA_PATCH
+    largura_patch = (
+        PIXTRAL_LARGURA_PATCH if imagem.formato == "pixtral"
+        else (VITG14_LARGURA_PATCH if imagem.formato == "vit_g14" else LARGURA_PATCH)
+    )
     total_bf16 = imagem.patches * largura_patch * 2
     guardar = 0 < total_bf16 <= _CACHE_BF16_MAX_ITEM_BYTES
     buf = bytearray(total_bf16) if guardar else None
@@ -375,9 +394,58 @@ def preparar_rgb(rgb: np.ndarray, altura_original: int, largura_original: int) -
     return ImagemPreparada(rgb_cont, grade, hash_b, altura_original, largura_original)
 
 
+def preparar_rgb_vitg14(rgb: np.ndarray, altura_original: int, largura_original: int) -> ImagemPreparada:
+    """Imagem preparada para a torre `ViT-G/14` do Muse Glimmer 1.5 a partir de RGB uint8 múltiplo de 28.
+
+    @param rgb matriz H×W×3 uint8, com H e W múltiplos de `PIXTRAL_FATOR` (28).
+    @param altura_original altura antes do redimensionamento.
+    @param largura_original largura antes do redimensionamento.
+    @return ImagemPreparada com grade `(1, H/14, W/14)`, patches em varredura `(t, c, py, px)` e hash de conteúdo.
+    @throws ErroImagem forma ou tipo fora do contrato.
+    """
+    import numpy as np
+
+    if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != CANAIS:
+        raise ErroImagem("internal error: RGB image must be HxWx3 uint8")
+    altura, largura = rgb.shape[:2]
+    if altura % PIXTRAL_FATOR or largura % PIXTRAL_FATOR:
+        raise ErroImagem("internal error: resized ViT-G/14 image is not a multiple of %d" % PIXTRAL_FATOR)
+    grade = (1, altura // PIXTRAL_PATCH, largura // PIXTRAL_PATCH)
+    rgb_cont = np.ascontiguousarray(rgb)
+    provisoria = ImagemPreparada(rgb_cont, grade, b"", altura_original, largura_original, formato="vit_g14")
+    hash_b, bf16_b = _preparar_hash_e_bf16(provisoria)
+    if bf16_b is not None:
+        _armazenar_bf16_cache("vit_g14", grade, hash_b, bf16_b)
+    return ImagemPreparada(rgb_cont, grade, hash_b, altura_original, largura_original, formato="vit_g14")
+
+
 def redimensionamento_pixtral(altura: int, largura: int, fator: int = PIXTRAL_FATOR,
                               lado_max: int = PIXTRAL_MAX_LADO) -> tuple[int, int]:
-    """Calcula altura e largura múltiplas de 28 (patch 14 × merge 2) respeitando `lado_max` da torre Pixtral.
+    """Calcula altura e largura da imagem do Mistral 5 Nano, múltiplas de 28 (patch 14 × merge 2).
+
+    @param altura altura original em pixels.
+    @param largura largura original em pixels.
+    @param fator múltiplo exigido nas duas dimensões (28).
+    @param lado_max maior dimensão permitida (1540 = 55 × 28).
+    @return tuple[int, int] (altura, largura) múltiplos de `fator`.
+    @throws ErroImagem dimensão nula ou razão de aspecto acima de RAZAO_MAXIMA.
+    @llmdoc A conta de `ImageEncoder._image_to_num_tokens` do `mistral-common`: com um lado acima de `lado_max`, os dois são
+            divididos pela mesma razão e arredondados ao inteiro (`round`, no mínimo 1); depois cada um sobe ao múltiplo de
+            `fator`.
+    """
+    if altura < 1 or largura < 1:
+        raise ErroImagem("image has a zero dimension")
+    if max(altura, largura) / min(altura, largura) > RAZAO_MAXIMA:
+        raise ErroImagem("image aspect ratio is above %d (%dx%d)" % (RAZAO_MAXIMA, largura, altura))
+    razao = max(altura / lado_max, largura / lado_max)
+    if razao > 1:
+        altura, largura = max(round(altura / razao), 1), max(round(largura / razao), 1)
+    return ((altura - 1) // fator + 1) * fator, ((largura - 1) // fator + 1) * fator
+
+
+def redimensionamento_vitg14(altura: int, largura: int, fator: int = PIXTRAL_FATOR,
+                             lado_max: int = PIXTRAL_MAX_LADO) -> tuple[int, int]:
+    """Calcula altura e largura múltiplas de 28 (patch 14 × merge 2) para a torre `ViT-G/14` do Muse Glimmer 1.5.
 
     @param altura altura original em pixels.
     @param largura largura original em pixels.
@@ -406,7 +474,8 @@ def redimensionamento_pixtral(altura: int, largura: int, fator: int = PIXTRAL_FA
 def preparar_rgb_pixtral(rgb: np.ndarray, altura_original: int, largura_original: int) -> ImagemPreparada:
     """Monta `ImagemPreparada` no formato Pixtral (`[H_p*W_p, 588]` BF16 com normalização CLIP e CRC-32).
 
-    @param rgb matriz H×W×3 uint8, com H e W múltiplos de 28.
+    @param rgb matriz H×W×3 com valores de 0 a 255, com H e W múltiplos de 28: uint8 sem redimensionar, ou o float32 de
+           `reamostrar_bicubico_opencv`.
     @param altura_original altura original antes do redimensionamento.
     @param largura_original largura original antes do redimensionamento.
     @return ImagemPreparada com `formato="pixtral"`, `grade=(1, H/14, W/14)` e hash de conteúdo.
@@ -414,8 +483,8 @@ def preparar_rgb_pixtral(rgb: np.ndarray, altura_original: int, largura_original
     """
     import numpy as np
 
-    if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != CANAIS:
-        raise ErroImagem("internal error: Pixtral RGB image must be HxWx3 uint8")
+    if rgb.dtype not in (np.uint8, np.float32) or rgb.ndim != 3 or rgb.shape[2] != CANAIS:
+        raise ErroImagem("internal error: Pixtral RGB image must be HxWx3 uint8 or float32")
     altura, largura = rgb.shape[:2]
     if altura % PIXTRAL_FATOR or largura % PIXTRAL_FATOR:
         raise ErroImagem("internal error: resized Pixtral image is not a multiple of %d" % PIXTRAL_FATOR)
@@ -436,8 +505,8 @@ def converter_para_pixtral(imagem: ImagemPreparada) -> ImagemPreparada:
     @param imagem imagem preparada pelo tradutor (formato `"qwen"` ou já `"pixtral"`).
     @return ImagemPreparada no formato `"pixtral"` (múltiplo de 28, patches 14×14, normalização CLIP).
     @throws ErroImagem dimensões inválidas.
-    @llmdoc Reamostra usando `reamostrar_bicubico` em NumPy puro (sem PyTorch) mantendo 100% compatibilidade com o
-            caminho só-cabeçalho de `count_tokens`.
+    @llmdoc Reamostra com `reamostrar_bicubico_opencv`; o caminho só-cabeçalho de `count_tokens` usa a mesma conta de
+            tamanho.
     """
     if imagem.formato == "pixtral":
         return imagem
@@ -447,7 +516,7 @@ def converter_para_pixtral(imagem: ImagemPreparada) -> ImagemPreparada:
         return ImagemPreparada(None, grade, b"", imagem.altura_original, imagem.largura_original, formato="pixtral")
     rgb = imagem.rgb
     if rgb.shape[:2] != (altura_nova, largura_nova):
-        rgb = reamostrar_bicubico(rgb, altura_nova, largura_nova)
+        rgb = reamostrar_bicubico_opencv(rgb, altura_nova, largura_nova)
     return preparar_rgb_pixtral(rgb, imagem.altura_original, imagem.largura_original)
 
 
@@ -456,15 +525,16 @@ def tokens_da_imagem(altura: int, largura: int, formato: str = "qwen") -> int:
 
     @param altura altura original em pixels.
     @param largura largura original em pixels.
-    @param formato `"qwen"` (padrão, fator 32 via `redimensionamento_inteligente`) ou `"pixtral"` (fator 28 via
-           `redimensionamento_pixtral`).
+    @param formato `"qwen"` (padrão, fator 32 via `redimensionamento_inteligente`), `"pixtral"` (fator 28 via
+           `redimensionamento_pixtral`) ou `"vit_g14"` (fator 28 via `redimensionamento_vitg14`).
     @return int tokens de imagem pós-fusão 2×2, igual a `ImagemPreparada.tokens`.
     @throws ErroImagem dimensões inválidas ou formato desconhecido.
     @llmdoc Só depende do tamanho, que o cabeçalho do arquivo dá antes de decodificar: é a conta que
             `imagem_de_bytes` confere contra o orçamento do pedido antes do `load()`.
     """
-    if formato == "pixtral":
-        altura_nova, largura_nova = redimensionamento_pixtral(altura, largura)
+    if formato in ("pixtral", "vit_g14"):
+        redimensionar = redimensionamento_pixtral if formato == "pixtral" else redimensionamento_vitg14
+        altura_nova, largura_nova = redimensionar(altura, largura)
         return (altura_nova // PIXTRAL_FATOR) * (largura_nova // PIXTRAL_FATOR)
     if formato != "qwen":
         raise ErroImagem("unsupported vision format %r" % formato)
@@ -517,6 +587,29 @@ def _abrir_imagem(dados: bytes, tipo_midia: str | None):
         raise ErroImagem("could not decode the image as %s: %s" % (" or ".join(formatos), erro)) from erro
 
 
+def _orientacao_exif(imagem) -> int:
+    """Lê a tag EXIF `Orientation` (`0x0112 = 274`) dos bytes `info["exif"]` do cabeçalho, sem decodificar pixels.
+
+    @param imagem `PIL.Image.Image` aberta.
+    @return int código EXIF em `1..8` (`5..8` trocam largura e altura após transposição).
+    @llmdoc Lê diretamente `imagem.info.get("exif")` com `Image.Exif().load(...)` em vez de `imagem.getexif()`, pois
+            em `PngImageFile` sem `eXIf` no cabeçalho o `getexif()` do Pillow chama `self.load()`, o que decodificaria
+            pixels antes das travas de área/orçamento e consumiria erros de `IDAT` corrompido.
+    """
+    from PIL import Image
+
+    try:
+        bruto = imagem.info.get("exif")
+        if not bruto:
+            return 1
+        exif = Image.Exif()
+        exif.load(bruto)
+        orient = int(exif.get(274, 1))
+        return orient if 1 <= orient <= 8 else 1
+    except Exception:
+        return 1
+
+
 def _conferir_cabecalho(imagem, formatos: list[str], reservar: Callable[[int], None] | None,
                         formato_visao: str = "qwen") -> tuple[int, int]:
     """Confere pelo cabeçalho formato, quadros, modo, área e tokens da imagem aberta, sem decodificar os pixels.
@@ -525,8 +618,8 @@ def _conferir_cabecalho(imagem, formatos: list[str], reservar: Callable[[int], N
     @param formatos formatos aceitos.
     @param reservar função chamada com os tokens da imagem (o orçamento do pedido, que levanta a recusa quando a soma
            passa do limite), ou None sem orçamento (prova e testes).
-    @param formato_visao `"qwen"` (padrão) ou `"pixtral"`, usado na conta de `tokens_da_imagem`.
-    @return tuple[int, int] (altura, largura) originais.
+    @param formato_visao `"qwen"` (padrão), `"pixtral"` ou `"vit_g14"`, usado na conta de `tokens_da_imagem`.
+    @return tuple[int, int] (altura, largura) já orientadas pelo EXIF.
     @throws ErroImagem formato fora dos aceitos, quadros demais, modo fora de MODOS_ACEITOS, área acima de
             PIXELS_MAXIMOS_ENTRADA ou do `Image.MAX_IMAGE_PIXELS` do Pillow, razão de aspecto acima de 200 ou exceção do
             Pillow ao ler o cabeçalho; o que `reservar` levantar.
@@ -534,7 +627,8 @@ def _conferir_cabecalho(imagem, formatos: list[str], reservar: Callable[[int], N
             (os demais são imagens auxiliares, como o mapa de profundidade); GIF, PNG (APNG) ou WebP com mais de um
             quadro é recusado, nunca reduzido em silêncio ao primeiro. A área passa primeiro pelo teto próprio
             (PIXELS_MAXIMOS_ENTRADA, 32 Mpx) e depois pelo do Pillow, se alguém o tiver baixado; nenhuma das duas
-            recusas decodifica nada. Os tokens são reservados por último, ainda antes de qualquer pixel.
+            recusas decodifica nada. Nas orientações EXIF `5..8`, largura e altura são trocadas para casar com
+            `ImageOps.exif_transpose` na decodificação. Os tokens são reservados por último, ainda antes de qualquer pixel.
     """
     from PIL import Image
 
@@ -542,10 +636,13 @@ def _conferir_cabecalho(imagem, formatos: list[str], reservar: Callable[[int], N
         formato = "JPEG" if imagem.format == "MPO" else imagem.format
         quadros = 1 if formato == "JPEG" else getattr(imagem, "n_frames", 1)
         modo, (largura, altura) = imagem.mode, imagem.size
+        orientacao = _orientacao_exif(imagem)
     except MemoryError:
         raise
     except Exception as erro:
         raise ErroImagem("could not decode the image: %s: %s" % (type(erro).__name__, erro)) from erro
+    if orientacao in (5, 6, 7, 8):
+        largura, altura = altura, largura
     if formato not in formatos:
         raise ErroImagem("image data decoded as %r, outside the accepted formats %s" % (imagem.format, formatos))
     if quadros > 1:
@@ -603,16 +700,33 @@ def _decodificar_rgb(dados: bytes, tipo_midia: str | None,
     @llmdoc Tudo o que vem do cabeçalho (formato, quadros, modo, tamanho) é conferido antes do `load()`, e os tokens são
             reservados também antes dele: a soma do pedido é conferida antes de decodificar cada imagem. As exceções
             do Pillow viram ErroImagem (400), salvo MemoryError, que é do servidor. Os objetos do Pillow são fechados
-            na saída, então só o RGB fica vivo.
+            na saída, então só o RGB fica vivo. A transparência vira fundo branco, como no `_convert_to_rgb` do
+            `mistral-common` e no `qwen-vl-utils`: descartar o alfa deixaria preto o fundo de um desenho.
     """
     import numpy as np
 
     imagem, formatos = _abrir_imagem(dados, tipo_midia)
     with imagem:
         _conferir_cabecalho(imagem, formatos, reservar, formato_visao=formato_visao)
+        orientacao = _orientacao_exif(imagem)
         try:
             imagem.load()
-            convertida = imagem if imagem.mode == "RGB" else imagem.convert("RGB")
+            if orientacao > 1:
+                from PIL import ImageOps
+
+                transposta = ImageOps.exif_transpose(imagem)
+                if transposta is not None:
+                    imagem = transposta
+            # No Pixtral, um RGB com cor transparente segue como está, igual ao `mistral-common`.
+            if imagem.mode == "RGB" and (formato_visao == "pixtral" or "transparency" not in imagem.info):
+                convertida = imagem
+            else:
+                from PIL import Image
+
+                rgba = imagem.convert("RGBA")
+                fundo = Image.new("RGBA", rgba.size, "WHITE")
+                fundo.paste(rgba, (0, 0), rgba)
+                convertida = fundo.convert("RGB")
             return np.array(convertida, dtype=np.uint8)
         except MemoryError:
             raise
@@ -624,10 +738,10 @@ _CACHE_VISAO_TTL_S = 300.0
 """Prazo de retenção (5 min) de imagens e payloads BF16 nos caches LRU em memória."""
 
 _CACHE_VISAO_MAX_ITENS = 16
-"""Limite de imagens preparadas mantidas no cache LRU em memória."""
+"""Limite de imagens e PDFs preparados mantidos no cache LRU em memória."""
 
 _CACHE_VISAO_MAX_BYTES = 128 * 1024 * 1024
-"""Teto de memória (128 MiB de RGB) do cache LRU de imagens preparadas."""
+"""Teto de memória (128 MiB de RGB) do cache LRU de imagens e PDFs preparados."""
 
 _CACHE_BF16_MAX_ITENS = 16
 """Limite de payloads BF16 mantidos no cache LRU em memória."""
@@ -639,7 +753,7 @@ _CACHE_BF16_MAX_ITEM_BYTES = 64 * 1024 * 1024
 """Teto por imagem (64 MiB) para reter BF16 no cache (imagens maiores seguem sob demanda)."""
 
 _CACHE_VISAO_TRAVA = threading.Lock()
-_CACHE_VISAO: OrderedDict[tuple[str, str | None, int, bytes], tuple[ImagemPreparada, int, float]] = OrderedDict()
+_CACHE_VISAO: OrderedDict[tuple, tuple[object, int, float]] = OrderedDict()
 _CACHE_VISAO_BYTES = 0
 _CACHE_BF16: OrderedDict[tuple[str, tuple[int, int, int], bytes], tuple[bytes, int, float]] = OrderedDict()
 _CACHE_BF16_BYTES = 0
@@ -775,6 +889,57 @@ def _bytes_imagem_cache(imagem: ImagemPreparada) -> int:
     return int(imagem.rgb.nbytes) if imagem.rgb is not None else 0
 
 
+def buscar_preparado(chave: tuple) -> object | None:
+    """Busca uma imagem ou um documento já preparado no cache LRU+TTL `_CACHE_VISAO`.
+
+    @param chave chave usada em `guardar_preparado`.
+    @return object | None o item guardado, se vivo dentro do prazo, ou None.
+    @llmdoc Atualiza LRU e timestamp no hit. Os tokens não são reservados aqui: quem chama reserva os do pedido atual.
+    """
+    agora = time.monotonic()
+    with _CACHE_VISAO_TRAVA:
+        _expirar_caches_sob_trava(agora)
+        item = _CACHE_VISAO.get(chave)
+        if item is None:
+            return None
+        preparado, custo, _ts = item
+        _CACHE_VISAO[chave] = (preparado, custo, agora)
+        _CACHE_VISAO.move_to_end(chave)
+        return preparado
+
+
+def guardar_preparado(chave: tuple, preparado: object, imagens: tuple[ImagemPreparada, ...]) -> None:
+    """Guarda uma imagem ou um documento preparado no cache LRU+TTL `_CACHE_VISAO`.
+
+    @param chave chave com tudo o que muda o resultado: conteúdo, formato e, no documento, os tokens livres.
+    @param preparado item devolvido por `buscar_preparado`.
+    @param imagens imagens que o item segura na memória, que ficam só de leitura.
+    @return None
+    @llmdoc Não retém item acima de `_CACHE_VISAO_MAX_BYTES`; despeja os mais antigos se passar do teto.
+    """
+    global _CACHE_VISAO_BYTES
+    custo = sum(_bytes_imagem_cache(imagem) for imagem in imagens)
+    if custo > _CACHE_VISAO_MAX_BYTES:
+        return
+    for imagem in imagens:
+        if imagem.rgb is not None:
+            imagem.rgb.flags.writeable = False
+    agora = time.monotonic()
+    with _CACHE_VISAO_TRAVA:
+        _expirar_caches_sob_trava(agora)
+        anterior = _CACHE_VISAO.pop(chave, None)
+        if anterior is not None:
+            _CACHE_VISAO_BYTES -= anterior[1]
+        _CACHE_VISAO[chave] = (preparado, custo, agora)
+        _CACHE_VISAO_BYTES += custo
+        while len(_CACHE_VISAO) > _CACHE_VISAO_MAX_ITENS or _CACHE_VISAO_BYTES > _CACHE_VISAO_MAX_BYTES:
+            if len(_CACHE_VISAO) <= 1:
+                break
+            _, (_, removido_bytes, _) = _CACHE_VISAO.popitem(last=False)
+            _CACHE_VISAO_BYTES -= removido_bytes
+        _reagendar_expiracao_sob_trava(agora)
+
+
 def limpar_cache_imagens() -> None:
     """Limpa os caches LRU de imagens preparadas e de payloads BF16, cancelando o timer de expiração.
 
@@ -803,13 +968,14 @@ def imagem_de_bytes(dados: bytes, tipo_midia: str | None, reservar: Callable[[in
            decodificar os pixels; None só na prova e nos testes, sem motor.
     @param so_cabecalho verdadeiro na contagem de tokens (`MediaBudget.count_only`): devolve a imagem só de
            cabeçalho, com a grade do tamanho redimensionado, `rgb` None e hash vazio, sem decodificar os pixels.
-    @param formato `"qwen"` (padrão, fator 32 / `redimensionamento_inteligente`) ou `"pixtral"` (fator 28 /
-           `redimensionamento_pixtral`, redimensionando diretamente do original em uma única reamostragem).
+    @param formato `"qwen"` (padrão, fator 32 / `redimensionamento_inteligente`), `"pixtral"` (fator 28 /
+           `redimensionamento_pixtral`) ou `"vit_g14"` (fator 28 / `redimensionamento_vitg14`); os dois últimos
+           redimensionam diretamente do original em uma única reamostragem.
     @return ImagemPreparada pronta para o prompt (ou só para contar os tokens dele).
     @throws ErroImagem tipo declarado fora de TIPOS_MIDIA, formato desconhecido e os de `_decodificar_rgb`; o que
             `reservar` levantar (InvalidRequest do motor); ImportError sem Pillow ou sem numpy.
-    @llmdoc Sem orientação EXIF, `convert("RGB")` e reamostragem bicúbica em NumPy puro (`reamostrar_bicubico`). No
-            formato `"pixtral"`, redimensiona diretamente do RGB original para múltiplo de 28 sem passar pelo
+    @llmdoc Com orientação EXIF (`ImageOps.exif_transpose`), fundo branco na transparência e reamostragem bicúbica em NumPy puro (`reamostrar_bicubico`, ou
+            `reamostrar_bicubico_opencv` no formato `"pixtral"`). No formato `"pixtral"`, redimensiona diretamente do RGB original para múltiplo de 28 sem passar pelo
             redimensionamento Qwen (evita dupla reamostragem e garante contagem de orçamento coerente). Mantém um
             cache LRU+TTL limitado (`_CACHE_VISAO`, 5 min / 16 itens / 128 MiB) indexado por
             `(formato, tipo_midia, len, blake2b)` para evitar refazer decode + bicúbico quando o cliente reenvia a
@@ -817,28 +983,20 @@ def imagem_de_bytes(dados: bytes, tipo_midia: str | None, reservar: Callable[[in
     """
     if tipo_midia is not None and tipo_midia not in TIPOS_MIDIA:
         raise ErroImagem("unsupported media type %r; use %s" % (tipo_midia, ", ".join(TIPOS_MIDIA)))
-    if formato not in ("qwen", "pixtral"):
+    if formato not in ("qwen", "pixtral", "vit_g14"):
         raise ErroImagem("unsupported vision format %r" % formato)
     if so_cabecalho:
         altura, largura = tamanho_pelo_cabecalho(dados, tipo_midia, reservar, formato_visao=formato)
-        if formato == "pixtral":
-            altura_nova, largura_nova = redimensionamento_pixtral(altura, largura)
+        if formato in ("pixtral", "vit_g14"):
+            redimensionar = redimensionamento_pixtral if formato == "pixtral" else redimensionamento_vitg14
+            altura_nova, largura_nova = redimensionar(altura, largura)
             grade = (1, altura_nova // PIXTRAL_PATCH, largura_nova // PIXTRAL_PATCH)
-            return ImagemPreparada(None, grade, b"", altura, largura, formato="pixtral")
+            return ImagemPreparada(None, grade, b"", altura, largura, formato=formato)
         altura_nova, largura_nova = redimensionamento_inteligente(altura, largura)
         grade = (1, altura_nova // TAMANHO_PATCH, largura_nova // TAMANHO_PATCH)
         return ImagemPreparada(None, grade, b"", altura, largura)
     chave_cache = (formato, tipo_midia, len(dados), hashlib.blake2b(dados, digest_size=16).digest())
-    agora = time.monotonic()
-    with _CACHE_VISAO_TRAVA:
-        _expirar_caches_sob_trava(agora)
-        item_cache = _CACHE_VISAO.get(chave_cache)
-        if item_cache is not None:
-            imagem_cache, custo_item, _ts = item_cache
-            _CACHE_VISAO[chave_cache] = (imagem_cache, custo_item, agora)
-            _CACHE_VISAO.move_to_end(chave_cache)
-        else:
-            imagem_cache = None
+    imagem_cache = buscar_preparado(chave_cache)
     if imagem_cache is not None:
         from PIL import Image
         if (Image.MAX_IMAGE_PIXELS is not None
@@ -855,32 +1013,19 @@ def imagem_de_bytes(dados: bytes, tipo_midia: str | None, reservar: Callable[[in
     if formato == "pixtral":
         altura_nova, largura_nova = redimensionamento_pixtral(altura, largura)
         if (altura_nova, largura_nova) != (altura, largura):
-            rgb = reamostrar_bicubico(rgb, altura_nova, largura_nova)
+            rgb = reamostrar_bicubico_opencv(rgb, altura_nova, largura_nova)
         preparada = preparar_rgb_pixtral(rgb, altura, largura)
+    elif formato == "vit_g14":
+        altura_nova, largura_nova = redimensionamento_vitg14(altura, largura)
+        if (altura_nova, largura_nova) != (altura, largura):
+            rgb = reamostrar_bicubico(rgb, altura_nova, largura_nova)
+        preparada = preparar_rgb_vitg14(rgb, altura, largura)
     else:
         altura_nova, largura_nova = redimensionamento_inteligente(altura, largura)
         if (altura_nova, largura_nova) != (altura, largura):
             rgb = reamostrar_bicubico(rgb, altura_nova, largura_nova)
         preparada = preparar_rgb(rgb, altura, largura)
-    custo_bytes = _bytes_imagem_cache(preparada)
-    if custo_bytes <= _CACHE_VISAO_MAX_BYTES:
-        if preparada.rgb is not None:
-            preparada.rgb.flags.writeable = False
-        agora_ins = time.monotonic()
-        global _CACHE_VISAO_BYTES
-        with _CACHE_VISAO_TRAVA:
-            _expirar_caches_sob_trava(agora_ins)
-            anterior = _CACHE_VISAO.pop(chave_cache, None)
-            if anterior is not None:
-                _CACHE_VISAO_BYTES -= anterior[1]
-            _CACHE_VISAO[chave_cache] = (preparada, custo_bytes, agora_ins)
-            _CACHE_VISAO_BYTES += custo_bytes
-            while len(_CACHE_VISAO) > _CACHE_VISAO_MAX_ITENS or _CACHE_VISAO_BYTES > _CACHE_VISAO_MAX_BYTES:
-                if len(_CACHE_VISAO) <= 1:
-                    break
-                _, (_, removido_bytes, _) = _CACHE_VISAO.popitem(last=False)
-                _CACHE_VISAO_BYTES -= removido_bytes
-            _reagendar_expiracao_sob_trava(agora_ins)
+    guardar_preparado(chave_cache, preparada, (preparada,))
     return preparada
 
 
@@ -982,6 +1127,57 @@ def reamostrar_bicubico(rgb: np.ndarray, altura: int, largura: int) -> np.ndarra
     else:
         out = tmp
     return np.ascontiguousarray(out)
+
+
+def _pesos_bicubico_opencv(in_size: int, out_size: int) -> tuple[np.ndarray, np.ndarray]:
+    """Calcula os índices e os pesos de `cv2.INTER_CUBIC` para uma dimensão.
+
+    @param in_size dimensão de entrada (> 0).
+    @param out_size dimensão de saída (> 0).
+    @return tuple[np.ndarray, np.ndarray] `(indices, pesos)`, os dois `[out_size, 4]`; os pesos em float32.
+    @llmdoc Filtro de quatro pontos com `a = -0,75`, sem alargar na redução (sem antialias), como no OpenCV; os pontos fora da
+            imagem repetem a borda.
+    """
+    import numpy as np
+
+    centros = (np.arange(out_size, dtype=np.float64) + 0.5) * (in_size / out_size) - 0.5
+    base = np.floor(centros)
+    x, a = centros - base, -0.75
+    antes = ((a * (x + 1) - 5 * a) * (x + 1) + 8 * a) * (x + 1) - 4 * a
+    perto = ((a + 2) * x - (a + 3)) * x * x + 1
+    seguinte = ((a + 2) * (1 - x) - (a + 3)) * (1 - x) * (1 - x) + 1
+    pesos = np.stack([antes, perto, seguinte, 1 - antes - perto - seguinte], axis=1).astype(np.float32)
+    indices = np.clip(base.astype(np.int64)[:, None] + np.arange(-1, 3), 0, in_size - 1)
+    return indices, pesos
+
+
+def reamostrar_bicubico_opencv(rgb: np.ndarray, altura: int, largura: int) -> np.ndarray:
+    """Reamostragem bicúbica do `mistral-common`: `cv2.resize` de float32 com `INTER_CUBIC`, em NumPy puro.
+
+    @param rgb matriz H×W×3 uint8.
+    @param altura altura de saída.
+    @param largura largura de saída.
+    @return np.ndarray matriz altura×largura×3 float32 contígua, sem corte em 0 a 255.
+    @throws ImportError sem o pacote `numpy`.
+    @llmdoc Passagem horizontal e depois vertical, em faixas de linhas de saída: só as linhas de entrada que uma faixa usa ficam
+            em float32.
+    """
+    import numpy as np
+
+    h_in, w_in, c = rgb.shape
+    colunas, pesos_h = _pesos_bicubico_opencv(w_in, largura)
+    linhas, pesos_v = _pesos_bicubico_opencv(h_in, altura)
+    out = np.empty((altura, largura, c), dtype=np.float32)
+    faixa = 32
+    for r0 in range(0, altura, faixa):
+        idx = linhas[r0:r0 + faixa]
+        usadas, posicao = np.unique(idx, return_inverse=True)
+        posicao = posicao.reshape(idx.shape)
+        entrada = rgb[usadas].astype(np.float32)
+        horizontal = sum(entrada[:, colunas[:, k]] * pesos_h[None, :, k, None] for k in range(4))
+        pesos = pesos_v[r0:r0 + faixa]
+        out[r0:r0 + faixa] = sum(horizontal[posicao[:, k]] * pesos[:, k, None, None] for k in range(4))
+    return out
 
 
 _RE_BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")

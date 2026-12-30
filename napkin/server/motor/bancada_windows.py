@@ -14,10 +14,30 @@ import os
 import threading
 
 NOME_GPU = r'Global\MK395.GPU'
+PREFIXO_POSSE_MODELO = r'Global\MK395.RESIDENT'
 NOME_PEDIDO = r'Global\MK395.PedidoGPU'
 JA_EXISTIA = 183
 NAO_ENCONTRADO = 2
 SINCRONIZAR = 0x00100000
+
+
+def nome_posse_modelo(modelo_id: str | None = None) -> str:
+    """Resolve o nome lógico da trava de posse do residente (por modelo ou global retrocompatível).
+
+    @param modelo_id Identificador opcional do modelo co-residente; `None` ou vazio usa `NOME_GPU` (`Global\\MK395.GPU`).
+    @return str `Global\\MK395.RESIDENT.<modelo_id>` quando `modelo_id` é informado; `NOME_GPU` caso contrário.
+    @throws ValueError Se `modelo_id` contiver barras, `..` ou caracteres de controle inválidos para objetos Win32/POSIX.
+    @llmdoc Mantém `NOME_PEDIDO = Global\\MK395.PedidoGPU` global para cessão cooperativa da bancada, enquanto isola a
+            posse de sessão por residente em co-residência multi-modelo (`128 GB`).
+    """
+    if modelo_id is None:
+        return NOME_GPU
+    texto = str(modelo_id).strip()
+    if not texto:
+        return NOME_GPU
+    if "\\" in texto or "/" in texto or ".." in texto or any(ord(c) < 32 for c in texto):
+        raise ValueError(f"invalid model lock identifier: {modelo_id!r}")
+    return rf"{PREFIXO_POSSE_MODELO}.{texto}"
 
 if os.name == 'nt':
     _nucleo = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -63,16 +83,17 @@ class PosseWindows:
     @llmdoc Criar e liberar podem ocorrer em threads diferentes do mesmo processo.
     """
 
-    def __init__(self, nome: str = NOME_GPU):
+    def __init__(self, nome: str = NOME_GPU, *, modelo_id: str | None = None):
         """Prepara a tentativa sem reservar o recurso.
         @param nome identificador global do recurso
+        @param modelo_id identificador opcional do modelo para escopar em `Global\\MK395.RESIDENT.<modelo_id>`
         @return None
-        @throws OSError fora do Windows
-        @llmdoc O nome alternativo permite ensaio isolado sem tocar a GPU.
+        @throws OSError fora do Windows; ValueError se `modelo_id` for inválido
+        @llmdoc O nome alternativo ou `modelo_id` permite co-residência por modelo e ensaio isolado sem tocar a trava global.
         """
         if os.name != 'nt':
             raise OSError('MK395 requires native Windows')
-        self.nome = nome
+        self.nome = nome_posse_modelo(modelo_id) if (modelo_id is not None and nome == NOME_GPU) else nome
         self._identificador = None
         self._acesso = threading.Lock()
 
@@ -170,18 +191,20 @@ class PossePOSIX:
             caso o processo encerre abruptamente.
     """
 
-    def __init__(self, nome: str = NOME_GPU):
+    def __init__(self, nome: str = NOME_GPU, *, modelo_id: str | None = None):
         """Prepara a tentativa sem reservar o recurso.
 
         @param nome Identificador lógico do recurso.
+        @param modelo_id Identificador opcional do modelo para escopar a trava POSIX por residente.
         @return None
-        @throws OSError No Windows.
+        @throws OSError No Windows; ValueError se `modelo_id` for inválido.
         """
         if os.name == 'nt':
             raise OSError('PossePOSIX is for POSIX platforms only')
         from napkin.plataforma import caminho_trava_posix
-        self.nome = nome
-        self._caminho = caminho_trava_posix(nome)
+        efetivo = nome_posse_modelo(modelo_id) if (modelo_id is not None and nome == NOME_GPU) else nome
+        self.nome = efetivo
+        self._caminho = caminho_trava_posix(efetivo)
         self._arquivo = None
         self._acesso = threading.Lock()
 

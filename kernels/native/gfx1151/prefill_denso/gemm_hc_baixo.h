@@ -14,14 +14,13 @@
  */
 #pragma once
 #include <type_traits>
+#include "../topologia_wgp.h"
 #include "gemm_denso.h"
 
 namespace megakernel::prefill_denso {
 
 /** Partes de K somadas em separado; a ordem p0+p1+...+p7 é a da primitiva de produção. */
 inline constexpr int PARTES_HC_BAIXO = 8;
-/** Fragmentos de 16 linhas de peso que existem de fato (N arredondado a 16). */
-inline constexpr int FRAGMENTOS_HC_BAIXO = (dimensoes_modelo::HC_LINHAS_BAIXO + 15) / 16;
 /** Tokens do ladrilho com K inteiro: 20 ladrilhos, um por WGP, cobrem 1.920 tokens. */
 inline constexpr int LINHAS_HC_BAIXO_INTEIRO = 96;
 /** Colunas de ondas das CTAs com K inteiro. */
@@ -30,9 +29,15 @@ inline constexpr int COLUNAS_ONDA_HC_BAIXO_INTEIRO = 8;
 inline constexpr int COLUNAS_ONDA_HC_BAIXO_PARTES = 6;
 /** Ondas por SIMD do ladrilho com K inteiro: uma CTA de 24 ondas por WGP. */
 inline constexpr int ONDAS_SIMD_HC_BAIXO_INTEIRO = 6;
-/** Ondas por SIMD do ladrilho em partes: teto de 120 VGPR com 128 tokens, para duas CTAs por WGP. */
-constexpr int ondas_SIMD_HC_baixo_partes(int linhas) { return linhas == 128 ? 12 : 1; }
-/** CTAs do lançamento repartido: uma por WGP da placa. */
+/** Ondas por SIMD do ladrilho em partes: teto de 120..128 VGPR com 128 tokens (12 no gfx1151, 8 em gfx1150/1152). */
+constexpr int ondas_SIMD_HC_baixo_partes(int linhas) {
+#if defined(__gfx1151__)
+    return linhas == 128 ? 12 : 1;
+#else
+    return linhas == 128 ? 8 : 1;
+#endif
+}
+/** CTAs do lançamento repartido: uma por WGP no Strix Halo completo (`20` WGPs; desativado em GPUs `< 20` WGPs). */
 inline constexpr int CTAS_HC_BAIXO_REPARTIDO = 20;
 /** Filas de 16 tokens da CTA repartida: até seis fixas e uma que atende a sobra, ou sete fixas. */
 inline constexpr int FILAS_HC_BAIXO_REPARTIDO = 7;
@@ -46,28 +51,40 @@ static_assert(CTAS_HC_BAIXO_REPARTIDO <= CONTADORES_HC_BAIXO, "one counter per l
 enum class FormaHCBaixo { PARTES_64, PARTES_128, INTEIRO, REPARTIDO };
 
 /**
+ * Informa se o dispositivo HIP corrente habilita os ladrilhos HC baixo de K inteiro / grade repartida de 20 CTAs.
+ *
+ * @return bool `true` somente quando há MALL de 32 MiB e `wgps_dispositivo_atual() >= 20u`
+ * @throws std::runtime_error quando a consulta de propriedades HIP falha no host
+ * @llmdoc Impede que GPUs `< 20` WGPs (inclusive `gfx1151` Radeon `8050S` de `16` WGPs com cauda `16 + 4` e Radeon
+ *   `8040S` de `8` WGPs com `8 + 8 + 4`, além de `gfx1150`/`gfx1152`) lancem a grade fixa de `20` CTAs.
+ */
+inline bool permite_HC_baixo_K_inteiro_atual() {
+    return megakernel::topologia_wgp::tem_mall_32mb_atual() &&
+           megakernel::topologia_wgp::wgps_dispositivo_atual() >= uint32_t(CTAS_HC_BAIXO_REPARTIDO);
+}
+
+/**
  * Escolhe a forma do HC baixo para um bloco.
  * @param m tokens do bloco, acima de 96 e até MAIOR_HC_BAIXO_REPARTIDO.
- * @return a forma mais rápida medida para o tamanho.
+ * @param permiteKInteiro `true` somente quando o dispositivo possui MALL de 32 MiB e `>= 20` WGPs (`gfx1151` 8060S);
+ *   em `< 20` WGPs (`8050S`, `8040S`, `gfx1150`, `gfx1152`), `m >= 128` usa `PARTES_128` (`<= 128` VGPRs, `0` spill,
+ *   bits idênticos `p0+...+p7`).
+ * @param wgps quantidade de WGPs ativos do dispositivo (`>= 20` exigido para `INTEIRO`/`REPARTIDO`).
+ * @return a forma mais rápida medida para o tamanho e o alvo.
  * @throws Não lança.
- * @llmdoc Uma parte de K por CTA até duas filas de 16 tokens por WGP. De 1.601 a 1.920 tokens, o ladrilho inteiro de 96
- *   ocupa de 17 a 20 WGPs com 24 ondas por CTA. Nos demais, a CTA repartida, de 32 ondas, divide a sobra entre os 20.
+ * @llmdoc Uma parte de K por CTA até duas filas de 16 tokens por WGP (ou para todo `m >= 128` sem MALL 32 MiB / com
+ *   `< 20` WGPs). De 1.601 a 1.920 tokens em `gfx1151` de `20` WGPs, o ladrilho inteiro de 96 ocupa de 17 a 20 WGPs com
+ *   24 ondas por CTA. Nos demais de `20` WGPs, a CTA repartida, de 32 ondas, divide a sobra entre os 20.
  */
-constexpr FormaHCBaixo forma_HC_baixo(int m) {
+constexpr FormaHCBaixo forma_HC_baixo(int m, bool permiteKInteiro = true,
+                                      uint32_t wgps = uint32_t(CTAS_HC_BAIXO_REPARTIDO)) {
     if (m < 128) return FormaHCBaixo::PARTES_64;
-    if (m < 2 * 16 * CTAS_HC_BAIXO_REPARTIDO) return FormaHCBaixo::PARTES_128;
+    if (!permiteKInteiro || wgps < uint32_t(CTAS_HC_BAIXO_REPARTIDO) || m < 2 * 16 * CTAS_HC_BAIXO_REPARTIDO)
+        return FormaHCBaixo::PARTES_128;
     if (m > 5 * 16 * CTAS_HC_BAIXO_REPARTIDO && m <= LINHAS_HC_BAIXO_INTEIRO * CTAS_HC_BAIXO_REPARTIDO)
         return FormaHCBaixo::INTEIRO;
     return FormaHCBaixo::REPARTIDO;
 }
-
-/**
- * Diz se o HC baixo do modelo compilado usa os ladrilhos próprios deste arquivo.
- * @return verdadeiro com 17 fragmentos de peso (260 linhas), a forma que estes ladrilhos repartem.
- * @throws Não lança.
- * @llmdoc Fonte única da condição do lançador; os outros modelos seguem em gemm_denso_blocos.
- */
-constexpr bool HC_baixo_proprio() { return FRAGMENTOS_HC_BAIXO == 17; }
 
 /**
  * WMMA de uma onda do HC baixo sobre os dois estágios da LDS.
@@ -737,9 +754,18 @@ __device__ __forceinline__ void calcular_HC_baixo_repartido(const ParametrosDens
  * @llmdoc Grade de ceil(m / MT) CTAs de 24 ondas. Sem parciais em memória nem CTA de fecho.
  */
 template <int MT>
+#if defined(__gfx1151__)
 __global__ void __launch_bounds__(MT * COLUNAS_ONDA_HC_BAIXO_INTEIRO, ONDAS_SIMD_HC_BAIXO_INTEIRO)
+#else
+__global__ void __launch_bounds__(64, 1)
+#endif
 gemm_denso_blocos_HC_baixo_inteiro(const ParametrosDensos p) {
+#if defined(__gfx1151__)
     calcular_HC_baixo<MT, COLUNAS_ONDA_HC_BAIXO_INTEIRO, true, true>(p);
+#else
+    (void)p;
+    __builtin_trap();
+#endif
 }
 
 /**
@@ -748,12 +774,22 @@ gemm_denso_blocos_HC_baixo_inteiro(const ParametrosDensos p) {
  * @param p bancos do lançamento, com parciais e contadores zerados; grupoM traz as filas fixas por CTA.
  * @return Nada.
  * @throws Não lança; o host valida a forma e reserva parciais e contadores.
- * @llmdoc Grade de até CTAS_HC_BAIXO_REPARTIDO CTAs, uma por WGP, para até MAIOR_HC_BAIXO_REPARTIDO tokens.
+ * @llmdoc Grade de até CTAS_HC_BAIXO_REPARTIDO CTAs, uma por WGP, para até MAIOR_HC_BAIXO_REPARTIDO tokens no `gfx1151`
+ *   (`1536` VGPRs/SIMD); em `gfx1150`/`gfx1152` o lançador usa exclusivamente `PARTES_64`/`PARTES_128`.
  */
 template <int JOGOS>
+#if defined(__gfx1151__)
 __global__ void __launch_bounds__(32 * ONDAS_HC_BAIXO_REPARTIDO, ONDAS_HC_BAIXO_REPARTIDO / 4)
+#else
+__global__ void __launch_bounds__(64, 1)
+#endif
 gemm_denso_blocos_HC_baixo_repartido(const ParametrosDensos p) {
+#if defined(__gfx1151__)
     calcular_HC_baixo_repartido<JOGOS>(p);
+#else
+    (void)p;
+    __builtin_trap();
+#endif
 }
 
 /**

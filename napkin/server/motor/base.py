@@ -29,12 +29,14 @@ MODO_FAST_PADRAO_POR_MODELO = {
     "qwen3.8-flash-next": 1,
     "qwen4-35b-a3b": 3,
     "mistral-5-nano": 6,
+    "muse-glimmer-1.5": 6,
 }
 """Código `gdn_mxfp4` padrão inicial do modo `-fast` oficial de cada modelo."""
 MODOS_FAST_OFICIAIS_POR_MODELO = {
     "qwen3.8-flash-next": (1, 6),
     "qwen4-35b-a3b": (3,),
     "mistral-5-nano": (6,),
+    "muse-glimmer-1.5": (1, 6),
 }
 """Códigos `gdn_mxfp4` validados para o ID público `<id_base>-fast` de cada família."""
 SUFIXO_MODO_FAST = "-fast"

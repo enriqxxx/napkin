@@ -24,6 +24,7 @@
 #include "../npu_e3/cadeia_e3.hip.h"
 #include "../npu_e3/metadados_e3.hip.h"
 #include "../npu_e3/energia_maxima_e3.hip.h"
+#include "../npu_e3/arbitro_npu_multiprocesso.h"
 #include "../modelos/mistral5_nano.h"
 #include "prefill_wmma_m5.h"
 #include "../../../host_win/carregador_pesos_mistral5.h"
@@ -140,6 +141,7 @@ struct BufferMapeadoM5E3 {
         }
         const hipError_t e1 = hipHostRegister(host, capacidade, hipHostRegisterMapped);
         if (e1 != hipSuccess) {
+            if (e1 == hipErrorOutOfMemory) (void)hipGetLastError();
             host = nullptr;
             buffer.reset();
             capacidade = 0u;
@@ -1182,7 +1184,8 @@ public:
      * @return void
      * @throws std::exception em qualquer ausência de artefato, divergência de `.xclbin` ou erro XRT/HIP
      */
-    void montar(const std::filesystem::path& pasta_npu, const megakernel::host_win::mistral5::PesosMistral5GPU& pesos) {
+    void montar(const std::filesystem::path& pasta_npu, const megakernel::host_win::mistral5::PesosMistral5GPU& pesos,
+                bool modo_eco = false) {
         using megakernel::host_win::mistral5::FormatoMatrizDensa;
         if (ativa_) return;
         const auto t_ini = std::chrono::steady_clock::now();
@@ -1208,7 +1211,7 @@ public:
         }
 
         dispositivo_ = std::make_unique<xrt::device>(0);
-        cadeia_NPU_E3::exigir_energia_maxima_E3(*dispositivo_);
+        cadeia_NPU_E3::exigir_energia_maxima_E3(*dispositivo_, /*pular_turbo=*/modo_eco);
 
         binario_ = std::make_unique<xrt::xclbin>(
             std::string_view(reinterpret_cast<const char*>(bin_ref.data()), bin_ref.size()));
@@ -1223,9 +1226,9 @@ public:
         quantidade_argumentos_ = static_cast<uint32_t>(n_args);
         dispositivo_->register_xclbin(*binario_);
         try {
-            contexto_ = std::make_unique<xrt::hw_context>(
-                *dispositivo_, binario_->get_uuid(),
-                xrt::hw_context::cfg_param_type{{"gops", 50000u}});
+            const auto qos = cadeia_NPU_E3::selecionar_qos_hw_context_E3<xrt::hw_context::cfg_param_type>(
+                cadeia_NPU_E3::multi_residente_ativo_E3(false));
+            contexto_ = std::make_unique<xrt::hw_context>(*dispositivo_, binario_->get_uuid(), qos);
         } catch (const std::exception& ex_qos) {
             std::fprintf(stderr, "NPU_M5_E3 notice: hw_context gops=50000 unavailable (%s); using default QoS context\n",
                          ex_qos.what());
@@ -1267,7 +1270,9 @@ public:
             C2_[s].montar(*dispositivo_, grp_c, bytes_c2);
         }
         void* caixas_raw = nullptr;
-        if (hipHostMalloc(&caixas_raw, sizeof(CaixaSinalM5E3) * SLOTS_ANEL_M5_E3, hipHostMallocCoherent) != hipSuccess || !caixas_raw) {
+        const hipError_t e_cx = hipHostMalloc(&caixas_raw, sizeof(CaixaSinalM5E3) * SLOTS_ANEL_M5_E3, hipHostMallocCoherent);
+        if (e_cx != hipSuccess || !caixas_raw) {
+            if (e_cx == hipErrorOutOfMemory) (void)hipGetLastError();
             throw std::runtime_error("SessaoNPUMistral5E3: hipHostMallocCoherent for caixas_ failed");
         }
         std::memset(caixas_raw, 0, sizeof(CaixaSinalM5E3) * SLOTS_ANEL_M5_E3);

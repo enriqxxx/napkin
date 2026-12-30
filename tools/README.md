@@ -128,4 +128,11 @@ python3 tools/draft_selection/selecao_cabeca_draft_395.py \
 
 ## 3. Auxiliary Trained Weights (`DFlash2`)
 
-The optional `DFlash2` block-diffusion drafter (`dflash2/model.safetensors` + `config.json` for `Qwen3.8-Flash-Next`) consists of trained neural weights (`5` sliding-attention layers, `H=2560`, `block_size=8`, `target_layer_ids=[5,15,25,35,45]`) rather than a compiled kernel. Its native `gfx1151` inference kernels live openly in [`kernels/native/gfx1151/dflash2/`](../kernels/native/gfx1151/dflash2/) and [`kernels/host_win/executor_dflash2_hip.h`](../kernels/host_win/executor_dflash2_hip.h), while the weight file is distributed as a SHA-256-verified GitHub Release asset via `napkin pull`.
+The `DFlash2` block-diffusion drafters (`dflash2/model.safetensors` + `config.json`) are trained neural weights rather than compiled kernels. NAPKIN did not train them. The engine packages carry unmodified copies of these files:
+
+| Engine | Source on Hugging Face | Revision | License | `model.safetensors` |
+| :--- | :--- | :--- | :--- | :--- |
+| `qwen3.8-flash-next` | [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) | `99c1a314258760758f7a3a0a40172da1029d7289` | Apache-2.0 | `1,206,140,008` bytes, SHA-256 `d6723f2a359eaf33ec0c95f22ae8edda896774020c552296a85e1913b4d3186f` |
+| `qwen4-35b-a3b` | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8` | Apache-2.0 | `790,326,352` bytes, SHA-256 `50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d` |
+
+The drafter of `Qwen3.8-Flash-Next` has `5` sliding-attention layers, `H=2560`, `block_size=8` and `target_layer_ids=[5,15,25,35,45]`. Its native `gfx1151` inference kernels live openly in [`kernels/native/gfx1151/dflash2/`](../kernels/native/gfx1151/dflash2/) and [`kernels/host_win/executor_dflash2_hip.h`](../kernels/host_win/executor_dflash2_hip.h), while the weight file is distributed as a SHA-256-verified GitHub Release asset via `napkin pull`.

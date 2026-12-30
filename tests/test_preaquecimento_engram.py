@@ -641,6 +641,63 @@ class TestesThreadDaRequisicao(unittest.TestCase):
         finally:
             preaquecimento.fechar()
 
+    def test_aquecimento_tabela_inteira_em_fundo_por_ram_livre(self):
+        """Aquecimento sequencial em fundo roda só quando sobra `bytes_tabela + margem`, respeita env e fecha limpo."""
+        pedido = PedidoGravador()
+        preaquecimento = pe.PreaquecimentoEngram(self.pasta, pedido=pedido)
+        try:
+            bytes_tab = preaquecimento.mapa.bytes_totais()
+            self.assertGreater(bytes_tab, 0)
+
+            # 1) RAM livre insuficiente (ex.: 48/64 GB) -> pula imediatamente sem tocar o disco.
+            rec_baixo = preaquecimento.iniciar_aquecimento_tabela_em_fundo(
+                ram_livre_bytes=bytes_tab + (1 << 20),
+                margem_livre_bytes=12 << 30,
+            )
+            self.assertEqual(rec_baixo["status"], "skipped_low_ram")
+            self.assertEqual(len(pedido.faixas), 0)
+
+            # 2) Desabilitado via NAPKIN_PREAQUECER_TABELA_ENGRAM=0 -> pula imediatamente.
+            ant = pe.os.environ.get(pe.VAR_PREAQUECER_TABELA_ENGRAM)
+            pe.os.environ[pe.VAR_PREAQUECER_TABELA_ENGRAM] = "0"
+            try:
+                rec_env = preaquecimento.iniciar_aquecimento_tabela_em_fundo(
+                    ram_livre_bytes=bytes_tab + (20 << 30),
+                )
+                self.assertEqual(rec_env["status"], "disabled_env")
+                self.assertEqual(len(pedido.faixas), 0)
+            finally:
+                if ant is None:
+                    pe.os.environ.pop(pe.VAR_PREAQUECER_TABELA_ENGRAM, None)
+                else:
+                    pe.os.environ[pe.VAR_PREAQUECER_TABELA_ENGRAM] = ant
+
+            # 3) RAM livre suficiente (ex.: 128 GB com > 12 GiB livres além da tabela) -> pré-aquece 100% dos shards.
+            rec_ini = preaquecimento.iniciar_aquecimento_tabela_em_fundo(
+                ram_livre_bytes=bytes_tab + (16 << 30),
+                margem_livre_bytes=12 << 30,
+                bloco_bytes=64 * 1024,
+            )
+            self.assertEqual(rec_ini["status"], "started")
+            rec_fim = preaquecimento.esperar_aquecimento_tabela_em_fundo(prazo_s=15.0)
+            self.assertIsNotNone(rec_fim)
+            assert rec_fim is not None
+            self.assertEqual(rec_fim["status"], "done", rec_fim)
+            self.assertEqual(rec_fim["blocks_done"], rec_fim["blocks_total"])
+            self.assertGreaterEqual(rec_fim["prefetched_bytes"], bytes_tab)
+            for arq_idx, desl, tam in pedido.faixas:
+                self.assertLessEqual(desl + tam, preaquecimento.mapa.tamanhos_arquivos[arq_idx])
+
+            # 4) Idempotência: segunda chamada após concluído devolve `already_done` sem reler os shards.
+            qtd_antes = len(pedido.faixas)
+            rec_dup = preaquecimento.iniciar_aquecimento_tabela_em_fundo(
+                ram_livre_bytes=bytes_tab + (16 << 30),
+            )
+            self.assertEqual(rec_dup["status"], "already_done")
+            self.assertEqual(len(pedido.faixas), qtd_antes)
+        finally:
+            preaquecimento.fechar()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -55,6 +55,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -836,17 +837,19 @@ inline std::string mensagem_falta_memoria(uint64_t precisa,uint64_t livre) {
 }
 
 /**
- * Consulta a folga real de memória utilizável pela GPU sem sofrer do bug 2x do hipMemGetInfo no ROCm Windows.
+ * Consulta a folga real de memória utilizável pela GPU sem sofrer do bug 2x do hipMemGetInfo no ROCm Windows nem de
+ * carveouts UMA pequenos (`512 MB..16 GB`) no Windows WDDM ou no Linux `amdgpu`.
  *
  * @param livreOut saída: bytes livres efetivos utilizáveis pela GPU
- * @param totalOut saída: bytes totais de orçamento local (ou total do hipMemGetInfo fora do Windows)
+ * @param totalOut saída: bytes totais de orçamento unificado (`Local + NonLocal` no DXCore ou `VRAM + GTT` no Linux)
  * @param viaDXCoreOut saída: verdadeiro quando a medida veio de DXCore + GlobalMemoryStatusEx
  * @return bool verdadeiro quando uma leitura coerente foi obtida
- * @llmdoc No ROCm 10.2 para Windows em APUs (Strix Halo), hipMemGetInfo desconta 2,0x acima da partição dedicada
- *   da BIOS (64 GB) e zera em ~85 GiB mesmo com >20 GiB físicos livres e alocáveis via hipMalloc. No Windows,
- *   combina DXCore (budget - currentUsage e DedicatedAdapterMemory, carregado dinamicamente de dxcore.dll) com
- *   GlobalMemoryStatusEx (ullAvailPhys): folga_fisica = max(0, dedicada - uso_local) + avail_phys, retornando
- *   min(budget - uso_local, folga_fisica). Fora do Windows (ou sem DXCore), recorre ao hipMemGetInfo.
+ * @llmdoc No Windows WDDM, consulta ambos `DXCoreSegmentGroup::Local` (UMA dedicada) e `DXCoreSegmentGroup::NonLocal`
+ *   (RAM compartilhada WDDM): quando `orcNonLocal.budget > 0`, soma `folgaLocal + min(folgaNonLocal, ullAvailPhys)`,
+ *   eliminando o falso `0.00 GiB free` quando os pesos transbordam o carveout UMA da BIOS (`512 MB..16 GB`); quando
+ *   `orcNonLocal.budget == 0`, aplica `min(folgaLocal, folgaDed + ullAvailPhys)`. No Linux sysfs, casa primeiro o BDF
+ *   PCI (`pciDomainID:pciBusID:pciDeviceID` em `uevent` `PCI_SLOT_NAME`) do dispositivo HIP 0 antes do fallback para o
+ *   primeiro `0x1002`, evitando ler a VRAM de uma dGPU discreta em notebooks híbridos.
  */
 inline bool consultar_folga_gpu_real(uint64_t& livreOut,uint64_t& totalOut,bool& viaDXCoreOut) {
     livreOut=0;totalOut=0;viaDXCoreOut=false;
@@ -875,9 +878,14 @@ inline bool consultar_folga_gpu_real(uint64_t& livreOut,uint64_t& totalOut,bool&
                 if(SUCCEEDED(hrAd) && adaptador) {
                     DXCoreAdapterMemoryBudgetNodeSegmentGroup grpLocal{0,DXCoreSegmentGroup::Local};
                     DXCoreAdapterMemoryBudget orcLocal{};
-                    const HRESULT hrBudget=adaptador->QueryState(
+                    const HRESULT hrLocal=adaptador->QueryState(
                         DXCoreAdapterState::AdapterMemoryBudget,
                         sizeof(grpLocal),&grpLocal,sizeof(orcLocal),&orcLocal);
+                    DXCoreAdapterMemoryBudgetNodeSegmentGroup grpNonLocal{0,DXCoreSegmentGroup::NonLocal};
+                    DXCoreAdapterMemoryBudget orcNonLocal{};
+                    const HRESULT hrNonLocal=adaptador->QueryState(
+                        DXCoreAdapterState::AdapterMemoryBudget,
+                        sizeof(grpNonLocal),&grpNonLocal,sizeof(orcNonLocal),&orcNonLocal);
                     uint64_t dedicada=0;
                     const bool temDedicada=SUCCEEDED(adaptador->GetProperty(
                         DXCoreAdapterProperty::DedicatedAdapterMemory,sizeof(dedicada),&dedicada));
@@ -885,17 +893,30 @@ inline bool consultar_folga_gpu_real(uint64_t& livreOut,uint64_t& totalOut,bool&
                     MEMORYSTATUSEX ms{};
                     ms.dwLength=sizeof(ms);
                     const bool temPhys=(GlobalMemoryStatusEx(&ms)!=0);
-                    if(SUCCEEDED(hrBudget) && orcLocal.budget>0) {
-                        const uint64_t uso=orcLocal.currentUsage;
-                        const uint64_t folgaDXCore=(orcLocal.budget>uso) ? (orcLocal.budget-uso) : 0ull;
-                        uint64_t folga=folgaDXCore;
-                        if(temPhys) {
-                            const uint64_t folgaDed=(temDedicada && dedicada>uso) ? (dedicada-uso) : 0ull;
-                            const uint64_t folgaFisica=folgaDed+uint64_t(ms.ullAvailPhys);
-                            folga=std::min(folga,folgaFisica);
+                    const bool temNonLocal=(SUCCEEDED(hrNonLocal) && orcNonLocal.budget>0);
+                    if(SUCCEEDED(hrLocal) && (orcLocal.budget>0 || temNonLocal)) {
+                        const uint64_t usoLocal=orcLocal.currentUsage;
+                        const uint64_t folgaLocal=(orcLocal.budget>usoLocal) ? (orcLocal.budget-usoLocal) : 0ull;
+                        if(temNonLocal) {
+                            const uint64_t usoNonLocal=orcNonLocal.currentUsage;
+                            const uint64_t folgaNonLocal=(orcNonLocal.budget>usoNonLocal)
+                                ? (orcNonLocal.budget-usoNonLocal)
+                                : 0ull;
+                            const uint64_t folgaCompartilhada=temPhys
+                                ? std::min<uint64_t>(folgaNonLocal,uint64_t(ms.ullAvailPhys))
+                                : folgaNonLocal;
+                            livreOut=folgaLocal+folgaCompartilhada;
+                            totalOut=orcLocal.budget+orcNonLocal.budget;
+                        } else {
+                            uint64_t folga=folgaLocal;
+                            if(temPhys) {
+                                const uint64_t folgaDed=(temDedicada && dedicada>usoLocal) ? (dedicada-usoLocal) : 0ull;
+                                const uint64_t folgaFisica=folgaDed+uint64_t(ms.ullAvailPhys);
+                                folga=std::min<uint64_t>(folga,folgaFisica);
+                            }
+                            livreOut=folga;
+                            totalOut=orcLocal.budget;
                         }
-                        livreOut=folga;
-                        totalOut=orcLocal.budget;
                         viaDXCoreOut=true;
                     }
                 }
@@ -911,8 +932,9 @@ inline bool consultar_folga_gpu_real(uint64_t& livreOut,uint64_t& totalOut,bool&
     const bool hipOk=(hipMemGetInfo(&livre,&total)==hipSuccess && total>0 && livre<=total);
     if(!hipOk) (void)hipGetLastError();
 #if !defined(_WIN32) && !defined(__HIP_DEVICE_COMPILE__)
-    // Em APUs unificadas Linux (Strix Halo gfx1151), a particao VRAM fixa da BIOS pode ser pequena (ex.: 512 MiB..4 GiB)
-    // enquanto a maior parte das alocacoes HIP vai para GTT (limitado por ttm.pages_limit / amdgpu.gttsize e MemAvailable).
+    // Em APUs unificadas Linux (RDNA 3.5 gfx1150/gfx1151/gfx1152), a particao VRAM fixa da BIOS pode ser pequena
+    // (ex.: 512 MiB..16 GiB) enquanto a maior parte das alocacoes HIP vai para GTT (limitado por ttm.pages_limit /
+    // amdgpu.gttsize e MemAvailable). Casa primeiro o BDF PCI do dispositivo HIP 0 para ignorar dGPUs discretas.
     {
         uint64_t memAvail=0,gttTotal=0,gttUsed=0,vramTotal=0,vramUsed=0;
         {
@@ -926,26 +948,71 @@ inline bool consultar_folga_gpu_real(uint64_t& livreOut,uint64_t& totalOut,bool&
                 }
             }
         }
+        hipDeviceProp_t propLnx{};
+        const bool temPropLnx=(hipGetDeviceProperties(&propLnx,0)==hipSuccess);
+        if(!temPropLnx) (void)hipGetLastError();
+        char pciAlvo[32]{};
+        if(temPropLnx) {
+            std::snprintf(pciAlvo,sizeof(pciAlvo),"%04x:%02x:%02x.",
+                          unsigned(propLnx.pciDomainID)&0xFFFFu,
+                          unsigned(propLnx.pciBusID)&0xFFu,
+                          unsigned(propLnx.pciDeviceID)&0xFFu);
+        }
         std::error_code ec;
         const std::filesystem::path raizDrm("/sys/class/drm");
         if(std::filesystem::is_directory(raizDrm,ec)) {
+            std::vector<std::filesystem::path> cartoes;
             for(const auto& ent:std::filesystem::directory_iterator(raizDrm,ec)) {
+                if(ec) break;
                 const std::string nome=ent.path().filename().string();
                 if(nome.rfind("card",0)!=0 || nome.find('-')!=std::string::npos) continue;
-                const auto dev=ent.path()/"device";
+                cartoes.push_back(ent.path());
+            }
+            std::sort(cartoes.begin(),cartoes.end());
+            bool achouFallback=false;
+            uint64_t fbVramTotal=0,fbVramUsed=0,fbGttTotal=0,fbGttUsed=0;
+            bool casouBdf=false;
+            for(const auto& cartao:cartoes) {
+                const auto dev=cartao/"device";
                 std::ifstream fv(dev/"vendor");
                 std::string vendor;
                 if(!(fv>>vendor) || (vendor!="0x1002" && vendor!="0X1002")) continue;
+                uint64_t cVramTotal=0,cVramUsed=0,cGttTotal=0,cGttUsed=0;
                 auto lerU64=[&](const char* arq,uint64_t& dst) {
                     std::ifstream f(dev/arq);
                     unsigned long long v=0;
                     if(f>>v) dst=uint64_t(v);
                 };
-                lerU64("mem_info_vram_total",vramTotal);
-                lerU64("mem_info_vram_used",vramUsed);
-                lerU64("mem_info_gtt_total",gttTotal);
-                lerU64("mem_info_gtt_used",gttUsed);
-                if(vramTotal>0 || gttTotal>0) break;
+                lerU64("mem_info_vram_total",cVramTotal);
+                lerU64("mem_info_vram_used",cVramUsed);
+                lerU64("mem_info_gtt_total",cGttTotal);
+                lerU64("mem_info_gtt_used",cGttUsed);
+                if(cVramTotal==0 && cGttTotal==0) continue;
+                if(!achouFallback) {
+                    achouFallback=true;
+                    fbVramTotal=cVramTotal;fbVramUsed=cVramUsed;
+                    fbGttTotal=cGttTotal;fbGttUsed=cGttUsed;
+                }
+                if(temPropLnx) {
+                    std::ifstream fue(dev/"uevent");
+                    std::string linha;
+                    while(std::getline(fue,linha)) {
+                        if(linha.rfind("PCI_SLOT_NAME=",0)!=0) continue;
+                        std::string slot=linha.substr(14);
+                        for(char& ch:slot) ch=char(std::tolower(static_cast<unsigned char>(ch)));
+                        if(slot.rfind(pciAlvo,0)==0) {
+                            vramTotal=cVramTotal;vramUsed=cVramUsed;
+                            gttTotal=cGttTotal;gttUsed=cGttUsed;
+                            casouBdf=true;
+                            break;
+                        }
+                    }
+                    if(casouBdf) break;
+                }
+            }
+            if(!casouBdf && achouFallback) {
+                vramTotal=fbVramTotal;vramUsed=fbVramUsed;
+                gttTotal=fbGttTotal;gttUsed=fbGttUsed;
             }
         }
         if(vramTotal>0 || gttTotal>0) {

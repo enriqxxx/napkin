@@ -33,26 +33,28 @@ struct FatiaDeltaE8M0Prefill {
 };
 
 /**
- * Overlay opcional de sessão para vincular os bancos MoE comprimidos `Delta-E8M0` sobre `ModeloPrefill` sem mutar os
- * metadados imutáveis do `Plano` compartilhado.
- * @llmdoc Mantém todas as projeções densas (`entrada` e `saida`) em `E8M0` bruto (zero rascunhos L2 e zero lançamentos
- *   extras de descompressão no prefill).
+ * Overlay opcional de sessão para vincular os bancos MoE (`E8M0`) e densos (`E8M0_DENSA`) comprimidos em `Delta-E8M0`
+ * sobre `ModeloPrefill` sem mutar os metadados imutáveis do `Plano` compartilhado.
+ * @llmdoc Quando uma projeção densa MXFP4 veio com `MAGICA_DELTA_E8M0`, `entrada_escala` / `saida_escala` trazem a
+ *   fatia validada lida diretamente via SMEM `K$` em `gemm_denso_blocos`; se o banco ficou bruto, `ptr` é `nullptr`.
  */
 struct OverlayDeltaE8M0Prefill {
     std::array<FatiaDeltaE8M0Prefill, dimensoes_modelo::CAMADAS> moe_gs{};
     std::array<FatiaDeltaE8M0Prefill, dimensoes_modelo::CAMADAS> moe_us{};
     std::array<FatiaDeltaE8M0Prefill, dimensoes_modelo::CAMADAS> moe_ds{};
+    std::array<FatiaDeltaE8M0Prefill, dimensoes_modelo::CAMADAS> entrada_escala{};
+    std::array<FatiaDeltaE8M0Prefill, dimensoes_modelo::CAMADAS> saida_escala{};
 };
 
 /**
  * Aplica o `OverlayDeltaE8M0Prefill` sobre um `ModeloPrefill` recém-ligado.
  *
  * @param modelo modelo do prefill grande ligado ao `Plano`
- * @param overlay bancos MoE comprimidos `Delta-E8M0` da sessão
+ * @param overlay bancos MoE e densos comprimidos `Delta-E8M0` da sessão
  * @return void
  * @throws std::runtime_error fatia MoE ausente em alguma camada
- * @llmdoc Preserva 100% das verificações de `ligar_prefill_grande` sobre o `Plano` compartilhado antes de substituir
- *   exclusivamente os ponteiros de escala `E8M0` dos especialistas MoE pelas fatias `Delta-E8M0` da sessão.
+ * @llmdoc Preserva 100% das verificações de `ligar_prefill_grande` sobre o `Plano` compartilhado antes de atualizar os
+ *   ponteiros de escala `E8M0` dos especialistas MoE e as escalas `E8M0_DENSA` comprimidas de `entrada` e `saida`.
  */
 inline void aplicar_overlay_delta_e8m0_prefill(prefill_grande::ModeloPrefill& modelo,
                                                const OverlayDeltaE8M0Prefill& overlay) {
@@ -78,6 +80,12 @@ inline void aplicar_overlay_delta_e8m0_prefill(prefill_grande::ModeloPrefill& mo
         c.especialistas.bytes_escala_expansao_delta = overlay.moe_us[i].bytes;
         c.especialistas.escala_reducao = overlay.moe_ds[i].ptr;
         c.especialistas.bytes_escala_reducao_delta = overlay.moe_ds[i].bytes;
+        if (c.entrada.pesoMXFP4 && overlay.entrada_escala[i].ptr) {
+            c.entrada.escalaE8M0 = overlay.entrada_escala[i].ptr;
+        }
+        if (c.saida.pesoMXFP4 && overlay.saida_escala[i].ptr) {
+            c.saida.escalaE8M0 = overlay.saida_escala[i].ptr;
+        }
     }
 }
 
@@ -148,6 +156,14 @@ public:
     }
 
     /**
+     * Indica se um vínculo opcional existe neste manifesto.
+     * @param nome nome canônico do buffer
+     * @return bool verdadeiro se o nome consta em `nomes_`
+     * @llmdoc Usado para bancos opcionais como `shared_{gate,up,down}_proj` em checkpoints v2.
+     */
+    bool tem(const std::string& nome) const noexcept { return nomes_.count(nome) != 0u; }
+
+    /**
      * Exige um vínculo pelo nome e contrato lógico.
      * @param nome nome canônico do manifesto
      * @param categoria categoria esperada
@@ -207,7 +223,9 @@ public:
             }
             if (plano_ && l.banco_plano >= 0 && size_t(l.banco_plano) < plano_->bancos.size()) {
                 const auto& bp = plano_->bancos[size_t(l.banco_plano)];
-                return bp.bytes_delta_e8m0 > 0u ? bp.bytes_delta_e8m0 : bp.bytes;
+                if (bp.bytes_delta_e8m0 > 0u) return bp.bytes_delta_e8m0;
+                if (bp.bytes_int8_p6b > 0u) return bp.bytes_int8_p6b;
+                return bp.bytes;
             }
             return l.bytes;
         };
@@ -540,19 +558,45 @@ inline LigacaoPrefillGrande ligar_prefill_grande(const Plano& plano,
             {dimensoes_modelo::EXPERTS, dimensoes_modelo::OCULTO});
         camada.portaCompartilhada = peso_prefill_grande<uint16_t>(plano, indice, pre + ".moe.shared_gate", "BF16", 2,
             {dimensoes_modelo::OCULTO});
+        const bool temSharedGate = plano.indice.count(pre + ".moe.shared_gate_proj.peso") != 0u;
+        const bool temSharedUp = plano.indice.count(pre + ".moe.shared_up_proj.peso") != 0u;
+        const bool temSharedDown = plano.indice.count(pre + ".moe.shared_down_proj.peso") != 0u;
+        const uint64_t blocosMoEPeso = (temSharedGate && temSharedUp && temSharedDown)
+            ? uint64_t(dimensoes_modelo::EXPERTS)
+            : uint64_t(dimensoes_modelo::MOE_LINHAS_ROTEADOR);
         auto& especialistas = camada.especialistas;
         especialistas.porta = peso_prefill_grande<uint8_t>(plano, indice, pre + ".moe.gw", TIPO_PESO_MOE, 3,
-            {dimensoes_modelo::MOE_LINHAS_ROTEADOR, dimensoes_modelo::MOE_INTERMEDIARIO * dimensoes_modelo::OCULTO / 2});
+            {blocosMoEPeso, dimensoes_modelo::MOE_INTERMEDIARIO * dimensoes_modelo::OCULTO / 2});
         especialistas.expansao = peso_prefill_grande<uint8_t>(plano, indice, pre + ".moe.uw", TIPO_PESO_MOE, 3,
-            {dimensoes_modelo::MOE_LINHAS_ROTEADOR, dimensoes_modelo::MOE_INTERMEDIARIO * dimensoes_modelo::OCULTO / 2});
+            {blocosMoEPeso, dimensoes_modelo::MOE_INTERMEDIARIO * dimensoes_modelo::OCULTO / 2});
         especialistas.reducao = peso_prefill_grande<uint8_t>(plano, indice, pre + ".moe.dw", TIPO_PESO_MOE, 3,
-            {dimensoes_modelo::MOE_LINHAS_ROTEADOR, dimensoes_modelo::MOE_INTERMEDIARIO * dimensoes_modelo::OCULTO / 2});
+            {blocosMoEPeso, dimensoes_modelo::MOE_INTERMEDIARIO * dimensoes_modelo::OCULTO / 2});
         especialistas.escala_porta = peso_prefill_grande<uint8_t>(plano, indice, pre + ".moe.gs", "E8M0", 3,
             {dimensoes_modelo::MOE_LINHAS_ROTEADOR, dimensoes_modelo::MOE_INTERMEDIARIO * dimensoes_modelo::OCULTO / 32});
         especialistas.escala_expansao = peso_prefill_grande<uint8_t>(plano, indice, pre + ".moe.us", "E8M0", 3,
             {dimensoes_modelo::MOE_LINHAS_ROTEADOR, dimensoes_modelo::MOE_INTERMEDIARIO * dimensoes_modelo::OCULTO / 32});
         especialistas.escala_reducao = peso_prefill_grande<uint8_t>(plano, indice, pre + ".moe.ds", "E8M0", 3,
             {dimensoes_modelo::MOE_LINHAS_ROTEADOR, dimensoes_modelo::MOE_INTERMEDIARIO * dimensoes_modelo::OCULTO / 32});
+        if (temSharedGate || temSharedUp || temSharedDown) {
+            if (!temSharedGate || !temSharedUp || !temSharedDown)
+                throw std::runtime_error("prefill: incomplete INT8 shared_expert banks in layer " + pre);
+            const bool noManifesto = indice.tem(pre + ".moe.shared_gate_proj.peso");
+            if (noManifesto) {
+                camada.sharedPorta = projecao(pre + ".moe.shared_gate_proj",
+                    dimensoes_modelo::MOE_INTERMEDIARIO, dimensoes_modelo::OCULTO);
+                camada.sharedExpansao = projecao(pre + ".moe.shared_up_proj",
+                    dimensoes_modelo::MOE_INTERMEDIARIO, dimensoes_modelo::OCULTO);
+                camada.sharedReducao = projecao(pre + ".moe.shared_down_proj",
+                    dimensoes_modelo::OCULTO, dimensoes_modelo::MOE_INTERMEDIARIO);
+            } else {
+                camada.sharedPorta = projecao_int8_plano(pre + ".moe.shared_gate_proj",
+                    dimensoes_modelo::MOE_INTERMEDIARIO, dimensoes_modelo::OCULTO);
+                camada.sharedExpansao = projecao_int8_plano(pre + ".moe.shared_up_proj",
+                    dimensoes_modelo::MOE_INTERMEDIARIO, dimensoes_modelo::OCULTO);
+                camada.sharedReducao = projecao_int8_plano(pre + ".moe.shared_down_proj",
+                    dimensoes_modelo::OCULTO, dimensoes_modelo::MOE_INTERMEDIARIO);
+            }
+        }
         (void)estado(pre + ".mlp.w4a16.trabalho", 1, 64ull * dimensoes_modelo::MOE_LINHAS_ROTEADOR);
         if (camada.QSA) {
             auto& QSA = camada.prepararQSA;

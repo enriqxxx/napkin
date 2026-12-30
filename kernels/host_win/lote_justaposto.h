@@ -324,6 +324,9 @@ public:
     void definir_publicar_no_verify_proximo(bool ativo) noexcept override;
     void definir_amostragem_proximo(const megakernel::amostragem::ParamAmostragemDev* params,size_t n) noexcept override;
     bool enfileirar_leitura_resumo_verify(void* destino_36b) override;
+    bool suporta_modo_m1_real() const noexcept override;
+    void definir_modo_m1_proximo(bool ativo) noexcept override;
+    bool enfileirar_logprobs_gpu(uint32_t k,PacoteLogprobsGPU* destino_host) override;
     /**
      * @copydoc ExecutorServe::antecipar_abertura_verify
      * @llmdoc Direto ao executor B1, atrás do lote real já fechado: o laço só antecipa e só consome com esta vaga sozinha
@@ -1013,10 +1016,31 @@ inline void ExecutorSequenciaLote::definir_amostragem_proximo(const megakernel::
 }
 /**
  * @copydoc ExecutorServe::enfileirar_leitura_resumo_verify
- * @llmdoc Repassado ao executor B1 só com a vaga sozinha na rodada; com mais, devolve false para as três leituras padrão.
+ * @llmdoc Todos os executores (B1 e conjuntos V=2..4) gravam o resumo de 36 B da vaga em `alias_.resumo_dev_`.
  */
 inline bool ExecutorSequenciaLote::enfileirar_leitura_resumo_verify(void* destino_36b) {
-    return c_.rodada_sozinha() && alias_.enfileirar_leitura_resumo_verify(destino_36b);
+    return alias_.enfileirar_leitura_resumo_verify(destino_36b);
+}
+/**
+ * @copydoc ExecutorServe::suporta_modo_m1_real
+ * @llmdoc Só com a vaga sozinha na rodada: com mais, o lançamento pode ir a um programa conjunto.
+ */
+inline bool ExecutorSequenciaLote::suporta_modo_m1_real() const noexcept {
+    return c_.rodada_sozinha() && alias_.suporta_modo_m1_real();
+}
+/**
+ * @copydoc ExecutorServe::definir_modo_m1_proximo
+ * @llmdoc Repassado ao executor B1 quando a vaga está sozinha na rodada.
+ */
+inline void ExecutorSequenciaLote::definir_modo_m1_proximo(bool ativo) noexcept {
+    if(c_.rodada_sozinha()) alias_.definir_modo_m1_proximo(ativo);
+}
+/**
+ * @copydoc ExecutorServe::enfileirar_logprobs_gpu
+ * @llmdoc Repassado ao executor B1 quando a vaga está sozinha na rodada (passo de decode).
+ */
+inline bool ExecutorSequenciaLote::enfileirar_logprobs_gpu(uint32_t k,PacoteLogprobsGPU* destino_host) {
+    return c_.rodada_sozinha() && alias_.enfileirar_logprobs_gpu(k,destino_host);
 }
 
 /**
@@ -1425,7 +1449,7 @@ private:
         donoAdiado_=SEM_DONO;
         c_.rodar({{dona,[this,laco,dona] {
             laco->concluir_draft_prefill_pendente();
-            plano_.radix_finalizar_draft(dona);
+            if(!laco->draft_prefill_omitido()) plano_.radix_finalizar_draft(dona);
             return std::string();
         }}});
     }
@@ -1494,10 +1518,10 @@ private:
      * @throws std::runtime_error: os do gancho admitir que não são RecusaProtocolo e os de assentar_adiado (fatal)
      * @llmdoc Recusa limpa: argumentos malformados, vaga ocupada, total ou máximo menor que 1, total mais máximo acima
      *   do contexto da vaga, laço com requisição aberta ou recusa do pool KV. Com `reaproveitar`, também: G fora de 1 a
-     *   total − 1, ou (G, fnv) que não é o prefixo guardado pela vaga nem um nó da árvore Radix. Aceito o `entrar`, e só
-     *   então, o draft-prefill adiado de outra vaga sozinha é concluído na thread dela (assentar_adiado); a recusa não
-     *   toca nada. O nó da árvore fica fixado (radix_fixar) até a primeira linha da vaga restaurá-lo, para nenhuma guarda
-     *   de outra vaga despejá-lo antes.
+     *   total − 1, ou (G, fnv) que não é o prefixo guardado pela vaga nem um nó da árvore Radix. O draft-prefill adiado de
+     *   outra vaga sozinha é concluído na thread dela (assentar_adiado) quando o `entrar` é aceito, ou antes, se a árvore
+     *   não tem o nó pronto: pode ser esse draft que falta a ele. O nó da árvore fica fixado (radix_fixar) até a primeira
+     *   linha da vaga restaurá-lo, para nenhuma guarda de outra vaga despejá-lo antes.
      */
     std::string atender_entrar(uint32_t vaga,const std::string& argumentos) {
         long long total=-1,maximo=-1;
@@ -1534,15 +1558,19 @@ private:
             const auto* laco=lacos_[vaga];
             if(base>=uint64_t(total)) return recusar_vaga(vaga,"reaproveitar outside 1 to total-1");
             const bool bateLocal = (base==uint64_t(laco->posicao_prefixo_guardado()) && fnv==laco->fnv_prefixo_guardado());
+            if(bateLocal && cfg_am.logprobs==0u && !laco->draft_prefixo_guardado_pronto()) {
+                return recusar_vaga(vaga,"saved prefix has no draft KV for speculative mode");
+            }
             if(!bateLocal) {
-                if(plano_.radix_fixar(int32_t(base),fnv)) {
-                    radixExterno=true;
-                } else if(base!=uint64_t(laco->posicao_prefixo_guardado())) {
+                radixExterno=plano_.radix_fixar(int32_t(base),fnv);
+                if(!radixExterno && donoAdiado_!=SEM_DONO && donoAdiado_!=vaga) {
+                    assentar_adiado(vaga);
+                    radixExterno=plano_.radix_fixar(int32_t(base),fnv);
+                }
+                if(!radixExterno && base!=uint64_t(laco->posicao_prefixo_guardado()))
                     return recusar_vaga(vaga,"reaproveitar="+std::to_string(base)+" outside the saved prefix ("+
                                         std::to_string(laco->posicao_prefixo_guardado())+")");
-                } else {
-                    return recusar_vaga(vaga,"prefix ids fnv differs from the saved prefix");
-                }
+                if(!radixExterno) return recusar_vaga(vaga,"prefix ids fnv differs from the saved prefix");
             }
         }
         try {
@@ -1813,7 +1841,7 @@ private:
         const uint32_t fronteiraEm=bloco ? PlanoTextoLote::fronteira_na_linha(v.consumidos,linha.avancar,v.total,v.base) : 0u;
         const auto atender_no_laco=[&] {
             return bloco ? laco->atender_bloco(posicaoBloco,linha.tokens,pularCabeca,guardaEm,fronteiraEm)
-                 : linha.avancar ? laco->atender_passo(linha.passo.token,linha.passo.posicao)
+                 : linha.avancar ? laco->atender_passo(linha.passo.token,linha.passo.posicao,pularCabeca)
                                  : laco->atender_passo_decode(linha.passo.token,linha.passo.posicao);
         };
         const bool retomar=recusavel && v.base;             ///< abre a requisição no prefixo guardado
@@ -1881,7 +1909,8 @@ private:
         // faltam cabem nos bancos (cada uma estaciona o draft da anterior), o draft-prefill fica pendente; o `depois` só
         // guarda o prefixo, se a linha termina em G, lendo o hidden G − 1 do resíduo ainda cedido (o caminho das linhas
         // intermediárias). Assim só as últimas linhas adiam e todo draft adiado roda depois do primeiro token.
-        const uint32_t restantes=estacionar && bloco && v.consumidos<v.total ? linhas_bloco_restantes(v) : 0u;
+        const uint32_t restantes=
+            estacionar && !laco->draft_prefill_omitido() && bloco && v.consumidos<v.total ? linhas_bloco_restantes(v) : 0u;
         const bool adiar=restantes && restantes<=plano_.estacionamento_sozinha;
         if(adiar) {
             donoAdiado_=vaga;
@@ -1905,16 +1934,18 @@ private:
                     c_.exigir_lote_fechado();
                     if(!idsFronteira.empty()) {
                         laco->guardar_prefixo(int32_t(idsFronteira.size()),idsFronteira);
-                        plano_.radix_guardar(vaga,false);
+                        if(!laco->draft_prefill_omitido()) plano_.radix_guardar(vaga,false);
                     }
                     laco->guardar_prefixo(int32_t(posGuarda),idsGuarda);
                 }
                 laco->concluir_draft_prefill_pendente();
-                plano_.radix_finalizar_draft(vaga);
+                const bool draftPronto=!laco->draft_prefill_omitido();
+                if(draftPronto) plano_.radix_finalizar_draft(vaga);
                 if(guardar) {
                     c_.exigir_lote_fechado();
                     if(!guardaNoMeio) laco->guardar_prefixo(int32_t(posGuarda),idsGuarda);
-                    plano_.radix_guardar(vaga,true);
+                    // Sem draft, nenhuma vaga poderia retomar o nó.
+                    if(draftPronto) plano_.radix_guardar(vaga,true);
                 }
                 return std::string();
             }}});
@@ -1967,7 +1998,7 @@ private:
         long long s,t,p,l;
         while(e>>s) {
             if(!(e>>t>>p>>l) || s<0 || s>=(long long)lacos_.size() || !vistas.insert(s).second || t<0 || t>INT32_MAX ||
-               p<1 || p>INT32_MAX || l<1 || l>4)
+               p<1 || p>INT32_MAX || l<1 || l>8)
                 throw RecusaProtocolo("mtp_lote outside the protocol");
             const Vaga& v=vagas_[size_t(s)];
             if(!v.aberta || v.consumidos!=v.total || !lacos_[size_t(s)]->requisicao_aberta())

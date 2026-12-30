@@ -9,7 +9,10 @@ Responsabilidades:
   IDs de controle diretamente na lista e codifica todo conteúdo de usuário, sistema, assistente e ferramenta com
   `reconhecer_especiais=False` (idêntico ao `mistral-common`), aceitando tanto o contrato interno do NAPKIN
   (`papel`/`conteudo`/`chamadas`/`id_chamada`/`raciocinio`) quanto o formato OpenAI (`role`/`content`/`tool_calls`/
-  `tool_call_id`/`reasoning_content`) e falhando alto em blocos estruturados desconhecidos.
+  `tool_call_id`/`reasoning_content`) e falhando alto em blocos estruturados desconhecidos;
+- Montar o prompt na ordem e com o JSON do `InstructTokenizerV15` do `mistral-common`: cada mensagem de sistema na
+  posição dela, ferramentas e `[MODEL_SETTINGS]` antes do primeiro `[INST]`, chamadas sem `[CALL_ID]` e resultados sem
+  `[TOOL_CONTENT]`.
 
 @package napkin.server.motor
 @llmdoc Roda em Python puro (zero PyTorch e zero `mistral-common` obrigatório). Para inferência/produção, use sempre
@@ -23,6 +26,7 @@ import heapq
 import json
 import re
 from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -45,9 +49,7 @@ ID_IMG_QUEBRA = 12
 ID_IMG_FIM = 13
 ID_SISTEMA = 17
 ID_FIM_SISTEMA = 18
-ID_CONTEUDO_FERRAMENTA = 19
 ID_ARGS = 32
-ID_ID_CHAMADA = 33
 ID_PENSAR = 34
 ID_FIM_PENSAR = 35
 ID_CONFIG_MODELO = 36
@@ -104,6 +106,58 @@ def _normalizar_blocos_conteudo(conteudo: Any, permitir_imagens: bool) -> list[t
     return segmentos
 
 
+def _juntar_mensagens(mensagens: list[dict[str, Any]], permitir_imagens: bool) -> list[tuple[str, Any]]:
+    """Junta o conteúdo de mensagens seguidas do mesmo papel, com os textos vizinhos num segmento só.
+
+    @param mensagens mensagens seguidas do mesmo papel.
+    @param permitir_imagens verdadeiro apenas para mensagens `user`.
+    @return list[tuple[str, Any]] segmentos `("texto"|"imagem"|"raciocinio", val)` sem dois textos vizinhos; o
+            raciocínio de uma mensagem `assistant` vem antes do texto dela.
+    @throws ValueError os de `_normalizar_blocos_conteudo`.
+    @llmdoc Regra do `InstructRequestNormalizerV15`: blocos da mesma mensagem se juntam sem separador, e textos de
+            mensagens diferentes, com uma linha em branco. A divisão muda os tokens, por isso o texto é juntado antes.
+    """
+    segmentos: list[tuple[str, Any]] = []
+    for msg in mensagens:
+        separador = "\n\n"
+        raciocinio = msg.get("raciocinio") or msg.get("reasoning_content") or msg.get("thinking")
+        if isinstance(raciocinio, str) and raciocinio:
+            segmentos.append(("raciocinio", raciocinio))
+        for tipo, val in _normalizar_blocos_conteudo(_extrair_campo_mensagem(msg, "conteudo", "content"),
+                                                     permitir_imagens):
+            if tipo == "texto" and segmentos and segmentos[-1][0] == "texto":
+                segmentos[-1] = ("texto", segmentos[-1][1] + separador + val)
+            else:
+                segmentos.append((tipo, val))
+            separador = ""
+    return segmentos
+
+
+def _definicao_ferramenta(ferramenta: dict[str, Any]) -> dict[str, Any]:
+    """Ferramenta com os campos e a ordem que o `mistral-common` escreve no prompt.
+
+    @param ferramenta definição `{"type": "function", "function": {...}}`.
+    @return dict[str, Any] `type` e `function` com `name`, `description` e `parameters`.
+    """
+    funcao = ferramenta["function"]
+    return {"type": "function", "function": {"name": funcao["name"], "description": funcao.get("description") or "",
+                                             "parameters": funcao.get("parameters") or {}}}
+
+
+def _argumentos_chamada(argumentos: Any) -> str:
+    """Argumentos de uma chamada no JSON do `mistral-common`.
+
+    @param argumentos mapeamento, ou texto JSON do formato OpenAI.
+    @return str JSON com espaço depois de `,` e de `:`; texto que não é JSON vira uma string JSON.
+    """
+    if isinstance(argumentos, str):
+        try:
+            argumentos = json.loads(argumentos or "{}")
+        except json.JSONDecodeError:
+            pass
+    return json.dumps(argumentos, ensure_ascii=False)
+
+
 class TokenizadorTekken:
     """Tokenizador BPE Tekken v15 carregado diretamente de `tekken.json` sem dependências externas obrigatórias.
 
@@ -139,6 +193,10 @@ class TokenizadorTekken:
         if not cfg.get("pattern"):
             raise ValueError(f"{caminho}: invalid Tekken structure (missing config.pattern)")
         self._padrao_regex: Any = regex.compile(str(cfg["pattern"]))
+        try:
+            self.esforco_padrao: str = dados["model_settings_builder"]["reasoning_effort"]["default"]
+        except (KeyError, TypeError):
+            raise ValueError(f"{caminho}: missing model_settings_builder.reasoning_effort.default") from None
         self.bos_id: int = ID_BOS
 
         self.especial_para_id: dict[str, int] = {}
@@ -295,9 +353,10 @@ class TokenizadorTekken:
         @param texto texto de entrada.
         @param adicionar_bos quando verdadeiro, prefixa `ID_BOS` (`1`).
         @param reconhecer_especiais padrão `False` (seguro contra injeção de controle); quando `True`, converte
-               marcas literais como `[INST]` ou `[THINK]` para seus IDs `0..999`.
+               marcas literais como `[INST]` ou `[THINK]` para seus IDs `0..999`, menos `[IMG]`.
         @return list[int] sequência de token IDs.
-        @llmdoc Padrão seguro (`reconhecer_especiais=False`): conteúdo não confiável nunca vira token de controle. Nesse
+        @llmdoc `[IMG]` escrito num texto é texto em qualquer modo: o motor só aceita o token dele dentro de uma imagem.
+                Padrão seguro (`reconhecer_especiais=False`): conteúdo não confiável nunca vira token de controle. Nesse
                 modo o texto é uma mensagem da conversa, que volta igual no pedido seguinte: os IDs dela ficam guardados.
         """
         ids: list[int] = [self.bos_id] if adicionar_bos else []
@@ -310,8 +369,11 @@ class TokenizadorTekken:
 
         pos = 0
         for m in self._re_especiais.finditer(texto):
+            especial = self.especial_para_id[m.group(0)]
+            if especial == ID_IMG:
+                continue
             ids.extend(self._codificar_trecho(texto[pos:m.start()]))
-            ids.append(self.especial_para_id[m.group(0)])
+            ids.append(especial)
             pos = m.end()
         ids.extend(self._codificar_trecho(texto[pos:]))
         return ids
@@ -400,7 +462,8 @@ class TokenizadorTekken:
                `ImagemPreparada` na chave `"imagem"`).
         @param ferramentas lista opcional de definições de função.
         @param habilitar_pensamento quando verdadeiro, adiciona `ID_PENSAR` (`34`) ao final do prompt.
-        @param esforco_raciocinio opcional (`"low"`, `"high"`, `"max"`).
+        @param esforco_raciocinio `"low"`, `"high"` ou `"max"`; None com o raciocínio ligado usa o padrão do
+               `tekken.json`.
         @param prefixo_forcado prefixo estrutural opcional (`"[TOOL_CALLS]"` ou `"[TOOL_CALLS]<nome>[ARGS]"`).
         @param adicionar_bos prefixa `ID_BOS` (`1`).
         @param permitir_imagens falso recusa qualquer bloco de imagem (usado por `codificar_conversa`).
@@ -410,6 +473,8 @@ class TokenizadorTekken:
                 `prefixo_forcado` fora do formato canônico.
         @llmdoc Cada imagem de grade pós-merge `(1, h_m, w_m)` emite `h_m` linhas contendo `w_m` tokens `ID_IMG` (`10`)
                 seguidas por `ID_IMG_QUEBRA` (`12`) nas linhas `0..h_m-2` e `ID_IMG_FIM` (`13`) na última linha.
+                Ferramentas e `[MODEL_SETTINGS]` ficam antes do primeiro `[INST]`; numa conversa sem mensagem do
+                usuário, que o formato oficial não prevê, ficam depois das mensagens de sistema do começo.
         """
         if not mensagens:
             raise ValueError("message list cannot be empty")
@@ -417,43 +482,46 @@ class TokenizadorTekken:
         ids: list[int] = [ID_BOS] if adicionar_bos else []
         imagens_prompt: list[Any] = []
 
-        if esforco_raciocinio:
-            cfg_modelo = json.dumps({"reasoning_effort": esforco_raciocinio}, ensure_ascii=False, separators=(",", ":"))
-            ids.append(ID_CONFIG_MODELO)
-            ids.extend(self.encode(cfg_modelo, reconhecer_especiais=False))
-            ids.append(ID_FIM_CONFIG_MODELO)
+        def texto_comum(txt: str) -> None:
+            ids.extend(self.encode(txt, reconhecer_especiais=False))
 
-        sistema_blocos: list[str] = []
-        resto: list[dict[str, Any]] = []
-        for msg in mensagens:
-            papel = str(_extrair_campo_mensagem(msg, "papel", "role") or "")
+        def cabecalho() -> None:
+            if ferramentas:
+                ids.append(ID_FERRAMENTAS)
+                texto_comum(json.dumps([_definicao_ferramenta(f) for f in ferramentas], ensure_ascii=False))
+                ids.append(ID_FIM_FERRAMENTAS)
+            esforco = esforco_raciocinio or (self.esforco_padrao if habilitar_pensamento else None)
+            if esforco:
+                ids.append(ID_CONFIG_MODELO)
+                texto_comum(json.dumps({"reasoning_effort": esforco}, ensure_ascii=False))
+                ids.append(ID_FIM_CONFIG_MODELO)
+
+        grupos = [(papel, list(grupo)) for papel, grupo in
+                  groupby(mensagens, key=lambda m: str(_extrair_campo_mensagem(m, "papel", "role") or ""))]
+        papeis = [papel for papel, _ in grupos]
+        if "user" in papeis:
+            posicao_cabecalho = papeis.index("user")
+        else:
+            posicao_cabecalho = 1 if papeis[0] == "system" else 0
+        ordem_chamadas: dict[str, int] = {}
+
+        for indice, (papel, grupo) in enumerate(grupos):
+            if indice == posicao_cabecalho:
+                cabecalho()
             if papel == "system":
-                conteudo = _extrair_campo_mensagem(msg, "conteudo", "content")
-                for _, txt in _normalizar_blocos_conteudo(conteudo, permitir_imagens=False):
-                    sistema_blocos.append(txt)
-            else:
-                resto.append(msg)
-
-        if sistema_blocos:
-            ids.append(ID_SISTEMA)
-            ids.extend(self.encode("\n\n".join(sistema_blocos), reconhecer_especiais=False))
-            ids.append(ID_FIM_SISTEMA)
-
-        if ferramentas:
-            ferr_json = json.dumps(ferramentas, ensure_ascii=False, separators=(",", ":"))
-            ids.append(ID_FERRAMENTAS)
-            ids.extend(self.encode(ferr_json, reconhecer_especiais=False))
-            ids.append(ID_FIM_FERRAMENTAS)
-
-        for msg in resto:
-            papel = str(_extrair_campo_mensagem(msg, "papel", "role") or "")
-            conteudo = _extrair_campo_mensagem(msg, "conteudo", "content")
-
-            if papel == "user":
+                for msg in grupo:
+                    ids.append(ID_SISTEMA)
+                    for _, txt in _juntar_mensagens([msg], permitir_imagens=False):
+                        texto_comum(txt)
+                    ids.append(ID_FIM_SISTEMA)
+            elif papel == "user":
+                segmentos = _juntar_mensagens(grupo, permitir_imagens=True)
+                if [tipo for tipo, _ in segmentos] == ["texto", "imagem"]:
+                    segmentos.reverse()
                 ids.append(ID_INST)
-                for tipo_seg, val_seg in _normalizar_blocos_conteudo(conteudo, permitir_imagens=True):
+                for tipo_seg, val_seg in segmentos:
                     if tipo_seg == "texto":
-                        ids.extend(self.encode(val_seg, reconhecer_especiais=False))
+                        texto_comum(val_seg)
                     else:
                         if not permitir_imagens:
                             raise ValueError("Mistral 5 Nano image blocks require Pixtral patch expansion (never silently dropped)")
@@ -472,51 +540,41 @@ class TokenizadorTekken:
                         )
                 ids.append(ID_FIM_INST)
             elif papel == "assistant":
-                raciocinio = (
-                    msg.get("raciocinio")
-                    or msg.get("reasoning_content")
-                    or msg.get("thinking")
-                )
-                if isinstance(raciocinio, str) and raciocinio:
-                    ids.append(ID_PENSAR)
-                    ids.extend(self.encode(raciocinio, reconhecer_especiais=False))
-                    ids.append(ID_FIM_PENSAR)
-                for _, txt in _normalizar_blocos_conteudo(conteudo, permitir_imagens=False):
-                    ids.extend(self.encode(txt, reconhecer_especiais=False))
-                chamadas = _extrair_campo_mensagem(msg, "chamadas", "tool_calls") or []
-                for ch in chamadas:
+                segmentos = _juntar_mensagens(grupo, permitir_imagens=False)
+                for tipo_seg, txt in segmentos:
+                    if tipo_seg == "raciocinio":
+                        ids.append(ID_PENSAR)
+                        texto_comum(txt)
+                        ids.append(ID_FIM_PENSAR)
+                    else:
+                        texto_comum(txt.rstrip(" ") if len(segmentos) == 1 else txt)
+                for ch in [c for msg in grupo for c in _extrair_campo_mensagem(msg, "chamadas", "tool_calls") or []]:
                     if not isinstance(ch, dict):
                         raise ValueError("assistant call must be a JSON object")
                     fn = ch.get("function") if isinstance(ch.get("function"), dict) else ch
                     nome = str(fn.get("name") or fn.get("nome") or "")
                     if not nome:
                         raise ValueError("assistant call without a function name")
-                    args = fn.get("arguments") if "arguments" in fn else fn.get("argumentos", {})
-                    args_str = args if isinstance(args, str) else json.dumps(
-                        args, ensure_ascii=False, separators=(",", ":")
-                    )
                     ids.append(ID_CHAMADAS_FERRAMENTA)
-                    ids.extend(self.encode(nome, reconhecer_especiais=False))
-                    id_ch = ch.get("id")
-                    if id_ch:
-                        ids.append(ID_ID_CHAMADA)
-                        ids.extend(self.encode(str(id_ch), reconhecer_especiais=False))
+                    texto_comum(nome)
                     ids.append(ID_ARGS)
-                    ids.extend(self.encode(args_str, reconhecer_especiais=False))
+                    texto_comum(_argumentos_chamada(fn.get("arguments") if "arguments" in fn
+                                                    else fn.get("argumentos", {})))
+                    ordem_chamadas.setdefault(str(ch.get("id")), len(ordem_chamadas))
                 ids.append(ID_EOS)
             elif papel == "tool":
-                segmentos = _normalizar_blocos_conteudo(conteudo, permitir_imagens=False)
-                texto_t = "".join(val for _, val in segmentos)
-                ids.append(ID_RESULTADOS_FERRAMENTA)
-                id_ch = _extrair_campo_mensagem(msg, "id_chamada", "tool_call_id")
-                if id_ch:
-                    ids.append(ID_ID_CHAMADA)
-                    ids.extend(self.encode(str(id_ch), reconhecer_especiais=False))
-                ids.append(ID_CONTEUDO_FERRAMENTA)
-                ids.extend(self.encode(texto_t, reconhecer_especiais=False))
-                ids.append(ID_FIM_RESULTADOS_FERRAMENTA)
+                # Sem o id no prompt, o modelo liga cada resultado à chamada só pela ordem.
+                for msg in sorted(grupo, key=lambda m: ordem_chamadas.get(
+                        str(_extrair_campo_mensagem(m, "id_chamada", "tool_call_id")), len(ordem_chamadas))):
+                    ids.append(ID_RESULTADOS_FERRAMENTA)
+                    for _, txt in _juntar_mensagens([msg], permitir_imagens=False):
+                        texto_comum(txt)
+                    ids.append(ID_FIM_RESULTADOS_FERRAMENTA)
+                ordem_chamadas = {}
             else:
                 raise ValueError(f"message role not supported in Tekken v15: {papel!r}")
+        if posicao_cabecalho == len(grupos):
+            cabecalho()
 
         if habilitar_pensamento:
             ids.append(ID_PENSAR)

@@ -72,7 +72,7 @@ _FASES_PUBLICAS = {"ocioso": "idle", "iniciando": "starting", "preparando": "pre
                    "instalando_destino": "installing_target", "subindo_destino": "starting_target", "erro": "error"}
 """Fase do arquivo de estado da troca, que o `napkin serve` também grava, para a fase que a API publica."""
 
-MODELOS_CATALOGO: tuple[dict[str, Any], ...] = (
+_MODELOS_CATALOGO_PRODUCAO: tuple[dict[str, Any], ...] = (
     {
         "id": "Qwen3.8-Flash-Next",
         "name": "Qwen3.8-Flash-Next",
@@ -165,6 +165,46 @@ MODELOS_CATALOGO: tuple[dict[str, Any], ...] = (
         "gdn_mxfp4_modes": (6,),
         "aliases": ("mistral-5-nano-fast", "nemochonk-fast"),
     },
+)
+
+_MODELOS_CATALOGO_EXPERIMENTAL: tuple[dict[str, Any], ...] = (
+    {
+        "id": "Muse-Glimmer-1.5-30B",
+        "name": "Muse-Glimmer-1.5-30B",
+        "family": "muse-glimmer-1.5",
+        "owned_by": "muse",
+        "description": "52 dense hybrid SWA/Global layers · hidden 6656 · DFlash2 T=16 · FP8 KV · ViT-G/14 vision · 100% NPU E3",
+        "layers": 52,
+        "hidden": 6656,
+        "experts": 0,
+        "top_k": 0,
+        "max_context": 131072,
+        "slots": 4,
+        "gdn_mxfp4_mode": 0,
+        "aliases": ("muse-glimmer-1.5", "muse-glimmer-1.5-30b", "glimmer-1.5", "glimmer"),
+    },
+    {
+        "id": "Muse-Glimmer-1.5-30B-fast",
+        "name": "Muse-Glimmer-1.5-30B-fast",
+        "family": "muse-glimmer-1.5",
+        "owned_by": "muse",
+        "description": "Fast mode (gdn_mxfp4=6): 52 dense layers in MXFP4 W4A16 + Delta-E8M0 · DFlash2 T=16 · FP8 KV · ViT-G/14 vision · 100% NPU E3",
+        "layers": 52,
+        "hidden": 6656,
+        "experts": 0,
+        "top_k": 0,
+        "max_context": 131072,
+        "slots": 4,
+        "gdn_mxfp4_mode": 6,
+        "gdn_mxfp4_modes": (1, 6),
+        "aliases": ("muse-glimmer-1.5-fast", "muse-glimmer-1.5-30b-fast", "glimmer-1.5-fast", "glimmer-fast"),
+    },
+)
+
+MODELOS_CATALOGO: tuple[dict[str, Any], ...] = (
+    _MODELOS_CATALOGO_PRODUCAO + _MODELOS_CATALOGO_EXPERIMENTAL
+    if os.environ.get("NAPKIN_ENABLE_EXPERIMENTAL") == "1"
+    else _MODELOS_CATALOGO_PRODUCAO
 )
 
 _variantes_lidas: tuple[Any, tuple[dict[str, Any], ...]] = (None, ())
@@ -282,23 +322,82 @@ def _familia_do_id(identificador: str) -> str | None:
     return next((item["family"] for item in modelos_catalogo() if item["id"].lower() == alvo), None)
 
 
+def _roteador_multimodelo_ativo(estado: Any) -> bool:
+    """Diz se `estado` pertence a um `MultiEngineRouter` servindo modelos co-residentes.
+
+    @param estado Dicionário de `state()` ou `model_metadata()`.
+    @return bool Verdadeiro quando `multi_engine` é True ou `loaded_models` está presente.
+    """
+    return isinstance(estado, dict) and (
+        estado.get("multi_engine") is True
+        or isinstance(estado.get("loaded_models"), (list, tuple, set))
+    )
+
+
+def _ids_co_residentes_do_estado(estado: dict[str, Any]) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """Extrai os IDs públicos canônicos de todos os modelos co-residentes carregados e seus estados individuais.
+
+    @param estado Dicionário de `state()` ou `model_metadata()` do `MultiEngineRouter`.
+    @return tuple[list[str], dict[str, dict[str, Any]]] `(ids_canonicos_em_ordem, estado_por_id_lower)`.
+    """
+    brutos = estado.get("loaded_models") or ()
+    por_modelo = estado.get("models_state") if isinstance(estado.get("models_state"), dict) else {}
+    canonicos: list[str] = []
+    mapa_estados: dict[str, dict[str, Any]] = {}
+    vistos: set[str] = set()
+    for item in brutos:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        sub = por_modelo.get(item)
+        if isinstance(sub, dict):
+            id_resolvido = id_modelo_ativo(sub)
+        else:
+            entrada = resolver_entrada_catalogo(item)
+            id_resolvido = entrada["id"] if entrada is not None else item.strip()
+        chave = id_resolvido.lower()
+        if chave not in vistos:
+            vistos.add(chave)
+            canonicos.append(id_resolvido)
+        if isinstance(sub, dict):
+            mapa_estados[chave] = sub
+    return canonicos, mapa_estados
+
+
 def recusa_modelo_nao_servido(modelo: Any, estado: dict,
                               controlador: "ControladorTrocaModelo | None" = None) -> str | None:
-    """Diz se o `model` pedido não é o modelo carregado neste servidor de modelo único e devolve a recusa.
+    """Diz se o `model` pedido não é servido por este servidor (modelo único ou co-residente) e devolve a recusa 404.
 
     @param modelo Valor cru do campo `model` do corpo.
-    @param estado Estado do motor, ou só os campos de modelo dele.
+    @param estado Estado do motor (ou do `MultiEngineRouter`), ou só os campos de modelo dele.
     @param controlador Controlador da troca do servidor, ou None para o catálogo padrão.
-    @return Mensagem em inglês quando o servidor é de modelo único e o pedido é de outro modelo do catálogo; None
-            quando há troca configurada, quando `model` falta (cada tradutor trata), quando o id é do modelo
-            carregado ou quando é um nome fora do catálogo.
+    @return Mensagem em inglês quando o pedido refere um modelo catalogado não carregado (com `--auto-load-lru`
+            desligado no `MultiEngineRouter`, ou em servidor de modelo único sem troca); None quando aceito.
     @throws o que `id_modelo_ativo` levantar: o servidor nunca responde em nome de um modelo que não sabe qual é.
-    @llmdoc O mesmo modelo no outro modo de pesos (`Qwen3.8-Flash-Next` com o residente em `-fast`, ou o contrário)
-            é aceito: o modo é do residente e não muda por pedido, e o `claude-wrapper.ps1`/`claude-wrapper.sh` pede o id base por padrão. Nome
-            fora do catálogo (o `claude-…` de um cliente Anthropic, o `gpt-…` de um cliente OpenAI) segue a regra de
-            cada tradutor: a Anthropic ecoa o nome, a OpenAI responde com o id ativo.
+    @llmdoc Quando o `MultiEngineRouter` está ativo (`_roteador_multimodelo_ativo`), a existência de um catálogo de
+            troca no disco NÃO silencia a recusa de modelos não carregados: com `auto_load_lru` desligado, todo modelo
+            catalogado fora do conjunto co-residente `loaded_models` é recusado com 404 claro listando os modelos
+            efetivamente carregados; com `auto_load_lru` ligado, o pedido é aceito para hot-load sob demanda.
     """
-    if not isinstance(modelo, str) or not modelo.strip() or troca_de_modelo_configurada(controlador):
+    if not isinstance(modelo, str) or not modelo.strip():
+        return None
+    if _roteador_multimodelo_ativo(estado):
+        if estado.get("auto_load_lru") is True:
+            return None
+        entrada = resolver_entrada_catalogo(modelo)
+        if entrada is None:
+            return None
+        carregados, _ = _ids_co_residentes_do_estado(estado)
+        carregados_low = {c.lower() for c in carregados}
+        if entrada["id"].lower() in carregados_low:
+            return None
+        familias_carregadas = {_familia_do_id(c) for c in carregados}
+        if entrada["family"] in familias_carregadas:
+            return None
+        lista_carregados = ", ".join(carregados) if carregados else "none"
+        return (f"model: '{modelo}' is cataloged on this server but is not currently loaded "
+                f"(loaded co-resident models: {lista_carregados}; see GET /v1/models). "
+                "Load it via POST /api/model/load or enable --auto-load-lru.")
+    if troca_de_modelo_configurada(controlador):
         return None
     pedida = _familia_do_id(modelo)
     if pedida is None:
@@ -328,6 +427,23 @@ def id_perfil(vagas: int, contexto: int) -> str:
     @llmdoc É o valor do campo `profile` em `POST /api/model/switch`.
     """
     return f"{vagas}x{contexto}"
+
+
+def rotulo_perfil(vagas: int, contexto: int, kv_caches: list[str] | None) -> str:
+    """Rótulo de um perfil com o formato do KV cache, que muda a conta do modelo.
+
+    @param vagas Número de vagas.
+    @param contexto Contexto por vaga, em tokens.
+    @param kv_caches Formatos com que o perfil pode subir, na ordem em que são tentados, ou None sem essa informação
+           (motor simulado).
+    @return str por exemplo `4 slots × 262,144 tokens (FP8 KV)`, ou `(BF16 KV, or FP8 if memory is short)` quando o
+            formato depende da memória que sobrar depois da carga.
+    """
+    rotulo = profile_label(vagas, contexto)
+    if not kv_caches:
+        return rotulo
+    primeiro, *recuo = (kv.upper() for kv in kv_caches)
+    return f"{rotulo} ({primeiro} KV{f', or {recuo[0]} if memory is short' if recuo else ''})"
 
 
 def _melhor_perfil(perfis: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -521,8 +637,8 @@ def _unificada_do_catalogo_publico(dados: dict[str, Any]) -> dict[str, Any]:
     """Converte o catálogo público do `napkin serve` na forma interna que o controlador lê.
 
     @param dados Conteúdo do catálogo público (`formato` FORMATO_CATALOGO_PUBLICO): `producoes` com `familia`, `modo`,
-           `vagas`, `contexto`, `motor_dll`, `cabe` e `motivo` de cada código, e `padroes` (`<familia>:<modo>` →
-           código).
+           `vagas`, `contexto`, `motor_dll`, `cabe`, `motivo` e `kv_caches` de cada código, e `padroes`
+           (`<familia>:<modo>` → código).
     @return dict `{formato, producoes, producao_padrao_por_modelo}`; cada produção ganha `modelo` (id público).
     @throws ValueError produção com campo obrigatório ausente ou de tipo errado: o catálogo é gerado pela CLI, e um
             arquivo fora da forma é erro, não lista vazia.
@@ -574,7 +690,8 @@ def _perfis_do_catalogo_publico(dados: dict[str, Any]) -> dict[str, dict[str, An
                                                                                           "memory"})
                 continue
             perfis.append({"id": id_perfil(cfg["vagas"], cfg["contexto"]), "slots": cfg["vagas"],
-                           "context": cfg["contexto"], "label": profile_label(cfg["vagas"], cfg["contexto"]),
+                           "context": cfg["contexto"], "label": rotulo_perfil(cfg["vagas"], cfg["contexto"],
+                                                                                 cfg.get("kv_caches")),
                            "production": codigo, "switchable": True, "on_trial": False,
                            "default": codigo == padrao})
         if not perfis and not indisponiveis:
@@ -602,6 +719,7 @@ class ControladorTrocaModelo:
         caminho_estado: Path | str | None = None,
         executor: Callable[[dict[str, Any], str], None] | None = None,
         habilitar_troca: bool | None = None,
+        carregavel: Callable[[str], bool] | None = None,
     ) -> None:
         """Inicializa o controlador com caminhos e executor opcionais.
 
@@ -611,6 +729,7 @@ class ControladorTrocaModelo:
                o servidor para o `napkin serve` a fazer (`_disparar_troca_publica`).
         @param habilitar_troca Força habilitar/desabilitar a troca; None habilita no Windows, quando há executor ou sob
                o `napkin serve` (VARIAVEL_LANCADOR).
+        @param carregavel Diz se o serviço de vários modelos consegue carregar um id do catálogo sob demanda (None = nenhum).
         @return None
         @llmdoc Protegido por `threading.RLock` contra pedidos concorrentes de troca e leituras durante a reserva.
                 `_conclusao_vista` guarda a troca (`producao`, `rotulo`) que este processo já deu como concluída, para
@@ -623,6 +742,7 @@ class ControladorTrocaModelo:
             self.enabled = executor is not None or os.name == "nt" or os.environ.get(VARIAVEL_LANCADOR) == "1"
         else:
             self.enabled = bool(habilitar_troca)
+        self._carregavel = carregavel
         self.timeout_s = EXPIRACAO_TROCA_S
         self._trava = threading.RLock()
         self._controle: ServerControl | None = None
@@ -723,7 +843,7 @@ class ControladorTrocaModelo:
     def active_profile(self, state: dict | None, somente_cache: bool = True) -> dict[str, Any]:
         """Perfil de vagas que o motor vivo está servindo, casado com o catálogo quando existir.
 
-        @param state Dicionário de `state()` (usa `slots` e `max_context`).
+        @param state Dicionário de `state()` (usa `slots`, `max_context` e o `kv_cache` de `active_model`).
         @param somente_cache repassado a `_perfis_catalogo` (o `/api/state` não relê o disco enquanto houver uma
                leitura boa).
         @return dict `{id, vagas, contexto, rotulo, producao, catalogado, casado_por_dll}`; `producao` é None e
@@ -751,7 +871,9 @@ class ControladorTrocaModelo:
         casado = next((p for p in dados.get("profiles", [])
                        if p["id"] == identificador and (dll_viva is None or dlls.get(p["production"]) == dll_viva)),
                       None)
-        return {"id": identificador, "slots": vagas, "context": contexto, "label": profile_label(vagas, contexto),
+        kv_vivo = (state.get("active_model") or {}).get("kv_cache")
+        return {"id": identificador, "slots": vagas, "context": contexto,
+                "label": rotulo_perfil(vagas, contexto, [kv_vivo] if kv_vivo else None),
                 "production": casado["production"] if casado else None, "cataloged": casado is not None,
                 "matched_by_dll": dll_viva is not None}
 
@@ -880,7 +1002,7 @@ class ControladorTrocaModelo:
         if cfg is not None:
             modelo, dll = cfg["modelo"], chave_dll(cfg["motor_dll"])
             perfil = {"id": id_perfil(cfg["vagas"], cfg["contexto"]),
-                      "label": profile_label(cfg["vagas"], cfg["contexto"])}
+                      "label": rotulo_perfil(cfg["vagas"], cfg["contexto"], cfg.get("kv_caches"))}
         self._modelos_por_producao[producao] = (marca, modelo, dll, perfil)
         return modelo, dll, perfil
 
@@ -966,6 +1088,8 @@ class ControladorTrocaModelo:
                 do mesmo modelo, o modelo vivo já é o destino antes da troca e só o perfil diz que ela concluiu. Se o
                 catálogo não resolver o perfil dessa produção, vale o perfil guardado em memória pelo `request_switch`
                 deste processo (o que segura a reserva da fila), para a reserva nunca cair só porque o modelo bate.
+                Com `perfil_escolhido` falso no arquivo (troca sem perfil pedido, antes de o `napkin serve` escolher),
+                `profile` e `profile_label` saem nulos: o perfil do arquivo ainda é o padrão, não o que vai subir.
         """
         base = {
             "in_progress": False,
@@ -1006,13 +1130,14 @@ class ControladorTrocaModelo:
             if modelo_destino is None:
                 entrada = resolver_entrada_catalogo(bruto.get("modelo"))
                 modelo_destino = entrada["id"] if entrada is not None else bruto.get("modelo")
+            perfil_publico = perfil_destino is not None and bruto.get("perfil_escolhido", True)
             estado = {
                 "in_progress": bool(bruto.get("em_andamento")),
                 "phase": _FASES_PUBLICAS.get(bruto.get("fase"), str(bruto.get("fase") or "idle")),
                 "model": modelo_destino,
                 "production": bruto.get("producao"),
-                "profile": perfil_destino["id"] if perfil_destino else None,
-                "profile_label": perfil_destino["label"] if perfil_destino else None,
+                "profile": perfil_destino["id"] if perfil_publico else None,
+                "profile_label": perfil_destino["label"] if perfil_publico else None,
                 "label": bruto.get("rotulo"),
                 "error": bruto.get("erro"),
                 "updated_at": bruto.get("atualizado_em"),
@@ -1093,25 +1218,112 @@ class ControladorTrocaModelo:
         os.replace(temporario, self._caminho_estado)
 
     def catalog(self, state: dict | None = None) -> list[dict[str, Any]]:
-        """Monta a lista completa de modelos reais com indicação do modelo ativo e disponibilidade.
+        """Monta a lista completa de modelos reais com indicação dos modelos ativos/co-residentes e disponibilidade.
 
-        @param state Dicionário retornado por `motor.state()` (opcional).
-        @return Lista de dicionários de modelos reais, com o modelo ativo sempre na primeira posição.
-        @llmdoc Nunca inclui `"mk395"` na lista. Metadados do modelo ativo vêm enriquecidos com o estado vivo. Cada
-                item leva `profiles` (os do catálogo, com `active` marcado no perfil vivo do modelo ativo),
-                `active_profile` (o ID do perfil vivo no modelo ativo, mesmo fora do catálogo; None nos outros) e
-                `unavailable_profiles` (produções do modelo que não são oferecidas, com o motivo). `max_context` e
-                `slots` são os vivos no modelo ativo e, nos outros, os do perfil padrão do catálogo (os declarados
-                em MODELOS_CATALOGO sem ele). `production` é a produção padrão do modelo no catálogo
-                (CHAVE_PRODUCAO_PADRAO); sem produção padrão, sai None e o modelo só fica `available` se for o ativo.
+        @param state Dicionário retornado por `motor.state()` (opcional, modelo único ou `MultiEngineRouter`).
+        @return Lista de dicionários de modelos reais, com todos os modelos ativos/co-residentes nas primeiras posições.
+        @llmdoc Nunca inclui `"mk395"` na lista. Quando `MultiEngineRouter` está ativo, todos os modelos em
+                `loaded_models` recebem `active=True` e `loaded=True`, enriquecidos com o estado individual de
+                `models_state`, e são ordenados na frente na ordem em que estão carregados. Com `--auto-load-lru`, sai
+                `available=True` também no modelo servível que `carregavel` aceita: pedi-lo já o carrega. Com um modelo
+                só, `largest_context_on_switch` diz às páginas que a troca sem perfil sobe no maior contexto que couber.
         """
+        eh_multimodelo = _roteador_multimodelo_ativo(state)
+        producoes = self._ler_producoes_unificada()
+        perfis_catalogo = self._perfis_catalogo()
+        itens: list[dict[str, Any]] = []
+
+        if eh_multimodelo and isinstance(state, dict):
+            co_ids, estados_por_id = _ids_co_residentes_do_estado(state)
+            ordem_co = {cid.lower(): idx for idx, cid in enumerate(co_ids)}
+            encontrados_co: set[str] = set()
+            for base in modelos_catalogo():
+                chave_base = base["id"].lower()
+                eh_ativo = chave_base in ordem_co
+                est_item = estados_por_id.get(chave_base) if eh_ativo else None
+                modo_item = modo_gdn_mxfp4_do_estado(est_item) if isinstance(est_item, dict) else base["gdn_mxfp4_mode"]
+                if eh_ativo:
+                    encontrados_co.add(chave_base)
+                perfil_item = (self.active_profile(est_item, somente_cache=False)
+                               if isinstance(est_item, dict) else {"id": None})
+                dados_perfis = perfis_catalogo.get(base["id"],
+                                                   {"profiles": [], "unavailable": [], "default_production": None})
+                producao_padrao = dados_perfis["default_production"]
+                disponivel = eh_ativo or producao_padrao in producoes or (
+                    self._carregavel is not None and state.get("auto_load_lru") is True
+                    and base["id"] in state["catalog_models"] and self._carregavel(base["id"]))
+                perfis = [dict(p, active=eh_ativo and p["id"] == perfil_item["id"]) for p in dados_perfis["profiles"]]
+                padrao = next((p for p in perfis if p["default"]), None)
+                contexto = (
+                    int(est_item["max_context"])
+                    if eh_ativo and isinstance(est_item, dict) and est_item.get("max_context")
+                    else (padrao["context"] if padrao else base["max_context"])
+                )
+                vagas = (
+                    int(est_item["slots"])
+                    if eh_ativo and isinstance(est_item, dict) and est_item.get("slots")
+                    else (padrao["slots"] if padrao else base["slots"])
+                )
+                item_co: dict[str, Any] = {
+                    "id": base["id"],
+                    "name": base["name"],
+                    "family": base["family"],
+                    "owned_by": base["owned_by"],
+                    "production": producao_padrao,
+                    "description": base["description"],
+                    "active": eh_ativo,
+                    "loaded": eh_ativo,
+                    "available": disponivel,
+                    "layers": base["layers"],
+                    "hidden": base["hidden"],
+                    "experts": base["experts"],
+                    "top_k": base["top_k"],
+                    "max_context": contexto,
+                    "slots": vagas,
+                    "gdn_mxfp4": modo_item != 0,
+                    "gdn_mxfp4_mode": modo_item,
+                    "profiles": perfis,
+                    "active_profile": perfil_item["id"] if eh_ativo else None,
+                    "unavailable_profiles": [dict(i) for i in dados_perfis["unavailable"]],
+                }
+                ativo_sub = est_item.get("active_model") if isinstance(est_item, dict) else None
+                if eh_ativo and isinstance(ativo_sub, dict):
+                    item_co["active_model"] = dict(ativo_sub)
+                itens.append(item_co)
+
+            for cid in co_ids:
+                if cid.lower() not in encontrados_co:
+                    est_extra = estados_por_id.get(cid.lower(), {})
+                    modo_extra = modo_gdn_mxfp4_do_estado(est_extra)
+                    perfil_extra = self.active_profile(est_extra, somente_cache=False)
+                    ativo_sub = est_extra.get("active_model") if isinstance(est_extra, dict) else None
+                    itens.append({
+                        "id": cid,
+                        "name": cid,
+                        "family": cid.lower().replace(" ", "-"),
+                        "owned_by": "qwen",
+                        "production": None,
+                        "description": "Active co-resident model loaded in the engine",
+                        "active": True,
+                        "loaded": True,
+                        "available": True,
+                        "max_context": est_extra.get("max_context"),
+                        "slots": est_extra.get("slots"),
+                        "gdn_mxfp4": modo_extra != 0,
+                        "gdn_mxfp4_mode": modo_extra,
+                        "active_model": dict(ativo_sub) if isinstance(ativo_sub, dict) else None,
+                        "profiles": [],
+                        "active_profile": perfil_extra["id"],
+                        "unavailable_profiles": [],
+                    })
+
+            itens.sort(key=lambda m: (0, ordem_co.get(m["id"].lower(), 0)) if m["active"] else (1, 0))
+            return itens
+
         ativo_id = id_modelo_ativo(state)
         ativo_modo = modo_gdn_mxfp4_do_estado(state)
         ativo_info = state.get("active_model") if isinstance(state, dict) else None
-        producoes = self._ler_producoes_unificada()
-        perfis_catalogo = self._perfis_catalogo()
         perfil_vivo = self.active_profile(state, somente_cache=False)
-        itens: list[dict[str, Any]] = []
         encontrou_ativo = False
 
         for base in modelos_catalogo():
@@ -1142,6 +1354,7 @@ class ControladorTrocaModelo:
                 "production": producao_padrao,
                 "description": base["description"],
                 "active": eh_ativo,
+                "loaded": eh_ativo,
                 "available": disponivel,
                 "layers": base["layers"],
                 "hidden": base["hidden"],
@@ -1154,6 +1367,7 @@ class ControladorTrocaModelo:
                 "profiles": perfis,
                 "active_profile": perfil_vivo["id"] if eh_ativo else None,
                 "unavailable_profiles": [dict(i) for i in dados_perfis["unavailable"]],
+                "largest_context_on_switch": True,
             }
             if eh_ativo and isinstance(ativo_info, dict):
                 item["active_model"] = dict(ativo_info)
@@ -1168,6 +1382,7 @@ class ControladorTrocaModelo:
                 "production": None,
                 "description": "Active model loaded in the engine",
                 "active": True,
+                "loaded": True,
                 "available": True,
                 "max_context": state.get("max_context") if isinstance(state, dict) else None,
                 "slots": state.get("slots") if isinstance(state, dict) else None,
@@ -1185,18 +1400,17 @@ class ControladorTrocaModelo:
     def openai_models(self, state: dict | None = None) -> list[dict[str, Any]]:
         """Formata o catálogo de modelos reais no esquema da rota `GET /v1/models` da OpenAI.
 
-        @param state Dicionário retornado por `motor.state()` (opcional).
-        @return Lista `data` compatível com OpenAI (`id`, `object`, `created`, `owned_by` + metadados reais).
-        @llmdoc Sem troca configurada (`troca_de_modelo_configurada`), só o modelo ativo é listado. O modelo ativo
-                sempre aparece primeiro; cada item leva `active`, `production`, `max_context` e `name`,
-                mais os campos extras `profiles` (`id`, `slots`, `context`, `production`, `active`, `switchable`,
-                `on_trial`) e
-                `active_profile`; clientes OpenAI ignoram os campos que não conhecem.
+        @param state Dicionário retornado por `motor.state()` (opcional, modelo único ou `MultiEngineRouter`).
+        @return Lista `data` compatível com OpenAI (`id`, `object`, `created`, `owned_by` + `active`, `loaded` e metadados).
+        @llmdoc Com `MultiEngineRouter` ativo, todos os modelos co-residentes carregados saem nas primeiras posições com
+                `active=True` e `loaded=True`; sem troca configurada e com `auto_load_lru` desligado, apenas os
+                modelos co-residentes ativos são listados.
         """
         agora = int(time.time())
         saida: list[dict[str, Any]] = []
         itens = self.catalog(state)
-        if not troca_de_modelo_configurada(self):
+        auto_lru = isinstance(state, dict) and state.get("auto_load_lru") is True
+        if not troca_de_modelo_configurada(self) and not auto_lru:
             itens = [item for item in itens if item["active"]]
         for item in itens:
             entrada = {
@@ -1206,6 +1420,7 @@ class ControladorTrocaModelo:
                 "owned_by": item["owned_by"],
                 "name": item["name"],
                 "active": item["active"],
+                "loaded": bool(item.get("loaded", item["active"])),
                 "available": item["available"],
                 "production": item["production"],
                 "max_context": item["max_context"],
@@ -1232,7 +1447,8 @@ class ControladorTrocaModelo:
                `POST /api/model/switch`; `profile` é o ID do perfil (`4x131072`), alternativa a `slots` e/ou
                `context`.
         @return Tupla `(status_http, corpo_json)`: 200 se modelo e perfil já ativos, 202 se troca disparada; o corpo
-                traz `model`, `production`, `profile` e `profile_label` do destino.
+                traz `model`, `production`, `profile` e `profile_label` do destino (os dois de perfil nulos no 202 de um
+                pedido sem perfil, que só se define depois da carga).
         @throws ModelSwitchError 400 (modelo, perfil ou produção inválidos, ou modelo sem produção padrão no
                 catálogo, em qualquer perfil), 409 (motor ocupado ou troca em curso), 501 (troca desabilitada, ou
                 servidor fora do `napkin serve`), 500 (falha).
@@ -1240,7 +1456,8 @@ class ControladorTrocaModelo:
                 Trocar de perfil é trocar de produção (`_resolver_destino`): o mesmo disparo, a mesma reserva da fila
                 (503 nos pedidos durante a troca) e a mesma reconciliação (`switch_state`), que só conclui com o
                 modelo, o perfil e a DLL vivos iguais aos do destino e o motor saudável. Sem perfil no pedido, outro
-                modelo vai ao perfil padrão dele, e o mesmo modelo responde "já ativo". Falha na gravação do estado
+                modelo vai ao maior contexto que couber depois da carga (`perfil_escolhido` falso no arquivo de estado; o
+                `napkin serve` regrava a produção que subiu), e o mesmo modelo responde "já ativo". Falha na gravação do estado
                 ou no disparo desfaz a reserva da fila e grava a troca como `erro` (`_registrar_falha_disparo`).
         """
         if not isinstance(body, dict):
@@ -1280,7 +1497,8 @@ class ControladorTrocaModelo:
                     "profile_label": perfil_vivo["label"],
                     "gdn_mxfp4_mode": ativo_modo,
                 }
-            if perfil_pedido is None:
+            perfil_escolhido = perfil_pedido is not None
+            if not perfil_escolhido:
                 perfil_pedido = next((p for p in self.perfis_do_modelo(entrada["id"]) if p["default"]), None)
                 if perfil_pedido is None:
                     raise ModelSwitchError(
@@ -1327,6 +1545,7 @@ class ControladorTrocaModelo:
                 "modelo": entrada["id"],
                 "producao": producao_destino,
                 "perfil": perfil_id,
+                "perfil_escolhido": perfil_escolhido,
                 "origem": ativo_id,
                 "perfil_origem": perfil_vivo["id"],
                 "rotulo": rotulo,
@@ -1362,8 +1581,8 @@ class ControladorTrocaModelo:
             "in_progress": True,
             "model": entrada["id"],
             "production": producao_destino,
-            "profile": perfil_id,
-            "profile_label": perfil_rotulo,
+            "profile": perfil_id if perfil_escolhido else None,
+            "profile_label": perfil_rotulo if perfil_escolhido else None,
             "gdn_mxfp4_mode": entrada["gdn_mxfp4_mode"],
             "label": rotulo,
         }

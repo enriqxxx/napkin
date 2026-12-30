@@ -15,12 +15,14 @@
  * - admitir as projeções blocadas e o ladrilho N256 em todo bloco de m >= 256 múltiplo de 256;
  * - dizer quantas linhas de uma faixa da entrada GDN blocada vão ao ladrilho de 128 tokens, também nos blocos
  *   diferentes de 2048 linhas (linhas_principais_entrada_GDN_faixa);
- * - dividir as saídas de K grande (out_proj GDN e o_proj QSA) em rodadas cheias de 40 grupos 128x256 e uma sobra em
- *   ladrilhos menores, para os 20 WGPs terminarem juntos (dividir_saida_densa).
+ * - dividir as saídas de K grande (out_proj GDN e o_proj QSA) em rodadas cheias de `vagas_n256_denso()` grupos 128x256
+ *   (`2 * wgps_dispositivo_atual()`) e uma sobra em ladrilhos menores, para os WGPs ativos terminarem juntos
+ *   (dividir_saida_densa).
  *
  * @package megakernel.native.gfx1151.prefill_denso
- * @llmdoc Cabeçalho C++ puro para o executor F2: não inclui HIP, carregador de pesos nem
- *   referência numérica. Os bancos pertencem ao chamador.
+ * @llmdoc Cabeçalho de contrato e planejamento para o executor F2: consulta `topologia_wgp.h` apenas no host para
+ *   dimensionar `limiar_peso_grupo_m_denso()`, `vagas_n256_denso()` e `linhas_ladrilho_HC_baixo()`, sem carregar pesos
+ *   nem alocar bancos (os bancos pertencem ao chamador).
  *   F32_GDN_BLOCADA identifica somente uma representação privada do prefill integral:
  *   o lançador reutiliza o contrato F32, e produtor e leitor preservam o banco sem padding.
  *   F32_QSA_BLOCADA identifica somente a transposição local de Q/K no prefill QSA
@@ -38,6 +40,7 @@
 #include "../dimensoes_modelo.h"
 #include "../leiaute_densas.h"
 #include "../modelos/propriedades_modelo.h"
+#include "../topologia_wgp.h"
 
 namespace megakernel::prefill_denso {
 
@@ -69,6 +72,9 @@ struct ParametrosDensos {
     int linhasAB = 0;                     ///< Quantidade de colunas (2 * GDN_CABECAS_V) sobrescritas por pesoAB.
     int deslocamentoColunaSaida = 0;      ///< Coluna inicial somada a `n` quando `mapaColunaSaida == 0` (0 = identidade).
     uint8_t mapaColunaSaida = 0;          ///< 0 = `deslocamentoColunaSaida + n`, 1 = `mapear_linha_qsa_int8_seletivo`, 2 = `mapear_linha_qsa_mxfp4_seletivo`.
+    const int8_t* pesoGPUComplemento = nullptr;    ///< Cópia materializada de `peso` (`Int8-6b-Patch` -> `I8`) para a faixa complementar GPU da sessão E3 (`peso` preserva o banco residente conferido pela NPU).
+    const int8_t* pesoABGPUComplemento = nullptr;  ///< Cópia materializada de `pesoAB` (`Int8-6b-Patch` -> `I8`) para a faixa complementar GPU da sessão E3.
+    int linhasPuladasMXFP4 = 0;           ///< Linhas do banco MXFP4 antes de `pesoMXFP4`/`escalaE8M0` (múltiplo de 16). Quem desloca os ponteiros preenche: o banco `Delta-E8M0` só se lê a partir do começo.
 };
 
 /**
@@ -163,10 +169,28 @@ constexpr bool bloco_m_elegivel_mod256(int m) {
  *   com K2560) e fica no MALL de 32 MB enquanto as colunas passam. */
 constexpr int GRUPO_M_DENSO = 8;
 
-/** Bytes de peso INT8 a partir dos quais a grade agrupa linhas de M por coluna de N.
- * @llmdoc Abaixo disso (out_proj 15,7 MB, densa 2560x2560 6,5 MB) o peso inteiro
+/** Bytes de peso INT8 a partir dos quais a grade agrupa linhas de M por coluna de N com MALL de 32 MiB (`gfx1151`).
+ * @llmdoc Abaixo disso no `gfx1151` (out_proj 15,7 MB, densa 2560x2560 6,5 MB) o peso inteiro
  *   permanece no MALL entre linhas de M e a ordem natural relê a ativação menos vezes. */
 constexpr uint64_t LIMIAR_PESO_GRUPO_M_DENSO = 20ull << 20;
+
+/** Bytes de peso INT8 a partir dos quais a grade agrupa linhas de M por coluna de N sem MALL de 32 MiB (`gfx1150`/`gfx1152`).
+ * @llmdoc Sem Infinity Cache de 32 MiB (L2 de 2..4 MiB em Strix Point / Krackan Point), qualquer projeção acima de
+ *   1 MiB (inclusive out_proj e o_proj) transborda o L2 entre linhas de M e ganha com `GRUPO_M_DENSO = 8`. */
+constexpr uint64_t LIMIAR_PESO_GRUPO_M_SEM_MALL_DENSO = 1ull << 20;
+
+/**
+ * Retorna o limiar efetivo de bytes de peso INT8 acima do qual `planejar_densa` ativa `grupoM = GRUPO_M_DENSO`.
+ *
+ * @return uint64_t `20 MiB` quando `tem_mall_32mb_atual()` é verdadeiro; `1 MiB` caso contrário
+ * @throws std::runtime_error quando a consulta de propriedades HIP falha no host
+ * @llmdoc Adapta o agrupamento de grade L2/MALL em tempo de execução para toda a família RDNA 3.5.
+ */
+inline uint64_t limiar_peso_grupo_m_denso() {
+    return megakernel::topologia_wgp::tem_mall_32mb_atual()
+        ? LIMIAR_PESO_GRUPO_M_DENSO
+        : LIMIAR_PESO_GRUPO_M_SEM_MALL_DENSO;
+}
 
 /** Maior bloco atendido pelos ladrilhos de poucos tokens, com uma linha de ladrilhos só.
  * @llmdoc Nesses blocos o tempo é o de ler o peso uma vez. O ladrilho de 128 tokens gasta LDS e ondas com linhas que
@@ -181,22 +205,45 @@ constexpr int LINHAS_UMA_ONDA = 32;
  *   vazia, e o 96x64, de 20 KiB, sai mais rápido (entrada GDN). Abaixo, o 96x128 lê a ativação metade das vezes. */
 constexpr int LIMIAR_COLUNAS_POUCOS_TOKENS = 80 * 128;
 
+/** Fragmentos de 16 linhas de peso do HC baixo que existem de fato (N arredondado a 16). */
+inline constexpr int FRAGMENTOS_HC_BAIXO = (int(dimensoes_modelo::HC_LINHAS_BAIXO) + 15) / 16;
+
+/**
+ * Diz se o HC baixo do modelo compilado usa os ladrilhos próprios de gemm_hc_baixo.h.
+ * @return verdadeiro com 17 fragmentos de peso (260 linhas), a forma que aqueles ladrilhos repartem.
+ * @throws Não lança.
+ * @llmdoc Fonte única da condição do plano e do lançador; os outros modelos seguem em gemm_denso_blocos.
+ */
+constexpr bool HC_baixo_proprio() { return FRAGMENTOS_HC_BAIXO == 17; }
+
 /**
  * Escolhe as linhas de token do ladrilho do HC baixo para um bloco.
  * @param m tokens do bloco.
- * @return 128 quando m >= 128; 64 de 97 a 127 tokens; LINHAS_POUCOS_TOKENS até 96.
- * @throws Não lança; o planejador valida m antes.
- * @llmdoc O ladrilho de onda continua 32x48 (FM2, FN3), as fronteiras S8 de K128, a ordem dos
- *   WMMA em K e a soma p0+...+p7 também; só muda quantas ondas dividem o mesmo peso convertido
- *   na LDS (14 no 64x336, 28 no 128x336). Com m >= 128 (inclusive caudas como M = 1841), 128x336
- *   corta pela metade as leituras e conversões do peso INT8 324x10240 preservando δ = 0.
- *   No M2048 o lançador separa a última linha de ladrilho (tokens 1920..2047) num lançamento 64x336
- *   (lancar_densa); as duas instâncias mantêm o ladrilho de onda, as fronteiras S8 e a soma p0+...+p7.
- *   Até 96 tokens, uma linha de ladrilhos basta e o limite é a leitura do peso: colunas_ladrilho_HC_baixo parte N em
- *   ladrilhos de 48, para as partes ocuparem os 20 WGPs em vez de 8.
+ * @return No `gfx1151` e, em qualquer placa, no modelo com ladrilhos próprios: `128` quando `m >= 128`, `64` de `97` a
+ *   `127`, `LINHAS_POUCOS_TOKENS` até `96`. Nos outros modelos fora do `gfx1151` (`gfx1150`/`gfx1152`, `1024`
+ *   VGPRs/SIMD): `64` para `m > LINHAS_POUCOS_TOKENS` e `LINHAS_POUCOS_TOKENS` até `96`.
+ * @throws std::runtime_error se a consulta de topologia HIP falhar no host.
+ * @llmdoc O ladrilho `128x336` (`896` threads = `28` ondas = `7` ondas/SIMD) exige o arquivo de `1536` VGPRs/SIMD do
+ *   `gfx1151`; em `gfx1150`/`gfx1152` (`1024` VGPRs/SIMD), `m > 96` usa `64xCOLUNAS` (`14` ondas/CTA, `0` spill e
+ *   mesma soma `p0+...+p7`, `δ = 0`). Os ladrilhos próprios (`HC_baixo_proprio`) cabem nas três placas, e
+ *   `forma_HC_baixo` lança `PARTES_128` em todo `m >= 128` fora do `gfx1151`: o plano segue essa altura, porque é ele
+ *   que dimensiona os parciais. No device usa `#if defined(__gfx1151__)` e no host consulta o ISA físico
+ *   `obter_topologia_dispositivo_atual().eh_gfx1151` (pois `__gfx1151__` não é definida na passada de host do HIP).
  */
-constexpr int linhas_ladrilho_HC_baixo(int m) {
+inline int linhas_ladrilho_HC_baixo(int m) {
+    if constexpr (HC_baixo_proprio()) return m >= 128 ? 128 : m > LINHAS_POUCOS_TOKENS ? 64 : LINHAS_POUCOS_TOKENS;
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__gfx1151__)
     return m >= 128 ? 128 : m > LINHAS_POUCOS_TOKENS ? 64 : LINHAS_POUCOS_TOKENS;
+#else
+    return m > LINHAS_POUCOS_TOKENS ? 64 : LINHAS_POUCOS_TOKENS;
+#endif
+#else
+    if (!megakernel::topologia_wgp::obter_topologia_dispositivo_atual().eh_gfx1151) {
+        return m > LINHAS_POUCOS_TOKENS ? 64 : LINHAS_POUCOS_TOKENS;
+    }
+    return m >= 128 ? 128 : m > LINHAS_POUCOS_TOKENS ? 64 : LINHAS_POUCOS_TOKENS;
+#endif
 }
 
 /**
@@ -246,7 +293,7 @@ inline PlanoDenso planejar_densa(ModoSaidaDensa modo, int m, int n, int k) {
         if (!forma_densa_existente(n, k)) throw std::invalid_argument("dense shape without production contract");
         if (k == int(dimensoes_modelo::SAIDA_MISTURADOR) || k == int(dimensoes_modelo::GDN_DIM_V) ||
             k == int(dimensoes_modelo::ATENCAO_DIM)) p.passoK = 64;
-        if (uint64_t(n) * uint64_t(k) > LIMIAR_PESO_GRUPO_M_DENSO) p.grupoM = GRUPO_M_DENSO;
+        if (uint64_t(n) * uint64_t(k) > limiar_peso_grupo_m_denso()) p.grupoM = GRUPO_M_DENSO;
         break;
     case ModoSaidaDensa::HC_BAIXO:
         if ((n != int(dimensoes_modelo::HC_LINHAS_BAIXO) && n != int(dimensoes_modelo::HC_POSTO)) ||
@@ -348,9 +395,20 @@ inline PlanoDenso planejar_cauda_densa(ModoSaidaDensa modo, int linhas, int n, i
     return p;
 }
 
-/** Grupos 128x256x64 que rodam ao mesmo tempo: 20 WGPs com dois grupos de 64 KiB de LDS em cada um.
- * @llmdoc Uma rodada incompleta deixa WGPs com um grupo só, que leva cerca de 61% do tempo de dois. */
+/** Constante de referência de vagas 128x256x64 no Strix Halo completo (20 WGPs × 2 grupos de 64 KiB LDS), mantida
+ * para o escalonamento de prioridade `BLOCOS_DEFASADOS` no device (`gemm_denso.h`). */
 constexpr int VAGAS_N256_DENSO = 40;
+
+/**
+ * Retorna a quantidade real de grupos `128x256x64` co-residentes (`2` por WGP ativo do dispositivo HIP).
+ *
+ * @return int `2 * wgps_dispositivo_atual()` (ex.: `40` em `20` WGPs, `32` em `16` WGPs, `16` em `8` WGPs, `4` em `2` WGPs)
+ * @throws std::runtime_error quando a consulta de topologia HIP falha no host
+ * @llmdoc Escala as rodadas cheias de `dividir_saida_densa` para evitar caudas ociosas em GPUs com `< 20` WGPs.
+ */
+inline int vagas_n256_denso() {
+    return 2 * int(megakernel::topologia_wgp::wgps_dispositivo_atual());
+}
 
 /** Tokens de uma saída densa que vão a cada ladrilho, nesta ordem a partir do primeiro token.
  * @llmdoc `grandes` e `medias` são múltiplos de 128, salvo a peça que termina no fim do bloco. As peças cobrem o bloco
@@ -368,22 +426,25 @@ struct DivisaoSaidaDensa {
  * @param n canais da saída.
  * @param mxfp4 verdadeiro quando o peso é MXFP4.
  * @return tokens de cada peça; a soma é m.
- * @throws Não lança.
- * @llmdoc Com 2048 canais uma rodada tem cinco linhas de ladrilho, e com 2560, quatro. A sobra é contada em meias linhas
- *   de 64 tokens, cada uma com 2n/256 grupos 64x128. Até duas meias linhas, vai toda a 64x128. Até 120 grupos finos,
- *   vai em até duas linhas 128x128 mais o resto em 64x128. Acima disso a última rodada de 128x256 já ocupa os 20 WGPs,
- *   e só a meia linha ímpar sai dela. No MXFP4, a sobra de 91 a 100 grupos finos enche de uma vez as cinco vagas por
- *   WGP do 64x128 com passo K32. A forma que não fecha a rodada em linhas inteiras fica no 128x256. A cadeia de WMMA em
- *   K de cada elemento é a mesma em todos os ladrilhos e passos.
+ * @throws std::runtime_error se a consulta de topologia HIP falhar no host.
+ * @llmdoc Dimensiona cada rodada cheia por `vagas = vagas_n256_denso()` (`2 * wgps_dispositivo_atual()`). Com `20` WGPs
+ *   (`vagas = 40`) preserva exatamente `5` linhas em `2048` canais, `4` linhas em `2560` canais, o corte `91..100`
+ *   grupos finos `K32` do MXFP4 (`5 * wgps`) e o corte `<= 120` grupos finos (`3 * vagas`); em `< 20` WGPs escala
+ *   proporcionalmente aos WGPs ativos. A cadeia de WMMA em K de cada elemento é idêntica em todos os ladrilhos (`δ = 0`).
  */
-constexpr DivisaoSaidaDensa dividir_saida_densa(int m, int n, bool mxfp4) {
+inline DivisaoSaidaDensa dividir_saida_densa(int m, int n, bool mxfp4) {
+    const int vagas = vagas_n256_denso();
+    const int wgps = vagas / 2;
     const int colunas = (n + 255) / 256;
-    const int tokensRodada = VAGAS_N256_DENSO % colunas ? m : VAGAS_N256_DENSO / colunas * 128;
-    const int cheias = m / tokensRodada * tokensRodada, sobra = m - cheias, meias = (sobra + 63) / 64;
+    const int tokensRodada = vagas % colunas ? m : (vagas / colunas) * 128;
+    const int cheias = (tokensRodada > 0) ? (m / tokensRodada * tokensRodada) : 0;
+    const int sobra = m - cheias, meias = (sobra + 63) / 64;
     const int gruposFinos = meias * 2 * colunas;
-    if (mxfp4 && gruposFinos > 90 && gruposFinos <= 100) return {cheias, 0, sobra, true};
+    const int tetoFinosK32 = 5 * wgps;
+    if (mxfp4 && tetoFinosK32 > 10 && gruposFinos > tetoFinosK32 - 10 && gruposFinos <= tetoFinosK32)
+        return {cheias, 0, sobra, true};
     if (meias <= 2) return {cheias, 0, sobra, false};
-    if (gruposFinos <= 120) {
+    if (gruposFinos <= 3 * vagas) {
         const int linhas = (meias < 4 ? 1 : 2) * 128, medias = sobra < linhas ? sobra : linhas;
         return {cheias, medias, sobra - medias, false};
     }

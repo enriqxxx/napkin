@@ -45,6 +45,7 @@
     "2": [],
     "4": []
   },
+  "dflash2": "dflash2",
   "memoria": {
     "1x262144": {
       "gpu_gib": 11.47,
@@ -103,6 +104,16 @@
     "npu\\moe_G8_M512_K512_N2048_lr_urtp.e3"
   ],
   "artefatos": [
+    {
+      "caminho": "dflash2/config.json",
+      "bytes": 2072,
+      "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"
+    },
+    {
+      "caminho": "dflash2/model.safetensors",
+      "bytes": 790326352,
+      "sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"
+    },
     {
       "caminho": "draft-selection/ids.i32le",
       "bytes": 262144,
@@ -453,7 +464,20 @@
     "fator_host_kv": 0.0,
     "bytes_por_token_bf16": 23232,
     "bytes_por_token_fp8": 12144,
-    "pool_padrao_tokens_fp8": 2097152
+    "pool_padrao_tokens_fp8": 2097152,
+    "exigencia_motor": {
+      "fixo_mib": 4454,
+      "por_vaga_mib": 320,
+      "arena_prefill_mib": {
+        "65536": 1412,
+        "131072": 1412,
+        "262144": 1412,
+        "524288": 1476,
+        "1048576": 1604
+      },
+      "bytes_linha_quente": 128,
+      "cabecas_engram": 16
+    }
   },
   "release": {
     "linux": {

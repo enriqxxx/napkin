@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 #include "draft_prefill_bloco.h"
+#include "banco_delta_e8m0_hip.h"
 #include "executor_prefill_grande_hip.h"
 #include "../native/gfx1151/draft_mtp/draft_a16_device.h"
 #include "../native/gfx1151/dimensoes_modelo.h"
@@ -424,12 +425,31 @@ public:
      */
     ExecutorDraftPrefillBlocoHIP(const VinculosDraftPrefillBlocoMTP& vinculos,
                                  const OrcamentoDraftPrefillBlocoMTP& orcamento, uint64_t arena, uint64_t bytesArena,
-                                 int64_t* stagingTokens, float* stagingAnteriores)
+                                 int64_t* stagingTokens, float* stagingAnteriores,
+                                 const BancoDeltaE8M0SessaoHIP* deltaE8M0 = nullptr)
         : v_(vinculos), orcamento_(orcamento), arena_(arena),
           stagingTokens_(stagingTokens), stagingAnteriores_(stagingAnteriores) {
+        v_.mxfp4 = propriedades_modelo::DENSAS_MTP_E_QSA_SAIDA_MXFP4;
+        if (v_.mxfp4 && deltaE8M0) configurar_delta_e8m0(deltaE8M0);
         if (!arena || arena % 256 || bytesArena < orcamento.bytes ||
             !stagingTokens || !stagingAnteriores)
             throw std::runtime_error("block draft-prefill arena or pinned staging missing or too short");
+    }
+
+    /**
+     * Mapeia opcionalmente as escalas `E8M0_DENSA` (`fc_embedding`, `fc_hidden` e `mtp.qsa.entrada`) pelo índice
+     * `Delta-E8M0` da sessão quando comprimidas pelo residente.
+     * @param deltaE8M0 gerenciador `Delta-E8M0` da sessão (`nullptr` mantém os ponteiros atuais)
+     * @return void
+     */
+    void configurar_delta_e8m0(const BancoDeltaE8M0SessaoHIP* deltaE8M0) noexcept {
+        if (!v_.mxfp4 || !deltaE8M0) return;
+        v_.escalaFcEmbedding = reinterpret_cast<uint64_t>(
+            deltaE8M0->mapear_escala_opcional(reinterpret_cast<const uint8_t*>(v_.escalaFcEmbedding)));
+        v_.escalaFcHidden = reinterpret_cast<uint64_t>(
+            deltaE8M0->mapear_escala_opcional(reinterpret_cast<const uint8_t*>(v_.escalaFcHidden)));
+        v_.escalaEntradaQSA = reinterpret_cast<uint64_t>(
+            deltaE8M0->mapear_escala_opcional(reinterpret_cast<const uint8_t*>(v_.escalaEntradaQSA)));
     }
 
     /**

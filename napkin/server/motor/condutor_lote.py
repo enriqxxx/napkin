@@ -42,20 +42,23 @@ import queue
 import threading
 import time
 from dataclasses import replace
-from typing import Callable, Iterator
+from typing import Callable, Generator, Iterator
 
 from .montador import MontadorTexto
 from .prefixo_kv import (CAUDA_MINIMA, LINHA_COM_GUARDA, SUBBLOCO_MINIMO, SUBBLOCO_PREFIXO, ArvorePrefixoRadix,
                          chave_igual_prefixo, deve_guardar_fronteira_prefixo, empacotar_ids_i32, fnv1a64_ids,
                          fnv1a64_prefixo_com_ids, fronteira_na_linha, guarda_do_prompt, guarda_prefixo, guardas_no_bloco,
                          plano_prefill_reaproveitado, tem_marcas, ultima_fronteira_prefixo)
-from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, ErroProtocoloLote, RecusaLinha,
+from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, LIMITE_MTP_LOTE_T16, ErroProtocoloLote, RecusaLinha,
                              RecusaSequencia, ler_aceitos_lote, ler_argmax, ler_argmax_logprobs,
                              ler_entrada, ler_fim, ler_imagem, linha_bloco, linha_entrar, linha_fim, linha_imagem,
                              linha_mtp_lote, linha_passo, recusa_imagem_do_pedido)
 
 DRAFTS_MTP_LOTE = 3
 """Drafts propostos por passo MTP com limite 4 (mesma conta da aceitação pelo protocolo no lote 1)."""
+
+INTERVALO_SINAL_ESPERA_S = 1.0
+"""Segundos entre os sinais de uma sequência que espera a vaga ou a vez: é neles que o servidor vê que o cliente saiu."""
 
 SO_NA_ARVORE = -1
 """Banco de um prefixo que o HOST publica na árvore Radix sem deixar na vaga (`CondutorLote._fronteiras`)."""
@@ -194,7 +197,9 @@ class CondutorLote:
     def __init__(self, comando: Callable[[str], str], capacidade: int, eos, *, capacidade_linha: int,
                  lugares_radix: int, vocabulario: int | None = None,
                  relogio: Callable[[], float] = time.perf_counter, nome: str = "mk395-condutor-lote",
-                 fatiar_prefill_com_decode: bool = False, guarda_no_bloco: bool = False):
+                 fatia_prefill_com_decode: int = 0, guarda_no_bloco: bool = False,
+                 prefixo_sem_deslocamento: bool = False, limite_mtp_lote: int = LIMITE_MTP_LOTE,
+                 fim_em_leitura: bool = False):
         """Guarda o canal e sobe a thread do condutor.
 
         @param comando função que envia uma linha (sem quebra) e devolve a resposta (sem espaços nas pontas).
@@ -204,10 +209,14 @@ class CondutorLote:
         @param vocabulario tamanho do vocabulário para conferir o argmax, ou None.
         @param relogio relógio monotônico das métricas.
         @param nome nome da thread.
-        @param fatiar_prefill_com_decode fatiar blocos de prefill grandes quando há decode ativo em paralelo.
+        @param fatia_prefill_com_decode maior linha de prefill enquanto outra vaga gera, em múltiplo do pedaço em que o
+               HOST divide a linha; 0 nunca corta.
         @param lugares_radix nós que a árvore Radix do HOST consegue guardar (`radix_lugares` da prontidão). Com 0
                (motor sem árvore, como o Mistral 5, ou sem memória para ela), só vale o prefixo local de cada vaga.
         @param guarda_no_bloco verdadeiro quando o HOST guarda o prefixo no meio do bloco (Mistral 5), sem cortar a linha.
+        @param prefixo_sem_deslocamento verdadeiro quando o KV não depende do d das imagens (Mistral 5, sem RoPE no texto): o
+               prefixo da vaga continua valendo quando uma imagem nova muda o d do pedido.
+        @param fim_em_leitura verdadeiro quando o motor aceita `fim` com o prompt incompleto (`fim_parcial=1`).
         @return None
         @throws ValueError capacidade < 1 ou capacidade de linha < 2048.
         @llmdoc A thread é daemon e termina com `parar()` sem sequências ou na primeira falha fatal.
@@ -217,12 +226,18 @@ class CondutorLote:
         if capacidade_linha < SUBBLOCO_PREFIXO:
             raise ValueError("batch conductor requires a row capacity (prefill_pedaco_M8B) >= 2048: %r"
                              % (capacidade_linha,))
+        if isinstance(limite_mtp_lote, bool) or not isinstance(limite_mtp_lote, int) or not (1 <= limite_mtp_lote <= LIMITE_MTP_LOTE_T16):
+            raise ValueError("batch conductor requires 1 <= limite_mtp_lote <= %d: %r"
+                             % (LIMITE_MTP_LOTE_T16, limite_mtp_lote))
+        self._limite_mtp_lote = limite_mtp_lote
+        self._fim_em_leitura = bool(fim_em_leitura)
         self._comando = comando
         self.capacidade = capacidade
         self._eos = frozenset(eos)
         self._vocabulario = vocabulario
         self._relogio = relogio
-        self._fatiar_prefill_com_decode = bool(fatiar_prefill_com_decode)
+        self._fatia_prefill_com_decode = fatia_prefill_com_decode
+        self._prefixo_sem_deslocamento = prefixo_sem_deslocamento
         self._condicao = threading.Condition()
         self._vagas: list[SequenciaLote | None] = [None] * capacidade
         self._ordem = 0
@@ -250,13 +265,30 @@ class CondutorLote:
 
     # ------------------------------------------------------------------ interface das threads HTTP
 
-    def admitir(self, id_requisicao: str, ids: list[int], maximo: int,
-                preaquecer: Callable[[int, list[int]], object] | None = None, chave: list[int] | None = None,
-                imagens: tuple = (), publicar: Callable[[int], tuple[object, tuple]] | None = None,
-                temperatura: float = 0.0, top_p: float = 1.0, top_k: int = 0,
-                seed: int | None = None, ignorar_eos: bool = False, logprobs: int = 0,
-                usar_prefixo: bool = True) -> SequenciaLote:
-        """Ocupa uma vaga livre com uma sequência nova, esperando a vaga se todas estiverem ocupadas.
+    def admitir(self, *args, **opcoes) -> SequenciaLote:
+        """Ocupa uma vaga livre com uma sequência nova, bloqueando até consegui-la.
+
+        @param args posicionais de `admitir_com_sinais`.
+        @param opcoes nomeados de `admitir_com_sinais`.
+        @return SequenciaLote cuja caixa recebe os resultados.
+        @throws os de `admitir_com_sinais`.
+        @llmdoc Para quem não tem cliente a vigiar durante a espera.
+        """
+        espera = self.admitir_com_sinais(*args, **opcoes)
+        while True:
+            try:
+                next(espera)
+            except StopIteration as fim:
+                return fim.value
+
+    def admitir_com_sinais(self, id_requisicao: str, ids: list[int], maximo: int,
+                           preaquecer: Callable[[int, list[int]], object] | None = None,
+                           chave: list[int] | None = None, imagens: tuple = (),
+                           publicar: Callable[[int], tuple[object, tuple]] | None = None,
+                           temperatura: float = 0.0, top_p: float = 1.0, top_k: int = 0,
+                           seed: int | None = None, ignorar_eos: bool = False, logprobs: int = 0,
+                           usar_prefixo: bool = True) -> Generator[None, None, SequenciaLote]:
+        """Ocupa uma vaga livre com uma sequência nova, rendendo um sinal por intervalo enquanto espera.
 
         @param id_requisicao ID do pedido.
         @param ids IDs do prompt (não vazio).
@@ -276,11 +308,13 @@ class CondutorLote:
         @param ignorar_eos verdadeiro gera até `maximo` mesmo depois de um EOS.
         @param logprobs log-probabilidades por token pedidas ao motor (0 = nenhuma).
         @param usar_prefixo falso calcula o prompt inteiro: base 0, sem esperar o prefill do mesmo prefixo noutra vaga.
-        @return SequenciaLote cuja caixa recebe os resultados.
+        @return Generator que rende None a cada INTERVALO_SINAL_ESPERA_S de espera e devolve a SequenciaLote cuja
+                caixa recebe os resultados.
         @throws ErroLote condutor parado ou em falha; ValueError `publicar` com `imagens`; o que `preaquecer` levantar
                 (nada do condutor muda nesse caso).
-        @llmdoc A espera só acontece quando uma vaga ainda conclui uma sequência encerrada antes do fim (o núcleo
-                não admite mais requisições que a capacidade). Vaga e base saem de `_avaliar_admissao_retrato`, e o
+        @llmdoc A espera acontece quando outra vaga está calculando o mesmo prefixo ou quando uma vaga ainda conclui uma
+                sequência encerrada antes do fim (o núcleo não admite mais requisições que a capacidade). Os sinais saem
+                fora da condição, e fechar o gerador neles desiste da admissão sem deixar nada no condutor. Vaga e base saem de `_avaliar_admissao_retrato`, e o
                 plano, da base escolhida; o fnv da guarda do prompt é calculado aqui, na thread de
                 quem chama e fora da condição, para não segurar o condutor, continuando do maior prefixo de hash já
                 conhecido (`_buscar_hash_em_retrato`, sobre um retrato tirado num trecho curto sob a condição), de modo
@@ -317,7 +351,11 @@ class CondutorLote:
                 retrato_h = self._retrato_hashes_chave()
             conhecido, fnv_conhecido = self._buscar_hash_em_retrato(chave, guarda, chave_mv, retrato_h)
             fnv_guarda = fnv1a64_ids(chave[conhecido:guarda], fnv_conhecido)
+        proximo_sinal = time.monotonic() + INTERVALO_SINAL_ESPERA_S
         while True:
+            if time.monotonic() >= proximo_sinal:
+                yield None
+                proximo_sinal = time.monotonic() + INTERVALO_SINAL_ESPERA_S
             with self._condicao:
                 if self.falha is not None:
                     raise ErroLote("batch conductor failed: %s: %s" % (type(self.falha).__name__, self.falha))
@@ -330,7 +368,8 @@ class CondutorLote:
                 retrato_ids_base = self._retrato_hashes_ids() if com_marcas else None
             # Todas as varreduras O(N) de prefixo/Radix rodam fora de self._condicao para não causar jitter no decode.
             em_curso, escolha = self._avaliar_admissao_retrato(
-                chave, chave_mv, vagas_prefill, prefixos_livres, nos_radix, self._sobras, usar_prefixo
+                chave, chave_mv, vagas_prefill, prefixos_livres, nos_radix, self._sobras, usar_prefixo,
+                self._prefixo_sem_deslocamento
             )
             pos_c, fnv_c = (0, None)
             if not em_curso and escolha is not None and escolha[1] and com_marcas and retrato_ids_base is not None:
@@ -343,7 +382,7 @@ class CondutorLote:
                 if self._geracao_admissao != geracao:
                     continue
                 if em_curso or escolha is None:
-                    self._condicao.wait()
+                    self._condicao.wait(max(0.0, proximo_sinal - time.monotonic()))
                     continue
                 livre, base, fnv_escolhido, via_radix = escolha
                 plano_base = [n for _posicao, n in plano_prefill_reaproveitado(
@@ -371,6 +410,9 @@ class CondutorLote:
                                           logprobs=logprobs)
                 if base and com_marcas and pos_c > 0:
                     sequencia.fnv_ids_pos, sequencia.fnv_ids_acum = pos_c, fnv_c
+                elif base and any(len(p[0]) == base and tem_marcas(p[0]) for p in self._prefixos[livre].values()):
+                    # Prompt de texto sobre o prefixo de um pedido com imagem: o hash da base não é só dos IDs.
+                    sequencia.fnv_ids_pos, sequencia.fnv_ids_acum = 0, None
                 sequencia.preaquecimento, sequencia.preaquecer = preaquecimento, preaquecer
                 if publicar is not None:
                     sequencia.publicar, sequencia.imagens_prontas = publicar, False
@@ -405,7 +447,8 @@ class CondutorLote:
                 return 0
             prefixos_livres = self._retrato_prefixos(livres)
             nos_radix = self._radix.retrato_nos()
-        _em_curso, escolha = self._avaliar_admissao_retrato(ids, ids_mv, (), prefixos_livres, nos_radix, self._sobras)
+        _em_curso, escolha = self._avaliar_admissao_retrato(ids, ids_mv, (), prefixos_livres, nos_radix, self._sobras,
+                                                            sem_deslocamento=self._prefixo_sem_deslocamento)
         return escolha[1] if escolha is not None else 0
 
     def esquecer_prefixos(self, motivo: str) -> None:
@@ -579,7 +622,7 @@ class CondutorLote:
             return []
         return [(s.guarda, s.consumidos, s.chave, s.chave_mv) for s in self._vagas
                 if s is not None and s is not exceto and s.estado in ("admitting", "reading")
-                and s.geracao_espera is None]
+                and s.geracao_espera is None and not s.logprobs]
 
     @staticmethod
     def _avaliar_admissao_retrato(
@@ -590,6 +633,7 @@ class CondutorLote:
         nos_radix,
         sobras: tuple[int, int],
         usar_prefixo: bool = True,
+        sem_deslocamento: bool = False,
     ) -> tuple[bool, tuple[int, int, int | None, bool] | None]:
         """Avalia coalescência Radix e escolha de vaga/base fora de `self._condicao` sobre um retrato imutável.
 
@@ -602,6 +646,8 @@ class CondutorLote:
                (`self._sobras`; com menos que isso, `plano_prefill_reaproveitado` recusa a base).
         @param usar_prefixo falso escolhe só a vaga, com base 0 e sem espera (a livre sem prefixo ou a de uso mais
                antigo).
+        @param sem_deslocamento verdadeiro compara o prefixo local sem o d das imagens (`chave_igual_prefixo`). O HOST
+               confere o fnv guardado com o prefixo, não o d do pedido novo.
         @return tuple `(em_curso, escolha)` onde `em_curso` indica espera por coalescência e `escolha` é
                 `(vaga, base, fnv_base, via_radix)` ou None sem vaga livre.
         @llmdoc Requisições concorrentes com o mesmo system prompt esperam a vaga que já calcula o prefixo, em vez de
@@ -623,7 +669,7 @@ class CondutorLote:
         melhor_local, base_local, fnv_local = None, 0, None
         for vaga, guardados, guardados_mv, fnv, _uso in prefixos_livres:
             g = len(guardados)
-            if g > base_local and serve(g) and chave_igual_prefixo(ids, guardados, g, ids_mv, guardados_mv):
+            if g > base_local and serve(g) and chave_igual_prefixo(ids, guardados, g, ids_mv, guardados_mv, sem_deslocamento):
                 melhor_local, base_local, fnv_local = vaga, g, fnv
         if base_radix > base_local and fnv_radix is not None:
             sem_prefixo = [v for v, guardados, *_ in prefixos_livres if not guardados]
@@ -767,6 +813,9 @@ class CondutorLote:
                 e a admissão mudou desde a última avaliação), `entrar` (só com as imagens prontas: a sequência que
                 espera a publicação dos pixels fica para depois, sem segurar as outras), `fim`, `prefill` e `mtp` (lista
                 das sequências em decode). Prefill e decode se alternam quando ambos existem.
+                O `entrar` espera a leitura das sequências admitidas antes: até ele, uma desistência só libera a vaga;
+                depois dele, o motor exige o prompt inteiro. A base da árvore Radix entra logo, porque é o `entrar` que
+                fixa o nó no HOST, e sem ele o nó poderia ser despejado durante a espera.
         """
         ordenadas = self._ordenadas()
         for s in ordenadas:
@@ -781,12 +830,19 @@ class CondutorLote:
                 if s.geracao_espera != self._geracao_admissao:
                     return "readmitir", s
                 continue
-            if s.imagens_prontas:
+            if s.imagens_prontas and (s.via_radix or not any(
+                    outra.estado == "reading" and outra.ordem < s.ordem
+                    and not (outra.encerrar and (self._fim_em_leitura or self.guarda_no_bloco or outra.consumidos == outra.base))
+                    for outra in ordenadas)):
                 return "entrar", s
         for s in ordenadas:
-            if s.prompt_consumido() and (s.estado == "finishing" or s.encerrar):
+            if (s.prompt_consumido() and (s.estado == "finishing" or s.encerrar)) or (
+                    self._fim_em_leitura and s.estado == "reading" and s.encerrar):
                 return "fim", s
-        prefill = [s for s in ordenadas if s.estado == "reading"]
+        prefill = sorted(
+            (s for s in ordenadas if s.estado == "reading"),
+            key=lambda s: (s.encerrar and (self.guarda_no_bloco or s.consumidos == s.base), s.ordem),
+        )
         decode = [s for s in ordenadas if s.estado == "generating" and not s.encerrar]
         if prefill and decode:
             if self._vez_prefill:
@@ -901,7 +957,8 @@ class CondutorLote:
                     recusa_prefixo_salvo = (
                         isinstance(recusa, RecusaSequencia)
                         and ("outside the saved prefix" in recusa.motivo
-                             or "differs from the saved prefix" in recusa.motivo)
+                             or "differs from the saved prefix" in recusa.motivo
+                             or "has no draft KV" in recusa.motivo)
                     )
                     if alvo.base and (recusa_prefixo_salvo or not alvo.encerrar):
                         self._radix.esquecer_chave(alvo.base, alvo.fnv_base)
@@ -1020,7 +1077,8 @@ class CondutorLote:
         """
         restante_item = s.plano[s.indice_plano] - s.consumidos_item
         m = restante_item
-        if self._fatiar_prefill_com_decode and restante_item > SUBBLOCO_PREFIXO:
+        fatia = self._fatia_prefill_com_decode
+        if fatia and restante_item > fatia:
             with self._condicao:
                 ha_decode = any(
                     o is not None and o is not s and o.estado == "generating" and not o.encerrar
@@ -1028,9 +1086,9 @@ class CondutorLote:
                 )
             if ha_decode:
                 fim_item = s.consumidos + restante_item
-                sobra = restante_item - SUBBLOCO_PREFIXO
+                sobra = restante_item - fatia
                 if sobra >= (16 if self.guarda_no_bloco or fim_item < len(s.ids) else LINHA_COM_GUARDA):
-                    m = SUBBLOCO_PREFIXO
+                    m = fatia
         trecho = s.ids[s.consumidos:s.consumidos + m]
         linha = linha_passo(s.vaga, trecho[0], s.consumidos) if m == 1 else linha_bloco(s.vaga, s.consumidos, trecho)
         if m > 1 and s.consumidos_item == 0 and s.preaquecimento is not None:
@@ -1087,8 +1145,9 @@ class CondutorLote:
                 da_vaga = {banco: p for banco, p in novos_prefixos.items() if banco != SO_NA_ARVORE}
                 self._prefixos[s.vaga] = {**self._prefixos[s.vaga], **da_vaga}
                 self._uso_prefixos[s.vaga] = s.ordem
-                for prefixo_ids, _mv, fnv_pos in novos_prefixos.values():
-                    self._radix.registrar(prefixo_ids, len(prefixo_ids), fnv_pos)
+                if not s.logprobs:
+                    for prefixo_ids, _mv, fnv_pos in novos_prefixos.values():
+                        self._radix.registrar(prefixo_ids, len(prefixo_ids), fnv_pos)
                 self._geracao_admissao += 1
                 self._condicao.notify_all()
             if not s.prompt_consumido():
@@ -1147,14 +1206,18 @@ class CondutorLote:
 
         @param decode sequências em `gerando`, sem encerramento pedido.
         @return None
-        @llmdoc Limite de cada entrada igual ao do lote 1: min(4, maximo - emitidos). `recusado <motivo>` recusa a
+        @llmdoc Limite de cada entrada: `min(LIMITE_MTP_LOTE, maximo - emitidos)` (`1..8`, compatível com `T = 8` /
+                DFlash2 num único passo sem round-trip fantasma de `filaVerificada_`). `recusado <motivo>` recusa a
                 linha inteira sem executar nada (RESPOSTA-D15.md, divergência 3): cada sequência da linha recebe o
                 item `recusa` e fica marcada para encerrar, e o condutor conclui a vaga com `fim <s>` (o prompt dela
                 já foi consumido). Repetir a linha não serve: a recusa vem de um estado que o servidor não conhece.
         """
-        entradas = [(s.vaga, s.ancora, s.posicao, min(LIMITE_MTP_LOTE, s.maximo - s.emitidos)) for s in decode]
+        entradas = [(s.vaga, s.ancora, s.posicao, min(self._limite_mtp_lote, s.maximo - s.emitidos)) for s in decode]
         try:
-            listas = ler_aceitos_lote(self._enviar(linha_mtp_lote(entradas)), entradas)
+            listas = ler_aceitos_lote(
+                self._enviar(linha_mtp_lote(entradas, limite_max=self._limite_mtp_lote)),
+                entradas,
+            )
         except RecusaLinha as recusa:
             with self._condicao:
                 for s in decode:
@@ -1167,8 +1230,9 @@ class CondutorLote:
             self._entradas_mtp += len(decode)
             for s, entrada, tokens in zip(decode, entradas, listas):
                 s.passos += 1
-                s.drafts_aceitos += len(tokens) - 1
-                s.drafts_propostos += min(DRAFTS_MTP_LOTE, entrada[3] - 1)
+                aceitos_passo = len(tokens) - 1
+                s.drafts_aceitos += aceitos_passo
+                s.drafts_propostos += max(min(DRAFTS_MTP_LOTE, entrada[3] - 1), aceitos_passo)
                 s.posicao += len(tokens)
                 s.ancora = tokens[-1]
                 self._comprometer(s, tokens, agora)
@@ -1338,7 +1402,8 @@ def conduzir_sequencia(condutor: CondutorLote, sequencia: SequenciaLote, tokeniz
     @param fim_raciocinio marca de fechamento do bloco de raciocínio (`"</think>"` ou `"[/THINK]"`).
     @param logprobs quantos tokens mais prováveis vão em cada item do evento `logprobs` (0 = só o token gerado), ou
            None sem o evento; exige a sequência admitida com `logprobs` e um tokenizador com `texto_token(id)`.
-    @return Iterator[dict] `phase reading` (progresso), `phase generating`, `logprobs` (antes do texto do token),
+    @return Iterator[dict] `phase reading` (progresso, repetido a cada INTERVALO_SINAL_ESPERA_S sem novidade),
+            `phase generating`, `logprobs` (antes do texto do token),
             `text` e `end` (com `batch` no lugar de `real_engine`).
     @throws RecusaSequencia ou RecusaLinha recusa limpa da vaga (`recusado_seq` no `entrar` ou na primeira linha do
             prompt, `recusado` no `entrar` ou no `mtp_lote`), que quem conduz transforma no 400 `engine_refusal`;
@@ -1365,13 +1430,19 @@ def conduzir_sequencia(condutor: CondutorLote, sequencia: SequenciaLote, tokeniz
     loop_detectado = False
     raciocinio_truncado = False
     emitidos, motivo, gerando = 0, None, False
+    progresso = 0.0
     try:
         while True:
-            item = sequencia.caixa.get()
+            try:
+                item = sequencia.caixa.get(timeout=None if gerando else INTERVALO_SINAL_ESPERA_S)
+            except queue.Empty:
+                yield {"type": "phase", "phase": "reading", "progress": progresso}
+                continue
             tipo = item[0]
             if tipo == "progresso":
                 if not gerando:
-                    yield {"type": "phase", "phase": "reading", "progress": item[1]}
+                    progresso = item[1]
+                    yield {"type": "phase", "phase": "reading", "progress": progresso}
             elif tipo == "tokens":
                 if not gerando:
                     gerando = True

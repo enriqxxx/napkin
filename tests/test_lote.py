@@ -620,7 +620,7 @@ class TestesCondutorDireto(unittest.TestCase):
         condutor.parar(PRAZO_S)
 
     def test_dois_prompts_em_leitura_nunca_intercalam_bloco(self):
-        """Dois prompts longos em leitura ao mesmo tempo: as linhas de um nunca intercalam as do outro, só `mtp_lote`."""
+        """Dois prompts longos admitidos juntos: o segundo só entra lido o primeiro, sem intercalar, só com `mtp_lote`."""
         motor = ResidenteLoteSimulado(3, (200, 200))
         liberar = threading.Event()
         linhas = []
@@ -630,7 +630,7 @@ class TestesCondutorDireto(unittest.TestCase):
 
             @param linha linha do protocolo.
             @return str resposta do motor falso.
-            @llmdoc Com as três admitidas antes do primeiro `entrar`, os dois prompts longos ficam em leitura juntos.
+            @llmdoc Com as três admitidas antes do primeiro `entrar`, os dois prompts longos disputam a leitura.
             """
             if not liberar.wait(PRAZO_S):
                 raise AssertionError("the sequences were not admitted in time")
@@ -651,9 +651,10 @@ class TestesCondutorDireto(unittest.TestCase):
         entradas = {int(l.split()[1]): (i, int(l.split()[2])) for i, l in enumerate(linhas) if l.startswith("entrar ")}
         longas = sorted(v for v, (_, total) in entradas.items() if total == 20000)
         prompt = [(i, int(l.split()[1])) for i, l in enumerate(linhas) if l.split()[0] in ("bloco", "passo")]
-        primeira_longa = min(i for i, v in prompt if v in longas)
         self.assertEqual(len(longas), 2)
-        self.assertTrue(all(entradas[v][0] < primeira_longa for v in longas), "the two long prompts were not read together")
+        primeira, segunda = sorted(longas, key=lambda v: entradas[v][0])
+        self.assertGreater(entradas[segunda][0], max(i for i, v in prompt if v == primeira),
+                           "the second long prompt entered before the first one was read")
         ordem = [v for _, v in prompt]
         corridas = [v for j, v in enumerate(ordem) if j == 0 or ordem[j - 1] != v]
         self.assertEqual(len(corridas), len(set(corridas)), "interleaved prompt lines: %r" % ordem)

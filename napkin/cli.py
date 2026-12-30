@@ -96,10 +96,10 @@ PASTA_DADOS_MOTOR = RAIZ / "dados" / "motor"
 
 TENSORES_FORMATO_MOTOR = (
     "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale",
-    "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight_scale",
 )
-"""Tensores que o índice dos safetensors precisa ter no formato que o motor carrega: a escala FP8 da tabela n-gram e
-a escala MXFP4 do expert compartilhado (iguais nos dois modelos; sem eles o checkpoint é o cru, não convertido)."""
+"""Tensor que o índice dos safetensors precisa ter no formato que o motor Qwen carrega: a escala FP8 única da tabela
+n-gram (presente no Flash-Next PLEFP8 e no Qwen4 convertido tanto em v1 com shared_expert MXFP4 quanto em v2 com
+shared_expert BF16; ausente nos checkpoints crus não convertidos)."""
 
 PASTA_SERVIDOR = RAIZ
 """Pasta do pacote público que contém o módulo do servidor HTTP (diretório de trabalho do `serve`)."""
@@ -117,11 +117,11 @@ DRIVER_GPU_TESTADO = (32, 0, 32029, 2010)
 DRIVER_NPU_TESTADO = (32, 0, 20102, 4480)
 """Versão mínima testada do driver da NPU da AMD."""
 
-FIRMWARE_NPU_LINUX_TESTADO = (1, 1, 2, 65)
-"""Versão mínima testada do firmware da NPU no Linux; com o 1.0.0.166 do Ubuntu 24.04 os lotes da NPU falham."""
+FIRMWARE_NPU_LINUX_TESTADO = (1, 1, 2, 64)
+"""Versão mínima testada do firmware da NPU no Linux (`17f0_10`/`17f0_11`/`17f0_20`); com o 1.0.0.166 os lotes falham."""
 
 LIMITE_POTENCIA_W = 85
-"""Limite de potência (SPL, sPPT e fPPT) em que os números do README foram medidos."""
+"""Limite de potência (SPL, sPPT e fPPT) em que os números do README foram medidos no Strix Halo."""
 
 PLANO_ALTO_DESEMPENHO = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
 """GUID do plano de energia "High performance" do Windows."""
@@ -129,8 +129,61 @@ PLANO_ALTO_DESEMPENHO = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
 PAGINACAO_MINIMA_GB = 64
 """Arquivo de paginação mínimo recomendado para carregar os pesos sem falha."""
 
-CHAVE_CLASSE_VIDEO = r"HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000"
-"""Chave do registro com `HardwareInformation.qwMemorySize` do primeiro adaptador de vídeo."""
+CHAVE_CLASSE_VIDEO = r"HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+"""Chave de classe do registro contendo as subchaves `0000`, `0001`, ... dos adaptadores de vídeo no Windows."""
+
+ALVOS_KFD_SUPORTADOS: dict[str, tuple[str, str]] = {
+    "110501": ("gfx1151", "AMD gfx1151 (Strix Halo — Radeon 8060S/8050S/8040S)"),
+    "110500": ("gfx1150", "AMD gfx1150 (Strix Point — Radeon 890M/880M)"),
+    "110502": ("gfx1152", "AMD gfx1152 (Krackan Point — Radeon 860M/840M)"),
+}
+"""Versões `gfx_target_version` aceitas na topologia KFD do Linux (`(alvo_hip, descricao)`)."""
+
+GPUS_WINDOWS_SUPORTADAS: tuple[tuple[str, str], ...] = (
+    ("8060S", "gfx1151"),
+    ("8050S", "gfx1151"),
+    ("8040S", "gfx1151"),
+    ("890M", "gfx1150"),
+    ("880M", "gfx1150"),
+    ("860M", "gfx1152"),
+    ("840M", "gfx1152"),
+)
+"""Substrings aceitas em `Win32_VideoController.Name` no Windows e seus respectivos alvos HIP (fallback após PCI ID)."""
+
+IDS_PCI_GPUS_WINDOWS: tuple[tuple[str, str], ...] = (
+    ("VEN_1002&DEV_1586", "gfx1151"),
+    ("VEN_1002&DEV_150E", "gfx1150"),
+    ("VEN_1002&DEV_1114", "gfx1152"),
+)
+"""Identificadores PCI (`PNPDeviceID` / `MatchingDeviceId`) das iGPUs RDNA 3.5 no Windows (`gfx1151`/`gfx1150`/`gfx1152`)."""
+
+ID_PCI_NPU_WINDOWS = "VEN_1022&DEV_17F0"
+"""Identificador PCI da NPU AMD XDNA 2 na família Ryzen AI 300 / Ryzen AI Max (`Win32_PnPSignedDriver.DeviceID`)."""
+
+
+def alvo_gpu_windows_item(item: dict) -> str | None:
+    """Resolve o alvo HIP RDNA 3.5 (`gfx1151`/`gfx1150`/`gfx1152`) de um adaptador Windows priorizando o PCI ID.
+
+    @param item Dicionário WMI/registro contendo `PNPDeviceID`/`DeviceID`/`MatchingDeviceId` e/ou `Name`/`DriverDesc`.
+    @return str | None Alvo HIP (`'gfx1151'`, `'gfx1150'` ou `'gfx1152'`), ou `None` quando não é uma APU RDNA 3.5.
+    @llmdoc Verifica `IDS_PCI_GPUS_WINDOWS` antes do fallback por substring `GPUS_WINDOWS_SUPORTADAS`, reconhecendo
+            corretamente notebooks OEM que reportam nome genérico `"AMD Radeon(TM) Graphics"`.
+    """
+    if not isinstance(item, dict):
+        return None
+    for campo_pci in ("PNPDeviceID", "DeviceID", "MatchingDeviceId"):
+        texto_pci = str(item.get(campo_pci) or "").upper()
+        if texto_pci:
+            for marcador_pci, alvo in IDS_PCI_GPUS_WINDOWS:
+                if marcador_pci in texto_pci:
+                    return alvo
+    for campo_nome in ("Name", "DriverDesc"):
+        texto_nome = str(item.get(campo_nome) or "")
+        if texto_nome:
+            for marcador_nome, alvo in GPUS_WINDOWS_SUPORTADAS:
+                if marcador_nome in texto_nome:
+                    return alvo
+    return None
 
 
 TODOS_MODELOS = "all"
@@ -142,6 +195,13 @@ piso de segurança de 2,0 GiB exigido por `extrair_torre_visao_qwen4`)."""
 
 TAMANHO_VISAO_GB = 1
 """Tamanho aproximado de download da torre de visão (~852 MiB), exibido no menu do `pull`."""
+
+DISCO_SHARED_BF16_GB = 4
+"""Espaço livre mínimo (em GB) verificado no `pull` para reescrever um shard por vez na migração `shared_expert` `v1 -> v2`
+(maior shard do tronco ~3,4 GiB + margem de segurança + +176,25 MiB líquidos do BF16)."""
+
+TAMANHO_SHARED_BF16_GB = 0.25
+"""Tamanho real de download dos 120 tensores BF16 do `shared_expert` (`40 * 3 * 512 * 2048 * 2 B = 240 MiB = ~0,25 GB`)."""
 
 MAXIMO_UINT32 = 2**32 - 1
 """Maior valor das opções numéricas do residente (lidas como uint32_t pelo motor)."""
@@ -584,11 +644,114 @@ def conferir_pesos(pasta: Path, como_corrigir: str) -> dict:
 
     config = ler_json_pesos(pasta / "config.json", como_corrigir)
     tipo = config.get("model_type")
+    if tipo is None and isinstance(config.get("text_config"), dict):
+        tipo = config["text_config"].get("model_type")
     modelo = next((m for m in modelos if m["model_type"] == tipo), None)
     if modelo is None:
         raise SystemExit(f"{pasta / 'config.json'} has model_type {tipo!r}, which NAPKIN does not serve (supported: "
                          f"{', '.join(m['id'] for m in modelos)})")
     baixar = f"download {modelo['huggingface']} with 'napkin pull {modelo['id']}'"
+    if tipo == "muse_glimmer":
+        from .converters import conversor_glimmer15 as conv_g15
+        try:
+            conv_g15.validar_config_glimmer15(config, exigir_visao=False)
+        except Exception as erro_cfg:
+            raise SystemExit(f"{pasta / 'config.json'} is not a valid {modelo['id']} configuration: {erro_cfg}") from None
+        if not (pasta / "tokenizer.json").is_file():
+            raise SystemExit(f"{pasta} is missing tokenizer.json for {modelo['id']}: {baixar}")
+        if (pasta / ".napkin-glimmer15-staging.state.json").exists() or any(pasta.glob("*.parcial")):
+            raise SystemExit(
+                f"{pasta} has an incomplete {modelo['id']} conversion in progress; "
+                f"run 'napkin pull {modelo['id']}' again to finish it"
+            )
+        recibo_g15_arq = pasta / conv_g15.NOME_RECIBO_CONVERSAO
+        modo_recibo_g15: str | None = None
+        tensores_esp_recibo: int | None = None
+        if recibo_g15_arq.is_file():
+            rec_g15 = ler_json_pesos(recibo_g15_arq, f"run 'napkin pull {modelo['id']}' again to repair the receipt")
+            if rec_g15.get("modelo") != modelo["id"] or rec_g15.get("modo_saida") not in ("mxfp4", "bf16"):
+                raise SystemExit(f"{recibo_g15_arq} is invalid for {modelo['id']}: {baixar}")
+            modo_recibo_g15 = str(rec_g15["modo_saida"])
+            if isinstance(rec_g15.get("tensores_texto_gravados"), int):
+                tensores_esp_recibo = int(rec_g15["tensores_texto_gravados"])
+        arq_indice_g15 = pasta / "model.safetensors.index.json"
+        arq_unico_g15 = pasta / "model.safetensors"
+        if arq_indice_g15.is_file():
+            ind_g15 = ler_json_pesos(
+                arq_indice_g15,
+                f"the download is incomplete; run 'napkin pull {modelo['id']}' again to resume it",
+            )
+            mapa_g15 = ind_g15.get("weight_map")
+            if not isinstance(mapa_g15, dict) or not mapa_g15:
+                raise SystemExit(f"{arq_indice_g15} has no weight_map: {baixar}")
+            arquivos_g15 = sorted(set(mapa_g15.values()))
+        elif arq_unico_g15.is_file():
+            if not _shard_safetensors_completo(arq_unico_g15):
+                raise SystemExit(f"{arq_unico_g15} is truncated or corrupt: {baixar}")
+            with open(arq_unico_g15, "rb") as f_st:
+                tam_cab_st = struct.unpack("<Q", f_st.read(8))[0]
+                cab_st = json.loads(f_st.read(tam_cab_st))
+            mapa_g15 = {k: "model.safetensors" for k in cab_st if k != "__metadata__"}
+            arquivos_g15 = ["model.safetensors"]
+        else:
+            raise SystemExit(
+                f"{pasta} is missing model.safetensors.index.json; run 'napkin pull {modelo['id']}' to finish downloading"
+            )
+        obrigatorios_g15 = [
+            "model.language_model.norm.weight",
+            "model.language_model.embed_tokens.weight",
+            "lm_head.weight",
+        ]
+        for c_idx in range(conv_g15.CAMADAS_TEXTO):
+            pfx_c = f"model.language_model.layers.{c_idx}."
+            for nm_norm in (
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+                "pre_feedforward_layernorm.weight",
+                "post_feedforward_layernorm.weight",
+            ):
+                obrigatorios_g15.append(pfx_c + nm_norm)
+            tem_fundido = (pfx_c + "self_attn.qkv_gate_proj.weight") in mapa_g15
+            if tem_fundido:
+                for prj in ("self_attn.qkv_gate_proj", "self_attn.o_proj", "mlp.gate_up_proj", "mlp.down_proj"):
+                    obrigatorios_g15.append(f"{pfx_c}{prj}.weight")
+                    if modo_recibo_g15 == "mxfp4":
+                        obrigatorios_g15.append(f"{pfx_c}{prj}.weight_scale")
+            else:
+                if modo_recibo_g15 in ("mxfp4", "bf16"):
+                    raise SystemExit(f"{pasta} is missing fused projection {pfx_c}self_attn.qkv_gate_proj.weight: {baixar}")
+                for prj_cru in (
+                    "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.gate_proj", "self_attn.o_proj",
+                    "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+                ):
+                    if f"{pfx_c}{prj_cru}.weight" not in mapa_g15 and f"{pfx_c}{prj_cru}.weight_packed" not in mapa_g15:
+                        obrigatorios_g15.append(f"{pfx_c}{prj_cru}.weight")
+        faltam_t_g15 = [t for t in obrigatorios_g15 if t not in mapa_g15]
+        if faltam_t_g15:
+            raise SystemExit(
+                f"{pasta} is not a complete {modelo['id']} checkpoint "
+                f"({len(faltam_t_g15)} tensors missing, first: {faltam_t_g15[0]}): {baixar}"
+            )
+        if tensores_esp_recibo is not None and len(mapa_g15) != tensores_esp_recibo:
+            raise SystemExit(
+                f"{pasta} index lists {len(mapa_g15)} tensors, but receipt expects {tensores_esp_recibo}: {baixar}"
+            )
+        faltam_arq_g15 = [a for a in arquivos_g15 if not (pasta / a).is_file()]
+        if faltam_arq_g15:
+            raise SystemExit(
+                f"{pasta} is incomplete: {len(faltam_arq_g15)} of {len(arquivos_g15)} weight files are missing "
+                f"(first: {faltam_arq_g15[0]}); run 'napkin pull {modelo['id']}' again to resume"
+            )
+        incompletos_g15 = [
+            a for a in arquivos_g15 if a.endswith(".safetensors") and not _shard_safetensors_completo(pasta / a)
+        ]
+        if incompletos_g15:
+            raise SystemExit(
+                f"{pasta} is incomplete: {len(incompletos_g15)} of {len(arquivos_g15)} weight files are truncated "
+                f"(first: {incompletos_g15[0]}); run 'napkin pull {modelo['id']}' again"
+            )
+        return _entrada_dos_pesos(pasta, modelo)
+
     quantizacao = config.get("quantization_config")
     if not isinstance(quantizacao, dict) or quantizacao.get("quant_method") != "quark":
         raise SystemExit(f"{pasta} holds {modelo['id']}, but not AMD's Quark MXFP4 checkpoint that NAPKIN loads: "
@@ -611,6 +774,12 @@ def conferir_pesos(pasta: Path, como_corrigir: str) -> dict:
     if incompletos:
         raise SystemExit(f"{pasta} is incomplete: {len(incompletos)} of {len(arquivos)} weight files are truncated "
                          f"or headers-only (first: {incompletos[0]}); run 'napkin pull {modelo['id']}' again")
+    if tipo == "qwen4_moe":
+        from .converters.recibo_qwen4 import conversao_v2_incompleta
+        if conversao_v2_incompleta(pasta):
+            raise SystemExit(
+                f"{pasta} has an incomplete v2 conversion in progress; run 'napkin pull {modelo['id']}' again to finish it"
+            )
     return _entrada_dos_pesos(pasta, modelo)
 
 
@@ -708,6 +877,30 @@ def resolver_kernels(modelo: dict, kernels_dados: str | None) -> str:
     return executavel
 
 
+def _glimmer_checkpoint_eh_4bits(pasta: Path) -> bool:
+    """Diz se um checkpoint `muse_glimmer` em `pasta` já está convertido em 4 bits (`MXFP4`, `INT4` ou `NVFP4`)."""
+    from .converters import conversor_glimmer15 as conv_g15
+    rec = pasta / conv_g15.NOME_RECIBO_CONVERSAO
+    if rec.is_file():
+        try:
+            dados_rec = json.loads(rec.read_text(encoding="utf-8"))
+            if isinstance(dados_rec, dict) and dados_rec.get("modo_saida") in ("mxfp4", "bf16"):
+                return dados_rec["modo_saida"] == "mxfp4"
+        except (OSError, json.JSONDecodeError):
+            pass
+    arq_ind = pasta / "model.safetensors.index.json"
+    if arq_ind.is_file():
+        try:
+            wm = (json.loads(arq_ind.read_text(encoding="utf-8")) or {}).get("weight_map") or {}
+            return (
+                "model.language_model.layers.0.self_attn.qkv_gate_proj.weight_scale" in wm
+                or "model.language_model.layers.0.self_attn.q_proj.weight_scale" in wm
+            )
+        except (OSError, json.JSONDecodeError):
+            pass
+    return False
+
+
 def argv_residente(argumentos: argparse.Namespace) -> tuple[list[str], dict, int]:
     """Monta o argv interno do residente dos pesos.
 
@@ -723,13 +916,19 @@ def argv_residente(argumentos: argparse.Namespace) -> tuple[list[str], dict, int
     usa_eco = bool(getattr(argumentos, "eco_mode", False))
     if usa_eco:
         validar_modo_eco_modelo(modelo)
+    if modelo.get("model_type") == "muse_glimmer" and not argumentos.fast and _glimmer_checkpoint_eh_4bits(Path(pesos)):
+        raise SystemExit(
+            f"{pesos} holds 4-bit MXFP4 weights for {modelo['id']}: Normal INT8 mode requires BF16 layer weights on disk. "
+            f"Start the resident with '--fast' (napkin resident --fast --model {modelo['id']}) or convert BF16 weights."
+        )
     executavel = resolver_kernels(modelo, argumentos.kernels)
     opcoes = [f"controle=napkin-{secrets.token_hex(16)}", f"contexto={modelo['context_max']}", "manter_vivo=1",
               "mxfp4_delta_e8m0=1"]
     modo_gdn = 0
-    if argumentos.fast or usa_eco:
-        if usa_eco and not argumentos.fast and not getattr(argumentos, "dry_run", False):
-            print("Eco mode implies --fast (selective MXFP4) to enable full-layer 1 W NPU prefill offload.",
+    exige_fast_no_eco = usa_eco and not eco_aceita_modo_normal(modelo)
+    if argumentos.fast or exige_fast_no_eco:
+        if exige_fast_no_eco and not argumentos.fast and not getattr(argumentos, "dry_run", False):
+            print("Eco mode implies --fast (selective MXFP4) on this model to enable full-layer 1 W NPU prefill offload.",
                   file=sys.stderr, flush=True)
         modo_fast = modelo.get("fast_mode")
         if not isinstance(modo_fast, int) or isinstance(modo_fast, bool) or modo_fast not in (1, 2, 3, 4, 5, 6):
@@ -862,13 +1061,15 @@ def resident(argumentos: argparse.Namespace) -> int:
     """
     from . import residente as modulo_residente
     if argumentos.stop:
-        return modulo_residente.parar_residente(PASTA_DADOS_RESIDENTE)
+        return modulo_residente.parar_residente(PASTA_DADOS_RESIDENTE, modelo_id=argumentos.model)
     argv, modelo, modo_gdn = argv_residente(argumentos)
     if argumentos.dry_run:
         print(_formatar_comando(argv))
         return 0
     from . import pacote
     validar_politica_npu_modelo(modelo, pacote.molde_do_modelo(modelo))
+    from .estado_atualizacao import registrar_residente
+    registrar_residente(RAIZ, argv, modelo, argumentos)
     usa_eco = bool(getattr(argumentos, "eco_mode", False))
     watts_eco: int | None = None
     aplicou_eco_local = False
@@ -918,7 +1119,48 @@ def resident(argumentos: argparse.Namespace) -> int:
 
 
 DISPOSITIVO_NPU_LINUX = Path("/dev/accel/accel0")
-"""Dispositivo que o driver `amdxdna` do kernel cria para a NPU."""
+"""Dispositivo padrão que o driver `amdxdna` do kernel cria para a NPU quando há apenas um acelerador."""
+
+
+def _localizar_npu_amdxdna_linux(
+    raiz_sys_accel: Path = Path("/sys/class/accel"),
+    raiz_dev_accel: Path = Path("/dev/accel"),
+) -> tuple[Path, Path] | None:
+    """Varre `/sys/class/accel/accel*` procurando o acelerador gerenciado pelo driver `amdxdna`.
+
+    @param raiz_sys_accel Diretório `/sys/class/accel`.
+    @param raiz_dev_accel Diretório `/dev/accel`.
+    @return tuple[Path, Path] | None `(caminho_dev, caminho_fw_version)` do dispositivo `amdxdna`, ou `None`.
+    @llmdoc Em máquinas Linux com múltiplos aceleradores em `/sys/class/accel/accel*`, identifica a NPU XDNA 2 pelo
+            symlink `device/driver` apontando para `amdxdna`. Mantém fallback para `DISPOSITIVO_NPU_LINUX` quando
+            `/sys/class/accel` não está povoado (ex.: mocks de testes unitários).
+    """
+    candidatos_amdxdna: list[tuple[Path, Path]] = []
+    if raiz_sys_accel.is_dir():
+        for ent in sorted(raiz_sys_accel.glob("accel*")):
+            nome = ent.name
+            if not (nome.startswith("accel") and nome[5:].isdigit()):
+                continue
+            link_drv = ent / "device" / "driver"
+            nome_drv = ""
+            try:
+                nome_drv = Path(os.readlink(link_drv)).name
+            except OSError:
+                try:
+                    if link_drv.exists():
+                        nome_drv = link_drv.resolve().name
+                except OSError:
+                    nome_drv = ""
+            if nome_drv == "amdxdna":
+                candidatos_amdxdna.append((raiz_dev_accel / nome, ent / "device" / "fw_version"))
+    if candidatos_amdxdna:
+        for dev_cand, fw_cand in candidatos_amdxdna:
+            if dev_cand.exists():
+                return dev_cand, fw_cand
+        return candidatos_amdxdna[0]
+    if DISPOSITIVO_NPU_LINUX.exists():
+        return DISPOSITIVO_NPU_LINUX, Path("/sys/class/accel/accel0/device/fw_version")
+    return None
 
 
 def npu_disponivel(estado_residente: dict | None = None) -> tuple[bool, str]:
@@ -926,22 +1168,23 @@ def npu_disponivel(estado_residente: dict | None = None) -> tuple[bool, str]:
 
     @param estado_residente Bloco `estado` do registro do residente vivo, ou None.
     @return tuple[bool, str] `(True, "")` quando a NPU pode ser usada; `(False, motivo)` quando comprovadamente não: no
-            Windows, sem driver/dispositivo NPU, sem `xrt-smi.exe` ou sem `xrt_coreutil.dll`; no Linux, sem
-            `/dev/accel/accel0` ou sem permissão de leitura e escrita nele.
+            Windows, sem driver/dispositivo NPU, sem `xrt-smi.exe` ou sem `xrt_coreutil.dll`; no Linux, sem dispositivo
+            `amdxdna` em `/sys/class/accel/accel*` (`/dev/accel/accel*`) ou sem permissão de leitura e escrita nele.
     @throws SystemExit Se `xrt-smi.exe` e `xrt_coreutil.dll` estiverem presentes mas a consulta WMI/PowerShell falhar
             (erro transitório), pois a NPU é obrigatória.
-    @llmdoc No Linux o motor fala direto com o driver `amdxdna` do kernel, sem XRT: basta o acesso ao dispositivo. No
-            Windows, primeiro checa sinais locais baratos e determinísticos: `npu_xrt_disponivel` do residente,
-            existência de `System32\\AMD\\xrt-smi.exe` e carga de `xrt_coreutil.dll` (quando o registro veio
-            de um residente antigo sem o campo `npu_xrt_disponivel`). Só com ambos presentes consulta `conferir_npu()`
-            via WMI: ausência do dispositivo NPU devolve `(False, motivo)`, enquanto erro transitório do PowerShell/WMI
-            falha alto (`SystemExit`), pois a NPU é obrigatória no Windows.
+    @llmdoc No Linux varre `/sys/class/accel/accel*` pelo driver `amdxdna` e confere `R_OK | W_OK` no nó `/dev/accel/*`
+            correspondente. No Windows checa `npu_xrt_disponivel`, `System32\\AMD\\xrt-smi.exe`, `xrt_coreutil.dll` e
+            `conferir_npu()` via WMI.
     """
     if os.name != "nt":
-        if not DISPOSITIVO_NPU_LINUX.exists():
-            return False, f"no {DISPOSITIVO_NPU_LINUX}"
-        if not os.access(DISPOSITIVO_NPU_LINUX, os.R_OK | os.W_OK):
-            return False, f"no permission to use {DISPOSITIVO_NPU_LINUX}"
+        achado = _localizar_npu_amdxdna_linux()
+        if achado is None:
+            return False, f"no amdxdna NPU device ({DISPOSITIVO_NPU_LINUX})"
+        dev_npu, _ = achado
+        if not dev_npu.exists():
+            return False, f"no {dev_npu}"
+        if not os.access(dev_npu, os.R_OK | os.W_OK):
+            return False, f"no permission to use {dev_npu}"
         if isinstance(estado_residente, dict) and estado_residente.get("npu_xrt_disponivel") is False:
             return False, "the resident was loaded without the NPU; load the weights again"
         return True, ""
@@ -981,8 +1224,20 @@ def validar_politica_npu_modelo(modelo: dict, molde: dict, *, estado_residente: 
         raise SystemExit(f"{modelo['id']}: NPU required but unavailable ({motivo})")
 
 
-MODELOS_MODO_ECO = ("qwen4-35b-a3b", "qwen3.8-flash-next", "mistral-5-nano")
+MODELOS_MODO_ECO = ("qwen4-35b-a3b", "qwen3.8-flash-next", "mistral-5-nano", "muse-glimmer-1.5")
 """Motores base que suportam `--eco-mode` (`< 40 W`, `36 W` SPL/sPPT/fPPT + descarregamento estendido na NPU de `~1 W`)."""
+
+MODELOS_MODO_ECO_NORMAL = ("qwen4-35b-a3b", "muse-glimmer-1.5")
+"""Motores base que suportam `--eco-mode` também no modo Normal (`gdn_mxfp4=0`), sem exigir `--fast`."""
+
+
+def eco_aceita_modo_normal(modelo: dict) -> bool:
+    """Indica se o motor base de `modelo` suporta `--eco-mode` também no modo Normal (`gdn_mxfp4=0`).
+
+    @param modelo Entrada do catálogo ou variante importada.
+    @return bool Verdadeiro para `qwen4-35b-a3b` (e variantes dele); falso para `qwen3.8-flash-next` e `mistral-5-nano`.
+    """
+    return variantes.id_motor(modelo) in MODELOS_MODO_ECO_NORMAL
 
 
 def validar_modo_eco_modelo(modelo: dict) -> None:
@@ -995,6 +1250,54 @@ def validar_modo_eco_modelo(modelo: dict) -> None:
     if variantes.id_motor(modelo) not in MODELOS_MODO_ECO:
         aceitos = ", ".join(MODELOS_MODO_ECO)
         raise SystemExit(f"{modelo['id']}: --eco-mode is only supported on {aceitos} (< 40 W APU profile)")
+
+
+def _resolver_registro_residente_modelo(modelo_id: str | None = None) -> tuple[Path, dict | None]:
+    """Localiza o arquivo de registro vivo de `modelo_id` (`dados/residente/<modelo_id>.json` primeiro, depois `compartilhado.json`).
+
+    @param modelo_id Identificador opcional do modelo procurado; `None` consulta `compartilhado.json` ou o primeiro residente vivo.
+    @return tuple[Path, dict | None] `(caminho_registro, dados_do_registro_vivo_ou_None)`.
+    @throws SystemExit Se um arquivo de registro candidato existir e estiver ilegível/corrompido.
+    @llmdoc Permite `napkin serve --model A` e seus auxiliares consultarem `dados/residente/A.json` mesmo quando um
+            segundo residente co-residente `B` foi subido depois e sobrescreveu o espelho legado `compartilhado.json`.
+    """
+    from . import residente as modulo_residente
+
+    legado = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
+    if modelo_id is not None:
+        try:
+            reg_modelo = modulo_residente.caminho_registro_modelo(PASTA_DADOS_RESIDENTE, modelo_id)
+        except ValueError:
+            reg_modelo = legado
+        if reg_modelo != legado and modulo_residente.residente_registrado_vivo(reg_modelo) is not None:
+            dados_mod = json.loads(reg_modelo.read_text(encoding="utf-8"))
+            if dados_mod.get("modelo") == modelo_id:
+                return reg_modelo, dados_mod
+        if modulo_residente.residente_registrado_vivo(legado) is not None:
+            dados_leg = json.loads(legado.read_text(encoding="utf-8"))
+            if dados_leg.get("modelo") == modelo_id:
+                return legado, dados_leg
+            vivos = modulo_residente.consultar_residentes_vivos(PASTA_DADOS_RESIDENTE)
+            if modelo_id in vivos:
+                info = vivos[modelo_id]
+                return Path(info["caminho_registro"]), {k: v for k, v in info.items() if k != "caminho_registro"}
+            return legado, dados_leg
+        vivos = modulo_residente.consultar_residentes_vivos(PASTA_DADOS_RESIDENTE)
+        if modelo_id in vivos:
+            info = vivos[modelo_id]
+            return Path(info["caminho_registro"]), {k: v for k, v in info.items() if k != "caminho_registro"}
+        if vivos:
+            outro = next(iter(vivos.values()))
+            return Path(outro["caminho_registro"]), {k: v for k, v in outro.items() if k != "caminho_registro"}
+        return reg_modelo, None
+
+    if modulo_residente.residente_registrado_vivo(legado) is not None:
+        return legado, json.loads(legado.read_text(encoding="utf-8"))
+    vivos = modulo_residente.consultar_residentes_vivos(PASTA_DADOS_RESIDENTE)
+    if vivos:
+        primeiro = next(iter(vivos.values()))
+        return Path(primeiro["caminho_registro"]), {k: v for k, v in primeiro.items() if k != "caminho_registro"}
+    return legado, None
 
 
 def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_pedido: int | None,
@@ -1015,41 +1318,40 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
     @param modo_eco Verdadeiro com `--eco-mode` (`< 40 W`, ativa offload estendido na NPU nos 3 motores).
     @param limite_potencia_eco_w Watts efetivamente aplicados pelo `serve` no sistema operacional, ou None.
     @return tuple[Path, int] A configuração gerada em `dados/motor` e as vagas.
-    @throws SystemExit Modelo sem molde ou com o pacote incompleto, sem residente vivo, residente de outro modelo, sem
-            `manter_vivo` ou Delta-E8M0, com um modo `gdn_mxfp4` que não é o normal nem o `fast_mode` do catálogo,
+    @throws SystemExit Modelo sem molde ou com o pacote incompleto, sem residente vivo, residente de outro modelo ou
+            que não aceita mais sessões (`residente.motivo_inutilizado`), sem `manter_vivo` ou Delta-E8M0, com um modo `gdn_mxfp4` que não é o normal nem o `fast_mode` do catálogo,
             NPU desativada ou ausente, ou combinação (vagas, contexto) fora do
             molde ou que não cabe na memória (`pacote.escolher_combinacao`).
-    @llmdoc O modo sai do `estado` gravado no registro pelo `resident` (`gdn_mxfp4_modo`): 0 = normal, o `fast_mode`
-            do catálogo = fast. O residente vivo é conferido pelo PID e pela criação (`residente_registrado_vivo`). A
-            memória livre da GPU é a do `estado.pronto.livre_GPU` do registro (o residente logo depois da carga). Sem
-            a conferência, a combinação ainda precisa existir no molde, e o contexto padrão é o maior delas.
-            A NPU é obrigatória em todos os sistemas.
+    @llmdoc Consulta primeiro `dados/residente/<modelo_id>.json` quando vivo e só depois o espelho legado
+            `compartilhado.json`, permitindo servir `A` mesmo quando `B` foi carregado depois. O modo sai de
+            `estado.gdn_mxfp4_modo` (0 = normal, `fast_mode` do catálogo = fast). A NPU é obrigatória em todos os sistemas.
     """
     from . import pacote
-    from . import residente as modulo_residente
     modelo = modelo_por_id(modelo_id)
     molde = pacote.molde_do_modelo(modelo)
     motor_id = variantes.id_motor(modelo)
     pasta_pacote = PASTA_KERNELS_PADRAO / motor_id
-    registro = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
+    registro, dados = _resolver_registro_residente_modelo(modelo["id"])
     pasta_pesos_reg = None
-    if modulo_residente.residente_registrado_vivo(registro) is not None:
-        dados_pre = json.loads(registro.read_text(encoding="utf-8"))
-        if dados_pre.get("modelo") == modelo["id"]:
-            pesos_str = (dados_pre.get("contrato_carga") or {}).get("pesos")
-            if pesos_str:
-                pasta_pesos_reg = Path(pesos_str)
+    if dados is not None and dados.get("modelo") == modelo["id"]:
+        pesos_str = (dados.get("contrato_carga") or {}).get("pesos")
+        if pesos_str:
+            pasta_pesos_reg = Path(pesos_str)
     faltas = pacote.conferir_pacote(molde, pasta_pacote, pasta_pesos=pasta_pesos_reg)
     if faltas:
         raise SystemExit(f"the engine of {modelo['id']} is incomplete in {pasta_pacote} ({len(faltas)} missing, e.g. "
                          f"{faltas[0]}): install it with 'napkin pull {modelo['id']}'")
-    if modulo_residente.residente_registrado_vivo(registro) is None:
+    if dados is None:
         raise SystemExit(f"no resident is running: load the weights first with 'napkin resident --model "
                          f"{modelo['id']}' (add --fast for the fast mode)")
-    dados = json.loads(registro.read_text(encoding="utf-8"))
     if dados.get("modelo") != modelo["id"]:
         raise SystemExit(f"the running resident holds {dados.get('modelo')}, not {modelo['id']}: unload it with "
                          f"'napkin resident --stop' and load {modelo['id']}")
+    from .residente import motivo_inutilizado
+    inutilizado = motivo_inutilizado(PASTA_DADOS_RESIDENTE, dados)
+    if inutilizado is not None:
+        raise SystemExit(f"the running resident of {modelo['id']} accepts no new session after an engine error "
+                         f"({inutilizado}): unload it with 'napkin resident --stop' and load {modelo['id']} again")
     estado = dados.get("estado") or {}
     if not estado.get("manter_vivo") or not estado.get("mxfp4_delta_e8m0"):
         raise SystemExit("the running resident has no keep-alive or no Delta-E8M0, and the server needs both: restart it "
@@ -1064,18 +1366,22 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
     else:
         raise SystemExit(f"the running resident uses gdn_mxfp4={gdn}, which is neither the normal mode (0) nor the "
                          f"fast mode of {modelo['id']} ({modelo.get('fast_mode')})")
-    kv_efetivo = kv_cache if kv_cache is not None else pacote.kv_cache_padrao(molde)
     if conferir_memoria:
         livre_gpu = (estado.get("pronto") or {}).get("livre_GPU")
         if not isinstance(livre_gpu, int):
             raise SystemExit(f"the registry {registro} has no free GPU memory (estado.pronto.livre_GPU): restart the "
                              "resident with this version")
-        vagas, contexto = pacote.escolher_combinacao(molde, vagas_pedidas, contexto_pedido, livre_gpu,
-                                                     memoria_host_livre(), kv_cache=kv_efetivo,
-                                                     kv_pool_tokens=kv_pool, incluir_yarn=usar_yarn)
+        vagas, contexto, kv_efetivo = pacote.escolher_combinacao_com_kv(
+            molde, vagas_pedidas, contexto_pedido, livre_gpu, memoria_host_livre(),
+            kv_cache=kv_cache, kv_pool_tokens=kv_pool, incluir_yarn=usar_yarn,
+        )
     else:
+        kv_efetivo = kv_cache if kv_cache is not None else pacote.kv_cache_padrao(molde)
         vagas = vagas_pedidas if vagas_pedidas is not None else molde["vagas_padrao"]
-        candidatas = [c for v, c in pacote.combinacoes(molde, incluir_yarn=usar_yarn)
+        # Uma combinação não medida só sobe quando o contexto dela é pedido.
+        existentes = (pacote.combinacoes_medidas(molde, kv_cache=kv_efetivo, kv_pool_tokens=kv_pool, incluir_yarn=usar_yarn)
+                      if contexto_pedido is None else pacote.combinacoes(molde, incluir_yarn=usar_yarn))
+        candidatas = [c for v, c in existentes
                       if v == vagas and (contexto_pedido is None or c == contexto_pedido)]
         if not candidatas:
             raise SystemExit(f"{modelo['id']} has no engine profile for {vagas} slot(s)"
@@ -1087,11 +1393,11 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
     modo_eco_efetivo = bool(modo_eco or dados.get("modo_eco"))
     if modo_eco_efetivo:
         validar_modo_eco_modelo(modelo)
-        if gdn == 0:
+        if gdn == 0 and not eco_aceita_modo_normal(modelo):
             raise SystemExit(
                 f"the running resident loaded {modelo['id']} in normal mode (gdn_mxfp4=0), which disables full-layer "
-                f"NPU offload; --eco-mode requires --fast. Run: napkin resident --stop && napkin serve --model "
-                f"{modelo['id']} --eco-mode"
+                f"NPU offload; --eco-mode requires --fast on {modelo['id']}. Run: napkin resident --stop && napkin "
+                f"serve --model {modelo['id']} --eco-mode"
             )
     configuracao = pacote.montar_configuracao(molde, registro, dados, vagas, contexto, pasta_pacote,
                                               PASTA_DADOS_MOTOR, gdn, modo, kv_cache=kv_efetivo,
@@ -1108,9 +1414,14 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
         else:
             etiqueta_eco = ", eco NPU offload (no OS power cap)"
             if dados.get("modo_eco") and limite_potencia_eco_w is None:
+                detalhe_cap = (
+                    "G-Helper unavailable on Windows"
+                    if eh_windows()
+                    else "Linux power1_cap unavailable or not writable"
+                )
                 print(
-                    "napkin: warning: the running --eco-mode resident has no OS power cap applied "
-                    "(Linux power1_cap unavailable or not writable); running with eco NPU prefill offload only.",
+                    f"napkin: warning: the running --eco-mode resident has no OS power cap applied "
+                    f"({detalhe_cap}); running with eco NPU prefill offload only.",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -1163,8 +1474,30 @@ def _visao_pendente_no_pull(pasta: Path, modelo: dict) -> bool:
     if not _modelo_exige_visao_no_pull(modelo):
         return False
     from . import pacote
-    ok, _ = pacote.validar_shard_visao(pasta / pacote.SUBPASTA_VISAO_PESOS / pacote.NOME_SHARD_VISAO)
+    fmt_vis = "vit_g14" if modelo.get("model_type") == "muse_glimmer" else (
+        "pixtral" if modelo.get("model_type") == "nemochonk" else "qwen"
+    )
+    ok, _ = pacote.validar_shard_visao(
+        pasta / pacote.SUBPASTA_VISAO_PESOS / pacote.NOME_SHARD_VISAO,
+        formato=fmt_vis,
+    )
     return not ok
+
+
+def _dflash2_pendente_no_pull(pasta: Path, modelo: dict) -> bool:
+    """Diz se falta baixar/validar o proponente `DFlash2` em `<pasta>/dflash2` nos modelos cujo conversor o extrai."""
+    drafter_cfg = (modelo.get("converter") or {}).get("drafter")
+    if not isinstance(drafter_cfg, dict) or not drafter_cfg.get("huggingface"):
+        return False
+    from . import pacote
+    caminho_molde = pacote.caminho_molde(modelo["id"])
+    if not caminho_molde.is_file():
+        return False
+    molde = pacote.carregar_molde(modelo["id"])
+    if not molde.get("dflash2"):
+        return False
+    _, ok_df2, _ = pacote.resolver_pasta_dflash2(molde, PASTA_KERNELS_PADRAO / modelo["id"], pasta_pesos=pasta)
+    return not ok_df2
 
 
 def _mtp_pendente_no_pull(pasta: Path, modelo: dict) -> bool:
@@ -1180,6 +1513,31 @@ def _mtp_pendente_no_pull(pasta: Path, modelo: dict) -> bool:
         return False
     from .converters.recibo_qwen4 import mtp_atualizado
     return not mtp_atualizado(pasta, repositorio=mtp["huggingface"], revisao=mtp["revision"])
+
+
+def _shared_expert_pendente_no_pull(pasta: Path, modelo: dict) -> bool:
+    """Diz se a pasta ainda tem `shared_expert` em MXFP4 (`v1`) e precisa da migração BF16 (`v2`).
+
+    @param pasta Pasta `<raiz dos pesos>/<id>`, com os pesos de texto completos.
+    @param modelo Entrada do catálogo.
+    @return bool Verdadeiro quando `converter.type == 'qwen4_mxfp4_plefp8'` e a pasta ainda não está em `v2`.
+    @llmdoc Não impede `napkin resident` (que carrega tanto `v1` quanto `v2`); permite que `napkin pull` atualize
+            apenas os 120 tensores `shared_expert` em BF16 (~240 MiB baixados, +176,25 MiB líquidos no disco) no lugar.
+    """
+    conversor = modelo.get("converter")
+    if not isinstance(conversor, dict) or conversor.get("type") != "qwen4_mxfp4_plefp8":
+        return False
+    from .converters.recibo_qwen4 import shared_expert_bf16_atualizado
+    return not shared_expert_bf16_atualizado(pasta)
+
+
+def _disco_shared_pendente_gb(pasta: Path, modelo: dict) -> int:
+    """Retorna os GB livres exigidos para concluir a atualização `shared_expert` (`0` quando falta só o recibo JSON)."""
+    conversor = modelo.get("converter")
+    if not isinstance(conversor, dict) or conversor.get("type") != "qwen4_mxfp4_plefp8":
+        return 0
+    from .converters.recibo_qwen4 import apenas_recibo_v2_pendente
+    return 0 if apenas_recibo_v2_pendente(pasta) else DISCO_SHARED_BF16_GB
 
 
 def package(argumentos: argparse.Namespace) -> int:
@@ -1231,18 +1589,16 @@ def escolher_modelo_servido(ensaio: bool, *, modo_eco: bool = False) -> str:
             e sobe o residente em segundo plano pelo próprio `napkin resident`, com as opções padrão dele.
     """
     from . import pacote
-    from . import residente as modulo_residente
-    registro = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
-    if modulo_residente.residente_registrado_vivo(registro) is not None:
-        dados_reg = json.loads(registro.read_text(encoding="utf-8"))
+    _, dados_reg = _resolver_registro_residente_modelo(None)
+    if dados_reg is not None:
         modelo_id = dados_reg["modelo"]
         modelo_vivo = modelo_por_id(modelo_id)
         if modo_eco:
             validar_modo_eco_modelo(modelo_vivo)
-            if (dados_reg.get("estado") or {}).get("gdn_mxfp4_modo", 0) == 0:
+            if (dados_reg.get("estado") or {}).get("gdn_mxfp4_modo", 0) == 0 and not eco_aceita_modo_normal(modelo_vivo):
                 raise SystemExit(
-                    f"the running resident loaded {modelo_id} in normal mode (gdn_mxfp4=0); --eco-mode requires --fast. "
-                    f"Run: napkin resident --stop && napkin serve --model {modelo_id} --eco-mode"
+                    f"the running resident loaded {modelo_id} in normal mode (gdn_mxfp4=0); --eco-mode requires --fast "
+                    f"on {modelo_id}. Run: napkin resident --stop && napkin serve --model {modelo_id} --eco-mode"
                 )
         validar_politica_npu_modelo(modelo_vivo, pacote.molde_do_modelo(modelo_vivo),
                                     estado_residente=dados_reg.get("estado"))
@@ -1256,7 +1612,11 @@ def escolher_modelo_servido(ensaio: bool, *, modo_eco: bool = False) -> str:
         validar_modo_eco_modelo(modelo)
     validar_politica_npu_modelo(modelo, pacote.molde_do_modelo(modelo))
     opcoes = ["resident", "--model", modelo["id"]]
-    if modo_eco:
+    glimmer_so_fast = (
+        modelo.get("model_type") == "muse_glimmer"
+        and _glimmer_checkpoint_eh_4bits(pasta_pesos_raiz() / modelo["id"])
+    )
+    if (modo_eco and not eco_aceita_modo_normal(modelo)) or glimmer_so_fast:
         opcoes.append("--fast")
     elif modelo.get("fast_mode") is not None:
         if not sys.stdin.isatty():
@@ -1280,20 +1640,51 @@ USO_VAGAS = {1: "one client at a time (e.g. Claude Code): fastest decode per req
 """Frase de uso de cada número de vagas no menu do `serve` sem `--model`."""
 
 
+def _ler_dados_registro_memoria(modelo_id: str | None) -> dict:
+    """Lê o dicionário de registro do residente para consulta de `estado.pronto.livre_GPU`, tolerando registros sintéticos.
+
+    @param modelo_id Identificador do modelo (ou `None` para o residente ativo padrão).
+    @return dict Conteúdo JSON do registro localizado (`<modelo_id>.json` vivo ou `compartilhado.json`).
+    @throws FileNotFoundError Se nenhum arquivo de registro candidato existir.
+    @throws SystemExit Se um registro com `identidade_servidor_controle` estiver corrompido.
+    """
+    from . import residente as modulo_residente
+
+    legado = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
+    candidatos: list[Path] = []
+    if modelo_id:
+        try:
+            candidatos.append(modulo_residente.caminho_registro_modelo(PASTA_DADOS_RESIDENTE, modelo_id))
+        except ValueError:
+            pass
+    if legado not in candidatos:
+        candidatos.append(legado)
+
+    for arq in candidatos:
+        if not arq.is_file():
+            continue
+        bruto = json.loads(arq.read_text(encoding="utf-8"))
+        if isinstance(bruto, dict) and "identidade_servidor_controle" not in bruto:
+            return bruto
+    caminho_reg, dados = _resolver_registro_residente_modelo(modelo_id)
+    if dados is not None:
+        return dados
+    return json.loads(caminho_reg.read_text(encoding="utf-8"))
+
+
 def perguntar_vagas(modelo_id: str) -> int:
     """Pergunta as vagas do `serve` sem `--model`, oferecendo só as que cabem na memória livre.
 
     @param modelo_id Id do modelo já carregado no residente vivo.
     @return int Vagas escolhidas (Enter = 1, ou a menor que cabe).
     @throws SystemExit Nenhuma quantidade de vagas cabe; resposta fora da lista.
-    @llmdoc "Cabe" é o mesmo critério do `serve` (`pacote.escolher_combinacao` com o maior contexto daquelas vagas,
-            a GPU livre do registro do residente e a RAM livre agora), medido com o KV em `bf16`. O contexto segue
-            automático: o maior que cabe com as vagas escolhidas.
+    @llmdoc "Cabe" é o mesmo critério do `serve` (`pacote.escolher_combinacao_com_kv` com `kv_cache=None`, aceitando
+            fallback automático para `fp8` quando `bf16` não cabe). O contexto segue automático: o maior que cabe com
+            as vagas escolhidas.
     """
     from . import pacote
-    from . import residente as modulo_residente
     molde = pacote.molde_do_modelo(modelo_por_id(modelo_id))
-    dados = json.loads((PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO).read_text(encoding="utf-8"))
+    dados = _ler_dados_registro_memoria(modelo_id)
     livre_gpu = ((dados.get("estado") or {}).get("pronto") or {}).get("livre_GPU")
     if not isinstance(livre_gpu, int):
         raise SystemExit("the resident registry has no free GPU memory (estado.pronto.livre_GPU): restart the "
@@ -1302,7 +1693,7 @@ def perguntar_vagas(modelo_id: str) -> int:
     cabem = []
     for vagas in sorted({v for v, _ in pacote.combinacoes_medidas(molde)}):
         try:
-            pacote.escolher_combinacao(molde, vagas, None, livre_gpu, livre_host)
+            pacote.escolher_combinacao_com_kv(molde, vagas, None, livre_gpu, livre_host, kv_cache=None)
         except SystemExit:
             continue
         cabem.append(vagas)
@@ -1317,16 +1708,19 @@ def perguntar_vagas(modelo_id: str) -> int:
     return cabem[int(resposta) - 1]
 
 
-def perguntar_kv_cache(modelo_id: str | None = None) -> str:
-    """Pergunta o formato do KV cache do `serve` sem `--model`, respeitando `kv_cache_padrao` do molde.
+def perguntar_kv_cache(modelo_id: str | None = None, vagas: int | None = None) -> str:
+    """Pergunta o formato do KV cache do `serve` sem `--model`, respeitando `kv_cache_padrao` e a memória livre.
 
     @param modelo_id Id do modelo escolhido (quando informado, consulta o molde para padrões e formatos aceitos).
+    @param vagas Vagas escolhidas no menu anterior (quando informadas, filtra formatos que cabem na memória livre).
     @return str Formato selecionado (`"bf16"` ou `"fp8"`).
     @throws SystemExit Resposta fora da lista.
     @llmdoc Quando o molde aceita apenas um formato (ex.: `mistral-5-nano`, nativo `fp8`), devolve-o direto sem
-            oferecer `bf16` (que o motor recusaria). Quando aceita ambos, coloca `kv_cache_padrao` como opção `[1]`.
+            oferecer `bf16`. Quando apenas um dos formatos suportados cabe na memória livre para `vagas` (ex.: `fp8` em
+            APUs de 48 GB), seleciona-o automaticamente sem oferecer opção que falharia em seguida.
     """
     from . import pacote
+    from . import residente as modulo_residente
     molde = pacote.molde_do_modelo(modelo_por_id(modelo_id)) if modelo_id else {}
     suportados = pacote.kv_caches_suportados(molde) if molde else ("bf16", "fp8")
     padrao = pacote.kv_cache_padrao(molde) if molde else "bf16"
@@ -1335,6 +1729,27 @@ def perguntar_kv_cache(modelo_id: str | None = None) -> str:
         print(f"KV cache: {suportados[0]}{etiqueta}")
         return suportados[0]
     ordenadas = (padrao,) + tuple(k for k in suportados if k != padrao)
+    if molde and vagas is not None:
+        try:
+            dados_reg = _ler_dados_registro_memoria(modelo_id)
+        except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError, SystemExit):
+            dados_reg = None
+        if isinstance(dados_reg, dict):
+            livre_gpu = ((dados_reg.get("estado") or {}).get("pronto") or {}).get("livre_GPU")
+            if isinstance(livre_gpu, int):
+                livre_host = memoria_host_livre()
+                cabem_kv = []
+                for fmt in ordenadas:
+                    try:
+                        pacote.escolher_combinacao_com_kv(molde, vagas, None, livre_gpu, livre_host, kv_cache=fmt)
+                    except SystemExit:
+                        continue
+                    cabem_kv.append(fmt)
+                if len(cabem_kv) == 1:
+                    print(f"KV cache: {cabem_kv[0]} (required to fit free memory)")
+                    return cabem_kv[0]
+                if cabem_kv:
+                    ordenadas = tuple(cabem_kv)
     descricoes = {
         "bf16": "bit-exact",
         "fp8": "less KV memory, speed not measured",
@@ -1386,17 +1801,92 @@ def serve(argumentos: argparse.Namespace) -> int:
     usa_eco = bool(getattr(argumentos, "eco_mode", False))
     if usa_eco and (argumentos.motor_configuracao is not None or argumentos.motor_simulado):
         raise SystemExit("--eco-mode cannot be combined with --engine-config or --simulated")
+    modelos_pedidos = list(getattr(argumentos, "modelos_posicionais", None) or ())
+    if argumentos.modelo_servido and argumentos.modelo_servido not in modelos_pedidos:
+        modelos_pedidos.insert(0, argumentos.modelo_servido)
+    elif len(modelos_pedidos) == 1 and argumentos.modelo_servido is None and not getattr(argumentos, "auto_load_lru", False):
+        argumentos.modelo_servido = modelos_pedidos[0]
+    usa_multi = len(modelos_pedidos) > 1 or bool(getattr(argumentos, "auto_load_lru", False))
+    if usa_multi:
+        if argumentos.motor_configuracao is not None or argumentos.motor_simulado:
+            raise SystemExit("multi-model serving and --auto-load-lru cannot be combined with --engine-config or --simulated")
+        if argumentos.kv_pool is not None:
+            raise SystemExit(
+                "--kv-pool cannot be used with multi-model serving or --auto-load-lru "
+                "(KV pool capacity is partitioned automatically per co-resident model)"
+            )
+        if argumentos.no_memory_check:
+            raise SystemExit(
+                "--no-memory-check cannot be used with multi-model serving or --auto-load-lru "
+                "(Phase 2 co-resident partitioning requires measured memory profiles)"
+            )
+        if argumentos.dry_run:
+            raise SystemExit("--dry-run is only supported for single-model serving (multi-model serving runs in-process)")
+        from llm_http_server.app import ServerOptions, run
+        from llm_http_server.contract import Composition
+        from llm_http_server.core.security import Policy, PolicyError, load_token
+        from .coordenador_multimodelo import CoordenadorMultimodelo, ErroOrcamentoMultimodelo
+        from .server.__main__ import BANCO_PADRAO, MARCA, leitores_de_metricas
+        from .server.catalogo_modelos import ControladorTrocaModelo
+
+        opcoes = ServerOptions(
+            port=argumentos.porta, address=argumentos.endereco, allow_external=argumentos.permitir_externo,
+            hosts=argumentos.hosts_permitidos, origins=argumentos.origens_permitidas, token_file=argumentos.arquivo_token,
+            allow_no_token=argumentos.permitir_sem_token, database=argumentos.banco or str(PASTA_SERVIDOR / BANCO_PADRAO),
+            quiet=argumentos.silencioso, auto_load_lru=argumentos.auto_load_lru)
+        # O `run` confere de novo; aqui a recusa sai antes de os pesos ocuparem a GPU.
+        try:
+            Policy.create(opcoes.address, opcoes.allow_external, opcoes.hosts, opcoes.origins,
+                          load_token(opcoes.token_file, MARCA.token_variables), opcoes.allow_no_token, MARCA.token_variables)
+        except PolicyError as erro_politica:
+            raise SystemExit(str(erro_politica)) from None
+
+        coordenador = CoordenadorMultimodelo(
+            pasta_dados_residente=PASTA_DADOS_RESIDENTE,
+            pasta_dados_motor=PASTA_DADOS_MOTOR,
+            pasta_kernels=PASTA_KERNELS_PADRAO,
+        )
+        try:
+            roteador = coordenador.iniciar(
+                modelos_pedidos,
+                modo_eco=usa_eco,
+                kv_cache=argumentos.kv_cache,
+                vagas=argumentos.vagas,
+                contexto=argumentos.contexto,
+                usar_yarn=bool(argumentos.yarn),
+                auto_load_lru=bool(getattr(argumentos, "auto_load_lru", False)),
+            )
+        except (ErroOrcamentoMultimodelo, ValueError, RuntimeError) as erro_multi:
+            raise SystemExit(str(erro_multi)) from None
+        try:
+            return run(
+                Composition(
+                    brand=MARCA,
+                    engine=roteador,
+                    switch=ControladorTrocaModelo(carregavel=coordenador.carregavel),
+                    readers=leitores_de_metricas(),
+                ),
+                opcoes,
+            )
+        finally:
+            coordenador.encerrar(parar_residentes=False)
     if argumentos.modelo_servido is None and (argumentos.contexto is not None or argumentos.no_memory_check
                                               or argumentos.kv_cache is not None
                                               or argumentos.kv_pool is not None or argumentos.yarn):
         raise SystemExit("--context, --kv-cache, --kv-pool, --yarn and --no-memory-check need --model")
     if argumentos.modelo_servido is not None and usa_eco and not argumentos.dry_run:
-        from . import residente as modulo_residente
-        registro_pre = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
-        if modulo_residente.residente_registrado_vivo(registro_pre) is None:
-            modelo_pre = modelo_por_id(argumentos.modelo_servido)
+        modelo_pre = modelo_por_id(argumentos.modelo_servido)
+        _, dados_pre_eco = _resolver_registro_residente_modelo(modelo_pre["id"])
+        if dados_pre_eco is None or dados_pre_eco.get("modelo") != modelo_pre["id"]:
             validar_modo_eco_modelo(modelo_pre)
-            codigo_res = resident(montar_argumentos().parse_args(["resident", "--model", modelo_pre["id"], "--fast"]))
+            opcoes_pre = ["resident", "--model", modelo_pre["id"]]
+            glimmer_4b_pre = (
+                modelo_pre.get("model_type") == "muse_glimmer"
+                and _glimmer_checkpoint_eh_4bits(pasta_pesos_raiz() / modelo_pre["id"])
+            )
+            if not eco_aceita_modo_normal(modelo_pre) or glimmer_4b_pre:
+                opcoes_pre.append("--fast")
+            codigo_res = resident(montar_argumentos().parse_args(opcoes_pre))
             if codigo_res != 0:
                 raise SystemExit(f"the resident did not start (code {codigo_res})")
     if argumentos.modelo_servido is None and argumentos.motor_configuracao is None and not argumentos.motor_simulado:
@@ -1405,22 +1895,25 @@ def serve(argumentos: argparse.Namespace) -> int:
             if argumentos.vagas is None and argumentos.contexto is None:
                 argumentos.vagas = perguntar_vagas(argumentos.modelo_servido)
             if argumentos.kv_cache is None:
-                argumentos.kv_cache = perguntar_kv_cache(argumentos.modelo_servido)
+                argumentos.kv_cache = perguntar_kv_cache(argumentos.modelo_servido, argumentos.vagas)
     residente_dono_eco = False
     posse_energia_eco = False
     watts_serve_eco: int | None = None
     try:
         if argumentos.modelo_servido is not None:
             from . import residente as modulo_residente
-            registro_atual = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
-            if registro_atual.is_file() and modulo_residente.residente_registrado_vivo(registro_atual) is not None:
-                residente_dono_eco = bool(json.loads(registro_atual.read_text(encoding="utf-8")).get("modo_eco"))
+            modelo_alvo_srv = modelo_por_id(argumentos.modelo_servido)
+            _, dados_atual = _resolver_registro_residente_modelo(modelo_alvo_srv["id"])
+            if dados_atual is not None and dados_atual.get("modelo") == modelo_alvo_srv["id"]:
+                residente_dono_eco = bool(dados_atual.get("modo_eco"))
                 if residente_dono_eco:
                     usa_eco = True
                     argumentos.eco_mode = True
+                if not argumentos.dry_run:
+                    modulo_residente._sincronizar_espelho_legado(PASTA_DADOS_RESIDENTE, dados_atual)
             if usa_eco and not residente_dono_eco and not argumentos.dry_run:
                 from . import energia as modulo_energia
-                validar_modo_eco_modelo(modelo_por_id(argumentos.modelo_servido))
+                validar_modo_eco_modelo(modelo_alvo_srv)
                 watts_serve_eco = modulo_energia.aplicar_limite_potencia_eco(PASTA_DADOS_RESIDENTE)
                 posse_energia_eco = watts_serve_eco is not None
             argumentos.motor_configuracao, argumentos.vagas = configuracao_do_modelo(
@@ -1430,9 +1923,11 @@ def serve(argumentos: argparse.Namespace) -> int:
                 limite_potencia_eco_w=watts_serve_eco)
         principal_servidor = PASTA_SERVIDOR.joinpath(*MODULO_SERVIDOR.split("."), "__main__.py")
         ausente = "the HTTP server is not in this package yet"
+        from .estado_atualizacao import ambiente_servidor
         if argumentos.modelo_servido is None or argumentos.dry_run:
+            ambiente = None if argumentos.dry_run else ambiente_servidor(RAIZ, argumentos)
             return executar_ou_mostrar(argv_servidor(argumentos), principal_servidor, ausente, PASTA_SERVIDOR,
-                                       argumentos.dry_run)
+                                       argumentos.dry_run, ambiente=ambiente)
         from . import troca as modulo_troca
         ambiente = dict(os.environ, **{modulo_troca.VARIAVEL_CATALOGO: str(modulo_troca.CAMINHO_CATALOGO),
                                        modulo_troca.VARIAVEL_LANCADOR: "1"})
@@ -1440,7 +1935,7 @@ def serve(argumentos: argparse.Namespace) -> int:
             modulo_troca.escrever_catalogo(argumentos.vagas, kv_cache=argumentos.kv_cache,
                                            kv_pool=argumentos.kv_pool, usar_yarn=bool(argumentos.yarn))
             codigo = executar_ou_mostrar(argv_servidor(argumentos), principal_servidor, ausente, PASTA_SERVIDOR, False,
-                                         ambiente=ambiente)
+                                         ambiente=ambiente_servidor(RAIZ, argumentos, ambiente))
             if codigo != modulo_troca.CODIGO_SAIDA_TROCA:
                 return codigo
             posse_energia_eco, watts_serve_eco = modulo_troca.executar_troca(
@@ -1455,13 +1950,8 @@ def serve(argumentos: argparse.Namespace) -> int:
         if posse_energia_eco:
             from . import energia as modulo_energia
             from . import residente as modulo_residente
-            reg_fim = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
-            dono_residente_fim = False
-            if reg_fim.is_file() and modulo_residente.residente_registrado_vivo(reg_fim) is not None:
-                try:
-                    dono_residente_fim = bool(json.loads(reg_fim.read_text(encoding="utf-8")).get("modo_eco"))
-                except (OSError, json.JSONDecodeError):
-                    dono_residente_fim = False
+            vivos_fim = modulo_residente.consultar_residentes_vivos(PASTA_DADOS_RESIDENTE)
+            dono_residente_fim = any(bool(d.get("modo_eco")) for d in vivos_fim.values())
             if not dono_residente_fim:
                 try:
                     modulo_energia.restaurar_potencia_eco(PASTA_DADOS_RESIDENTE)
@@ -1591,10 +2081,11 @@ def conferir_windows() -> Resultado:
 
 
 def conferir_gpu() -> Resultado:
-    """Confere a GPU Radeon 8060S (`gfx1151`) e o driver de vídeo/KFD.
+    """Confere a iGPU RDNA 3.5 (`gfx1150`/`gfx1151`/`gfx1152`) e o driver de vídeo/KFD.
 
-    @return Resultado Falha sem a GPU; aviso com driver mais antigo que o testado.
-    @llmdoc Windows lê Win32_VideoController; Linux lê `/dev/kfd` e a topologia KFD em `/sys/class/kfd`.
+    @return Resultado Falha sem GPU RDNA 3.5 suportada; aviso com driver mais antigo que o testado.
+    @llmdoc Windows lê `Win32_VideoController` (`8060S`, `8050S`, `890M`, `880M`, `860M`, `840M`); Linux lê `/dev/kfd`
+            e `gfx_target_version` (`110500`, `110501`, `110502`) em `/sys/class/kfd/kfd/topology/nodes/*/properties`.
     """
     if not eh_windows():
         if not Path("/dev/kfd").exists():
@@ -1615,22 +2106,44 @@ def conferir_gpu() -> Resultado:
                     ver = ln.split()[1]
                     if ver != "0":
                         alvos.append(ver)
-        if any(v == "110501" for v in alvos):
-            return Resultado("GPU", "ok", "AMD gfx1151 (Radeon 8060S) via /dev/kfd")
+        for ver_suportada, (_, descricao_gpu) in ALVOS_KFD_SUPORTADOS.items():
+            if ver_suportada in alvos:
+                return Resultado("GPU", "ok", f"{descricao_gpu} via /dev/kfd")
         encontrados = ", ".join(alvos) or "none"
-        return Resultado("GPU", "fail", f"gfx1151 not found in KFD topology (found: {encontrados})",
-                         "NAPKIN targets AMD Ryzen AI Max (Strix Halo, gfx1151).")
-    adaptadores = como_lista(powershell_json("Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion"))
-    gpu = next((a for a in adaptadores if "8060S" in (a.get("Name") or "")), None)
+        return Resultado("GPU", "fail",
+                         f"supported RDNA 3.5 GPU (gfx1150/gfx1151/gfx1152) not found in KFD topology (found: {encontrados})",
+                         "NAPKIN targets AMD Ryzen AI 300 / AI Max APUs (gfx1150, gfx1151, gfx1152).")
+    adaptadores = como_lista(powershell_json(
+        "Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion, PNPDeviceID"
+    ))
+    gpu = None
+    alvo_gpu = None
+    for marcador_pci, alvo_cand in IDS_PCI_GPUS_WINDOWS:
+        gpu = next(
+            (a for a in adaptadores if marcador_pci in str((a or {}).get("PNPDeviceID") or "").upper()),
+            None,
+        )
+        if gpu is not None:
+            alvo_gpu = alvo_cand
+            break
     if gpu is None:
-        nomes = ", ".join(a.get("Name") or "?" for a in adaptadores) or "none"
-        return Resultado("GPU", "fail", f"Radeon 8060S not found (found: {nomes})",
-                         "NAPKIN targets AMD Ryzen AI Max (Strix Halo) with the Radeon 8060S.")
+        for marcador, alvo_cand in GPUS_WINDOWS_SUPORTADAS:
+            gpu = next((a for a in adaptadores if marcador in ((a or {}).get("Name") or "")), None)
+            if gpu is not None:
+                alvo_gpu = alvo_cand
+                break
+    if gpu is None:
+        nomes = ", ".join((a or {}).get("Name") or "?" for a in adaptadores) or "none"
+        return Resultado("GPU", "fail",
+                         f"supported Radeon RDNA 3.5 GPU (8060S/8050S/8040S/890M/880M/860M/840M) not found (found: {nomes})",
+                         "NAPKIN targets AMD Ryzen AI 300 / AI Max APUs (Radeon 8060S/8050S/8040S, 890M/880M, 860M/840M).")
     driver = gpu["DriverVersion"]
+    nome_gpu = gpu.get("Name") or "AMD Radeon Graphics"
+    etiqueta_gpu = f"{nome_gpu} ({alvo_gpu})" if alvo_gpu and not any(m in nome_gpu for m, _ in GPUS_WINDOWS_SUPORTADAS) else nome_gpu
     if versao(driver) < DRIVER_GPU_TESTADO:
-        return Resultado("GPU", "warn", f"{gpu['Name']}, driver {driver}",
+        return Resultado("GPU", "warn", f"{etiqueta_gpu}, driver {driver}",
                          "Update the AMD graphics driver (tested: " + ".".join(map(str, DRIVER_GPU_TESTADO)) + ").")
-    return Resultado("GPU", "ok", f"{gpu['Name']}, driver {driver}")
+    return Resultado("GPU", "ok", f"{etiqueta_gpu}, driver {driver}")
 
 
 def conferir_npu() -> Resultado:
@@ -1638,11 +2151,17 @@ def conferir_npu() -> Resultado:
 
     @return Resultado No Windows, falha sem a NPU ou sem `xrt-smi`, aviso com driver mais antigo que o testado;
             no Linux, falha sem acesso ao dispositivo XDNA, aviso com firmware mais antigo que o testado ou ilegível.
-    @llmdoc Windows lê Win32_PnPSignedDriver + `System32\\AMD\\xrt-smi.exe`; Linux verifica `/dev/accel/accel0`, que o
-            driver `amdxdna` do kernel cria, e lê a versão do firmware no sysfs. O WSL2 não expõe a NPU.
+    @llmdoc Windows lê `Win32_PnPSignedDriver` priorizando o PCI ID `VEN_1022&DEV_17F0` antes do fallback por
+            `DeviceName == 'NPU Compute Accelerator Device'`, mais `System32\\AMD\\xrt-smi.exe`; Linux varre
+            `/sys/class/accel/accel*` pelo driver `amdxdna` e lê `fw_version` correspondente. O WSL2 não expõe a NPU.
     """
     if not eh_windows():
-        if gpu_do_windows() and not DISPOSITIVO_NPU_LINUX.exists():
+        achado_lnx = _localizar_npu_amdxdna_linux()
+        dev_npu_lnx, fw_npu_lnx = achado_lnx if achado_lnx is not None else (
+            DISPOSITIVO_NPU_LINUX,
+            Path("/sys/class/accel/accel0/device/fw_version"),
+        )
+        if gpu_do_windows() and not dev_npu_lnx.exists():
             return Resultado("NPU", "fail", "WSL2 does not expose the required NPU",
                              "Run NAPKIN on Windows or native Linux with the NPU driver.")
         disponivel, motivo = npu_disponivel()
@@ -1651,25 +2170,36 @@ def conferir_npu() -> Resultado:
             dica = (f"Install the current NPU firmware (tested: {testado}): "
                     "see \"NPU firmware on Linux\" in docs/GUIDE.md.")
             try:
-                texto_fw = Path("/sys/class/accel/accel0/device/fw_version").read_text(encoding="ascii").strip()
+                texto_fw = fw_npu_lnx.read_text(encoding="ascii").strip()
                 antigo = versao(texto_fw) < FIRMWARE_NPU_LINUX_TESTADO
             except (OSError, ValueError):
-                return Resultado("NPU", "warn", f"{DISPOSITIVO_NPU_LINUX}, unknown firmware version", dica)
+                return Resultado("NPU", "warn", f"{dev_npu_lnx}, unknown firmware version", dica)
             if antigo:
                 return Resultado("NPU", "warn",
-                                 f"{DISPOSITIVO_NPU_LINUX}, firmware {texto_fw} is too old: NPU batches fail", dica)
-            return Resultado("NPU", "ok", f"{DISPOSITIVO_NPU_LINUX}, firmware {texto_fw}")
-        sem_permissao = DISPOSITIVO_NPU_LINUX.exists()
+                                 f"{dev_npu_lnx}, firmware {texto_fw} is too old: NPU batches fail", dica)
+            return Resultado("NPU", "ok", f"{dev_npu_lnx}, firmware {texto_fw}")
+        sem_permissao = dev_npu_lnx.exists()
         return Resultado("NPU", "fail", f"NPU required: {motivo}",
                          "Add your user to the group of the device and log in again: sudo usermod -aG render $USER"
                          if sem_permissao else "To use the NPU, run a kernel with the amdxdna driver (7.0 or later).")
     drivers = como_lista(powershell_json(
-        "Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -eq 'NPU Compute Accelerator Device' }"
-        " | Select-Object DeviceName, DriverVersion"))
-    if not drivers:
-        return Resultado("NPU", "fail", "NPU Compute Accelerator Device not found",
+        "Get-CimInstance Win32_PnPSignedDriver | Where-Object { "
+        "$_.DeviceID -like '*VEN_1022&DEV_17F0*' -or $_.DeviceName -eq 'NPU Compute Accelerator Device' "
+        "} | Select-Object DeviceName, DriverVersion, DeviceID"
+    ))
+    escolhido_npu = next(
+        (d for d in drivers if ID_PCI_NPU_WINDOWS in str((d or {}).get("DeviceID") or (d or {}).get("PNPDeviceID") or "").upper()),
+        None,
+    )
+    if escolhido_npu is None:
+        escolhido_npu = next(
+            (d for d in drivers if (d or {}).get("DeviceName") == "NPU Compute Accelerator Device"),
+            drivers[0] if drivers else None,
+        )
+    if escolhido_npu is None:
+        return Resultado("NPU", "fail", "AMD XDNA 2 NPU (VEN_1022&DEV_17F0 / NPU Compute Accelerator Device) not found",
                          "Install the AMD NPU driver for Ryzen AI.")
-    driver = drivers[0].get("DriverVersion")
+    driver = escolhido_npu.get("DriverVersion")
     xrt = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "AMD" / "xrt-smi.exe"
     if not xrt.exists():
         return Resultado("NPU", "fail", f"driver {driver}, but {xrt} is missing", "Reinstall the AMD NPU driver (XRT).")
@@ -1705,22 +2235,129 @@ def ler_memoria() -> tuple[float, float] | None:
         raise
 
 
+def _selecionar_memoria_amd_registro(entradas: list[dict]) -> int | None:
+    """Escolhe `HardwareInformation.qwMemorySize` (em bytes) do adaptador AMD Radeon dentre as subchaves da classe de vídeo.
+
+    @param entradas Lista de dicionários com `ProviderName`, `DriverDesc` e `MemoryBytes`.
+    @return int | None Bytes de memória dedicada do adaptador iGPU Radeon correspondente (ou maior `qwMemorySize` AMD).
+    @llmdoc Em notebooks híbridos `\0000` pode ser dGPU NVIDIA/Intel ou adaptador virtual: filtra adaptadores AMD
+            (`ProviderName` contendo `AMD`/`Advanced Micro` ou `DriverDesc` contendo `Radeon`), prioriza iGPUs RDNA 3.5
+            conhecidas (`GPUS_WINDOWS_SUPORTADAS`) e, entre empatados ou genéricos, toma o maior `qwMemorySize`.
+    """
+    candidatos_amd: list[tuple[bool, int]] = []
+    for item in entradas:
+        if not isinstance(item, dict):
+            continue
+        prov = str(item.get("ProviderName") or "")
+        desc = str(item.get("DriverDesc") or "")
+        match_id = str(item.get("MatchingDeviceId") or "")
+        prov_l, desc_l, match_l = prov.lower(), desc.lower(), match_id.lower()
+        if not ("amd" in prov_l or "advanced micro" in prov_l or "radeon" in desc_l or "ven_1002" in match_l):
+            continue
+        mem_raw = item.get("MemoryBytes")
+        try:
+            mem_bytes = int(mem_raw) if mem_raw is not None else 0
+        except (TypeError, ValueError):
+            mem_bytes = 0
+        if mem_bytes <= 0:
+            continue
+        eh_igpu_conhecida = alvo_gpu_windows_item(item) is not None
+        candidatos_amd.append((eh_igpu_conhecida, mem_bytes))
+    if not candidatos_amd:
+        return None
+    igpus = [mem for conhecida, mem in candidatos_amd if conhecida]
+    if igpus:
+        return max(igpus)
+    return max(mem for _, mem in candidatos_amd)
+
+
+def _selecionar_cartao_apu_drm_linux(
+    raiz_drm: Path = Path("/sys/class/drm"),
+    raiz_kfd: Path = Path("/sys/class/kfd/kfd/topology/nodes"),
+) -> Path | None:
+    """Seleciona o diretório `/sys/class/drm/card*/device` da iGPU APU RDNA 3.5 no Linux, ignorando dGPUs discretas.
+
+    @param raiz_drm Raiz `/sys/class/drm`.
+    @param raiz_kfd Raiz `/sys/class/kfd/kfd/topology/nodes`.
+    @return Path | None Diretório `card*/device` da APU integrada, ou None quando indisponível.
+    @llmdoc Casa o endereço PCI da APU RDNA 3.5 enumerada no KFD (`110500`/`110501`/`110502`) com `PCI_SLOT_NAME`
+            do DRM para nunca somar VRAM/GTT de uma dGPU/eGPU AMD discreta à memória unificada.
+    """
+    if not raiz_drm.is_dir():
+        return None
+    from . import energia as modulo_energia
+    prefixos_apu = modulo_energia._prefixos_pci_apu_rdna35_kfd(raiz_kfd)
+    cartoes_amd: list[tuple[Path, str]] = []
+    for dev in sorted(raiz_drm.glob("card*/device")):
+        if "-" in dev.parent.name:
+            continue
+        vendor = dev / "vendor"
+        if not vendor.is_file():
+            continue
+        try:
+            if vendor.read_text(encoding="ascii", errors="replace").strip().lower() != "0x1002":
+                continue
+        except OSError:
+            continue
+        pci_slot = ""
+        uevent = dev / "uevent"
+        if uevent.is_file():
+            try:
+                for linha in uevent.read_text(encoding="ascii", errors="replace").splitlines():
+                    if linha.startswith("PCI_SLOT_NAME="):
+                        pci_slot = linha.split("=", 1)[1].strip().lower()
+                        break
+            except OSError:
+                pci_slot = ""
+        cartoes_amd.append((dev, pci_slot))
+    if prefixos_apu:
+        for dev, pci_slot in cartoes_amd:
+            if any(pci_slot.startswith(pref) for pref in prefixos_apu):
+                return dev
+        return None
+    if len(cartoes_amd) == 1:
+        return cartoes_amd[0][0]
+    for dev, _ in cartoes_amd:
+        boot_vga = dev / "boot_vga"
+        try:
+            if boot_vga.is_file() and boot_vga.read_text(encoding="ascii", errors="replace").strip() == "1":
+                return dev
+        except OSError:
+            continue
+    return None
+
+
+def _vram_uma_apu_linux_gb(
+    raiz_drm: Path = Path("/sys/class/drm"),
+    raiz_kfd: Path = Path("/sys/class/kfd/kfd/topology/nodes"),
+) -> float:
+    """Lê em GiB o carveout UMA (`mem_info_vram_total`) exclusivamente da APU integrada no Linux (`0.0` se ausente)."""
+    dev = _selecionar_cartao_apu_drm_linux(raiz_drm, raiz_kfd)
+    if dev is None:
+        return 0.0
+    vram = dev / "mem_info_vram_total"
+    if not vram.is_file():
+        return 0.0
+    try:
+        val = int(vram.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return 0.0
+    return val / 2**30 if val > 0 else 0.0
+
+
 def memoria_gpu_gb() -> float:
     """Lê a memória dedicada/alocável da GPU (divisão da memória unificada).
 
-    @return float Gigabytes (`HardwareInformation.qwMemorySize` no Windows e no WSL2; VRAM+GTT no sysfs Linux).
+    @return float Gigabytes (`HardwareInformation.qwMemorySize` da iGPU AMD no Windows/WSL2; VRAM+GTT da APU no sysfs Linux).
     @throws RuntimeError Se o valor não existir, ou se o Windows não responder ao WSL2.
-    @llmdoc No Linux em APUs unificadas soma `mem_info_vram_total` + `mem_info_gtt_total` do adaptador AMD (ou recorre
-            a 50% da RAM física se o sysfs não estiver montado). No WSL2 a GPU é do Windows e a RAM do Linux é só a da
-            máquina virtual, então a pergunta vai ao Windows.
+    @llmdoc No Linux em APUs unificadas soma `mem_info_vram_total` + `mem_info_gtt_total` exclusivamente da iGPU RDNA 3.5
+            casada via KFD (ignorando dGPUs discretas). No Windows/WSL2 itera todas as subchaves `0000`, `0001`, ... de
+            `CHAVE_CLASSE_VIDEO` filtrando adaptadores AMD/Radeon. A lista de subchaves fica numa variável à parte: sem
+            privilégio de administrador, o Windows nega acesso a algumas delas, e o PowerShell sairia com erro.
     """
     if not eh_windows() and not gpu_do_windows():
-        for dev in sorted(Path("/sys/class/drm").glob("card*/device")):
-            vendor = dev / "vendor"
-            if not vendor.is_file():
-                continue
-            if vendor.read_text(encoding="ascii", errors="replace").strip().lower() != "0x1002":
-                continue
+        dev = _selecionar_cartao_apu_drm_linux()
+        if dev is not None:
             vram = dev / "mem_info_vram_total"
             gtt = dev / "mem_info_gtt_total"
             if vram.is_file() or gtt.is_file():
@@ -1729,10 +2366,25 @@ def memoria_gpu_gb() -> float:
                 if tot > 0:
                     return tot / 2**30
         return memoria_host_total_gb() * 0.5
-    bruto = powershell(f"(Get-ItemProperty '{CHAVE_CLASSE_VIDEO}').'HardwareInformation.qwMemorySize'")
-    if not bruto:
+    script = (
+        f"$chaves = @(Get-ChildItem '{CHAVE_CLASSE_VIDEO}' -ErrorAction SilentlyContinue); "
+        "$chaves | Where-Object { $_.PSChildName -match '^\\d{4}$' } "
+        "| ForEach-Object { "
+        "$p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; "
+        "if ($p) { "
+        "$m = $p.'HardwareInformation.qwMemorySize'; "
+        "if ($m -is [byte[]] -and $m.Length -ge 8) { $m = [BitConverter]::ToUInt64($m, 0) }; "
+        "[PSCustomObject]@{ Key = $_.PSChildName; ProviderName = [string]$p.ProviderName; "
+        "DriverDesc = [string]$p.DriverDesc; MatchingDeviceId = [string]$p.MatchingDeviceId; MemoryBytes = $m } "
+        "} }"
+    )
+    dados = powershell_json(script)
+    if isinstance(dados, (int, float)) and not isinstance(dados, bool) and dados > 0:
+        return float(dados) / 2**30
+    mem_bytes = _selecionar_memoria_amd_registro(como_lista(dados))
+    if mem_bytes is None:
         raise RuntimeError("GPU dedicated memory not found in the registry")
-    return int(bruto) / 2**30
+    return mem_bytes / 2**30
 
 
 def memoria_fisica_gb() -> float:
@@ -1753,34 +2405,214 @@ def memoria_fisica_gb() -> float:
         except OSError as erro:
             raise RuntimeError(f"cannot read the installed RAM from {blocos}: {erro}") from erro
         ram = len(list(blocos.glob("memory[0-9]*"))) * tamanho / 2**30
-        for dev in sorted(Path("/sys/class/drm").glob("card*/device")):
-            vendor = dev / "vendor"
-            vram = dev / "mem_info_vram_total"
-            if not (vendor.is_file() and vram.is_file()):
-                continue
-            try:
-                if vendor.read_text(encoding="ascii", errors="replace").strip().lower() != "0x1002":
-                    continue
-                vram_gb = int(vram.read_text(encoding="ascii").strip()) / 2**30
-                if vram_gb > 0:
-                    return ram + vram_gb
-            except (OSError, ValueError):
-                continue
-        return ram
+        return ram + _vram_uma_apu_linux_gb()
     return sum(int(m["Capacity"]) for m in como_lista(powershell_json(
         "Get-CimInstance Win32_PhysicalMemory | Select-Object Capacity"))) / 2**30
+
+
+def memoria_alocavel_gpu_gb(gpu: float, fisica: float) -> float:
+    """Calcula a memória total realmente alocável pela GPU (UMA + compartilhada WDDM no Windows, ou VRAM+GTT no Linux).
+
+    @param gpu Memória dedicada UMA (Windows/WSL2) ou `VRAM + GTT` do sysfs (Linux nativo), em GB.
+    @param fisica RAM física total instalada na máquina, em GB.
+    @return float Total alocável pela GPU em GB (`gpu + 0.5 * max(0, fisica - gpu)` no Windows/WSL2;
+            `min(gpu, max(0.0, fisica - 4.0))` no Linux nativo, pois `gpu` já é `VRAM + GTT` e `hipHostMalloc` não
+            ultrapassa o teto `GTT`/`ttm.pages_limit` do driver `amdgpu`).
+    """
+    if not eh_windows() and not gpu_do_windows():
+        return min(gpu, max(0.0, fisica - 4.0))
+    return gpu + max(0.0, fisica - gpu) * 0.5
 
 
 def memoria_cabe(exigencia: dict, gpu: float, fisica: float) -> bool:
     """Diz se a máquina atende a exigência de memória de um modelo.
 
     @param exigencia Bloco `memory` do modelo no catálogo.
-    @param gpu Memória dedicada da GPU, em GB.
+    @param gpu Memória dedicada UMA (Windows/WSL2) ou `VRAM + GTT` total do sysfs (Linux nativo), em GB.
     @param fisica RAM física, em GB.
-    @return bool Verdadeiro quando a divisão da GPU e a RAM física são pelo menos as exigidas.
-    @llmdoc Arredonda as leituras para o GB inteiro: o Windows informa 64 GB como 63,9 em algumas máquinas.
+    @return bool Verdadeiro quando a RAM física e a memória alocável/dedicada da GPU atendem ao modelo.
+    @llmdoc Modelos de `128 GB` (`qwen3.8-flash-next` e `mistral-5-nano`, sem `gpu_allocatable_gb`) continuam exigindo
+            `round(fisica) >= 128` e `round(gpu) >= 64`. Modelos com `gpu_allocatable_gb` (`28 GB` no `qwen4-35b-a3b`)
+            exigem `round(memoria_alocavel_gpu_gb(gpu, fisica)) >= gpu_allocatable_gb` no Linux nativo (onde `gpu` já é
+            `VRAM + GTT`, então `24.25 GB` default de `48 GB + 512 MB UMA` fica abaixo de `28 GB` e reprova!), e no
+            Windows aceitam `round(gpu) >= gpu_dedicated_gb` ou `round(memoria_alocavel_gpu_gb(gpu, fisica)) >= gpu_allocatable_gb`.
     """
-    return round(gpu) >= exigencia["gpu_dedicated_gb"] and round(fisica) >= exigencia["physical_ram_gb"]
+    if round(fisica) < exigencia["physical_ram_gb"]:
+        return False
+    alocavel_exigido = exigencia.get("gpu_allocatable_gb")
+    if not eh_windows() and not gpu_do_windows() and alocavel_exigido is not None:
+        return round(memoria_alocavel_gpu_gb(gpu, fisica)) >= alocavel_exigido
+    if round(gpu) >= exigencia["gpu_dedicated_gb"]:
+        return True
+    if alocavel_exigido is not None:
+        return round(memoria_alocavel_gpu_gb(gpu, fisica)) >= alocavel_exigido
+    return False
+
+
+def alvos_gpu_catalogo_modelo(modelo: dict) -> tuple[str, ...]:
+    """Devolve as arquiteturas HIP declaradas em `gpu_targets` do modelo (`('gfx1151',)` quando omitido)."""
+    brutos = modelo.get("gpu_targets")
+    if isinstance(brutos, list) and brutos and all(isinstance(a, str) and a.strip() for a in brutos):
+        return tuple(dict.fromkeys(a.strip() for a in brutos))
+    return ("gfx1151",)
+
+
+def modelo_suporta_gpu_maquina(
+    modelo: dict, alvos_maquina: list[str] | None = None
+) -> tuple[bool, tuple[str, ...], list[str]]:
+    """Verifica se os `gpu_targets` do modelo incluem a arquitetura RDNA 3.5 detectada nesta máquina.
+
+    @param modelo Entrada do catálogo (`models/catalog.json`).
+    @param alvos_maquina Lista opcional de alvos/nomes detectados (evita repetir consulta em laços).
+    @return tuple[bool, tuple[str, ...], list[str]] `(compativel, alvos_modelo, alvos_detectados)`.
+    @llmdoc Quando nenhuma GPU AMD é detectável (ex.: WSL2 `/dev/dxg` sem `/dev/kfd` ou ambiente sem WMI), devolve
+            `True` sem falso bloqueio. Quando há GPU AMD detectada fora de RDNA 3.5 (ex.: `gfx1201` no Linux ou
+            `AMD Radeon RX 9070 XT` no Windows), devolve `False` com os identificadores detectados.
+    """
+    alvos_mod = alvos_gpu_catalogo_modelo(modelo)
+    if alvos_maquina is None:
+        from . import release as modulo_release
+        alvos_maquina = modulo_release.detectar_alvos_gpu_maquina()
+    alvos_det = [a.strip() for a in alvos_maquina if isinstance(a, str) and a.strip()]
+    if not alvos_det:
+        return True, alvos_mod, []
+    return bool(set(alvos_det) & set(alvos_mod)), alvos_mod, alvos_det
+
+
+def _ler_rlimit_memlock_bytes() -> int | None:
+    """Lê o limite soft `RLIMIT_MEMLOCK` em bytes no Linux/POSIX (`None` quando ilimitado ou indisponível).
+
+    @return int | None Limite soft em bytes, ou `None` quando `RLIM_INFINITY` / Windows.
+    @llmdoc Isolado para permitir conferência no `doctor` e mocks determinísticos em testes unitários.
+    """
+    if eh_windows() or gpu_do_windows():
+        return None
+    try:
+        import resource
+        soft, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+        if soft == resource.RLIM_INFINITY or soft < 0:
+            return None
+        return int(soft)
+    except (ImportError, OSError, ValueError):
+        return None
+
+
+def _dica_memlock_linux(aloc_alvo_gb: float = 28.0) -> str:
+    """Monta instrução sobre `RLIMIT_MEMLOCK` quando o limite soft de memória fixada é inferior ao orçamento GTT.
+
+    @param aloc_alvo_gb Orçamento alocável alvo em GiB (`28.0` por padrão).
+    @return str Instrução em inglês quando `RLIMIT_MEMLOCK` está restrito, ou vazio quando ilimitado/suficiente.
+    """
+    limite_bytes = _ler_rlimit_memlock_bytes()
+    if limite_bytes is None or limite_bytes >= int(aloc_alvo_gb * 2**30):
+        return ""
+    atual_mb = max(1, int(round(limite_bytes / 2**20)))
+    return (
+        f"Raise RLIMIT_MEMLOCK (currently {atual_mb} MB < {aloc_alvo_gb:.0f} GB): set 'ulimit -l unlimited' "
+        "(or '* soft memlock unlimited' and '* hard memlock unlimited' in /etc/security/limits.conf) so "
+        "ROCm GTT / hipHostMalloc page pinning is not blocked."
+    )
+
+
+def _parametros_gtt_linux(exigencia: dict, fisica: float) -> tuple[int, int]:
+    """Calcula `(gttsize_mb, ttm_pages_limit)` recomendados no Linux descontando o carveout UMA da RAM física.
+
+    @param exigencia Bloco `memory` do modelo no catálogo.
+    @param fisica RAM física total instalada em GB (incluindo carveout UMA).
+    @return tuple[int, int] `(amdgpu.gttsize em MiB, ttm.pages_limit em páginas de 4 KiB)`.
+    """
+    vram_uma = _vram_uma_apu_linux_gb()
+    ram_visivel = max(0.0, fisica - vram_uma)
+    teto_visivel_gb = max(1, int(round(ram_visivel - 6.0)))
+    piso_modelo_gb = max(
+        1,
+        int(round(exigencia.get("gpu_allocatable_gb", exigencia["gpu_dedicated_gb"]) - vram_uma)),
+    )
+    alvo_gb = min(teto_visivel_gb, max(piso_modelo_gb, teto_visivel_gb))
+    return alvo_gb * 1024, alvo_gb * 262144
+
+
+def _dica_gtt_linux(exigencia: dict, gpu: float, fisica: float) -> str:
+    """Monta dica opcional de `amdgpu.gttsize` + `ttm.pages_limit` (e `RLIMIT_MEMLOCK`) para o `doctor` no Linux nativo.
+
+    @param exigencia Bloco `memory` do modelo que cabe.
+    @param gpu VRAM + GTT atual em GB.
+    @param fisica RAM física total em GB (já somada ao carveout UMA).
+    @return str Texto em inglês com a dica `amdgpu.gttsize`/`ttm.pages_limit`/`RLIMIT_MEMLOCK`, ou vazio.
+    @llmdoc Desconta `_vram_uma_apu_linux_gb()` de `fisica` para nunca sugerir um `amdgpu.gttsize` maior que a RAM
+            visível ao kernel Linux.
+    """
+    if eh_windows() or gpu_do_windows():
+        return ""
+    partes: list[str] = []
+    if gpu < exigencia["gpu_dedicated_gb"]:
+        gtt_mb, pages_lim = _parametros_gtt_linux(exigencia, fisica)
+        partes.append(
+            f"Tip: GPU VRAM+GTT is {gpu:.0f} GB (< {exigencia['gpu_dedicated_gb']} GB); host-RAM overflow is active, "
+            f"or add kernel parameters amdgpu.gttsize={gtt_mb} ttm.pages_limit={pages_lim} to expose larger GTT."
+        )
+    dica_ml = _dica_memlock_linux(float(exigencia.get("gpu_allocatable_gb", exigencia["gpu_dedicated_gb"])))
+    if dica_ml:
+        partes.append(dica_ml)
+    return " ".join(partes)
+
+
+def _formatar_uma_minima_windows(aloc_min: float, fisica: float) -> str:
+    """Formata o carveout UMA mínimo real `max(0.5, 2 * aloc_min - fisica)` exigido pelo WDDM no Windows.
+
+    @param aloc_min Memória GPU alocável mínima exigida pelo modelo (`gpu_allocatable_gb`, ex.: `28`).
+    @param fisica RAM física instalada em GB (ex.: `48`).
+    @return str Valor formatado em GB (ex.: `'8 GB'` em `48 GB` de RAM, `'0.5 GB'` em `64 GB` de RAM).
+    """
+    uma_min = max(0.5, 2.0 * float(aloc_min) - float(round(fisica)))
+    if abs(uma_min - round(uma_min)) < 1e-6:
+        return f"{int(round(uma_min))} GB"
+    return f"{uma_min:.1f} GB"
+
+
+def _correcao_falta_memoria(nome_modelo: str, exigencia: dict, gpu: float, fisica: float) -> str:
+    """Monta a instrução específica de SO (Windows VGM/UMA vs Linux `amdgpu.gttsize` + `ttm.pages_limit`) quando a memória falha.
+
+    @param nome_modelo Nome legível do modelo.
+    @param exigencia Bloco `memory` do modelo no catálogo.
+    @param gpu Memória GPU reportada (`UMA` no Windows; `VRAM + GTT` no Linux), em GB.
+    @param fisica RAM física instalada, em GB.
+    @return str Texto de correção em inglês para o `doctor`.
+    """
+    ram_req = exigencia["physical_ram_gb"]
+    ded_req = exigencia["gpu_dedicated_gb"]
+    aloc_min = exigencia.get("gpu_allocatable_gb")
+    linux_nativo = (not eh_windows()) and (not gpu_do_windows())
+    if linux_nativo:
+        if round(fisica) >= ram_req:
+            alvo_req = aloc_min if aloc_min is not None else ded_req
+            gtt_mb, pages_lim = _parametros_gtt_linux(exigencia, fisica)
+            msg = (
+                f"GPU VRAM+GTT is {gpu:.1f} GB (< {alvo_req} GB needed by {nome_modelo} on {fisica:.0f} GB RAM): "
+                f"add kernel boot parameters 'amdgpu.gttsize={gtt_mb} ttm.pages_limit={pages_lim}' "
+                "(e.g. in GRUB_CMDLINE_LINUX) and reboot."
+            )
+            dica_ml = _dica_memlock_linux(float(alvo_req))
+            return f"{msg} {dica_ml}".strip()
+        return f"{nome_modelo} requires at least {ram_req} GB of physical RAM (this machine has {fisica:.0f} GB)."
+
+    if aloc_min is not None:
+        if round(fisica) >= ram_req:
+            uma_txt = _formatar_uma_minima_windows(float(aloc_min), fisica)
+            return (
+                f"Enable AMD Variable Graphics Memory (VGM) in AMD Software: Adrenalin Edition or set BIOS "
+                f"UMA Frame Buffer Size >= {uma_txt} and reboot ({nome_modelo} needs {aloc_min} GB GPU-allocatable "
+                f"memory on {fisica:.0f} GB RAM)."
+            )
+        uma_48 = _formatar_uma_minima_windows(float(aloc_min), float(ram_req))
+        return (
+            f"{nome_modelo} requires at least {ram_req} GB of physical RAM with AMD Variable Graphics Memory (VGM) "
+            f"or BIOS UMA Frame Buffer Size >= {uma_48}."
+        )
+    return (
+        f"Assign at least {ded_req} GB to the GPU (AMD Variable Graphics Memory / BIOS UMA Frame Buffer Size) "
+        f"and reboot; {nome_modelo} needs {ram_req} GB of RAM."
+    )
 
 
 def conferir_memoria(modelo_pedido: str | None) -> Resultado:
@@ -1790,8 +2622,9 @@ def conferir_memoria(modelo_pedido: str | None) -> Resultado:
     @return Resultado Com modelo pedido: ok se cabe, falha se não cabe. Sem modelo pedido: ok listando os modelos que
             cabem, falha se nenhum cabe. Aviso no WSL2 quando o Windows não responde.
     @throws SystemExit Se o modelo pedido não existir no catálogo.
-    @llmdoc A correção sugerida é a divisão da GPU que o modelo pede (Variable Graphics Memory / UMA frame buffer). No
-            WSL2 os números são os do Windows, e a RAM da máquina virtual aparece à parte, com a dica do `.wslconfig`.
+    @llmdoc A correção sugerida orienta sobre AMD Variable Graphics Memory (VGM) / `UMA Frame Buffer Size >= 8 GB`
+            no Windows ou `amdgpu.gttsize` + `ttm.pages_limit` + `RLIMIT_MEMLOCK` no Linux. No WSL2 os números são os
+            do Windows, e a RAM da máquina virtual aparece à parte, com a dica do `.wslconfig`.
     """
     dica_wsl = ("Set [wsl2] memory=96GB in %USERPROFILE%\\.wslconfig and run 'wsl --shutdown' if you need larger "
                 "host-side buffers (Engram / weight streaming).") if gpu_do_windows() else ""
@@ -1800,33 +2633,92 @@ def conferir_memoria(modelo_pedido: str | None) -> Resultado:
         return Resultado("Memory", "warn", f"Windows did not report the GPU split to WSL2 (VM RAM "
                          f"{memoria_host_total_gb():.0f} GB)", dica_wsl)
     gpu, fisica = leituras
-    leitura = f"GPU {gpu:.0f} GB of {fisica:.0f} GB"
+    alocavel = memoria_alocavel_gpu_gb(gpu, fisica)
+    leitura = (
+        f"GPU {gpu:.0f} GB ({alocavel:.0f} GB allocatable) of {fisica:.0f} GB"
+        if round(alocavel) > round(gpu)
+        else f"GPU {gpu:.0f} GB of {fisica:.0f} GB"
+    )
     if dica_wsl:
         leitura += f" (WSL2 VM RAM {memoria_host_total_gb():.0f} GB)"
-    modelos = carregar_catalogo()
+    from . import release as modulo_release
+    alvos_maq = modulo_release.detectar_alvos_gpu_maquina()
+    habilitar_exp = os.environ.get("NAPKIN_ENABLE_EXPERIMENTAL") == "1"
+    modelos = [m for m in carregar_catalogo() if habilitar_exp or m.get("status") == "production"]
     if modelo_pedido is not None:
         modelo = modelo_por_id(modelo_pedido)
+        ok_gpu, alvos_mod, alvos_gfx = modelo_suporta_gpu_maquina(modelo, alvos_maq)
+        if not ok_gpu:
+            return Resultado(
+                "Memory",
+                "fail",
+                f"{leitura}; {modelo['name']} targets {', '.join(alvos_mod)} (this machine has {', '.join(alvos_gfx)})",
+                "Use a model that supports your GPU target (such as qwen4-35b-a3b).",
+            )
         exigencia = modelo["memory"]
         if not memoria_cabe(exigencia, gpu, fisica):
-            return Resultado("Memory", "fail", f"{leitura}; {modelo['name']} needs GPU {exigencia['gpu_dedicated_gb']} "
-                             f"GB of {exigencia['physical_ram_gb']} GB",
-                             f"Assign at least {exigencia['gpu_dedicated_gb']} GB to the GPU (Variable Graphics Memory "
-                             f"/ UMA frame buffer) and reboot; {modelo['name']} needs {exigencia['physical_ram_gb']} GB "
-                             "of RAM.")
-        return Resultado("Memory", "ok", f"{leitura}; {modelo['name']} fits", dica_wsl)
-    cabem = [m["name"] for m in modelos if memoria_cabe(m["memory"], gpu, fisica)]
+            aloc_min = exigencia.get("gpu_allocatable_gb")
+            if aloc_min is not None:
+                detalhe_req = f"GPU {exigencia['gpu_dedicated_gb']} GB dedicated (or {aloc_min} GB allocatable) of {exigencia['physical_ram_gb']} GB"
+            else:
+                detalhe_req = f"GPU {exigencia['gpu_dedicated_gb']} GB of {exigencia['physical_ram_gb']} GB"
+            return Resultado(
+                "Memory",
+                "fail",
+                f"{leitura}; {modelo['name']} needs {detalhe_req}",
+                _correcao_falta_memoria(modelo["name"], exigencia, gpu, fisica),
+            )
+        dica = dica_wsl or _dica_gtt_linux(exigencia, gpu, fisica)
+        return Resultado("Memory", "ok", f"{leitura}; {modelo['name']} fits", dica)
+    modelos_gpu = [m for m in modelos if modelo_suporta_gpu_maquina(m, alvos_maq)[0]]
+    modelos_que_cabem = [m for m in modelos_gpu if memoria_cabe(m["memory"], gpu, fisica)]
+    cabem = [m["name"] for m in modelos_que_cabem]
     if not cabem:
-        menor = min((m["memory"] for m in modelos), key=lambda e: e["gpu_dedicated_gb"])
-        return Resultado("Memory", "fail", f"{leitura}; no model fits",
-                         f"The smallest model needs GPU {menor['gpu_dedicated_gb']} GB of {menor['physical_ram_gb']} GB.")
-    return Resultado("Memory", "ok", f"{leitura}; fits: {', '.join(cabem)}", dica_wsl)
+        pool_ref = modelos_gpu or modelos
+        menor_mod = min(pool_ref, key=lambda m: (m["memory"]["physical_ram_gb"], m["memory"]["gpu_dedicated_gb"]))
+        return Resultado(
+            "Memory",
+            "fail",
+            f"{leitura}; no model fits",
+            _correcao_falta_memoria(menor_mod["name"], menor_mod["memory"], gpu, fisica),
+        )
+    dica_gtt = next((d for m in modelos_que_cabem if (d := _dica_gtt_linux(m["memory"], gpu, fisica))), "")
+    return Resultado("Memory", "ok", f"{leitura}; fits: {', '.join(cabem)}", dica_wsl or dica_gtt)
+
+
+def _gpu_eh_strix_halo() -> bool:
+    """Indica se a GPU detectada nesta máquina é Strix Halo (`gfx1151` / `VEN_1002&DEV_1586` / Radeon `8060S`/`8050S`/`8040S`).
+
+    @return bool Verdadeiro apenas quando Strix Halo é detectada; falso em Strix Point, Krackan Point ou sem leitura.
+    @llmdoc Usado por `conferir_energia` para só cobrar o teto de `85 W` do G-Helper em máquinas Strix Halo.
+    """
+    if not eh_windows():
+        if not Path("/dev/kfd").exists():
+            return False
+        for prop in sorted(Path("/sys/class/kfd/kfd/topology/nodes").glob("*/properties")):
+            try:
+                txt = prop.read_text(encoding="ascii", errors="replace")
+            except OSError:
+                continue
+            for ln in txt.splitlines():
+                if ln.startswith("gfx_target_version ") and ln.split()[1] == "110501":
+                    return True
+        return False
+    try:
+        adaptadores = como_lista(
+            powershell_json("Get-CimInstance Win32_VideoController | Select-Object Name, PNPDeviceID")
+        )
+    except Exception:
+        return False
+    return any(alvo_gpu_windows_item(a or {}) == "gfx1151" for a in adaptadores)
 
 
 def conferir_energia() -> Resultado:
     """Confere o plano de energia (Windows: High performance + G-Helper; Linux: cpufreq scaling_governor).
 
     @return Resultado Aviso fora do perfil de alto desempenho.
-    @llmdoc No Linux lê `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` quando disponível.
+    @llmdoc No Linux lê `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` quando disponível. No Windows só
+            cobra `85 W` no G-Helper quando a GPU é Strix Halo (`8060S`/`8050S`).
     """
     if not eh_windows():
         gov = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
@@ -1838,6 +2730,7 @@ def conferir_energia() -> Resultado:
                              "Set CPU governor to 'performance' for peak throughput.")
         return Resultado("Power", "ok", f"CPU governor '{valor}'")
     plano = powershell("powercfg /getactivescheme")
+    eh_strix_halo = _gpu_eh_strix_halo()
     avisos = []
     if PLANO_ALTO_DESEMPENHO not in plano:
         avisos.append("power plan is not High performance")
@@ -1846,7 +2739,7 @@ def conferir_energia() -> Resultado:
         ajustes = json.loads(config.read_text(encoding="utf-8"))
         modo = ajustes.get("performance_mode")
         total = ajustes.get(f"limit_total_{modo}")
-        if total != LIMITE_POTENCIA_W:
+        if eh_strix_halo and total != LIMITE_POTENCIA_W:
             avisos.append(f"G-Helper power limit is {total} W in mode {modo}")
         if ajustes.get(f"auto_boost_{modo}") not in (0, None):
             avisos.append("CPU boost is on")
@@ -1854,8 +2747,12 @@ def conferir_energia() -> Resultado:
     else:
         detalhe = "power limit not verified (G-Helper not found)"
     if avisos:
-        return Resultado("Power", "warn", "; ".join(avisos),
-                         f"Use the High performance plan, SPL/sPPT/fPPT at {LIMITE_POTENCIA_W} W and CPU boost off.")
+        correcao = (
+            f"Use the High performance plan, SPL/sPPT/fPPT at {LIMITE_POTENCIA_W} W and CPU boost off."
+            if eh_strix_halo
+            else "Use the High performance plan and turn CPU boost off for sustained GPU inference."
+        )
+        return Resultado("Power", "warn", "; ".join(avisos), correcao)
     return Resultado("Power", "ok", f"High performance plan, {detalhe}")
 
 
@@ -1894,25 +2791,37 @@ def carregar_catalogo() -> list[dict]:
 
 
 def conferir_disco(pasta: Path) -> Resultado:
-    """Confere o disco livre na unidade dos pesos contra o modelo de produção do catálogo.
+    """Confere o disco livre na unidade dos pesos contra o menor `disk_gb` entre os modelos que cabem na memória.
 
     @param pasta Raiz dos pesos.
-    @return Resultado Aviso quando não cabe a pasta de pesos do modelo de produção ainda não baixado.
-    @llmdoc O `pull` confere de novo, com o modelo escolhido. Com os pesos do modelo de produção já completos em
-            `<pasta>\\<id>` (`pesos_prontos`), não há o que baixar e o disco não é aviso.
+    @return Resultado Aviso quando não cabe o menor modelo compatível com a memória da máquina ainda não baixado.
+    @llmdoc Evita exigir 123 GB do Flash-Next em máquinas de 48/64 GB onde apenas o Qwen4-35B-A3B (42 GB) cabe. Se algum
+            dos modelos compatíveis já estiver baixado em `<pasta>/<id>` (`pesos_prontos`), o disco conta como ok.
     """
     alvo = pasta
     while not alvo.exists() and alvo.parent != alvo:
         alvo = alvo.parent
     livre = shutil.disk_usage(alvo).free / 2**30
     rotulo_unidade = Path(alvo).anchor if eh_windows() else str(alvo)
-    producao = next((m for m in carregar_catalogo() if m["status"] == "production"), None)
-    if producao and pesos_prontos(pasta / producao["id"], producao):
-        return Resultado("Disk", "ok", f"{livre:.0f} GB free on {rotulo_unidade} ({producao['name']} already "
+    modelos_producao = [m for m in carregar_catalogo() if m["status"] == "production"]
+    try:
+        leituras = ler_memoria()
+    except (RuntimeError, ValueError, KeyError, json.JSONDecodeError, OSError):
+        leituras = None
+    if leituras is not None:
+        candidatos = [m for m in modelos_producao if memoria_cabe(m["memory"], *leituras)]
+    else:
+        candidatos = list(modelos_producao)
+    if not candidatos and modelos_producao:
+        candidatos = [min(modelos_producao, key=lambda m: m["disk_gb"])]
+    ja_baixado = next((m for m in candidatos if pesos_prontos(pasta / m["id"], m)), None)
+    if ja_baixado is not None:
+        return Resultado("Disk", "ok", f"{livre:.0f} GB free on {rotulo_unidade} ({ja_baixado['name']} already "
                          "downloaded)")
-    if producao and livre < producao["disk_gb"]:
+    menor = min(candidatos, key=lambda m: m["disk_gb"], default=None)
+    if menor is not None and livre < menor["disk_gb"]:
         return Resultado("Disk", "warn", f"{livre:.0f} GB free on {rotulo_unidade}",
-                         f"{producao['name']} needs about {producao['disk_gb']} GB of disk.")
+                         f"{menor['name']} needs about {menor['disk_gb']} GB of disk.")
     return Resultado("Disk", "ok", f"{livre:.0f} GB free on {rotulo_unidade}")
 
 
@@ -2084,7 +2993,8 @@ def pull(argumentos: argparse.Namespace) -> int:
             print(f"{pedido['id']} was added with 'napkin import': only its engine, the one of {pedido['base']}, is updated")
             instalar_motor(pedido["base"])
             return 0
-    modelos = carregar_catalogo()
+    habilitar_exp_pull = os.environ.get("NAPKIN_ENABLE_EXPERIMENTAL") == "1"
+    modelos = [m for m in carregar_catalogo() if habilitar_exp_pull or m.get("status") == "production"]
     leituras = ler_memoria()
     raiz = argumentos.weights_root if argumentos.weights_root is not None else pasta_pesos_raiz()
     raiz.mkdir(parents=True, exist_ok=True)
@@ -2092,23 +3002,73 @@ def pull(argumentos: argparse.Namespace) -> int:
     memoria = (f"GPU memory: {leituras[0]:.0f} GB, RAM: {leituras[1]:.0f} GB" if leituras else
                "GPU memory: unknown (Windows did not answer WSL2; the memory requirement was not checked)")
     print(f"Weights root: {raiz}\n{memoria}, free disk: {livre:.0f} GB\n")
+    from . import release as modulo_release
+    alvos_maq_pull = modulo_release.detectar_alvos_gpu_maquina()
     cabem = []
     texto_baixados = {m["id"] for m in modelos if pesos_prontos(raiz / m["id"], m)}
     visao_pendentes = {m["id"] for m in modelos
                        if m["id"] in texto_baixados and _visao_pendente_no_pull(raiz / m["id"], m)}
+    dflash2_pendentes = {m["id"] for m in modelos
+                         if m["id"] in texto_baixados and _dflash2_pendente_no_pull(raiz / m["id"], m)}
     mtp_pendentes = {m["id"] for m in modelos
                      if m["id"] in texto_baixados and _mtp_pendente_no_pull(raiz / m["id"], m)}
-    baixados = texto_baixados - visao_pendentes - mtp_pendentes
+    modelos_por_id = {m["id"]: m for m in modelos}
+    shared_brutos = {m["id"] for m in modelos
+                     if m["id"] in texto_baixados and _shared_expert_pendente_no_pull(raiz / m["id"], m)}
+    disco_shared_por_id = {mid: _disco_shared_pendente_gb(raiz / mid, modelos_por_id[mid]) for mid in shared_brutos}
+    shared_adiados: dict[str, int] = {}
+    for mid in shared_brutos:
+        custo_sh = disco_shared_por_id[mid]
+        exige_com_shared = (
+            max(DISCO_VISAO_GB, TAMANHO_VISAO_GB + custo_sh)
+            if mid in visao_pendentes
+            else custo_sh
+        )
+        exige_sem_shared = DISCO_VISAO_GB if mid in visao_pendentes else 0
+        if exige_sem_shared <= livre < exige_com_shared:
+            shared_adiados[mid] = exige_com_shared
+    shared_pendentes = shared_brutos - set(shared_adiados)
+    baixados = texto_baixados - visao_pendentes - dflash2_pendentes - mtp_pendentes - shared_pendentes
     for m in modelos:
+        ok_gpu_m, alvos_mod_m, _ = modelo_suporta_gpu_maquina(m, alvos_maq_pull)
         exigencia = m["memory"]
         baixado = m["id"] in baixados
         so_visao = m["id"] in visao_pendentes
+        com_df2 = m["id"] in dflash2_pendentes
         com_mtp = m["id"] in mtp_pendentes
-        disco_preciso = DISCO_VISAO_GB if so_visao else (0 if baixado or com_mtp else m["disk_gb"])
-        if (leituras is None or memoria_cabe(exigencia, *leituras)) and livre >= disco_preciso:
-            situacao = ("fits (vision missing, MTP update available)" if so_visao and com_mtp
-                        else "fits (vision missing)" if so_visao else "downloaded (MTP update available)" if com_mtp
-                        else "downloaded" if baixado else "fits")
+        com_shared = m["id"] in shared_pendentes
+        custo_sh_m = disco_shared_por_id.get(m["id"], DISCO_SHARED_BF16_GB)
+        gb_adiado = shared_adiados.get(m["id"])
+        custo_df2_m = 2 if com_df2 else 0
+        if so_visao and com_shared:
+            disco_preciso = max(DISCO_VISAO_GB, TAMANHO_VISAO_GB + custo_sh_m) + custo_df2_m
+        elif so_visao:
+            disco_preciso = DISCO_VISAO_GB + custo_df2_m
+        elif com_shared:
+            disco_preciso = custo_sh_m + custo_df2_m
+        elif com_df2:
+            disco_preciso = custo_df2_m
+        else:
+            disco_preciso = 0 if baixado or com_mtp else m["disk_gb"]
+        if not ok_gpu_m:
+            situacao = f"unsupported GPU (needs {', '.join(alvos_mod_m)})"
+        elif (leituras is None or memoria_cabe(exigencia, *leituras)) and livre >= disco_preciso:
+            pendencias = []
+            if so_visao:
+                pendencias.append("vision missing")
+            if com_df2:
+                pendencias.append("DFlash2 drafter missing")
+            if com_shared:
+                pendencias.append("shared_expert BF16 update available")
+            elif gb_adiado is not None:
+                pendencias.append(f"shared_expert BF16 update deferred: needs {gb_adiado} GB free")
+            if com_mtp:
+                pendencias.append("MTP update available")
+            if pendencias:
+                prefixo_sit = "fits" if (so_visao or com_df2) else "downloaded"
+                situacao = f"{prefixo_sit} ({', '.join(pendencias)})"
+            else:
+                situacao = "downloaded" if baixado else "fits"
             cabem.append(m)
         else:
             situacao = "does not fit"
@@ -2117,6 +3077,14 @@ def pull(argumentos: argparse.Namespace) -> int:
     perguntar = not argumentos.yes
     if argumentos.model and argumentos.model != TODOS_MODELOS:
         escolhido = modelo_do_catalogo(argumentos.model)
+        if not habilitar_exp_pull and escolhido.get("status") != "production":
+            raise SystemExit(f"{escolhido['id']} is not enabled in this release")
+        ok_gpu_esc, alvos_mod_esc, alvos_gfx_esc = modelo_suporta_gpu_maquina(escolhido, alvos_maq_pull)
+        if not ok_gpu_esc:
+            raise SystemExit(
+                f"{escolhido['id']} requires GPU target(s) {', '.join(alvos_mod_esc)}, "
+                f"while this machine has {', '.join(alvos_gfx_esc)}"
+            )
         if all(m["id"] != escolhido["id"] for m in cabem):
             raise SystemExit(f"{escolhido['id']} does not fit this machine; run 'napkin doctor --model {escolhido['id']}'")
         escolhidos = [escolhido]
@@ -2133,7 +3101,9 @@ def pull(argumentos: argparse.Namespace) -> int:
         if argumentos.yes:
             escolhidos = [recomendado]
         else:
-            escolhidos = escolher_modelos(cabem, baixados, visao_pendentes, mtp_pendentes)
+            escolhidos = escolher_modelos(
+                cabem, baixados, visao_pendentes, mtp_pendentes, shared_pendentes, dflash2_pendentes
+            )
             perguntar = False
     if argumentos.recommend_only:
         for m in escolhidos:
@@ -2148,22 +3118,65 @@ def pull(argumentos: argparse.Namespace) -> int:
     escolhidos = [m for m in escolhidos if m["id"] not in baixados]
     novos = [m for m in escolhidos if not (raiz / m["id"]).is_dir()]
     apenas_visao = [m for m in escolhidos if m["id"] in visao_pendentes]
-    disco_total = sum(m["disk_gb"] for m in novos) + (DISCO_VISAO_GB if apenas_visao else 0) + max(0, len(apenas_visao) - 1) * TAMANHO_VISAO_GB
+    apenas_df2 = [m for m in escolhidos if m["id"] in dflash2_pendentes and m not in novos]
+    apenas_shared = [m for m in escolhidos if m["id"] in shared_pendentes and m not in novos]
+    disco_visao_pico = (DISCO_VISAO_GB if apenas_visao else 0) + max(0, len(apenas_visao) - 1) * TAMANHO_VISAO_GB
+    disco_df2_total = len(apenas_df2) * 2
+    disco_obrigatorio = sum(m["disk_gb"] for m in novos) + disco_visao_pico + disco_df2_total
+    maior_custo_shared = max((disco_shared_por_id.get(m["id"], DISCO_SHARED_BF16_GB) for m in apenas_shared), default=0)
+    disco_shared_apos_visao = (len(apenas_visao) * TAMANHO_VISAO_GB + maior_custo_shared) if maior_custo_shared > 0 else 0
+    disco_total = sum(m["disk_gb"] for m in novos) + max(disco_visao_pico, disco_shared_apos_visao) + disco_df2_total
+    if apenas_shared and disco_obrigatorio <= livre < disco_total:
+        adiar_lote = [m for m in apenas_shared if disco_shared_por_id.get(m["id"], DISCO_SHARED_BF16_GB) > 0]
+        ids_adiados_lote = ", ".join(m["id"] for m in adiar_lote)
+        print(
+            f"\nDeferring optional shared_expert BF16 upgrade for {ids_adiados_lote} "
+            f"(needs about {disco_total} GB free together with selected downloads, found {livre:.1f} GB on {raiz}).",
+            flush=True,
+        )
+        for m_sh in adiar_lote:
+            shared_adiados[m_sh["id"]] = disco_total
+        somente_shared_ids = {
+            m_sh["id"] for m_sh in adiar_lote
+            if m_sh["id"] not in visao_pendentes
+            and m_sh["id"] not in dflash2_pendentes
+            and m_sh["id"] not in mtp_pendentes
+        }
+        apenas_shared = [m for m in apenas_shared if m not in adiar_lote]
+        escolhidos = [m for m in escolhidos if m["id"] not in somente_shared_ids]
+        disco_total = disco_obrigatorio
     if disco_total > livre:
-        nomes_disco = ", ".join(m["id"] for m in novos + apenas_visao)
+        nomes_disco = ", ".join(dict.fromkeys(m["id"] for m in novos + apenas_visao + apenas_df2 + apenas_shared))
         raise SystemExit(f"{nomes_disco} need about {disco_total} GB free disk, found {livre:.1f} GB on {raiz}")
     if escolhidos:
         avisar_hf_token()
-    falhas_mtp = [falha for escolhido in escolhidos if (falha := baixar_modelo(escolhido, raiz, perguntar))]
+    falhas_mtp: list[str] = []
+    erros_download: list[str] = []
+    for escolhido in escolhidos:
+        try:
+            falha = baixar_modelo(escolhido, raiz, perguntar, pular_shared=escolhido["id"] in shared_adiados)
+            if falha:
+                falhas_mtp.append(falha)
+        except SystemExit as erro_mod:
+            if len(todos_escolhidos) <= 1:
+                raise
+            msg_erro = str(erro_mod) or f"{escolhido['id']} download failed"
+            print(f"\nError while pulling {escolhido['id']}: {msg_erro}", file=sys.stderr, flush=True)
+            erros_download.append(f"{escolhido['id']}: {msg_erro}")
     from . import release
+    motores_prontos: list[str] = []
     for m in todos_escolhidos:
         if pesos_prontos(raiz / m["id"], m):
             print()
             release.garantir_pacote(m["id"], PASTA_KERNELS_PADRAO / m["id"], raiz / m["id"],
                                     PASTA_DADOS_DOWNLOADS / m["id"])
-    preparar_rocm([m["id"] for m in todos_escolhidos])
+            motores_prontos.append(m["id"])
+    if motores_prontos:
+        preparar_rocm(motores_prontos)
     for falha in falhas_mtp:
         print(f"\n{falha}", flush=True)
+    if erros_download:
+        raise SystemExit("; ".join(erros_download))
     return 1 if falhas_mtp else 0
 
 
@@ -2215,13 +3228,16 @@ def avisar_hf_token() -> None:
 
 
 def escolher_modelos(cabem: list[dict], baixados: set[str], visao_pendentes: set[str],
-                     mtp_pendentes: set[str]) -> list[dict]:
+                     mtp_pendentes: set[str], shared_pendentes: set[str] | frozenset[str] = frozenset(),
+                     dflash2_pendentes: set[str] | frozenset[str] = frozenset()) -> list[dict]:
     """Pergunta à pessoa quais modelos baixar.
 
     @param cabem Modelos que cabem, do maior para o menor; o primeiro é o recomendado.
     @param baixados Ids dos modelos já baixados e completos.
     @param visao_pendentes Ids cujo texto já está completo e falta apenas a torre de visão (~1 GB).
     @param mtp_pendentes Ids cujo texto já está completo e há um MTP mais novo para baixar.
+    @param shared_pendentes Ids cujo texto já está completo em `v1` e têm atualização BF16 do `shared_expert` (`v2`).
+    @param dflash2_pendentes Ids cujo texto já está completo e falta apenas o proponente `DFlash2` (`dflash2/`).
     @return list[dict] Modelos escolhidos, na ordem do menu; lista vazia quando a pessoa cancela.
     @throws SystemExit Se a resposta não for uma das opções do menu.
     @llmdoc Enter escolhe o recomendado; um número escolhe aquele modelo; `a` escolhe todos os do menu; `q` cancela.
@@ -2229,15 +3245,22 @@ def escolher_modelos(cabem: list[dict], baixados: set[str], visao_pendentes: set
     """
     def tamanho(m: dict) -> float:
         """GB que faltam baixar do modelo, ou o tamanho dele quando já está completo."""
-        if m["id"] not in visao_pendentes | mtp_pendentes:
+        if m["id"] not in (visao_pendentes | mtp_pendentes | set(shared_pendentes) | set(dflash2_pendentes)):
             return m["disk_gb"]
-        return ((TAMANHO_VISAO_GB if m["id"] in visao_pendentes else 0)
-                + (m["converter"]["mtp"]["size_gb"] if m["id"] in mtp_pendentes else 0))
+        return round(
+            (TAMANHO_VISAO_GB if m["id"] in visao_pendentes else 0)
+            + (1.4 if m["id"] in dflash2_pendentes else 0)
+            + (TAMANHO_SHARED_BF16_GB if m["id"] in shared_pendentes else 0)
+            + (m["converter"]["mtp"]["size_gb"] if m["id"] in mtp_pendentes else 0),
+            2,
+        )
 
     print("\nWhich model do you want to download?")
     for numero, m in enumerate(cabem, start=1):
         notas = [n for n, sim in (("recommended", numero == 1), ("already downloaded", m["id"] in baixados),
                                   ("vision tower missing", m["id"] in visao_pendentes),
+                                  ("DFlash2 drafter missing", m["id"] in dflash2_pendentes),
+                                  ("shared_expert BF16 update", m["id"] in shared_pendentes),
                                   ("MTP update", m["id"] in mtp_pendentes)) if sim]
         print(f"  {numero}) {m['id']}  {tamanho(m)} GB{' (' + ', '.join(notas) + ')' if notas else ''}")
     total_gb = sum(tamanho(m) for m in cabem if m["id"] not in baixados)
@@ -2255,15 +3278,17 @@ def escolher_modelos(cabem: list[dict], baixados: set[str], visao_pendentes: set
     raise SystemExit(f"invalid choice {resposta!r}: answer a number from 1 to {len(cabem)}, 'a' or 'q'")
 
 
-def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> str | None:
+def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool, *, pular_shared: bool = False) -> str | None:
     """Baixa (e converte, quando o catálogo pede) um modelo para `<raiz>/<id>` e confere a pasta.
 
     @param escolhido Entrada do catálogo.
     @param raiz Raiz dos pesos.
     @param perguntar Verdadeiro para pedir confirmação [y/N] antes de baixar.
+    @param pular_shared Verdadeiro quando `pull` adiou a migração opcional `shared_expert` por falta de 4 GB livres.
     @return str | None Mensagem da troca do MTP que falhou, ou None. Não é erro fatal: o motor funciona com o MTP anterior.
-    @throws SystemExit Conversor desconhecido, falha de conversão/download ou pasta
-            baixada que não passa em `conferir_pesos` (ou torre de visão inválida quando exigida pelo molde).
+    @throws SystemExit Conversor desconhecido, falha de conversão/download, migração do `shared_expert` com o residente do
+            modelo vivo ou pasta baixada que não passa em `conferir_pesos` (ou torre de visão inválida quando exigida pelo
+            molde).
     @llmdoc Modelos já no formato do motor usam `huggingface_hub.snapshot_download`; modelos com bloco `converter`
             usam `conversor_qwen4.py` (só NumPy), com retomada por shard e extração streaming da torre de visão em
             `<raiz>/<id>/vision` quando `models/engines/<id>.json` declara `visao` (se o texto já estiver pronto e
@@ -2279,26 +3304,64 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> str | None:
     extrair_visao = _modelo_exige_visao_no_pull(escolhido)
     destino_visao = destino / pacote.SUBPASTA_VISAO_PESOS
     shard_visao = destino_visao / pacote.NOME_SHARD_VISAO
+    formato_visao_pull = "vit_g14" if escolhido.get("model_type") == "muse_glimmer" else (
+        "pixtral" if escolhido.get("model_type") == "nemochonk" else "qwen"
+    )
     texto_pronto = conversor is not None and pesos_prontos(destino, escolhido)
-    so_visao = texto_pronto and extrair_visao and not pacote.validar_shard_visao(shard_visao)[0]
+    falta_visao = texto_pronto and extrair_visao and not pacote.validar_shard_visao(shard_visao, formato=formato_visao_pull)[0]
+    falta_dflash2 = texto_pronto and _dflash2_pendente_no_pull(destino, escolhido)
+    troca_shared = texto_pronto and (not pular_shared) and _shared_expert_pendente_no_pull(destino, escolhido)
     troca_mtp = texto_pronto and _mtp_pendente_no_pull(destino, escolhido)
-    so_mtp = troca_mtp and not so_visao
+    so_incremental = texto_pronto and (falta_visao or falta_dflash2 or troca_shared or troca_mtp)
+    if troca_shared:
+        # A migração muda os bancos de pesos que o motor pede, e um residente carregado antes dela não os tem.
+        from .converters.recibo_qwen4 import apenas_recibo_v2_pendente
+        from .residente import consultar_residentes_vivos, processo_posix_com_pesos
+        em_uso = next((r["identidade_servidor_controle"]["PID"]
+                       for r in consultar_residentes_vivos(PASTA_DADOS_RESIDENTE).values()
+                       if Path(r["contrato_carga"]["pesos"]).resolve() == destino.resolve()), None)
+        if em_uso is None:
+            em_uso = processo_posix_com_pesos(destino)
+        if em_uso is not None and not apenas_recibo_v2_pendente(destino):
+            raise SystemExit(f"cannot update the weights in {destino} while a resident is using them (PID {em_uso}): "
+                             "unload it first with 'napkin resident --stop'")
     if conversor is not None:
         tipo_conv = conversor.get("type") if isinstance(conversor, dict) else None
-        if tipo_conv != "qwen4_mxfp4_plefp8":
+        if tipo_conv not in ("qwen4_mxfp4_plefp8", "glimmer15_mxfp4"):
             raise SystemExit(f"{escolhido['id']}: unsupported converter type {tipo_conv!r} in {CATALOGO}")
         resumo_conv = conversor.get("summary") or "Streaming conversion to engine format (NumPy only, no PyTorch)."
-        if so_visao:
-            print("Vision tower: streaming 333 BF16 visual tensors (~852 MiB) without re-downloading text weights.")
+        if falta_visao:
+            msg_vis = (
+                "Vision tower: streaming 809 BF16 ViT-G/14 visual tensors without re-downloading text weights."
+                if escolhido.get("model_type") == "muse_glimmer"
+                else "Vision tower: streaming 333 BF16 visual tensors (~852 MiB) without re-downloading text weights."
+            )
+            print(msg_vis)
+        if falta_dflash2:
+            print("DFlash2 drafter: streaming 5-layer BF16 drafter (~1.4 GiB) without re-downloading text weights.")
+        if troca_shared:
+            print("shared_expert BF16 upgrade: streaming 120 BF16 trunk tensors (~240 MiB download) in place without re-downloading text weights.")
         if troca_mtp:
             print(f"MTP update: only the MTP weights of {conversor['mtp']['huggingface']} are downloaded "
                   f"({conversor['mtp']['size_gb']} GB). More drafted tokens are accepted; the answers do not change.")
         if not texto_pronto:
             print(f"Conversion: {resumo_conv}")
-    if so_visao:
+    if falta_visao:
+        extras = []
+        if falta_dflash2:
+            extras.append("DFlash2 drafter (~1.4 GB)")
+        if troca_shared:
+            extras.append("shared_expert BF16 upgrade (~0.25 GB)")
+        if troca_mtp:
+            extras.append(f"the new MTP weights ({conversor['mtp']['size_gb']} GB)")
+        mais_txt = (" and " + ", ".join(extras)) if extras else ""
+        prompt_confirmacao = f"Download vision tower for {escolhido['huggingface']}{mais_txt}? [y/N] "
+    elif falta_dflash2:
+        prompt_confirmacao = f"Download DFlash2 drafter for {escolhido['id']} (~1.4 GB)? [y/N] "
+    elif troca_shared:
         mais_mtp = f" and the new MTP weights ({conversor['mtp']['size_gb']} GB)" if troca_mtp else ""
-        prompt_confirmacao = f"Download vision tower for {escolhido['huggingface']} (~0.9 GB){mais_mtp}? [y/N] "
-    elif so_mtp:
+        prompt_confirmacao = f"Upgrade shared_expert weights of {escolhido['id']} to BF16 (~0.25 GB){mais_mtp}? [y/N] "
+    elif troca_mtp:
         prompt_confirmacao = f"Update the MTP weights of {escolhido['id']}? [y/N] "
     elif conversor is not None:
         prompt_confirmacao = f"Download and convert {escolhido['huggingface']}? [y/N] "
@@ -2307,7 +3370,36 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> str | None:
     if perguntar and input(prompt_confirmacao).strip().lower() != "y":
         return None
     falha_mtp = None
-    if conversor is not None:
+    if conversor is not None and conversor.get("type") == "glimmer15_mxfp4":
+        from .converters import conversor_glimmer15
+        drafter_cfg = conversor.get("drafter") or {}
+        try:
+            if so_incremental:
+                if falta_visao:
+                    conversor_glimmer15.extrair_torre_visao_glimmer15(
+                        destino_visao,
+                        repositorio=escolhido["huggingface"],
+                        revisao=conversor["revision"],
+                    )
+                if falta_dflash2 and drafter_cfg.get("huggingface"):
+                    conversor_glimmer15.extrair_drafter_dflash2_glimmer15(
+                        destino / "dflash2",
+                        repositorio=drafter_cfg["huggingface"],
+                        revisao=drafter_cfg["revision"],
+                    )
+            else:
+                conversor_glimmer15.converter_glimmer15(
+                    destino,
+                    repositorio=escolhido["huggingface"],
+                    revisao=conversor["revision"],
+                    modo_saida="mxfp4",
+                    extrair_visao=extrair_visao,
+                    repositorio_drafter=drafter_cfg.get("huggingface"),
+                    revisao_drafter=drafter_cfg.get("revision"),
+                )
+        except Exception as erro_g15:
+            raise SystemExit(f"conversion failed for {escolhido['id']}: {erro_g15}") from None
+    elif conversor is not None:
         try:
             from .converters import conversor_qwen4
         except ModuleNotFoundError as erro:
@@ -2318,13 +3410,20 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> str | None:
                 ) from None
             raise
         try:
-            if so_visao:
-                conversor_qwen4.extrair_torre_visao_qwen4(
-                    destino_visao,
-                    repositorio=escolhido["huggingface"],
-                    revisao=conversor["revision"],
-                )
-            elif not so_mtp:
+            if so_incremental:
+                if falta_visao:
+                    conversor_qwen4.extrair_torre_visao_qwen4(
+                        destino_visao,
+                        repositorio=escolhido["huggingface"],
+                        revisao=conversor["revision"],
+                    )
+                if troca_shared:
+                    conversor_qwen4.atualizar_shared_expert_bf16(
+                        destino,
+                        repositorio=escolhido["huggingface"],
+                        revisao=conversor["revision"],
+                    )
+            else:
                 conversor_qwen4.converter_qwen4(
                     destino,
                     repositorio=escolhido["huggingface"],
@@ -2348,7 +3447,11 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> str | None:
                 raise SystemExit(
                     f"{mensagem}; remove {destino / conversor_qwen4.NOME_ESTADO} (or {destino}) to start a fresh download"
                 ) from None
-            operacao = "vision tower extraction" if so_visao else "conversion"
+            operacao = (
+                "vision tower extraction"
+                if (falta_visao and not troca_shared)
+                else ("shared_expert BF16 upgrade" if (troca_shared and not falta_visao) else "conversion")
+            )
             raise SystemExit(f"{operacao} failed for {escolhido['id']}: {mensagem}") from None
         if _mtp_pendente_no_pull(destino, escolhido):
             mtp = conversor["mtp"]
@@ -2363,12 +3466,17 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> str | None:
         snapshot_download(repo_id=escolhido["huggingface"], local_dir=destino)
     conferir_pesos(destino, f"run 'napkin pull {escolhido['id']}' again to resume the download")
     if extrair_visao:
-        ok_visao, motivo_visao = pacote.validar_shard_visao(shard_visao)
+        ok_visao, motivo_visao = pacote.validar_shard_visao(shard_visao, formato=formato_visao_pull)
         if not ok_visao:
             raise SystemExit(
                 f"vision tower {shard_visao} is incomplete ({motivo_visao}): "
                 f"run 'napkin pull {escolhido['id']}' again"
             )
+    if _dflash2_pendente_no_pull(destino, escolhido):
+        raise SystemExit(
+            f"DFlash2 drafter in {destino / 'dflash2'} is missing or incomplete: "
+            f"run 'napkin pull {escolhido['id']}' again"
+        )
     proximo = (f"napkin resident --model {escolhido['id']}" if raiz.resolve() == pasta_pesos_raiz().resolve()
                else f"napkin resident --weights {destino}")
     print(f"Weights ready in {destino}\nStart the engine with: {proximo}")
@@ -2426,6 +3534,12 @@ def montar_argumentos() -> argparse.ArgumentParser:
                          metavar="DIR", help="set the default weights root folder in dados/config.json")
     cfg_cmd.add_argument("--reset", action="store_true", help="remove weights_dir from dados/config.json (back to weights/)")
     cfg_cmd.set_defaults(funcao=config)
+    from .atualizar import atualizar
+    atualizacao = sub.add_parser("update", allow_abbrev=False,
+                                 help="update NAPKIN, HTTP server and installed engines; restore active services")
+    atualizacao.add_argument("--dry-run", action="store_true",
+                             help="show pending updates without installing packages or stopping services")
+    atualizacao.set_defaults(funcao=atualizar)
     puxar = sub.add_parser("pull", allow_abbrev=False, help="choose and download a model")
     puxar.add_argument("model", nargs="?", help=f"model id from models/catalog.json, or '{TODOS_MODELOS}' for every "
                        "model that fits (without it, a menu lets you choose). With the id of an imported model, only its engine")
@@ -2472,8 +3586,9 @@ def montar_argumentos() -> argparse.ArgumentParser:
                            help="opt-in fast mode: requantize validated GDN/QSA/MTP dense projections to MXFP4 W4A16 "
                            "at load time (uses fast_mode from models/catalog.json; same weights on disk)")
     residente.add_argument("--eco-mode", dest="eco_mode", action="store_true", default=False,
-                           help="opt-in < 40 W (36 W SPL/sPPT/fPPT) eco profile: implies --fast, shifts extra "
-                           "prefill work onto the ~1 W NPU and restores power limits on --stop")
+                           help="opt-in < 40 W (36 W SPL/sPPT/fPPT) eco profile: shifts extra prefill work onto the "
+                           "~1 W NPU (works in both Normal and --fast on qwen4-35b-a3b; implies --fast on "
+                           "qwen3.8-flash-next and mistral-5-nano) and restores power limits on --stop")
     residente.add_argument("--foreground", action="store_true",
                            help="keep the resident attached to this window until Ctrl+C (default: it stays loaded "
                            "in the background and this command returns)")
@@ -2498,7 +3613,11 @@ def montar_argumentos() -> argparse.ArgumentParser:
                         help="with --release: release tag (default: engine-<model id>-v1)")
     pacote.set_defaults(funcao=package)
     servir = sub.add_parser("serve", allow_abbrev=False, help="start the HTTP server")
+    servir.add_argument("modelos_posicionais", nargs="*", metavar="MODEL",
+                        help="one or more co-resident models to boot and serve simultaneously on the same HTTP port")
     registrar_traducoes(servir, TRADUCOES_SERVIDOR)
+    servir.add_argument("--auto-load-lru", dest="auto_load_lru", action="store_true", default=False,
+                        help="hot-load cataloged models on demand, evicting idle LRU models (in_flight == 0)")
     servir.add_argument("--context", dest="contexto", action=OpcaoUnica, type=inteiro_positivo, default=None,
                         metavar="N", help="with --model: tokens per slot (default: the largest the engine "
                         "offer for --slots that fits this machine's free GPU memory and RAM)")

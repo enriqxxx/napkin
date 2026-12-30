@@ -24,8 +24,8 @@ from . import rocm
 ROCM_RECOMENDADO = rocm.SERIE
 """Série do ROCm com que os binários Linux são compilados e testados."""
 
-INSTALAR_ROCM = (f"install the amdrocm-core-sdk{ROCM_RECOMENDADO}-gfx1151 package in /opt/rocm, or run "
-                 "./installer/install.sh --install-rocm-wheel")
+INSTALAR_ROCM = (f"install the amdrocm-core-sdk{ROCM_RECOMENDADO} package for your GPU target "
+                 "(gfx1150/gfx1151/gfx1152) in /opt/rocm, or run ./installer/install.sh --install-rocm-wheel")
 """Como instalar o ROCm recomendado, em inglês, para as mensagens."""
 
 
