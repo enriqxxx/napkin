@@ -9,7 +9,7 @@ Responsabilidades:
 - gerar o manifesto dos 4 modelos híbridos GPU+NPU (`gfx1150`/`gfx1151`/`gfx1152` + `XDNA 2`) no esquema exato de
   `server_models.json` e `user_models.json` do Lemonade (`napkin lemonade models-json`);
 - mesclar com segurança e escrita atômica as entradas `NAPKIN-*` (`user.NAPKIN-*`) em
-  `~/.cache/lemonade/user_models.json` preservando todos os modelos existentes do usuário
+  `~/.config/lemonade/user_models.json` preservando todos os modelos existentes do usuário
   (`napkin lemonade install-user-models`);
 - inspecionar a prontidão combinada do NAPKIN e da instalação local opcional do `lemond` / `lemonade-server`
   (`napkin lemonade status`);
@@ -43,10 +43,11 @@ RECEITA_LEMONADE = "napkin"
 """Identificador da recipe do NAPKIN no `server_models.json` e `user_models.json` do Lemonade."""
 
 VARIAVEL_CACHE_LEMONADE = "LEMONADE_CACHE_DIR"
-"""Variável de ambiente opcional que sobrescreve o diretório `~/.cache/lemonade`."""
+"""Variável de ambiente opcional que sobrescreve o diretório de cache `~/.cache/lemonade`, onde as versões antigas do
+Lemonade guardavam `user_models.json`."""
 
 NOME_ARQUIVO_USER_MODELS = "user_models.json"
-"""Nome do registro local de modelos customizados do usuário no cache do Lemonade."""
+"""Nome do registro local de modelos customizados do usuário no diretório de configuração do Lemonade."""
 
 
 @dataclass(frozen=True)
@@ -54,7 +55,7 @@ class EspecificacaoModeloLemonade:
     """Mapeamento entre um modelo de produção do NAPKIN e suas entradas de catálogo no Lemonade.
 
     @llmdoc `id_servidor_lemonade` é a chave em `src/cpp/resources/server_models.json`; `chave_modelo_usuario` é a chave
-            gravada em `~/.cache/lemonade/user_models.json` (sem o prefixo `user.`, que o `ModelManager` do `lemond`
+            gravada em `~/.config/lemonade/user_models.json` (sem o prefixo `user.`, que o `ModelManager` do `lemond`
             adiciona automaticamente ao expor `user.NAPKIN-*` na CLI e na API).
     """
 
@@ -392,28 +393,34 @@ def _rotulos_capacidades_modelo(modelo_catalogo: dict[str, Any], molde: dict[str
     @param modelo_catalogo Entrada do modelo em `models/catalog.json`.
     @param molde Molde `models/engines/<id>.json` do modelo.
     @return list[str] Lista ordenada de labels compatíveis com `server_models.json` do Lemonade.
-    @llmdoc Todos os 4 motores híbridos de produção do NAPKIN suportam NPU+GPU (`hybrid`), torre visual (`vision`),
-            níveis de raciocínio (`reasoning`) e chamadas de ferramentas validadas por schema (`tool-calling`).
+    @llmdoc `chat` é o modo de serviço, que o registro do Lemonade exige em cada modelo. Os 4 motores de produção têm
+            torre visual (`vision`), níveis de raciocínio (`reasoning`) e chamadas de ferramentas validadas por schema
+            (`tool-calling`).
     """
     rotulos: list[str] = []
     if modelo_catalogo.get("status") == "production":
         rotulos.append("hot")
-    if (molde.get("lote") or {}).get("lote_rota") == "NPU_entrada":
-        rotulos.append("hybrid")
+    rotulos.append("chat")
     if molde.get("visao"):
         rotulos.append("vision")
     rotulos.extend(("reasoning", "tool-calling"))
     return rotulos
 
 
-def gerar_manifesto_modelos_lemonade(*, para_user_models: bool = False) -> dict[str, dict[str, Any]]:
+def gerar_manifesto_modelos_lemonade(
+    *,
+    para_user_models: bool = False,
+    somente_prontos: bool = False,
+) -> dict[str, dict[str, Any]]:
     """Gera o dicionário de modelos híbridos do NAPKIN no esquema de `server_models.json` / `user_models.json`.
 
     @param para_user_models Quando verdadeiro, usa chaves `NAPKIN-*` (expostas pelo Lemonade como `user.NAPKIN-*`);
            quando falso, usa os identificadores `*-NAPKIN` de `server_models.json`.
-    @return dict[str, dict[str, Any]] Mapa ordenado `nome_modelo -> {checkpoint, recipe, suggested, labels, size}`.
+    @param somente_prontos Quando verdadeiro, deixa só os modelos com pesos e motor completos no disco.
+    @return dict[str, dict[str, Any]] Mapa ordenado `nome_modelo -> {checkpoint, recipe, suggested, labels, size, min_resident_gb}`.
     @throws ValueError Se algum dos 4 modelos esperados estiver ausente de `models/catalog.json`.
-    @llmdoc Lê checkpoints e tamanhos diretamente de `models/catalog.json` e capacidades de `models/engines/<id>.json`
+    @llmdoc Sem `min_resident_gb`, o Lemonade compara o tamanho em disco com a memória e esconde o Flash Next, cuja
+            tabela de n-gramas fica no disco. Lê checkpoints e tamanhos diretamente de `models/catalog.json` e capacidades de `models/engines/<id>.json`
             para manter fonte única de verdade.
     """
     from . import cli
@@ -424,6 +431,10 @@ def gerar_manifesto_modelos_lemonade(*, para_user_models: bool = False) -> dict[
         modelo_cat = catalogo_por_id.get(espec.modelo_id)
         if modelo_cat is None:
             raise ValueError(f"missing production model {espec.modelo_id!r} in {cli.CATALOGO}")
+        if somente_prontos and not _modelo_pronto_para_servir(
+            modelo_cat, cli.pasta_pesos_raiz(), cli.PASTA_KERNELS_PADRAO
+        ):
+            continue
         molde = modulo_pacote.carregar_molde(espec.modelo_id)
         chave = espec.chave_modelo_usuario if para_user_models else espec.id_servidor_lemonade
         manifesto[chave] = {
@@ -432,6 +443,7 @@ def gerar_manifesto_modelos_lemonade(*, para_user_models: bool = False) -> dict[
             "suggested": True,
             "labels": _rotulos_capacidades_modelo(modelo_cat, molde),
             "size": float(modelo_cat["disk_gb"]),
+            "min_resident_gb": float(modelo_cat["memory"]["gpu_allocatable_gb"]),
         }
     return manifesto
 
@@ -441,21 +453,20 @@ def resolver_arquivo_user_models(caminho_cache: Path | None = None) -> Path:
 
     @param caminho_cache Caminho opcional informado em `--lemonade-cache` (diretório de cache ou caminho `.json` direto).
     @return Path Caminho absoluto para `user_models.json`.
-    @llmdoc Ordem de precedência: argumento explícito `--lemonade-cache`, variável `LEMONADE_CACHE_DIR`, ou padrão
-            `~/.cache/lemonade/user_models.json` usado pelo `lemond` no Windows e no Linux.
+    @llmdoc Sem `--lemonade-cache`, usa o diretório de configuração do `lemond` (`$XDG_CONFIG_HOME/lemonade` fora do
+            Windows, ou `~/.config/lemonade`). O registro antigo, no cache, só é usado enquanto o novo não existe: o
+            `lemond` o migra ao subir, e criar o novo antes disso esconderia os modelos que o usuário já tinha.
     """
     if caminho_cache is not None:
         alvo = Path(caminho_cache).expanduser()
         if alvo.name == NOME_ARQUIVO_USER_MODELS or alvo.suffix.lower() == ".json":
             return alvo.resolve()
         return (alvo / NOME_ARQUIVO_USER_MODELS).resolve()
-    env_cache = os.environ.get(VARIAVEL_CACHE_LEMONADE, "").strip()
-    if env_cache:
-        base = Path(env_cache).expanduser()
-        if base.name == NOME_ARQUIVO_USER_MODELS or base.suffix.lower() == ".json":
-            return base.resolve()
-        return (base / NOME_ARQUIVO_USER_MODELS).resolve()
-    return (Path.home() / ".cache" / "lemonade" / NOME_ARQUIVO_USER_MODELS).resolve()
+    xdg = "" if os.name == "nt" else os.environ.get("XDG_CONFIG_HOME", "")
+    atual = (Path(xdg) if xdg else Path.home() / ".config") / "lemonade" / NOME_ARQUIVO_USER_MODELS
+    cache = os.environ.get(VARIAVEL_CACHE_LEMONADE, "").strip()
+    antigo = (Path(cache).expanduser() if cache else Path.home() / ".cache" / "lemonade") / NOME_ARQUIVO_USER_MODELS
+    return (antigo if antigo.is_file() and not atual.exists() else atual).resolve()
 
 
 def instalar_modelos_usuario_lemonade(caminho_cache: Path | None = None) -> tuple[Path, list[str]]:
@@ -623,6 +634,34 @@ def garantir_modelos_auto_pull(
     return acionados
 
 
+def contexto_oferecido(
+    modelo_id: str,
+    contexto: int,
+    *,
+    vagas: int | None,
+    kv_cache: str | None,
+    usar_yarn: bool,
+) -> int:
+    """Menor contexto medido do modelo que comporta o `ctx_size` pedido pelo Lemonade.
+
+    @param modelo_id Id do modelo no catálogo.
+    @param contexto Tokens por vaga pedidos.
+    @param vagas Vagas pedidas em `--slots`, ou `None` para qualquer quantidade.
+    @param kv_cache Formato do KV cache pedido, ou `None` para o padrão do modelo.
+    @param usar_yarn Verdadeiro com `--yarn`.
+    @return int Contexto de um perfil do modelo, ou o próprio pedido quando nenhum perfil o comporta.
+    @llmdoc O Lemonade aceita qualquer `ctx_size` e o motor só tem contextos fixos. O pedido acima do maior perfil volta
+            como veio, e a carga o recusa com a lista dos perfis.
+    """
+    from . import cli
+
+    molde = modulo_pacote.molde_do_modelo(cli.modelo_por_id(modelo_id))
+    oferecidos = modulo_pacote.combinacoes_medidas(
+        molde, kv_cache=kv_cache or modulo_pacote.kv_cache_padrao(molde), incluir_yarn=usar_yarn
+    )
+    return min((c for v, c in oferecidos if c >= contexto and vagas in (None, v)), default=contexto)
+
+
 def comando_status_lemonade(argumentos: argparse.Namespace) -> int:
     """Executa `napkin lemonade status [--json]`.
 
@@ -680,14 +719,14 @@ def comando_status_lemonade(argumentos: argparse.Namespace) -> int:
 
 
 def comando_models_json_lemonade(argumentos: argparse.Namespace) -> int:
-    """Executa `napkin lemonade models-json [--output PATH]`.
+    """Executa `napkin lemonade models-json [--ready] [--output PATH]`.
 
-    @param argumentos Namespace do argparse (`output`).
+    @param argumentos Namespace do argparse (`ready`, `output`).
     @return int `0`.
     @llmdoc Sem `--output`, imprime o manifesto `server_models.json` no `stdout`; com `--output`, grava atomicamente no
             caminho informado.
     """
-    manifesto = gerar_manifesto_modelos_lemonade(para_user_models=False)
+    manifesto = gerar_manifesto_modelos_lemonade(somente_prontos=argumentos.ready)
     texto = json.dumps(manifesto, indent=2, ensure_ascii=False) + "\n"
     saida = getattr(argumentos, "output", None)
     if saida is None:
@@ -705,7 +744,7 @@ def comando_install_user_models_lemonade(argumentos: argparse.Namespace) -> int:
     @param argumentos Namespace do argparse (`lemonade_cache`).
     @return int `0`.
     @llmdoc Preserva todos os modelos existentes do usuário em `user_models.json` e imprime os identificadores
-            `user.NAPKIN-*` prontos para `lemonade-server run`.
+            `user.NAPKIN-*` prontos para `lemonade run`.
     """
     arquivo, ids_publicos = instalar_modelos_usuario_lemonade(getattr(argumentos, "lemonade_cache", None))
     print(f"Updated {arquivo} with {len(ids_publicos)} NAPKIN hybrid models:", flush=True)
@@ -746,7 +785,7 @@ def registrar_subcomando_lemonade(subparsers: argparse._SubParsersAction) -> Non
         type=Path,
         default=None,
         metavar="PATH",
-        help="Lemonade cache folder or user_models.json path (default: ~/.cache/lemonade)",
+        help="folder that holds Lemonade's user_models.json, or the file itself (default: ~/.config/lemonade)",
     )
     st.set_defaults(funcao=comando_status_lemonade)
 
@@ -754,6 +793,13 @@ def registrar_subcomando_lemonade(subparsers: argparse._SubParsersAction) -> Non
         "models-json",
         allow_abbrev=False,
         help="generate the Lemonade server_models.json manifest for all 4 hybrid GPU+NPU NAPKIN models",
+    )
+    mj.add_argument(
+        "--ready",
+        dest="ready",
+        action="store_true",
+        default=False,
+        help="list only the models whose weights and engine are complete on this machine",
     )
     mj.add_argument(
         "--output",
@@ -768,7 +814,7 @@ def registrar_subcomando_lemonade(subparsers: argparse._SubParsersAction) -> Non
     iu = acoes.add_parser(
         "install-user-models",
         allow_abbrev=False,
-        help="safely merge NAPKIN-* entries (exposed as user.NAPKIN-*) into ~/.cache/lemonade/user_models.json",
+        help="safely merge NAPKIN-* entries (exposed as user.NAPKIN-*) into ~/.config/lemonade/user_models.json",
     )
     iu.add_argument(
         "--lemonade-cache",
@@ -776,6 +822,6 @@ def registrar_subcomando_lemonade(subparsers: argparse._SubParsersAction) -> Non
         type=Path,
         default=None,
         metavar="PATH",
-        help="Lemonade cache folder or user_models.json path (default: ~/.cache/lemonade)",
+        help="folder that holds Lemonade's user_models.json, or the file itself (default: ~/.config/lemonade)",
     )
     iu.set_defaults(funcao=comando_install_user_models_lemonade)

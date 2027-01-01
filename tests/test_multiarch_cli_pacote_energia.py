@@ -3022,5 +3022,369 @@ class TestApplySystemPowerEco(unittest.TestCase):
                 self.assertIn(p_lock_dir / "residente" / "reg.json", caminhos_chown)
 
 
+class TestSuiteBenchmarkUnificadaEPotenciaMaxima(unittest.TestCase):
+    """Valida a detecção/restauração de carga máxima do host (`energia.py`) e o mapa unificado de `run_benchmarks.py`."""
+
+    def test_potencia_maxima_benchmark_linux_firmware_ppt_e_power1_cap(self) -> None:
+        """Verifica no Linux a detecção de `max_value` do firmware (`93 W`) + `power1_cap_max` e restauração atômica."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pasta_dados = base / "dados"
+            pasta_dados.mkdir()
+
+            # Topologia KFD + DRM da APU gfx1151 (`110501`) com `power1_cap_max = 120 W`, atual `85 W`
+            kfd = base / "kfd_nodes"
+            (kfd / "1").mkdir(parents=True)
+            (kfd / "1" / "properties").write_text(
+                "gfx_target_version 110501\ndomain 0\nlocation_id 50432\n", encoding="ascii"
+            )
+            drm = base / "drm"
+            hw = drm / "card0" / "device" / "hwmon" / "hwmon0"
+            hw.mkdir(parents=True)
+            (drm / "card0" / "device" / "vendor").write_text("0x1002\n", encoding="ascii")
+            (drm / "card0" / "device" / "uevent").write_text("PCI_SLOT_NAME=0000:c5:00.0\n", encoding="ascii")
+            (hw / "power1_cap").write_text("85000000\n", encoding="ascii")
+            (hw / "power1_cap_min").write_text("15000000\n", encoding="ascii")
+            (hw / "power1_cap_max").write_text("120000000\n", encoding="ascii")
+
+            # Firmware attributes do chassi (`asus-armoury`) limitando o chassi a `max_value = 93 W` (atual `85 W`)
+            fw = base / "firmware-attributes" / "asus-armoury" / "attributes"
+            for attr in ("ppt_pl1_spl", "ppt_pl2_sppt", "ppt_fppt"):
+                p_a = fw / attr
+                p_a.mkdir(parents=True)
+                (p_a / "current_value").write_text("85\n", encoding="ascii")
+                (p_a / "max_value").write_text("93\n", encoding="ascii")
+
+            acpi = base / "platform_profile"
+            acpi.write_text("balanced\n", encoding="ascii")
+            (base / "platform_profile_choices").write_text("quiet balanced performance\n", encoding="ascii")
+
+            # Recusa se houver guarda `--eco-mode` ativa
+            guarda_eco = energia.caminho_guarda_sistema_eco(pasta_dados)
+            guarda_eco.write_text('{"plataforma": "linux"}\n', encoding="utf-8")
+            with mock.patch.object(energia, "eh_windows", return_value=False):
+                with self.assertRaises(SystemExit):
+                    energia.aplicar_modo_desempenho_maximo_sistema(
+                        pasta_dados, raiz_drm=drm, raiz_kfd=kfd, raiz_firmware=base / "firmware-attributes", caminho_perfil_acpi=acpi
+                    )
+            guarda_eco.unlink()
+
+            estado_ppd = {"atual": "balanced"}
+
+            def _definir_ppd(novo: str) -> bool:
+                estado_ppd["atual"] = novo
+                return True
+
+            with (
+                mock.patch.object(energia, "eh_windows", return_value=False),
+                mock.patch.object(energia, "_ler_perfil_powerprofilesctl_linux", side_effect=lambda: estado_ppd["atual"]),
+                mock.patch.object(energia, "_definir_perfil_powerprofilesctl_linux", side_effect=_definir_ppd),
+            ):
+                res = energia.aplicar_modo_desempenho_maximo_sistema(
+                    pasta_dados,
+                    raiz_drm=drm,
+                    raiz_kfd=kfd,
+                    raiz_firmware=base / "firmware-attributes",
+                    caminho_perfil_acpi=acpi,
+                )
+                self.assertEqual(res["watts"], 93)
+                self.assertTrue(res["alterou_sistema"])
+                self.assertEqual(estado_ppd["atual"], "performance")
+                self.assertEqual(acpi.read_text(encoding="ascii").strip(), "performance")
+                # `power1_cap` respeitou o teto do chassi (`93 W`) em vez de estourar para `120 W`!
+                self.assertEqual(int((hw / "power1_cap").read_text(encoding="ascii").strip()), 93_000_000)
+                for attr in ("ppt_pl1_spl", "ppt_pl2_sppt", "ppt_fppt"):
+                    self.assertEqual(int((fw / attr / "current_value").read_text(encoding="ascii").strip()), 93)
+
+                guarda_bench = energia.caminho_guarda_sistema_benchmark(pasta_dados)
+                self.assertTrue(guarda_bench.is_file())
+
+                # Restauração completa devolve `balanced` e `85 W` em todos os canais e apaga a guarda
+                self.assertTrue(energia.restaurar_potencia_benchmark(pasta_dados))
+                self.assertFalse(guarda_bench.exists())
+                self.assertEqual(estado_ppd["atual"], "balanced")
+                self.assertEqual(acpi.read_text(encoding="ascii").strip(), "balanced")
+                self.assertEqual(int((hw / "power1_cap").read_text(encoding="ascii").strip()), 85_000_000)
+                for attr in ("ppt_pl1_spl", "ppt_pl2_sppt", "ppt_fppt"):
+                    self.assertEqual(int((fw / attr / "current_value").read_text(encoding="ascii").strip()), 85)
+
+    def test_potencia_maxima_benchmark_windows_overlay_e_aviso_ghelper(self) -> None:
+        """Verifica no Windows 11 a troca para `Best performance`, aviso somente-leitura do G-Helper e restauração."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pasta_dados = base / "dados"
+            pasta_dados.mkdir()
+            pasta_gh = base / "AppData" / "GHelper"
+            pasta_gh.mkdir(parents=True)
+            arq_gh = pasta_gh / "config.json"
+            conteudo_gh_orig = json.dumps(
+                {
+                    "performance_mode": 1,
+                    "auto_apply_power_1": 1,
+                    "limit_total_1": 85,
+                    "limit_slow_1": 85,
+                    "limit_fast_1": 85,
+                    "limit_total_0": 93,
+                    "limit_slow_0": 93,
+                    "limit_fast_0": 93,
+                }
+            )
+            arq_gh.write_text(conteudo_gh_orig, encoding="utf-8")
+
+            estado_win = {
+                "esquema": energia.GUID_ESQUEMA_EQUILIBRADO_WINDOWS,
+                "overlay": energia.GUID_OVERLAY_EQUILIBRADO_WIN11,
+                "dc": False,
+            }
+
+            def _ler_max_win() -> tuple[bool, str]:
+                if estado_win["overlay"] == energia.GUID_OVERLAY_MELHOR_DESEMPENHO_WIN11:
+                    return True, "Windows 11 Power Mode (AC): Best performance"
+                return False, "Balanced"
+
+            buf_err = io.StringIO()
+            with (
+                mock.patch.object(energia, "eh_windows", return_value=True),
+                mock.patch.dict(os.environ, {"APPDATA": str(base / "AppData")}, clear=False),
+                mock.patch.object(energia, "_windows_em_bateria", side_effect=lambda: estado_win["dc"]),
+                mock.patch.object(energia, "_ler_plano_desempenho_maximo_windows", side_effect=_ler_max_win),
+                mock.patch.object(energia, "_powrprof_ler_esquema_windows", side_effect=lambda: estado_win["esquema"]),
+                mock.patch.object(
+                    energia,
+                    "_powrprof_definir_esquema_windows",
+                    side_effect=lambda g: estado_win.__setitem__("esquema", g) is None,
+                ),
+                mock.patch.object(energia, "_powrprof_ler_overlay_windows", side_effect=lambda: estado_win["overlay"]),
+                mock.patch.object(
+                    energia,
+                    "_powrprof_definir_overlay_windows",
+                    side_effect=lambda g: estado_win.__setitem__("overlay", g) is None,
+                ),
+                redirect_stderr(buf_err),
+            ):
+                res = energia.aplicar_modo_desempenho_maximo_sistema(pasta_dados)
+                self.assertEqual(res["watts"], 85)
+                self.assertTrue(res["alterou_sistema"])
+                self.assertEqual(estado_win["overlay"], energia.GUID_OVERLAY_MELHOR_DESEMPENHO_WIN11)
+                self.assertIn("85 W < 93 W", buf_err.getvalue())
+                # Confirma que o arquivo do G-Helper jamais foi alterado
+                self.assertEqual(arq_gh.read_text(encoding="utf-8"), conteudo_gh_orig)
+
+                # Mudança AC -> DC retém a guarda sem aplicar o overlay AC na bateria
+                estado_win["dc"] = True
+                self.assertFalse(energia.restaurar_potencia_benchmark(pasta_dados))
+                self.assertTrue(energia.caminho_guarda_sistema_benchmark(pasta_dados).is_file())
+
+                # Retorno para AC restaura o overlay original e remove a guarda
+                estado_win["dc"] = False
+                self.assertTrue(energia.restaurar_potencia_benchmark(pasta_dados))
+                self.assertFalse(energia.caminho_guarda_sistema_benchmark(pasta_dados).exists())
+                self.assertEqual(estado_win["overlay"], energia.GUID_OVERLAY_EQUILIBRADO_WIN11)
+
+                # A2: `--max-watts` no Windows é recusado explicitamente para não gravar potência falsa no JSON
+                with self.assertRaises(SystemExit):
+                    energia.aplicar_modo_desempenho_maximo_sistema(pasta_dados, teto_opcional_w=93)
+
+    def test_mapa_execucao_unificado_e_grafico_parcial_glimmer(self) -> None:
+        """Verifica as 7 cargas sem duplicação, prévia Engram `max_tokens=1`, Glimmer `4k/8k` e `grafico_readme.py`."""
+        import importlib.util
+
+        spec_rb = importlib.util.spec_from_file_location(
+            "run_benchmarks_unificado",
+            Path(__file__).resolve().parents[1] / "benchmarks" / "run_benchmarks.py",
+        )
+        assert spec_rb is not None and spec_rb.loader is not None
+        rb = importlib.util.module_from_spec(spec_rb)
+        spec_rb.loader.exec_module(rb)
+        args_padrao = rb.criar_parser_cli().parse_args([])
+        self.assertIsNone(args_padrao.version)
+        self.assertEqual(rb.ler_versao_padrao_napkin(), "v3.0.0")
+        self.assertEqual(args_padrao.modes, "fast,normal")
+        with tempfile.TemporaryDirectory() as tmp_sem_toml:
+            with self.assertRaises(SystemExit):
+                rb.ler_versao_padrao_napkin(Path(tmp_sem_toml))
+
+        # 1) Agenda padrão (`fast,normal` nos 4 motores) = 7 cargas (Muse Glimmer 1.5 roda 1 única vez!)
+        agenda_7 = rb.planejar_cargas_execucao(["fast", "normal"], list(rb.ORDEM_EXECUCAO_PADRAO))
+        self.assertEqual(len(agenda_7), 7)
+        self.assertEqual(agenda_7[0], ("muse-glimmer-1.5", "fast", ["fast", "normal"]))
+        self.assertEqual([item[0] for item in agenda_7].count("muse-glimmer-1.5"), 1)
+        self.assertEqual([item[0] for item in agenda_7].count("qwen4-35b-a3b"), 2)
+        self.assertEqual([item[0] for item in agenda_7].count("mistral-5-nano"), 2)
+        self.assertEqual([item[0] for item in agenda_7].count("qwen3.8-flash-next"), 2)
+
+        # Agenda `--modes fast` = 4 cargas
+        agenda_4 = rb.planejar_cargas_execucao(["fast"], list(rb.ORDEM_EXECUCAO_PADRAO))
+        self.assertEqual(len(agenda_4), 4)
+
+        # 2) Contextos por modelo: Muse Glimmer 1.5 só tem 4k e 8k (sem 16k nem 32k); os demais têm 4k, 8k, 16k, 32k
+        self.assertEqual(rb.CONTEXTOS_POR_MODELO["muse-glimmer-1.5"], (4096, 8192))
+        for outro_m in ("qwen3.8-flash-next", "qwen4-35b-a3b", "mistral-5-nano"):
+            self.assertEqual(rb.CONTEXTOS_POR_MODELO[outro_m], (4096, 8192, 16384, 32768))
+        self.assertEqual(rb.MAX_TOKENS_DECODE, 256)
+
+        # 3) Execução ponta a ponta mockada de `medir_carga_modelo` para `qwen4-35b-a3b` (COM Engram) e `muse-glimmer-1.5` (SEM Engram)
+        with tempfile.TemporaryDirectory() as tmp:
+            raiz_falsa = Path(tmp) / "napkin"
+            (raiz_falsa / "benchmarks" / "corpus").mkdir(parents=True)
+            (raiz_falsa / "benchmarks" / "corpus" / "public_domain_scientific_prose.txt").write_text(
+                "relativity light clock frame " * 12000, encoding="utf-8"
+            )
+            (raiz_falsa / "dados" / "residente").mkdir(parents=True)
+            pesos_falso = Path(tmp) / "weights"
+            for mid in rb.ORDEM_EXECUCAO_PADRAO:
+                (pesos_falso / mid).mkdir(parents=True)
+                (raiz_falsa / "dados" / "residente" / f"{mid}.json").write_text(
+                    json.dumps(
+                        {
+                            "identidade_servidor_controle": {"PID": 1234, "criacao_FILETIME": 1},
+                            "sem_npu": False,
+                            "pronto_s": 12.5,
+                            "estado": {"sem_npu": False},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            self.assertEqual(rb.conferir_residente_npu_ativa(raiz_falsa, "qwen4-35b-a3b")["pid"], 1234)
+
+            pedidos_http: list[tuple[int, bool]] = []
+
+            def _http_falso(_url: str, _api: str, texto: str, max_toks: int, *, cache_prompt: bool = False):
+                pedidos_http.append((max_toks, cache_prompt))
+                n_prompt = max(32, len(texto.split()))
+                return {
+                    "prompt_tokens": n_prompt,
+                    "cached_tokens": 0,
+                    "output_tokens": max_toks,
+                    "ttft_s": 0.25,
+                    "prefill_tok_s": 2500.0,
+                    "decode_tok_s": 120.0 if max_toks > 1 else 0.0,
+                    "start": 1.0,
+                    "end": 3.0,
+                }
+
+            class _SrvFalso:
+                def __init__(self, *_a, **_kw):
+                    self.base_url = "http://127.0.0.1:8397/v1"
+                    self.api_id = "mock"
+                    self.tempo_abertura_s = 2.0
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return None
+
+            tel_falsa = rb.MonitorTelemetriaHost(Path(tmp) / "tel.csv")
+            with (
+                mock.patch.object(rb, "carregar_tokenizador_modelo", return_value=(lambda s: [1] * 40000, lambda ids: "w " * len(ids))),
+                mock.patch.object(rb, "parar_residente"),
+                mock.patch.object(rb, "aguardar_cpu_ociosa", return_value=3.0),
+                mock.patch.object(rb, "coletar_memoria_residente", return_value={"alive": True, "free_ram_gib": 80.0}),
+                mock.patch.object(rb, "iniciar_residente_seguro"),
+                mock.patch.object(rb, "ServidorHttpNapkin", _SrvFalso),
+                mock.patch.object(rb, "enviar_pedido_http", side_effect=_http_falso),
+            ):
+                res_q4 = rb.medir_carga_modelo(
+                    raiz_falsa, pesos_falso, Path(tmp) / "logs", "qwen4-35b-a3b",
+                    fast=True, porta=8397, contextos_override=None, telemetria=tel_falsa,
+                )
+                # Qwen4 (com Engram): 1 warmup(16) + 4 prévias(max_tokens=1) + 4 longos(256) + 4 curtos B1(256) + 1 warmup B4(16) + 20 slots B4(256)
+                self.assertEqual([p[0] for p in pedidos_http[:13]], [16, 1, 1, 1, 1, 256, 256, 256, 256, 256, 256, 256, 256])
+                self.assertTrue(all(p[1] is False for p in pedidos_http))
+                self.assertEqual([c["context"] for c in res_q4["contexts"]], [4096, 8192, 16384, 32768])
+
+                pedidos_http.clear()
+                res_gl = rb.medir_carga_modelo(
+                    raiz_falsa, pesos_falso, Path(tmp) / "logs", "muse-glimmer-1.5",
+                    fast=True, porta=8397, contextos_override=None, telemetria=tel_falsa,
+                )
+                # Muse Glimmer 1.5 (sem Engram): ZERO prévia `max_tokens=1`, apenas 2 contextos longos (4k e 8k, 256 tok) + 4 curtos B1 (256 tok)
+                self.assertNotIn(1, [p[0] for p in pedidos_http])
+                self.assertEqual([p[0] for p in pedidos_http[:7]], [16, 256, 256, 256, 256, 256, 256])
+                self.assertEqual([c["context"] for c in res_gl["contexts"]], [4096, 8192])
+
+            # 4) Compatibilidade direta com `benchmarks/grafico_readme.py` quando Glimmer tem apenas `4k` e `8k`
+            import sys
+
+            bench_dir = str(Path(__file__).resolve().parents[1] / "benchmarks")
+            if bench_dir not in sys.path:
+                sys.path.insert(0, bench_dir)
+            import grafico_readme as gr
+
+            doc_teste = {
+                "version": "v3.0.0",
+                "os": "Ubuntu 24.04.5 LTS (Native Linux)",
+                "mode": "--fast",
+                "eco_mode": False,
+                "watts": 93,
+                "code_workload": "pure_code",
+                "models": {
+                    "Qwen3.8-Flash-Next": res_q4,
+                    "Qwen4-35B-A3B": res_q4,
+                    "Mistral 5 Nano": res_q4,
+                    "Muse Glimmer 1.5": res_gl,
+                },
+            }
+            resumos_gr = gr.extrair_resumos_medicoes(doc_teste, Path("results_v3.0.0_linux_93w.json"))
+            tabelas_gr = gr.montar_tabelas(resumos_gr, textos=gr.rotulos_textos(doc_teste))
+            self.assertIn("Pure code", tabelas_gr["writing"])
+            self.assertIn("16k tokens | 2,500 | 2,500 | 2,500 | — |", tabelas_gr["reading"])
+            self.assertIn("32k tokens | 2,500 | 2,500 | 2,500 | — |", tabelas_gr["reading"])
+            png_teste = Path(tmp) / "chart_parcial.png"
+            gerado = gr.desenhar("v3.0.0 (Native Linux)", resumos_gr, textos=gr.rotulos_textos(doc_teste), saida=png_teste)
+            if gerado is not None:
+                self.assertTrue(png_teste.is_file())
+
+            # 5) A15, A16 e A17: preserva SIG_IGN herdado de `nohup` em SIGHUP e recusa reutilizar `--out-dir` com `results_*.json` sem `--overwrite`
+            (raiz_falsa / "pyproject.toml").write_text('[project]\nname = "napkin"\nversion = "3.0.0"\n', encoding="utf-8")
+            pasta_colisao = Path(tmp) / "out_existente"
+            pasta_colisao.mkdir(parents=True)
+            nome_arq_saida = rb.construir_nome_arquivo_saida("v3.0.0", "win" if rb.eh_windows() else "linux", "fast", None)
+            arq_antigo = pasta_colisao / nome_arq_saida
+            arq_antigo.write_text(json.dumps({"version": "v3.0.0", "date": "2026-01-01", "models": {"Old": {}}}), encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx_colisao:
+                rb.principal(
+                    [
+                        "--napkin-root", str(raiz_falsa),
+                        "--weights-dir", str(pesos_falso),
+                        "--out-dir", str(pasta_colisao),
+                        "--no-system-power",
+                        "--skip-doctor",
+                    ]
+                )
+            self.assertIn("already contains benchmark results", str(ctx_colisao.exception))
+            if hasattr(rb.signal, "SIGHUP"):
+                ant_hup = rb.signal.getsignal(rb.signal.SIGHUP)
+                rb.signal.signal(rb.signal.SIGHUP, rb.signal.SIG_IGN)
+                try:
+                    with (
+                        mock.patch.object(rb, "medir_carga_modelo", return_value=res_gl),
+                        mock.patch.object(rb, "parar_residente"),
+                    ):
+                        rc = rb.principal(
+                            [
+                                "--napkin-root", str(raiz_falsa),
+                                "--weights-dir", str(pesos_falso),
+                                "--out-dir", str(pasta_colisao),
+                                "--overwrite",
+                                "--modes", "fast",
+                                "--models", "muse-glimmer-1.5",
+                                "--no-system-power",
+                                "--skip-doctor",
+                            ]
+                        )
+                        self.assertEqual(rc, 0)
+                    # Confirma que SIGHUP permaneceu em SIG_IGN (compatível com `nohup`)
+                    self.assertEqual(rb.signal.getsignal(rb.signal.SIGHUP), rb.signal.SIG_IGN)
+                    # Confirma que `--overwrite` sobrescreveu o MESMO arquivo `nome_arq_saida` sem resquício de `Old` nem data antiga
+                    novo_doc = json.loads(arq_antigo.read_text(encoding="utf-8"))
+                    self.assertNotIn("Old", novo_doc["models"])
+                    self.assertIn("Muse Glimmer 1.5", novo_doc["models"])
+                    self.assertNotEqual(novo_doc["date"], "2026-01-01")
+                finally:
+                    rb.signal.signal(rb.signal.SIGHUP, ant_hup)
+
+
 if __name__ == "__main__":
     unittest.main()

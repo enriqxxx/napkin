@@ -1,5 +1,6 @@
-"""Verificação somente-leitura (`<= 40 W`) e aplicação opcional no host (`--apply-system-power`) para o `--eco-mode`
-dos motores `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Mistral 5 Nano` e `Muse Glimmer 1.5`.
+"""Verificação somente-leitura (`<= 40 W`), aplicação opcional de economia no host (`--apply-system-power`) para o
+`--eco-mode` e aplicação/restauração automática do modo de desempenho máximo do sistema para a suíte oficial de
+benchmarks (`benchmarks/run_benchmarks.py`).
 
 Responsabilidades:
 - por padrão (sem `--apply-system-power`), garantir que o NAPKIN **nunca modifique** limites de potência, perfis de
@@ -10,6 +11,11 @@ Responsabilidades:
   `dados/energia-eco-sistema.json` (sem sobrescrever uma guarda já ativa em co-residência ou após queda), alternar o SO
   para o modo nativo de economia de energia **sem depender de G-Helper no Windows e funcionando em qualquer Linux**, e
   restaurar exatamente o modo anterior quando o último residente `--eco-mode` for descarregado;
+- para a suíte unificada de benchmarks (`aplicar_modo_desempenho_maximo_sistema` / `restaurar_potencia_benchmark`),
+  salvar atomicamente o estado de energia anterior em `dados/energia-benchmark-sistema.json`, detectar e ativar o modo
+  nativo de desempenho/carga máxima da máquina (`Best performance` / `High performance` via `powrprof.dll` no Windows 11;
+  `powerprofilesctl performance` + `platform_profile=performance` + `ppt_*/max_value` + `amdgpu power1_cap_max` no Linux)
+  sem tocar em arquivos do G-Helper, e restaurar integralmente o estado original na saída;
 - no Windows 11 com `--apply-system-power`: usar `powrprof.dll` (`PowerGetActiveScheme`, `PowerSetActiveScheme`,
   `PowerGetActualOverlayScheme`, `PowerSetActiveOverlayScheme`, com fallback em `powercfg.exe`) para ativar o overlay
   `Best power efficiency` sobre `Balanced` (ou o esquema `Power saver` em SKUs sem overlay), sem privilégio de
@@ -58,6 +64,9 @@ NOME_ARQUIVO_GUARDA_SISTEMA_ECO = "energia-eco-sistema.json"
 
 NOME_ARQUIVO_LEASES_SISTEMA_ECO = "leases-eco.json"
 """Registro atômico em `dados/` dos processos `serve` com lease ativo de `--apply-system-power` (`PID + FILETIME`)."""
+
+NOME_ARQUIVO_GUARDA_BENCHMARK = "energia-benchmark-sistema.json"
+"""Arquivo atômico em `dados/` com o modo de energia anterior do SO capturado pela suíte oficial de benchmark."""
 
 _TRAVA_GERENCIADORES_LEASES_ECO = threading.Lock()
 """Trava do cache por pasta de `GerenciadorLeasesEnergia` para `adquirir/liberar_lease_potencia_eco`."""
@@ -1468,3 +1477,850 @@ def liberar_lease_potencia_eco(
     @return bool Verdadeiro quando a transição `N -> 0` restaurou `energia-eco-sistema.json`.
     """
     return _obter_gerenciador_leases_eco(pasta_dados).liberar_lease(modelo_id, identidade)
+
+
+def caminho_guarda_sistema_benchmark(pasta_dados: Path) -> Path:
+    """Devolve o caminho de `energia-benchmark-sistema.json` usado pela suíte oficial de benchmark.
+
+    @param pasta_dados Pasta `dados/` ou `dados/residente/`.
+    @return Path Caminho do arquivo de guarda atômica do estado de energia anterior ao benchmark.
+    """
+    base = pasta_dados.parent if pasta_dados.name == "residente" else pasta_dados
+    return base / NOME_ARQUIVO_GUARDA_BENCHMARK
+
+
+def _ler_plano_desempenho_maximo_windows() -> tuple[bool, str]:
+    """Lê de forma somente-leitura se o Windows 11 já está em modo de desempenho máximo (`Best performance` / `High`).
+
+    @return tuple[bool, str] `(em_desempenho_maximo, descricao_atual)`.
+    @llmdoc Reconhece tanto os esquemas `Ultimate performance` / `High performance` quanto o esquema `Balanced` combinado
+            com o overlay `Best performance` (`ded574b5-45a0-4f42-8737-46345c09c238`) na fonte de alimentação ativa.
+    """
+    powercfg_exe = shutil.which("powercfg") or shutil.which("powercfg.exe") or r"C:\Windows\System32\powercfg.exe"
+    esquema_txt = ""
+    try:
+        res_p = subprocess.run(
+            [powercfg_exe, "/getactivescheme"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+        if res_p.returncode == 0:
+            esquema_txt = res_p.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        esquema_txt = ""
+
+    esquema_low = esquema_txt.lower()
+    if GUID_ESQUEMA_DESEMPENHO_MAXIMO_WINDOWS in esquema_low or "ultimate performance" in esquema_low:
+        return True, esquema_txt or "Ultimate performance"
+    if GUID_ESQUEMA_ALTO_DESEMPENHO_WINDOWS in esquema_low or "high performance" in esquema_low:
+        return True, esquema_txt or "High performance"
+    if GUID_ESQUEMA_ECONOMIA_WINDOWS in esquema_low or "power saver" in esquema_low:
+        return False, esquema_txt or "Power saver"
+
+    em_bateria = _windows_em_bateria()
+    nome_valor_overlay = "ActiveOverlayDcPowerScheme" if em_bateria else "ActiveOverlayAcPowerScheme"
+    fonte_txt = "DC/battery" if em_bateria else "AC"
+    reg_exe = shutil.which("reg") or shutil.which("reg.exe") or r"C:\Windows\System32\reg.exe"
+    overlay_txt = ""
+    try:
+        res_r = subprocess.run(
+            [
+                reg_exe,
+                "query",
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes",
+                "/v",
+                nome_valor_overlay,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+        if res_r.returncode == 0:
+            overlay_txt = res_r.stdout.strip().lower()
+    except (OSError, subprocess.TimeoutExpired):
+        overlay_txt = ""
+
+    if not overlay_txt and os.name == "nt":
+        ov_dll = _powrprof_ler_overlay_windows()
+        if ov_dll:
+            overlay_txt = ov_dll.lower()
+
+    if GUID_OVERLAY_MELHOR_DESEMPENHO_WIN11 in overlay_txt:
+        return True, f"Windows 11 Power Mode ({fonte_txt}): Best performance"
+    if GUID_OVERLAY_MELHOR_EFICIENCIA_WIN11 in overlay_txt:
+        return False, f"Windows 11 Power Mode ({fonte_txt}): Best power efficiency"
+    return False, (esquema_txt or "Balanced")
+
+
+def _inspecionar_limite_ghelper_benchmark_windows() -> int | None:
+    """Inspeciona em modo somente-leitura se `GHelper\\config.json` impõe um teto customizado de potência no Windows.
+
+    @return int | None Teto ativo em Watts configurado no perfil atual do G-Helper (quando `auto_apply_power == 1`),
+            ou `None` quando não há override ativo do G-Helper.
+    @llmdoc Nunca modifica `GHelper\\config.json`. Caso o perfil ativo tenha um limite menor que o maior limite presente
+            no próprio `config.json` (ex.: `85 W` diário vs `93 W` máximo), emite aviso informativo no `stderr`.
+    """
+    appdata = os.environ.get("APPDATA", "")
+    if not appdata:
+        return None
+    caminho_cfg = Path(appdata) / "GHelper" / "config.json"
+    if not caminho_cfg.is_file():
+        return None
+    try:
+        dados_cfg = json.loads(caminho_cfg.read_text(encoding="utf-8"))
+        if not isinstance(dados_cfg, dict):
+            return None
+        modo = dados_cfg.get("performance_mode")
+        if not isinstance(modo, int) or isinstance(modo, bool) or dados_cfg.get(f"auto_apply_power_{modo}") != 1:
+            return None
+        atuais = [
+            int(dados_cfg[ch])
+            for ch in (f"limit_total_{modo}", f"limit_slow_{modo}", f"limit_fast_{modo}")
+            if isinstance(dados_cfg.get(ch), int) and not isinstance(dados_cfg.get(ch), bool) and int(dados_cfg[ch]) > 0
+        ]
+        if not atuais:
+            return None
+        teto_ativo = min(atuais)
+        todos_limites = [
+            int(v)
+            for k, v in dados_cfg.items()
+            if k.startswith(("limit_total_", "limit_slow_", "limit_fast_"))
+            and isinstance(v, int)
+            and not isinstance(v, bool)
+            and 1 <= int(v) <= 500
+        ]
+        maior_conhecido = max(todos_limites) if todos_limites else teto_ativo
+        if teto_ativo < maior_conhecido:
+            with contextlib.suppress(OSError, ValueError):
+                print(
+                    f"napkin: notice: Windows Power Mode is set to maximum performance, while G-Helper profile {modo} "
+                    f"has custom power limits active ({teto_ativo} W < {maior_conhecido} W in {caminho_cfg}). "
+                    "NAPKIN never modifies G-Helper files.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        return teto_ativo
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def _localizar_atributos_ppt_firmware_linux(
+    raiz_firmware: Path = Path("/sys/class/firmware-attributes"),
+) -> list[dict[str, Any]]:
+    """Descobre atributos `ppt_*` (`SPL`/`sPPT`/`fPPT`) expostos pelo driver de firmware no sysfs Linux, com `max_value`.
+
+    @param raiz_firmware Diretório `/sys/class/firmware-attributes` a inspecionar.
+    @return list[dict[str, Any]] Lista ordenada de dicionários `{"nome", "caminho_atual", "atual_w", "max_w"}`.
+    @llmdoc Compatível com `asus-armoury` e demais drivers `firmware-attributes` que expõem `current_value` e `max_value`
+            inteiros em Watts (`1..500 W`).
+    """
+    achados: list[dict[str, Any]] = []
+    if not raiz_firmware.is_dir():
+        return achados
+    nomes_aceitos = ("ppt_pl1_spl", "ppt_pl2_sppt", "ppt_fppt")
+    for pasta_drv in sorted(raiz_firmware.glob("*/attributes")):
+        for nome_attr in nomes_aceitos:
+            pasta_attr = pasta_drv / nome_attr
+            arq_atual = pasta_attr / "current_value"
+            arq_max = pasta_attr / "max_value"
+            if not (arq_atual.is_file() and arq_max.is_file()):
+                continue
+            try:
+                atual_w = int(arq_atual.read_text(encoding="ascii").strip())
+                max_w = int(arq_max.read_text(encoding="ascii").strip())
+            except (OSError, ValueError):
+                continue
+            if 1 <= atual_w <= 500 and 1 <= max_w <= 500:
+                achados.append(
+                    {
+                        "nome": nome_attr,
+                        "caminho_atual": arq_atual,
+                        "atual_w": atual_w,
+                        "max_w": max_w,
+                    }
+                )
+    return achados
+
+
+def _ler_teto_maximo_power1_cap_uw_linux(cap: Path) -> int:
+    """Lê o teto máximo em microwatts suportado por `cap` (`power1_cap_max`, com fallback em `power1_cap_default`).
+
+    @param cap Caminho de `hwmon/hwmon*/power1_cap`.
+    @return int Teto máximo em microwatts (`> 0`), ou `0` quando o driver não expõe teto válido.
+    """
+    for sufixo in ("power1_cap_max", "power1_cap_default"):
+        arq = cap.with_name(sufixo)
+        if arq.is_file():
+            try:
+                val = int(arq.read_text(encoding="ascii").strip())
+                if 1_000_000 <= val <= 500_000_000:
+                    return val
+            except (OSError, ValueError):
+                continue
+    return 0
+
+
+def aplicar_modo_desempenho_maximo_sistema(
+    pasta_dados: Path,
+    *,
+    teto_opcional_w: int | None = None,
+    raiz_drm: Path = Path("/sys/class/drm"),
+    raiz_kfd: Path = Path("/sys/class/kfd/kfd/topology/nodes"),
+    raiz_firmware: Path = Path("/sys/class/firmware-attributes"),
+    caminho_perfil_acpi: Path = Path("/sys/firmware/acpi/platform_profile"),
+) -> dict[str, Any]:
+    """Detecta e aplica o modo de desempenho/carga máxima da máquina no início do benchmark, salvando guarda atômica.
+
+    @param pasta_dados Pasta `dados/` ou `dados/residente/` onde `energia-benchmark-sistema.json` será gravado.
+    @param teto_opcional_w Teto opcional em Watts solicitado pelo usuário (`None` = usa 100% da carga máxima do hardware).
+    @param raiz_drm Raiz `/sys/class/drm` no Linux.
+    @param raiz_kfd Raiz `/sys/class/kfd/kfd/topology/nodes` no Linux.
+    @param raiz_firmware Raiz `/sys/class/firmware-attributes` no Linux.
+    @param caminho_perfil_acpi Caminho `/sys/firmware/acpi/platform_profile` no Linux.
+    @return dict[str, Any] Metadados `{"watts": int | None, "descricao": str, "alterou_sistema": bool}`.
+    @throws SystemExit Se existir guarda eco ativa, guarda de benchmark corrompida/de outra plataforma, ou se o SO
+            impedir a ativação do modo de desempenho máximo.
+    @llmdoc Simétrico a `aplicar_modo_economia_sistema`: nunca toca em arquivos do G-Helper; no Windows 11 usa
+            `powrprof.dll` (`Best performance` overlay ou `Ultimate`/`High performance`); no Linux ativa
+            `powerprofilesctl performance` + `platform_profile=performance` antes de elevar `ppt_*` (`max_value`) e
+            `amdgpu power1_cap` (`power1_cap_max`, limitado pelo teto de `ppt_*` do chassi quando ambos existem).
+    """
+    if teto_opcional_w is not None and int(teto_opcional_w) < 1:
+        raise SystemExit(f"Benchmark optional power ceiling must be >= 1 W, got {teto_opcional_w} W")
+
+    guarda_eco = caminho_guarda_sistema_eco(pasta_dados)
+    if guarda_eco.exists():
+        raise SystemExit(
+            f"Refused to apply maximum benchmark power while eco power guard {guarda_eco} is active. "
+            "Unload any --eco-mode residents first ('napkin resident --stop')."
+        )
+
+    guarda = caminho_guarda_sistema_benchmark(pasta_dados)
+    plat_esperada = "windows" if eh_windows() else "linux"
+    guarda_existente: dict[str, Any] | None = None
+    if guarda.exists():
+        try:
+            lido = json.loads(guarda.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as erro:
+            raise SystemExit(
+                f"Benchmark power manager refused to overwrite unreadable power guard {guarda}: {erro}. "
+                f"Restore your system power settings and fix or remove {guarda} before retrying."
+            ) from None
+        if not isinstance(lido, dict) or lido.get("plataforma") != plat_esperada:
+            raise SystemExit(
+                f"Benchmark power manager found invalid or cross-platform power guard {guarda} "
+                f"(expected platform '{plat_esperada}'). Restore your system power settings and remove {guarda}."
+            )
+        guarda_existente = lido
+
+    if eh_windows():
+        if teto_opcional_w is not None:
+            raise SystemExit(
+                "--max-watts / --watts is not supported on Windows because Windows Power Mode ('powrprof.dll') does "
+                "not enforce a numeric APU watt cap; omit --max-watts to run with Windows 'Best performance'."
+            )
+        ja_em_max, desc_atual = _ler_plano_desempenho_maximo_windows()
+        watts_ghelper = _inspecionar_limite_ghelper_benchmark_windows()
+        if ja_em_max and guarda_existente is None:
+            print(f"Benchmark maximum system power already active: {desc_atual}", flush=True)
+            return {
+                "watts": watts_ghelper,
+                "descricao": desc_atual,
+                "alterou_sistema": False,
+            }
+
+        em_bateria_atual = bool(_windows_em_bateria())
+        fonte_chave = "dc" if em_bateria_atual else "ac"
+        esquema_ativo_agora = _powrprof_ler_esquema_windows()
+        esquema_ant = (
+            str(guarda_existente["esquema_anterior_guid"])
+            if guarda_existente and guarda_existente.get("esquema_anterior_guid")
+            else esquema_ativo_agora
+        )
+        overlay_lido_agora = _powrprof_ler_overlay_windows()
+        overlays_salvos: dict[str, str] = {}
+        if guarda_existente is not None:
+            if isinstance(guarda_existente.get("overlays_anteriores"), dict):
+                overlays_salvos = {
+                    str(k): str(v)
+                    for k, v in guarda_existente["overlays_anteriores"].items()
+                    if k in ("ac", "dc") and isinstance(v, str) and v
+                }
+            elif isinstance(guarda_existente.get("overlay_anterior_guid"), str) and guarda_existente["overlay_anterior_guid"]:
+                f_ant = "dc" if bool(guarda_existente.get("em_bateria_anterior", em_bateria_atual)) else "ac"
+                overlays_salvos[f_ant] = str(guarda_existente["overlay_anterior_guid"])
+        overlay_ant: str | None = overlays_salvos.get(fonte_chave, overlay_lido_agora)
+        if not esquema_ant:
+            raise SystemExit(
+                "Benchmark power manager could not read the active Windows power scheme GUID (powrprof.dll / powercfg)."
+            )
+
+        criou_guarda = guarda_existente is None
+        adicionou_fonte_guarda = False
+        if criou_guarda:
+            if overlay_ant is not None:
+                overlays_salvos[fonte_chave] = overlay_ant
+            _gravar_guarda_atomica(
+                guarda,
+                {
+                    "plataforma": "windows",
+                    "esquema_anterior_guid": esquema_ant,
+                    "overlay_anterior_guid": overlay_ant,
+                    "em_bateria_anterior": em_bateria_atual,
+                    "overlays_anteriores": overlays_salvos,
+                    "descricao_anterior": desc_atual,
+                },
+            )
+        elif (
+            not ja_em_max
+            and (
+                (overlay_ant is not None and fonte_chave not in overlays_salvos)
+                or not guarda_existente.get("esquema_anterior_guid")
+            )
+        ):
+            if overlay_ant is not None and fonte_chave not in overlays_salvos:
+                overlays_salvos[fonte_chave] = overlay_ant
+            dados_atualizados = dict(guarda_existente)
+            dados_atualizados["esquema_anterior_guid"] = esquema_ant
+            dados_atualizados["overlays_anteriores"] = dict(overlays_salvos)
+            if overlay_ant is not None and not dados_atualizados.get("overlay_anterior_guid"):
+                dados_atualizados["overlay_anterior_guid"] = overlay_ant
+                dados_atualizados["em_bateria_anterior"] = em_bateria_atual
+            _gravar_guarda_atomica(guarda, dados_atualizados)
+            adicionou_fonte_guarda = True
+
+        aplicou_win = False
+        desc_pos = desc_atual
+        try:
+            if overlay_ant is not None:
+                esquema_base_ok = (
+                    (esquema_ativo_agora is not None and esquema_ativo_agora.lower() == GUID_ESQUEMA_EQUILIBRADO_WINDOWS)
+                    or _powrprof_definir_esquema_windows(GUID_ESQUEMA_EQUILIBRADO_WINDOWS)
+                )
+                if esquema_base_ok and _powrprof_definir_overlay_windows(GUID_OVERLAY_MELHOR_DESEMPENHO_WIN11):
+                    ok_pos, desc_pos = _ler_plano_desempenho_maximo_windows()
+                    if ok_pos:
+                        aplicou_win = True
+            if not aplicou_win:
+                for guid_cand in (GUID_ESQUEMA_DESEMPENHO_MAXIMO_WINDOWS, GUID_ESQUEMA_ALTO_DESEMPENHO_WINDOWS):
+                    if _powrprof_definir_esquema_windows(guid_cand):
+                        ok_pos, desc_pos = _ler_plano_desempenho_maximo_windows()
+                        if ok_pos:
+                            aplicou_win = True
+                            break
+        except BaseException:
+            if criou_guarda:
+                restaurar_potencia_benchmark(pasta_dados)
+            elif adicionou_fonte_guarda and guarda_existente is not None:
+                with contextlib.suppress(OSError):
+                    _gravar_guarda_atomica(guarda, guarda_existente)
+            raise
+
+        if not aplicou_win:
+            if criou_guarda:
+                restaurar_potencia_benchmark(pasta_dados)
+            elif adicionou_fonte_guarda and guarda_existente is not None:
+                with contextlib.suppress(OSError):
+                    _gravar_guarda_atomica(guarda, guarda_existente)
+            raise SystemExit(
+                f"Benchmark power manager failed to switch Windows 11 from '{desc_atual}' to maximum performance mode "
+                "('Best performance' / 'High performance')."
+            )
+
+        print(
+            f"Benchmark maximum system power applied: {desc_pos} "
+            f"(previous mode saved to {guarda.name} and will be restored on exit)",
+            flush=True,
+        )
+        return {
+            "watts": watts_ghelper,
+            "descricao": desc_pos,
+            "alterou_sistema": True,
+        }
+
+    # Linux: descobre perfil atual (`powerprofilesctl` / `platform_profile`), atributos `ppt_*` do chassi e `power1_cap_max`.
+    perfil_ppd_atual = _ler_perfil_powerprofilesctl_linux()
+    perfil_acpi_atual: str | None = None
+    if caminho_perfil_acpi.is_file():
+        try:
+            perfil_acpi_atual = caminho_perfil_acpi.read_text(encoding="ascii", errors="replace").strip().lower()
+        except OSError:
+            perfil_acpi_atual = None
+
+    atributos_ppt = _localizar_atributos_ppt_firmware_linux(raiz_firmware=raiz_firmware)
+    teto_ppt_chassi_w: int | None = min(a["max_w"] for a in atributos_ppt) if atributos_ppt else None
+    if teto_opcional_w is not None and teto_ppt_chassi_w is not None:
+        alvo_ppt_w: int | None = min(int(teto_opcional_w), teto_ppt_chassi_w)
+    elif teto_ppt_chassi_w is not None:
+        alvo_ppt_w = teto_ppt_chassi_w
+    else:
+        alvo_ppt_w = None
+
+    cap = _localizar_power1_cap_linux(raiz_drm=raiz_drm, raiz_kfd=raiz_kfd)
+    if teto_opcional_w is not None and not atributos_ppt and cap is None:
+        raise SystemExit(
+            f"--max-watts {int(teto_opcional_w)} requested on Linux, but neither firmware PPT attributes nor amdgpu "
+            "power1_cap is exposed by the kernel to enforce a numeric watt cap."
+        )
+    atual_uw = 0
+    max_cap_uw = 0
+    alvo_cap_uw = 0
+    if cap is not None:
+        try:
+            atual_uw = int(cap.read_text(encoding="ascii").strip())
+        except (OSError, ValueError):
+            atual_uw = 0
+        max_cap_uw = _ler_teto_maximo_power1_cap_uw_linux(cap)
+        base_alvo_w: int | None = None
+        if max_cap_uw > 0:
+            base_alvo_w = max(1, round(max_cap_uw / 1_000_000.0))
+        if teto_ppt_chassi_w is not None:
+            base_alvo_w = min(base_alvo_w, teto_ppt_chassi_w) if base_alvo_w is not None else teto_ppt_chassi_w
+        if teto_opcional_w is not None:
+            base_alvo_w = min(base_alvo_w, int(teto_opcional_w)) if base_alvo_w is not None else int(teto_opcional_w)
+        if base_alvo_w is not None:
+            alvo_cap_uw = _calcular_alvo_uw_power1_cap(cap, base_alvo_w)
+            if max_cap_uw > 0:
+                alvo_cap_uw = min(alvo_cap_uw, max_cap_uw)
+
+    escolhas_acpi: list[str] = []
+    if caminho_perfil_acpi.is_file():
+        arq_esc = caminho_perfil_acpi.with_name("platform_profile_choices")
+        if arq_esc.is_file():
+            try:
+                escolhas_acpi = arq_esc.read_text(encoding="ascii", errors="replace").strip().lower().split()
+            except OSError:
+                escolhas_acpi = []
+    acpi_suporta_perf = (not escolhas_acpi) or ("performance" in escolhas_acpi)
+
+    ppd_ja_max = (perfil_ppd_atual is None) or (perfil_ppd_atual == "performance")
+    acpi_ja_max = (perfil_acpi_atual is None) or (not acpi_suporta_perf) or (perfil_acpi_atual == "performance")
+    ppt_ja_max = (not atributos_ppt) or all(
+        a["atual_w"] == (min(a["max_w"], int(teto_opcional_w)) if teto_opcional_w is not None else a["max_w"])
+        for a in atributos_ppt
+    )
+    cap_ja_max = (cap is None) or (alvo_cap_uw <= 0) or (atual_uw == alvo_cap_uw)
+    tem_algum_canal = (
+        (perfil_ppd_atual is not None)
+        or (perfil_acpi_atual is not None)
+        or bool(atributos_ppt)
+        or (cap is not None and (atual_uw > 0 or alvo_cap_uw > 0))
+    )
+
+    if guarda_existente is None and tem_algum_canal and ppd_ja_max and acpi_ja_max and ppt_ja_max and cap_ja_max:
+        watts_atuais: int | None = None
+        if atributos_ppt:
+            watts_atuais = min(int(a["atual_w"]) for a in atributos_ppt)
+        if atual_uw > 0:
+            w_c = max(1, round(atual_uw / 1_000_000.0))
+            watts_atuais = min(watts_atuais, w_c) if watts_atuais is not None else w_c
+        partes_ja: list[str] = []
+        if perfil_ppd_atual == "performance":
+            partes_ja.append("powerprofilesctl='performance'")
+        elif perfil_acpi_atual == "performance":
+            partes_ja.append("platform_profile='performance'")
+        if watts_atuais is not None:
+            partes_ja.append(f"{watts_atuais} W")
+        desc_ja = ", ".join(partes_ja) or "maximum performance"
+        print(f"Benchmark maximum system power already active: {desc_ja}", flush=True)
+        return {"watts": watts_atuais, "descricao": desc_ja, "alterou_sistema": False}
+
+    # Salva TODOS os atributos `ppt_*` e `power1_cap` presentes antes de qualquer mutação, pois restaurar
+    # `platform_profile` na saída pode redefinir no EC mesmo atributos que já coincidiam com `alvo` no início (A8).
+    dados_guarda_lnx: dict[str, Any] = (
+        dict(guarda_existente) if guarda_existente is not None else {"plataforma": "linux"}
+    )
+    criou_guarda_lnx = False
+    completou_guarda_lnx = False
+    campos_novos_lnx: set[str] = set()
+    if "perfil_ppd_anterior" not in dados_guarda_lnx and perfil_ppd_atual and perfil_ppd_atual != "performance":
+        dados_guarda_lnx["perfil_ppd_anterior"] = perfil_ppd_atual
+        campos_novos_lnx.add("ppd")
+    if (
+        "perfil_acpi_anterior" not in dados_guarda_lnx
+        and perfil_acpi_atual
+        and acpi_suporta_perf
+        and perfil_acpi_atual != "performance"
+    ):
+        dados_guarda_lnx["perfil_acpi_anterior"] = perfil_acpi_atual
+        dados_guarda_lnx["caminho_perfil_acpi"] = str(caminho_perfil_acpi)
+        campos_novos_lnx.add("acpi")
+    if "atributos_ppt_anteriores" not in dados_guarda_lnx and atributos_ppt:
+        dados_guarda_lnx["atributos_ppt_anteriores"] = [
+            {"caminho": str(a["caminho_atual"]), "watts_anterior": int(a["atual_w"])}
+            for a in atributos_ppt
+        ]
+        campos_novos_lnx.add("ppt")
+    if "microwatts_anterior" not in dados_guarda_lnx and cap is not None and atual_uw > 0:
+        dados_guarda_lnx["microwatts_anterior"] = atual_uw
+        dados_guarda_lnx["caminho_power1_cap"] = str(cap)
+        campos_novos_lnx.add("cap")
+
+    if guarda_existente is None:
+        if len(dados_guarda_lnx) > 1:
+            _gravar_guarda_atomica(guarda, dados_guarda_lnx)
+            criou_guarda_lnx = True
+    elif campos_novos_lnx:
+        _gravar_guarda_atomica(guarda, dados_guarda_lnx)
+        completou_guarda_lnx = True
+
+    acoes_aplicadas: list[str] = []
+    watts_efetivos: int | None = None
+    try:
+        # 1) Ativa `performance` via `powerprofilesctl` / `platform_profile` ANTES de gravar PPT e `power1_cap`.
+        if (
+            perfil_ppd_atual is not None
+            and perfil_ppd_atual != "performance"
+            and _definir_perfil_powerprofilesctl_linux("performance")
+        ):
+            acoes_aplicadas.append("powerprofilesctl='performance'")
+            if caminho_perfil_acpi.is_file():
+                with contextlib.suppress(OSError):
+                    perfil_acpi_atual = caminho_perfil_acpi.read_text(encoding="ascii", errors="replace").strip().lower()
+
+        if (
+            perfil_acpi_atual is not None
+            and acpi_suporta_perf
+            and perfil_acpi_atual != "performance"
+            and caminho_perfil_acpi.is_file()
+        ):
+            with contextlib.suppress(OSError):
+                caminho_perfil_acpi.write_text("performance\n", encoding="ascii")
+                perfil_acpi_atual = caminho_perfil_acpi.read_text(encoding="ascii", errors="replace").strip().lower()
+                if perfil_acpi_atual == "performance":
+                    acoes_aplicadas.append("platform_profile='performance'")
+
+        # 2) Eleva TODOS os atributos `ppt_*` do firmware (`SPL`/`sPPT`/`fPPT`) ao `max_value` do chassi, falhando
+        # explicitamente caso algum atributo recuse a escrita ou fique abaixo do alvo (A7).
+        ppts_confirmados: list[int] = []
+        falhas_ppt: list[str] = []
+        mudou_algum_ppt = False
+        for attr in atributos_ppt:
+            alvo_attr_w = min(attr["max_w"], int(teto_opcional_w)) if teto_opcional_w is not None else attr["max_w"]
+            arq_p: Path = attr["caminho_atual"]
+            erro_escrita_ppt: str | None = None
+            try:
+                atual_p = int(arq_p.read_text(encoding="ascii").strip())
+            except (OSError, ValueError):
+                atual_p = attr["atual_w"]
+            if atual_p != alvo_attr_w:
+                try:
+                    arq_p.write_text(f"{alvo_attr_w}\n", encoding="ascii")
+                    atual_p = int(arq_p.read_text(encoding="ascii").strip())
+                    mudou_algum_ppt = True
+                except (OSError, ValueError) as erro_p:
+                    erro_escrita_ppt = str(erro_p)
+            if atual_p != alvo_attr_w:
+                detalhe_p = f" ({erro_escrita_ppt})" if erro_escrita_ppt else ""
+                falhas_ppt.append(f"{attr['nome']} remained at {atual_p} W != target {alvo_attr_w} W on {arq_p}{detalhe_p}")
+            else:
+                ppts_confirmados.append(atual_p)
+        if falhas_ppt:
+            raise SystemExit(
+                f"Benchmark power manager could not set Linux firmware PPT limits ({'; '.join(falhas_ppt)}). "
+                "Run with sudo to grant write access to /sys/class/firmware-attributes."
+            )
+        if ppts_confirmados:
+            watts_efetivos = min(ppts_confirmados)
+            if mudou_algum_ppt or attr["atual_w"] != watts_efetivos:
+                acoes_aplicadas.append(f"firmware_ppt={watts_efetivos} W")
+
+        # 3) Re-lê e eleva `amdgpu power1_cap` ao máximo da APU (respeitando o teto do chassi `teto_ppt_chassi_w`).
+        erro_cap_txt: str | None = None
+        if cap is not None:
+            try:
+                atual_uw = int(cap.read_text(encoding="ascii").strip())
+            except (OSError, ValueError):
+                atual_uw = 0
+            if alvo_cap_uw > 0 and atual_uw != alvo_cap_uw:
+                try:
+                    cap.write_text(f"{alvo_cap_uw}\n", encoding="ascii")
+                    atual_uw = int(cap.read_text(encoding="ascii").strip())
+                    if atual_uw == alvo_cap_uw:
+                        acoes_aplicadas.append(f"power1_cap={atual_uw // 1_000_000} W")
+                except (OSError, ValueError) as erro_c:
+                    erro_cap_txt = str(erro_c)
+            if alvo_cap_uw > 0 and atual_uw != alvo_cap_uw:
+                suf_c = f" ({erro_cap_txt})" if erro_cap_txt else ""
+                raise SystemExit(
+                    f"Benchmark power manager could not set APU power1_cap to {alvo_cap_uw / 1_000_000.0:.1f} W "
+                    f"(remained at {atual_uw / 1_000_000.0:.1f} W on {cap}{suf_c}). Run with sudo."
+                )
+            if atual_uw > 0:
+                w_cap = max(1, round(atual_uw / 1_000_000.0))
+                watts_efetivos = min(watts_efetivos, w_cap) if watts_efetivos is not None else w_cap
+
+        perfil_ppd_pos = _ler_perfil_powerprofilesctl_linux()
+        em_perf_pos = (
+            perfil_ppd_pos == "performance"
+            or perfil_acpi_atual == "performance"
+            or (cap is not None and alvo_cap_uw > 0 and atual_uw == alvo_cap_uw)
+            or (bool(atributos_ppt) and len(ppts_confirmados) == len(atributos_ppt))
+        )
+        if not em_perf_pos:
+            raise SystemExit(
+                "Benchmark power manager could not switch Linux to maximum performance mode "
+                "(neither 'powerprofilesctl', writable '/sys/firmware/acpi/platform_profile', nor writable 'power1_cap' is available). "
+                "Run with sudo or install power-profiles-daemon ('powerprofilesctl')."
+            )
+    except BaseException:
+        if criou_guarda_lnx:
+            restaurar_potencia_benchmark(pasta_dados)
+        elif completou_guarda_lnx and guarda_existente is not None:
+            if "ppd" in campos_novos_lnx and isinstance(dados_guarda_lnx.get("perfil_ppd_anterior"), str):
+                _definir_perfil_powerprofilesctl_linux(str(dados_guarda_lnx["perfil_ppd_anterior"]))
+            if (
+                "acpi" in campos_novos_lnx
+                and caminho_perfil_acpi.is_file()
+                and isinstance(dados_guarda_lnx.get("perfil_acpi_anterior"), str)
+            ):
+                with contextlib.suppress(OSError):
+                    caminho_perfil_acpi.write_text(f"{dados_guarda_lnx['perfil_acpi_anterior']}\n", encoding="ascii")
+            if "ppt" in campos_novos_lnx and isinstance(dados_guarda_lnx.get("atributos_ppt_anteriores"), list):
+                for item_p in dados_guarda_lnx["atributos_ppt_anteriores"]:
+                    if isinstance(item_p, dict) and isinstance(item_p.get("caminho"), str) and isinstance(item_p.get("watts_anterior"), int):
+                        with contextlib.suppress(OSError):
+                            Path(item_p["caminho"]).write_text(f"{item_p['watts_anterior']}\n", encoding="ascii")
+            if "cap" in campos_novos_lnx and cap is not None and isinstance(dados_guarda_lnx.get("microwatts_anterior"), int):
+                with contextlib.suppress(OSError):
+                    cap.write_text(f"{dados_guarda_lnx['microwatts_anterior']}\n", encoding="ascii")
+            with contextlib.suppress(OSError):
+                _gravar_guarda_atomica(guarda, guarda_existente)
+        raise
+
+    if not acoes_aplicadas and criou_guarda_lnx:
+        guarda.unlink(missing_ok=True)
+        criou_guarda_lnx = False
+
+    resumo_acoes = ", ".join(acoes_aplicadas) if acoes_aplicadas else "verified active maximum performance profile"
+    if guarda.exists():
+        print(
+            f"Benchmark maximum system power applied: {resumo_acoes} "
+            f"(previous mode saved to {guarda.name} and will be restored on exit)",
+            flush=True,
+        )
+    else:
+        print(f"Benchmark maximum system power verified: {resumo_acoes}", flush=True)
+    return {
+        "watts": watts_efetivos,
+        "descricao": resumo_acoes,
+        "alterou_sistema": bool(acoes_aplicadas),
+    }
+
+
+def restaurar_potencia_benchmark(pasta_dados: Path | None = None) -> bool:
+    """Restaura o estado de energia anterior do SO salvo por `aplicar_modo_desempenho_maximo_sistema`.
+
+    @param pasta_dados Pasta `dados/` ou `dados/residente/`.
+    @return bool Verdadeiro quando `energia-benchmark-sistema.json` existia e foi restaurado por completo.
+    @llmdoc Simétrico a `restaurar_potencia_eco`: restaura `powerprofilesctl` / `platform_profile` antes de restaurar
+            `atributos_ppt_anteriores` e `power1_cap` (evitando que a troca de perfil do EC sobrescreva os Watts), e
+            retém na guarda atômica apenas os campos ainda pendentes em caso de falha parcial.
+    """
+    if pasta_dados is None:
+        return False
+    guarda = caminho_guarda_sistema_benchmark(pasta_dados)
+    if not guarda.exists():
+        return False
+
+    try:
+        dados = json.loads(guarda.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as erro:
+        with contextlib.suppress(OSError, ValueError):
+            print(
+                f"napkin: warning: could not read {guarda} while restoring benchmark system power mode: {erro}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return False
+
+    plat_esperada = "windows" if eh_windows() else "linux"
+    if not isinstance(dados, dict) or dados.get("plataforma") != plat_esperada:
+        with contextlib.suppress(OSError, ValueError):
+            print(
+                f"napkin: warning: retained benchmark power guard {guarda} because its platform "
+                f"({dados.get('plataforma') if isinstance(dados, dict) else type(dados).__name__!r}) "
+                f"does not match current platform '{plat_esperada}'.",
+                file=sys.stderr,
+                flush=True,
+            )
+        return False
+
+    erros_rest: list[str] = []
+    detalhes_rest: list[str] = []
+    dados_pendentes: dict[str, Any] = dict(dados)
+
+    if plat_esperada == "windows":
+        fonte_atual = "dc" if _windows_em_bateria() else "ac"
+        overlays_map: dict[str, str] = {}
+        if isinstance(dados.get("overlays_anteriores"), dict):
+            overlays_map = {
+                str(k): str(v)
+                for k, v in dados["overlays_anteriores"].items()
+                if k in ("ac", "dc") and isinstance(v, str) and v
+            }
+        elif isinstance(dados.get("overlay_anterior_guid"), str) and dados["overlay_anterior_guid"]:
+            f_salva = (
+                ("dc" if bool(dados["em_bateria_anterior"]) else "ac")
+                if "em_bateria_anterior" in dados
+                else fonte_atual
+            )
+            overlays_map[f_salva] = str(dados["overlay_anterior_guid"])
+
+        if fonte_atual in overlays_map:
+            ov_ant = overlays_map[fonte_atual]
+            esq_agora = _powrprof_ler_esquema_windows()
+            ok_base = (
+                (esq_agora is not None and esq_agora.lower() == GUID_ESQUEMA_EQUILIBRADO_WINDOWS)
+                or _powrprof_definir_esquema_windows(GUID_ESQUEMA_EQUILIBRADO_WINDOWS)
+            )
+            if not ok_base:
+                erros_rest.append("failed to activate Windows Balanced scheme before restoring power overlay")
+            elif _powrprof_definir_overlay_windows(ov_ant):
+                detalhes_rest.append(f"overlay({fonte_atual.upper()})={ov_ant}")
+                overlays_map.pop(fonte_atual, None)
+            else:
+                erros_rest.append(f"failed to restore Windows {fonte_atual.upper()} power overlay {ov_ant}")
+
+        for outra_fonte, ov_pend in overlays_map.items():
+            if outra_fonte != fonte_atual:
+                erros_rest.append(
+                    f"cannot restore Windows {outra_fonte.upper()} power overlay ({ov_pend}) "
+                    f"while running on {fonte_atual.upper()} power"
+                )
+
+        if overlays_map:
+            dados_pendentes["overlays_anteriores"] = dict(overlays_map)
+            prim_f, prim_ov = next(iter(overlays_map.items()))
+            dados_pendentes["overlay_anterior_guid"] = prim_ov
+            dados_pendentes["em_bateria_anterior"] = prim_f == "dc"
+        else:
+            dados_pendentes.pop("overlays_anteriores", None)
+            dados_pendentes.pop("overlay_anterior_guid", None)
+            dados_pendentes.pop("em_bateria_anterior", None)
+
+        esq_ant = dados.get("esquema_anterior_guid")
+        if isinstance(esq_ant, str) and esq_ant:
+            if _powrprof_definir_esquema_windows(esq_ant):
+                detalhes_rest.append(f"scheme={esq_ant}")
+                if not overlays_map:
+                    dados_pendentes.pop("esquema_anterior_guid", None)
+            else:
+                erros_rest.append(f"failed to restore Windows power scheme {esq_ant}")
+    else:
+        ppd_ant = dados.get("perfil_ppd_anterior")
+        if isinstance(ppd_ant, str) and ppd_ant:
+            if _definir_perfil_powerprofilesctl_linux(ppd_ant) or _ler_perfil_powerprofilesctl_linux() == ppd_ant.lower():
+                detalhes_rest.append(f"powerprofilesctl='{ppd_ant}'")
+                dados_pendentes.pop("perfil_ppd_anterior", None)
+            else:
+                erros_rest.append(f"failed to restore powerprofilesctl profile '{ppd_ant}'")
+
+        acpi_ant = dados.get("perfil_acpi_anterior")
+        arq_acpi_str = dados.get("caminho_perfil_acpi")
+        if isinstance(acpi_ant, str) and acpi_ant and isinstance(arq_acpi_str, str) and arq_acpi_str:
+            arq_acpi = Path(arq_acpi_str)
+            if not arq_acpi.is_file():
+                erros_rest.append(f"missing ACPI profile path {arq_acpi}")
+            else:
+                ja_acpi = False
+                with contextlib.suppress(OSError):
+                    ja_acpi = arq_acpi.read_text(encoding="ascii", errors="replace").strip().lower() == acpi_ant.lower()
+                if ja_acpi:
+                    detalhes_rest.append(f"platform_profile='{acpi_ant}'")
+                    dados_pendentes.pop("perfil_acpi_anterior", None)
+                    dados_pendentes.pop("caminho_perfil_acpi", None)
+                else:
+                    try:
+                        arq_acpi.write_text(f"{acpi_ant}\n", encoding="ascii")
+                        detalhes_rest.append(f"platform_profile='{acpi_ant}'")
+                        dados_pendentes.pop("perfil_acpi_anterior", None)
+                        dados_pendentes.pop("caminho_perfil_acpi", None)
+                    except OSError as erro:
+                        erros_rest.append(f"failed to restore {arq_acpi}: {erro}")
+
+        lista_ppt = dados.get("atributos_ppt_anteriores")
+        if isinstance(lista_ppt, list) and lista_ppt:
+            pendentes_ppt: list[dict[str, Any]] = []
+            for item_p in lista_ppt:
+                if not (
+                    isinstance(item_p, dict)
+                    and isinstance(item_p.get("caminho"), str)
+                    and item_p["caminho"]
+                    and isinstance(item_p.get("watts_anterior"), int)
+                    and item_p["watts_anterior"] > 0
+                ):
+                    continue
+                arq_ppt = Path(item_p["caminho"])
+                w_ant = int(item_p["watts_anterior"])
+                if not arq_ppt.is_file():
+                    erros_rest.append(f"missing firmware PPT path {arq_ppt}")
+                    pendentes_ppt.append(item_p)
+                    continue
+                ja_ppt = False
+                with contextlib.suppress(OSError, ValueError):
+                    ja_ppt = int(arq_ppt.read_text(encoding="ascii").strip()) == w_ant
+                if ja_ppt:
+                    detalhes_rest.append(f"{arq_ppt.parent.name}={w_ant} W")
+                else:
+                    try:
+                        arq_ppt.write_text(f"{w_ant}\n", encoding="ascii")
+                        detalhes_rest.append(f"{arq_ppt.parent.name}={w_ant} W")
+                    except OSError as erro:
+                        erros_rest.append(f"failed to restore {arq_ppt}: {erro}")
+                        pendentes_ppt.append(item_p)
+            if pendentes_ppt:
+                dados_pendentes["atributos_ppt_anteriores"] = pendentes_ppt
+            else:
+                dados_pendentes.pop("atributos_ppt_anteriores", None)
+
+        uw_ant = dados.get("microwatts_anterior")
+        arq_cap_str = dados.get("caminho_power1_cap")
+        if isinstance(uw_ant, int) and uw_ant > 0 and isinstance(arq_cap_str, str) and arq_cap_str:
+            arq_cap = Path(arq_cap_str)
+            if not arq_cap.is_file():
+                erros_rest.append(f"missing power1_cap path {arq_cap}")
+            else:
+                ja_cap = False
+                with contextlib.suppress(OSError, ValueError):
+                    ja_cap = int(arq_cap.read_text(encoding="ascii").strip()) == uw_ant
+                if ja_cap:
+                    detalhes_rest.append(f"power1_cap={uw_ant // 1_000_000} W")
+                    dados_pendentes.pop("microwatts_anterior", None)
+                    dados_pendentes.pop("caminho_power1_cap", None)
+                else:
+                    try:
+                        arq_cap.write_text(f"{uw_ant}\n", encoding="ascii")
+                        detalhes_rest.append(f"power1_cap={uw_ant // 1_000_000} W")
+                        dados_pendentes.pop("microwatts_anterior", None)
+                        dados_pendentes.pop("caminho_power1_cap", None)
+                    except OSError as erro:
+                        erros_rest.append(f"failed to restore {arq_cap}: {erro}")
+
+    if not erros_rest and not detalhes_rest:
+        erros_rest.append("benchmark power guard contains no restorable state fields")
+
+    if erros_rest:
+        if detalhes_rest:
+            with contextlib.suppress(OSError):
+                _gravar_guarda_atomica(guarda, dados_pendentes)
+        parcial_txt = f" (restored so far: {', '.join(detalhes_rest)})" if detalhes_rest else ""
+        with contextlib.suppress(OSError, ValueError):
+            print(
+                f"napkin: warning: incomplete restoration of previous system power profile from {guarda}"
+                f"{parcial_txt}: {'; '.join(erros_rest)}. Guard retained for retry.",
+                file=sys.stderr,
+                flush=True,
+            )
+        return False
+
+    guarda.unlink(missing_ok=True)
+    resumo = ", ".join(detalhes_rest)
+    with contextlib.suppress(OSError, ValueError):
+        print(f"Restored previous system power profile ({resumo}).", flush=True)
+    return True

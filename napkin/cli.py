@@ -1939,7 +1939,7 @@ def serve(argumentos: argparse.Namespace) -> int:
             menu (`escolher_modelo_servido`); num terminal interativo, o menu pergunta ainda as vagas (sem `--slots` nem
             `--context`) e o KV cache (sem `--kv-cache`). Com `--lemonade`, ativa automaticamente
             `--stop-resident-on-exit`, mantém bind `127.0.0.1` por padrão e aceita `--auto-pull` para baixar pesos/motor
-            ausentes antes da carga. `--engine-config`, `--simulated` e `--dry-run` são do servidor de um motor só
+            ausentes antes da carga. Nesse modo, `--context` é o mínimo: sobe o menor perfil do modelo que o comporta. `--engine-config`, `--simulated` e `--dry-run` são do servidor de um motor só
             (`napkin.server`): o ensaio monta a configuração do modelo já na memória e mostra a linha de comando que a
             serve.
     """
@@ -2091,6 +2091,11 @@ def _servir_modelos(argumentos: argparse.Namespace, modelos: list[str]) -> int:
                 from .coordenador_multimodelo import validar_contrato_llm_http_server
                 validar_contrato_llm_http_server()
                 pedidos = {normalizar_especificacao_modelo(m).modelo_id for m in modelos}
+                if modo_lemonade and argumentos.contexto is not None and len(pedidos) == 1:
+                    from .lemonade import contexto_oferecido
+                    argumentos.contexto = contexto_oferecido(
+                        next(iter(pedidos)), argumentos.contexto, vagas=argumentos.vagas, kv_cache=argumentos.kv_cache,
+                        usar_yarn=bool(argumentos.yarn))
                 fora = [m for m in modulo_residente.consultar_residentes_vivos(PASTA_DADOS_RESIDENTE) if m not in pedidos]
                 if fora:
                     if modo_lemonade:
@@ -3457,8 +3462,11 @@ def pull(argumentos: argparse.Namespace) -> int:
             baixado e completo (`pesos_prontos`) conta como "downloaded": cabe sem exigir disco e não é baixado de novo.
             Se o catálogo pede um MTP mais novo que o da pasta (`converter.mtp`), só o MTP é baixado, e no lugar.
             Imprime o `api_id` de cada um, o id do modelo nas respostas do servidor HTTP. Com o id de uma variante importada,
-            instala ou atualiza só o motor dela.
+            instala ou atualiza só o motor dela. Aceita também o nome do modelo no Lemonade e o repositório do Hugging Face.
     """
+    if argumentos.model and argumentos.model != TODOS_MODELOS:
+        from . import lemonade as modulo_lemonade
+        argumentos.model = modulo_lemonade.traduzir_identificador_lemonade(argumentos.model) or argumentos.model
     if argumentos.model and argumentos.model != TODOS_MODELOS and not argumentos.recommend_only:
         pedido = modelo_por_id(argumentos.model)
         if pedido.get("base"):

@@ -245,18 +245,18 @@
   ],
   "release": {
     "linux": {
-      "tag": "engine-mistral-5-nano-v11",
+      "tag": "engine-mistral-5-nano-v12",
       "partes": [
         {
           "nome": "napkin-mistral-5-nano-engine-linux.tar.001",
-          "bytes": 8048640,
-          "sha256": "4be140402a7988c74ddc38955d2efa525df0aa141008573a33d076e0d945751a"
+          "bytes": 12892160,
+          "sha256": "a7436238087adadf8108207cd49002ab17cb3aa6e6219e3c48557fc8e5ff81f4"
         }
       ],
       "binarios": {
-        "libnapkin-engine.so": "aa30592e3874e45ed7a3bb214b3238ca7581dbae3a8094389b655bc116426da9",
-        "napkin-resident": "768d222d9cc9de315d630f3ce50bc4d0f0583380429cae566a7e1365dc6acc81",
-        "build-receipt.tsv": "dee33df01527d7808311add74026801a2ab0f23b27524e0f9b8c9547b44cedbd"
+        "libnapkin-engine.so": "c2ec0d4e5445429ac25b6527a0b1cee0fb6a2cd2dba08ae898de9d2215f0b70b",
+        "napkin-resident": "f90d455847c9caf8f73b33583b1f3acd6c6ecfbe4d5ddd841dfafca7c23cc55a",
+        "build-receipt.tsv": "d7cc473d00846c7c6e2528918cd13e18c5fc97158ce95c9ba675485e1d1f6fd1"
       },
       "requisitos": {
         "glibc": "2.38",
@@ -271,18 +271,18 @@
       ]
     },
     "windows": {
-      "tag": "engine-mistral-5-nano-v11",
+      "tag": "engine-mistral-5-nano-v12",
       "partes": [
         {
           "nome": "napkin-mistral-5-nano-engine.tar.001",
-          "bytes": 8663040,
-          "sha256": "6b91d10d939e0c867097c1563289878c79c92bf1cee4f92fea232978abeab4b4"
+          "bytes": 13445120,
+          "sha256": "8fdede0e1bd919e4fb6c0dd131030fa2c944e6fdf3e0ce50831b6e9b99d7477a"
         }
       ],
       "binarios": {
-        "napkin-engine.dll": "e07328629a638cf0a5597508fc6ce281c59101ecd585faf73bbf42657df632df",
-        "napkin-resident.exe": "df48409a4b74351bd7c4bbabbe4774492cf68a8a4ac14dfd61fc7996909ad2cd",
-        "build-receipt.tsv": "4ea3ea910a120d32b414667a9a979143e3237c9aebae171717563f7ec3736d11"
+        "napkin-engine.dll": "fa00340a7a105d27987427a29fad9a2937ac69eded7e8ab89e91d7b3639579cc",
+        "napkin-resident.exe": "64c7f44dec2bdc67b13c4c28eac5c5253714c6182126400f5f87d0daab0d74c8",
+        "build-receipt.tsv": "bc7ee6138cdea69a05ab97b3e00199ef76ca23a9e823a8e945dea33b084cc46e"
       },
       "alvos_gpu": [
         "gfx1151"

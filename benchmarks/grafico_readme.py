@@ -276,7 +276,7 @@ def montar_tabelas(resumos: dict[str, dict], *, textos: tuple[tuple[str, str], .
         )
 
     primeiro = next(iter(resumos.values()))
-    contextos = list(primeiro["prefill"])
+    contextos = sorted({c for r in resumos.values() for c in r["prefill"]})
     tem_quatro_por_texto = bool(primeiro["quatro"])
     resumidos = [(t, n) for t, n in textos if t != "math"]
     rotulo_code_curto = dict(textos).get("code", "Code").lower()
@@ -400,20 +400,22 @@ def desenhar(
     largura = 0.19 if n_mod >= 4 else 0.27
     passo_barra = largura + (0.015 if n_mod >= 4 else 0.02)
     fonte_barra = 8.5 if n_mod >= 4 else 10
-    contextos = list(next(iter(resumos.values()))["prefill"])
+    contextos = sorted({c for r in resumos.values() for c in r["prefill"]})
     for i, (nome, resumo) in enumerate(resumos.items()):
         desloc = (i - (n_mod - 1) / 2.0) * passo_barra
-        valores = list(resumo["prefill"].values())
-        leitura.plot(range(len(contextos)), valores, color=CORES[nome], marker="o", linewidth=2.4, markersize=6, label=nome, zorder=3)
-        for x, v in enumerate(valores):
-            embaixo = v == min(r["prefill"][contextos[x]] for r in resumos.values())
-            leitura.annotate(f"{v:,.0f}", (x, v), textcoords="offset points", xytext=(0, -17 if embaixo else 8), ha="center",
+        xs_mod = [idx_c for idx_c, c in enumerate(contextos) if c in resumo["prefill"]]
+        valores = [resumo["prefill"][contextos[idx_c]] for idx_c in xs_mod]
+        leitura.plot(xs_mod, valores, color=CORES[nome], marker="o", linewidth=2.4, markersize=6, label=nome, zorder=3)
+        for idx_c, v in zip(xs_mod, valores):
+            c_atual = contextos[idx_c]
+            embaixo = v == min(r["prefill"][c_atual] for r in resumos.values() if c_atual in r["prefill"])
+            leitura.annotate(f"{v:,.0f}", (idx_c, v), textcoords="offset points", xytext=(0, -17 if embaixo else 8), ha="center",
                              fontsize=9.0 if n_mod >= 4 else 9.5, fontweight="bold" if nome == "Qwen4-35B-A3B" else "normal", color=COR_TEXTO)
-        barras_um = um.bar([x + desloc for x in range(len(TEXTOS))], list(resumo["decode"].values()), width=largura,
+        barras_um = um.bar([x + desloc for x in range(len(textos))], [resumo["decode"][t] for t, _ in textos], width=largura,
                            color=CORES[nome], zorder=3)
         um.bar_label(barras_um, fmt="{:.0f}", padding=3, fontsize=fonte_barra, fontweight="bold", color=COR_TEXTO)
         if tem_quatro_por_texto:
-            barras_q = quatro.bar([x + desloc for x in range(len(TEXTOS))], list(resumo["quatro"].values()),
+            barras_q = quatro.bar([x + desloc for x in range(len(textos))], [resumo["quatro"][t] for t, _ in textos],
                                   width=largura, color=CORES[nome], zorder=3)
             quatro.bar_label(barras_q, fmt="{:.0f}", padding=3, fontsize=fonte_barra, fontweight="bold", color=COR_TEXTO)
 

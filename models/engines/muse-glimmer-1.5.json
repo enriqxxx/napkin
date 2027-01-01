@@ -264,5 +264,57 @@
       "bytes": 8441,
       "sha256": "e079047ef1175a37d4194e59db5f76d1ef89a573e60bb0b718e90e477c1c8e6e"
     }
-  ]
+  ],
+  "release": {
+    "linux": {
+      "tag": "engine-muse-glimmer-1.5-v1",
+      "partes": [
+        {
+          "nome": "napkin-muse-glimmer-1.5-engine-linux.tar.001",
+          "bytes": 14602240,
+          "sha256": "3d726b719130f354265480198049c3fcc8af6782e0fd5c3bb14b9004860c8a89"
+        }
+      ],
+      "binarios": {
+        "libnapkin-engine.so": "e9c530413a8b91de32df2b53aa480238955fcfbb34cc0e4588a16613189535d5",
+        "napkin-resident": "0880d70d95355159b29da53864a488ff6ea13834f93fccf9f5fb40861289539d",
+        "build-receipt.tsv": "ea975614dd4dfbae92cb626fec3dfce80180f93739c3037978446dd562e9c1a5"
+      },
+      "requisitos": {
+        "glibc": "2.38",
+        "glibcxx": "3.4.32",
+        "hip": "libamdhip64.so.7",
+        "alvos_gpu": [
+          "gfx1150",
+          "gfx1151",
+          "gfx1152"
+        ]
+      },
+      "alvos_gpu": [
+        "gfx1150",
+        "gfx1151",
+        "gfx1152"
+      ]
+    },
+    "windows": {
+      "tag": "engine-muse-glimmer-1.5-v1",
+      "partes": [
+        {
+          "nome": "napkin-muse-glimmer-1.5-engine.tar.001",
+          "bytes": 15329280,
+          "sha256": "8090940fbbd559abe8bf7b37cd08ba47d4bdc1a6c37273733ae9013f5ab99966"
+        }
+      ],
+      "binarios": {
+        "napkin-engine.dll": "b13165da05643d2f54d12e695d01130341b1a0d720f25be67967a6b58e3fb2ce",
+        "napkin-resident.exe": "4524fda4926c57400c5cf0475a55338fab5453351e08f2b8b991f82389bdd567",
+        "build-receipt.tsv": "c3d3037df3fc813e80a22361288d7b3cf92cab43311034f3e3964f3d9cab99e0"
+      },
+      "alvos_gpu": [
+        "gfx1150",
+        "gfx1151",
+        "gfx1152"
+      ]
+    }
+  }
 }

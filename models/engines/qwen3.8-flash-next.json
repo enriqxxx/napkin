@@ -547,18 +547,18 @@
   },
   "release": {
     "linux": {
-      "tag": "engine-qwen3.8-flash-next-v11",
+      "tag": "engine-qwen3.8-flash-next-v12",
       "partes": [
         {
           "nome": "napkin-qwen3.8-flash-next-engine-linux.tar.001",
-          "bytes": 1244467200,
-          "sha256": "757f6fae08d2aea70b6dcb73d4a2ccce953757fcba424128fce0edb3e6eca09a"
+          "bytes": 1246894080,
+          "sha256": "ccbf3f62e65868ce932be7d809f07dca21ed5ad9225f1a271bf77b343f547bdf"
         }
       ],
       "binarios": {
-        "libnapkin-engine.so": "857e6f05b1798a3468ee2d5f999dbf322b34fedfc25f7f225596f6c07136bd42",
-        "napkin-resident": "49ebb7e348dcefc5b74d24838e54945a4ff9e680723cbdee3c9ad98addbecf62",
-        "build-receipt.tsv": "5491640e29bcd2e12f514f776302d621672748e1279c21197278f7850a2356fc"
+        "libnapkin-engine.so": "108f6c6ceb418addbee6f33207edd22486afa616e17466046849209b5b05209b",
+        "napkin-resident": "ae21aec50f082230c2ed14ba7a7368860fde4ce18775047e19e3562cbeeeeebd",
+        "build-receipt.tsv": "33e8d8af9e4651783a94e60690607a40e11795b2bb983e3b94614b96469bb6c8"
       },
       "requisitos": {
         "glibc": "2.38",
@@ -573,18 +573,18 @@
       ]
     },
     "windows": {
-      "tag": "engine-qwen3.8-flash-next-v11",
+      "tag": "engine-qwen3.8-flash-next-v12",
       "partes": [
         {
           "nome": "napkin-qwen3.8-flash-next-engine.tar.001",
-          "bytes": 1244692480,
-          "sha256": "39a00b8c165e210a08d5e9506625a766c4b8c7da3c34a2d3a12c8b389ac35f26"
+          "bytes": 1247088640,
+          "sha256": "f6454cb0cfb468d4273be463d95456d01d3d8dfa4afbb2acf29d8a51cd534abf"
         }
       ],
       "binarios": {
-        "napkin-engine.dll": "431874da987c07e9891ad0eb28bab8e914a9865a195475ddf4f9fa0072fa2519",
-        "napkin-resident.exe": "d8bc14488f2d99ee5b48ff9457e9e58db3c64abf844570f7a323313b13826d58",
-        "build-receipt.tsv": "6bcf9f5af2dfdf719d4eb203ea35b1580f9591a5bc1b5caa13f8a85dbf4b390c"
+        "napkin-engine.dll": "654497a6b0d0f047a501ec85df65b6fd25e4a3a7707677434f10db78d1c4c39c",
+        "napkin-resident.exe": "d07cda4db18d0d0f056270879f0a0f2683ea548449190f3163fbc13fd913caa4",
+        "build-receipt.tsv": "bad17bdbe29bfcd0d6cc899bff883de05aa244d032eb6466cc6d40c843eb8d0a"
       },
       "alvos_gpu": [
         "gfx1151"

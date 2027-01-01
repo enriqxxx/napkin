@@ -98,13 +98,15 @@ multi-model co-residency in every `napkin serve`, **Lemonade Server** integratio
     and batched `Delta-E8M0` SMEM outlier loads in MoE decode (`mxfp4_delta_e8m0.h`).
 
 - **Lemonade Server integration (`napkin/lemonade.py`, `integrations/lemonade/`):**
-  - Added `napkin doctor --json`, `napkin lemonade status [--json]`, `napkin lemonade models-json [--output]`, and
+  - Added `napkin doctor --json`, `napkin lemonade status [--json]`, `napkin lemonade models-json [--ready] [--output]`, and
     `napkin lemonade install-user-models [--lemonade-cache]` (merging `user.NAPKIN-*` hybrid GPU+NPU entries into Lemonade's
     `user_models.json` without overwriting existing user models).
   - Added `napkin serve --lemonade`, `--auto-pull`, and `--stop-resident-on-exit` (clean `SIGTERM`/`SIGINT` teardown unloading only the
     managed residents, propagating non-zero exit codes on teardown failure, preserving live residents across `napkin update`, and recording
     `--lemonade` / `--auto-pull` / `--stop-resident-on-exit` in `napkin update` server state), plus upstream-ready C++ `NapkinServer`
-    connector files in `integrations/lemonade/`.
+    connector files in `integrations/lemonade/`, built and tested against Lemonade commit `15ca4b4`.
+  - With `--lemonade`, `--context N` loads the smallest context profile that holds `N` tokens. `napkin pull` also accepts the Lemonade model
+    name and the Hugging Face repository.
 
 - **Automatic Linux `FCLK = 2,000 MHz` forcing on defective firmware, GPU-only `--no-npu` mode (`--no-npu` / `--force-npu`), firmware guard (`ROCm/TheRock #8709`) & Windows CPU throttle diagnostics:**
   - On native Linux (`gfx1151`), **only** when defective Strix Halo firmware is detected (`smc_fw_version < 10.100.8.0`, or DMI

@@ -63,12 +63,15 @@ PYTHONPATH=. pytest -q tests/
 | `tests/` | Tests that need no GPU |
 | `tools/` | How the NPU kernels and the draft vocabulary are made |
 
-## Render the benchmark tables and the charts
+## Run the unified benchmark suite and render tables/charts
 
 ```powershell
+$out = "dados\benchmarks\$(Get-Date -Format 'yyyy-MM-dd_HH-mm')"
+python benchmarks\run_benchmarks.py --out-dir $out                                               # unified Windows 11 & Linux HTTP benchmark (auto max system power + restore)
 pip install matplotlib
-python benchmarks\grafico_readme.py                                                 # the chart of README.md and BENCHMARKS.md
-python benchmarks\grafico_readme.py --tabelas                                       # the speed tables of the same two pages
-python benchmarks\gerar_graficos.py                                                 # the v1.0.0 charts of benchmarks\HISTORY.md
-python benchmarks\run_benchmarks.py --output-markdown benchmarks\BENCHMARKS_144.md  # the v1.0.0 tables of benchmarks\HISTORY.md
+python benchmarks\grafico_readme.py --json "$out\results_v3.0.0_linux_93w.json"                  # Linux 93 W --fast chart (assets/charts/00_tok_s.png)
+python benchmarks\grafico_readme.py --json "$out\results_v3.0.0_win_93w.json" --output assets\charts\00_tok_s_win.png  # Windows 93 W --fast chart
+python benchmarks\grafico_readme.py --json "$out\results_v3.0.0_linux_93w.json" --tabelas        # updates Native Linux speed tables in README.md & BENCHMARKS.md
+python benchmarks\grafico_readme.py --json "$out\results_v3.0.0_win_93w.json" --tabelas          # updates Windows 11 speed_win tables in README.md & BENCHMARKS.md
+python benchmarks\gerar_graficos.py                                                              # the v1.0.0 charts of benchmarks\HISTORY.md
 ```

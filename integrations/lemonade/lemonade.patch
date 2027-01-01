@@ -1,0 +1,88 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 382ca93..9c1d81a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -238,6 +238,7 @@ set(LEMON_BACKENDS
+     "rocmfpx|rocmfpx"
+     "halogen|halogen"
+     "gufo|gufo"
++    "napkin|napkin"
+     "cloud|cloud"
+     "thinksound|thinksound"
+     "acestep|acestep"
+diff --git a/src/cpp/include/lemon/backends/openai_proxy_server.h b/src/cpp/include/lemon/backends/openai_proxy_server.h
+index 0a21a40..883a4ba 100644
+--- a/src/cpp/include/lemon/backends/openai_proxy_server.h
++++ b/src/cpp/include/lemon/backends/openai_proxy_server.h
+@@ -27,6 +27,8 @@ public:
+                                    TelemetryCallback telemetry_callback = nullptr) override;
+ 
+ protected:
++    // The name the child was started with, when it is not the canonical one.
++    virtual std::string served_model_name() const { return get_model_name(); }
+     virtual json prepare_completion_request(const json& request) { return request; }
+     // Whether SSE completion streams ask the child for a final usage chunk.
+     virtual bool stream_usage() const { return false; }
+diff --git a/src/cpp/server/backends/openai_proxy_server.cpp b/src/cpp/server/backends/openai_proxy_server.cpp
+index bbcd036..c34a00b 100644
+--- a/src/cpp/server/backends/openai_proxy_server.cpp
++++ b/src/cpp/server/backends/openai_proxy_server.cpp
+@@ -8,7 +8,7 @@ namespace backends {
+ 
+ json OpenAIProxyServer::with_served_model_name(const json& request) const {
+     json modified = request;
+-    modified["model"] = get_model_name();
++    modified["model"] = served_model_name();
+     return modified;
+ }
+ 
+diff --git a/src/cpp/server/models/update_scan.cpp b/src/cpp/server/models/update_scan.cpp
+index 4797894..09733d5 100644
+--- a/src/cpp/server/models/update_scan.cpp
++++ b/src/cpp/server/models/update_scan.cpp
+@@ -93,8 +93,8 @@ UpdateScanResult run_update_scan(const UpdateScanDeps& deps,
+                 continue;
+             }
+ 
+-            // FLM and cloud models are managed by their own backends.
+-            if (info.recipe == "flm" || info.recipe == "cloud") {
++            // FLM, NAPKIN and cloud models are managed by their own backends.
++            if (info.recipe == "flm" || info.recipe == "napkin" || info.recipe == "cloud") {
+                 continue;
+             }
+ 
+diff --git a/test/utils/capabilities.py b/test/utils/capabilities.py
+index db74ffc..4d79792 100644
+--- a/test/utils/capabilities.py
++++ b/test/utils/capabilities.py
+@@ -222,6 +222,30 @@ CAPABILITIES = {
+             "chat_extra_body": {"enable_thinking": False},
+             "responses_extra_body": {"reasoning": {"effort": "none"}},
+         },
++        # NAPKIN shares the machine with no other local model, so the multi-model
++        # tests do not apply.
++        "napkin": {
++            "backends": ["system"],
++            "supports": {
++                "chat_completions": True,
++                "chat_completions_streaming": True,
++                "chat_completions_async": True,
++                "completions": True,
++                "completions_streaming": True,
++                "completions_async": True,
++                "responses_api": True,
++                "responses_api_streaming": True,
++                "tool_calls": True,
++                "tool_calls_streaming": True,
++                "host_exclusive": True,
++                "stop_parameter": True,
++            },
++            "test_models": {
++                "llm": "Qwen4-35B-A3B-NAPKIN",
++            },
++            "chat_extra_body": {"reasoning_effort": "none"},
++            "responses_extra_body": {"reasoning": {"effort": "none"}},
++        },
+         # A reasoning model, with thinking turned off for the run: the tests'
+         # small token budgets would otherwise land entirely in reasoning.
+         "ds4": {

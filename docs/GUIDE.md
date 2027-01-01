@@ -385,11 +385,11 @@ NAPKIN integrates with [Lemonade Server (`lemonade-sdk/lemonade`)](https://githu
 ```powershell
 .\napkin doctor --json                             # structured readiness JSON for Lemonade's BackendManager
 .\napkin lemonade status                           # checks NAPKIN + Unified Host Memory Mode + local lemond
-.\napkin lemonade install-user-models              # merges user.NAPKIN-* into ~/.cache/lemonade/user_models.json
+.\napkin lemonade install-user-models              # merges user.NAPKIN-* into ~/.config/lemonade/user_models.json
 .\napkin lemonade models-json --output models.json # exports the 4 hybrid entries for server_models.json
 ```
 
-- **Registering models in Lemonade.** `napkin lemonade install-user-models` safely merges `user.NAPKIN-Qwen4-35B-A3B`, `user.NAPKIN-Qwen3.8-Flash-Next`, `user.NAPKIN-Mistral-5-Nano`, and `user.NAPKIN-Muse-Glimmer-1.5-30B-INT4` into `~/.cache/lemonade/user_models.json` (or `--lemonade-cache <path>`), preserving every existing custom model in the file.
+- **Registering models in Lemonade.** `napkin lemonade install-user-models` safely merges `user.NAPKIN-Qwen4-35B-A3B`, `user.NAPKIN-Qwen3.8-Flash-Next`, `user.NAPKIN-Mistral-5-Nano`, and `user.NAPKIN-Muse-Glimmer-1.5-30B-INT4` into `~/.config/lemonade/user_models.json` (or `--lemonade-cache <path>`), preserving every existing custom model in the file.
 - **Managed subprocess lifecycle (`--lemonade` and `--stop-resident-on-exit`).** Standalone `napkin serve` keeps `napkin-resident` loaded in the background when you stop the HTTP server. When `lemond` starts NAPKIN as a managed backend subprocess:
 
   ```powershell
@@ -397,7 +397,7 @@ NAPKIN integrates with [Lemonade Server (`lemonade-sdk/lemonade`)](https://githu
   ```
 
   `--lemonade` automatically turns on `--stop-resident-on-exit`, binds to `127.0.0.1` by default, accepts Lemonade catalog aliases (`Qwen4-35B-A3B-NAPKIN`, `Qwen3.8-Flash-Next-NAPKIN`, `Mistral-5-Nano-NAPKIN`, `Muse-Glimmer-1.5-30B-INT4-NAPKIN`, and `user.NAPKIN-*`), and accepts optional `--auto-pull` to download missing weights and engine binaries on first load. When `lemond` unloads the model (`SIGTERM`, `SIGINT`, or normal shutdown), `napkin serve` unloads all active models and stops every `napkin-resident` daemon (`napkin resident --stop`), freeing 100% of unified RAM/VRAM and the XDNA 2 NPU hardware context immediately for other backends (`llamacpp`, `flm`, `ryzenai-llm`). `napkin update` preserves `--lemonade`, `--auto-pull`, and `--stop-resident-on-exit` across automatic restarts without unloading live weights during the HTTP swap. If a model cannot be unloaded, `napkin serve` still unloads the others, prints the error, and exits with code `1`. If the server never starts serving (the port is in use, for example), only the models that this command loaded are unloaded: the ones already in memory stay there.
-- **Upstream C++ connector.** [`integrations/lemonade/`](../integrations/lemonade/README.md) holds `napkin_server.h`, `napkin_server.cpp`, `server_models.napkin.json`, and `backend_versions.napkin.json` ready for a pull request to `lemonade-sdk/lemonade`.
+- **Upstream C++ connector.** [`integrations/lemonade/`](../integrations/lemonade/README.md) holds `napkin.h`, `napkin_server.h`, `napkin_server.cpp`, `server_models.napkin.json`, and `lemonade.patch` ready for a pull request to `lemonade-sdk/lemonade`.
 
 ## Updating from an old clone
 

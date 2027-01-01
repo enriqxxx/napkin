@@ -615,7 +615,7 @@ def test_lemonade_models_json_e_paridade_upstream(
         assert item["checkpoint"] == ckpt_esperado
         assert item["recipe"] == "napkin"
         assert item["suggested"] is True
-        assert item["labels"] == ["hot", "hybrid", "vision", "reasoning", "tool-calling"]
+        assert item["labels"] == ["hot", "chat", "vision", "reasoning", "tool-calling"]
         assert item["size"] == tam_esperado
 
     arq_saida = tmp_path / "gerado.json"
@@ -626,12 +626,11 @@ def test_lemonade_models_json_e_paridade_upstream(
 
     pasta_integracao = cli.RAIZ / "integrations" / "lemonade"
     arq_upstream_models = pasta_integracao / "server_models.napkin.json"
-    arq_upstream_versions = pasta_integracao / "backend_versions.napkin.json"
     assert json.loads(arq_upstream_models.read_text(encoding="utf-8")) == manifesto
-    versoes = json.loads(arq_upstream_versions.read_text(encoding="utf-8"))
-    assert "napkin" in versoes
+    assert (pasta_integracao / "napkin.h").is_file()
     assert (pasta_integracao / "napkin_server.h").is_file()
     assert (pasta_integracao / "napkin_server.cpp").is_file()
+    assert (pasta_integracao / "lemonade.patch").is_file()
     assert (pasta_integracao / "README.md").is_file()
 
 
