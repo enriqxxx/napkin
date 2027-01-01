@@ -9,10 +9,11 @@ instead of `.\napkin`.
 - [Downloading models](#downloading-models)
 - [Loading and serving](#loading-and-serving)
 - [Slots, context and memory](#slots-context-and-memory)
-- [Switching the model from the chat](#switching-the-model-from-the-chat)
+- [Loading and changing models](#loading-and-changing-models)
 - [API details](#api-details)
 - [Network access](#network-access)
 - [Claude Code](#claude-code)
+- [Lemonade Server](#lemonade-server)
 - [Updating from an old clone](#updating-from-an-old-clone)
 
 ## Requirements
@@ -21,15 +22,15 @@ instead of `.\napkin`.
 
 | Component | Windows 11 |
 | :--- | :--- |
-| **Processor** | **128 GB models (`all 3`):** AMD Ryzen AI Max+ 395 / 390 / 385 (`gfx1151` GPU + XDNA 2 NPU, 128 GB RAM).<br>**48–64 GB models (`qwen4-35b-a3b`):** AMD Ryzen AI 9 / 7 / 5 Strix Point (`gfx1150`, Radeon 890M/880M) or Krackan Point (`gfx1152`, Radeon 860M/840M) + XDNA 2 NPU with 48 GB or 64 GB RAM |
+| **Processor** | **128 GB models (`all 4`):** AMD Ryzen AI Max+ 395 / 390 / 385 (`gfx1151` GPU + XDNA 2 NPU, 128 GB RAM).<br>**48–64 GB models (`qwen4-35b-a3b`, `muse-glimmer-1.5`):** AMD Ryzen AI 9 / 7 / 5 Strix Point (`gfx1150`, Radeon 890M/880M) or Krackan Point (`gfx1152`, Radeon 860M/840M) + XDNA 2 NPU with 48 GB or 64 GB RAM |
 | **Windows** | Windows 11, build 22000 or later |
-| **Memory split** | **128 GB:** 64 GB assigned to the GPU (Variable Graphics Memory / BIOS UMA).<br>**64 GB:** `>= 4 GB` UMA (leaves `>= 34 GB` WDDM GPU allocatable).<br>**48 GB:** `>= 8 GB` UMA (`8 GB + 0.5 × 40 GB = 28 GB` WDDM GPU allocatable) |
+| **Unified memory mode & HAGS** | **Required (`napkin resident` / `serve` / `doctor` gate, `2 GB <= UMA <= 4 GB` + `HwSchMode = 1`):** **`installer\install.ps1`** (or **`installer\install.ps1 -ConfigureMemoryOnly`**) configures **both** `installer\windows-unified-memory.reg` (`90%` WDDM commit limit, `8 GiB` CPU reserve, and **`HwSchMode = 1`** under `GraphicsDrivers` disabling Windows **Hardware-Accelerated GPU Scheduling / HAGS** for concurrent RDNA 3.5 GPU + XDNA 2 NPU submission stability) **and** switches AMD **Variable Graphics Memory / UMA Carveout** to **`2 GB`** automatically from Windows via `atiadlxx.dll` (`ADL2_Adapter_GPUUMACarveoutX2_Set`) before a single Windows reboot (manual BIOS `UMA Frame Buffer Size = 2 GB` is only needed as a fallback if firmware lacks VGM). `< 2 GB` (`512 MB` / `1 GB`) is rejected because RDNA 3.5 allocates `4 MiB` of non-evictable GPUVM page tables per mapped GiB in dedicated `Segment 0`; `2 GB` fits `> 300 GiB` of multi-process mappings while exposing `~115 GB` on `128 GB`, `~58 GB` on `64 GB`, and `~43 GB` on `48 GB` and reserving only `~1.6%` of RAM for static UMA (`~105–108 GiB` of host RAM free on `128 GB` Windows 11 when idle) |
 | **Page file** | 64 GB or more recommended on 128 GB systems |
 | **Graphics driver** | AMD Adrenalin `32.0.32029.2010` or later |
-| **NPU driver** | Required for every model. Tested with AMD XRT driver `32.0.20102.4480` |
-| **Disk** | 123 GB for Qwen3.8-Flash-Next, 42 GB for Qwen4-35B-A3B, 65 GB for Mistral 5 Nano |
+| **NPU driver** | Used by default on every model (required for `--eco-mode`; skipped in `--no-npu` GPU-only mode). Tested with AMD XRT driver `32.0.20102.4480` |
+| **Disk** | 123 GB for Qwen3.8-Flash-Next, 42 GB for Qwen4-35B-A3B, 65 GB for Mistral 5 Nano, 18 GB for Muse Glimmer 1.5 |
 | **Python** | 3.12 (`winget install -e --id Python.Python.3.12`) |
-| **Power**, only to repeat our numbers | High performance plan, CPU boost off, and 93 W for SPL, sPPT and fPPT. `napkin doctor` warns about any limit other than 85 W, the one of our tests up to v2.7.0; it is not an error |
+| **Power & CPU throttle**, for full speed | 93 W for SPL, sPPT and fPPT when repeating our 93 W benchmarks (`85 W` default daily limit), and Windows active power-plan minimum processor state **`PROCTHROTTLEMIN <= 5%`** with **`PROCTHROTTLEMAX = 100%`** (`PROCFREQMAX = 0`). The Windows *High performance* plan defaults to `100% / 100%`, keeping idle Zen 5 cores at full base clock and stealing package watts from the GPU and NPU; `napkin doctor` detects this and prints the exact `powercfg` commands to restore `5% / 100%` |
 
 `installer\install.ps1` installs the rest: the Python packages inside `.venv`, and ROCm 10.3 once per user, in a folder that all the
 clones share. You can run it again at any time.
@@ -38,16 +39,16 @@ Keep the Windows session unlocked while you measure: a locked session makes the 
 
 ## Linux and WSL2
 
-All models require the XDNA 2 NPU. On native Linux the engine uses the `amdxdna` driver directly, without the XRT SDK.
-**Keep the IOMMU enabled.** The driver needs it to access the NPU on the Ryzen AI Max+ 395. Check `cat /proc/cmdline` for
+By default, all models use the XDNA 2 NPU (`--no-npu` switches to 100% GPU mode). On native Linux the engine uses the `amdxdna` driver directly, without the XRT SDK.
+**Keep the IOMMU enabled** when using the NPU: the driver needs it to access the NPU on the Ryzen AI Max+ 395. Check `cat /proc/cmdline` for
 `iommu=off` or `amd_iommu=off`. If either is present, remove it from the kernel boot options and reboot.
 
-Run `./napkin.sh doctor` and check the NPU line. The user running the engine needs read and write access to `/dev/accel/accel0`.
-In a container, the host must expose this device as well as the GPU. If WSL2 only exposes the GPU, use native Windows or Linux instead.
+Run `./napkin.sh doctor` and check the NPU line. To use NPU acceleration, the user running the engine needs read and write access to `/dev/accel/accel0` (or the `amdxdna` `/dev/accel/accel*` node).
+In a container, the host must expose this device as well as the GPU (otherwise pass `--no-npu`). WSL2 only exposes the GPU, so WSL2 runs require `--no-npu`; for full GPU + NPU throughput, use native Windows or Linux.
 
 | Component | Requirement |
 | :--- | :--- |
-| **ROCm** | 10.3: `amdrocm-core-sdk10.3` (`gfx1150` / `gfx1151` / `gfx1152`) in `/opt/rocm`, from the AMD [release-candidate repository](https://rc.repo.amd.com/rocm/core/packages/), or the wheels of `install.sh --install-rocm-wheel`. On 48 GB / 64 GB Linux hosts with small BIOS UMA (`512 MB–4 GB`), raise `amdgpu.gttsize` + `ttm.pages_limit` and `RLIMIT_MEMLOCK=unlimited` as shown by `./napkin.sh doctor`. Do not use 10.2 on WSL2: it hangs with several kernels queued ([TheRock#10097](https://github.com/ROCm/TheRock/issues/10097)) |
+| **ROCm & Unified GTT** | 10.3: `amdrocm-core-sdk10.3` (`gfx1150` / `gfx1151` / `gfx1152`) in `/opt/rocm`, from the AMD [release-candidate repository](https://rc.repo.amd.com/rocm/core/packages/), or the wheels of `./installer/install.sh --install-rocm-wheel`. **Unified Host Memory Mode is required:** set BIOS `UMA Frame Buffer Size` to `2 GB` (`2 GB <= UMA <= 4 GB`) and run `./installer/install.sh --configure-unified-memory` (without leading `sudo` — the script invokes `sudo` internally only for `90%` `amdgpu.gttsize` + `ttm.pages_limit`, `RLIMIT_MEMLOCK=unlimited`, and `/etc/udev/rules.d/99-napkin-fclk.rules` `render`-group FCLK permissions, keeping `.venv` owned by your user) followed by 1 reboot. Do not use 10.2 on WSL2: it hangs with several kernels queued ([TheRock#10097](https://github.com/ROCm/TheRock/issues/10097)) |
 | **System libraries** | glibc 2.38 and the libstdc++ of GCC 13.2, or later (Ubuntu 24.04 has both). On an older system, [compile the engine](BUILDING.md) |
 | **Kernel** | 7.0 or later on native Linux: older ones do not load the current NPU firmware |
 | **NPU firmware** | `1.1.2.64` or later (`1.1.2.65` recommended), on native Linux (`17f0_10`/`17f0_11`/`17f0_20`; [how to install it](#npu-firmware-on-linux)) |
@@ -70,7 +71,7 @@ request returns HTTP 500. Check the version that is loaded:
 cat /sys/class/accel/accel0/device/fw_version
 ```
 
-If it is older than `1.1.2.65`, install the current one from the official
+If it is older than `1.1.2.64`, install the current one (`1.1.2.65` recommended) from the official
 [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/main/amdnpu/17f0_11) repository, with the engine stopped:
 
 ```bash
@@ -108,7 +109,9 @@ delete the folder of a version you no longer use.
 
 `pull` downloads the weights from Hugging Face and the engine from [GitHub Releases](https://github.com/mavizao/napkin/releases), and
 checks every engine file by SHA-256. It continues an interrupted download, and it does not download again what you already have. The
-Qwen4-35B-A3B weights are converted during the download, with NumPy only.
+Qwen4-35B-A3B weights are converted in streaming during the download, with NumPy only (zero PyTorch), while `napkin pull muse-glimmer-1.5`
+downloads Meta's official quantization-aware-trained `INT4` checkpoint (`meta-models/Muse-Glimmer-1.5-30B-INT4`) and official `INT4`
+`DFlash2` assistant (`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`) directly as published (`18 GB` total on disk, zero conversion).
 
 When a release uses newer MTP weights, the list of `pull` says `MTP update available`, and `pull` downloads only them (1.7 GB on
 Qwen4-35B-A3B). Load the weights again to use them. The MTP proposes the drafted tokens, and the model still checks each one.
@@ -183,39 +186,74 @@ Or in two steps, without questions:
 
 - `resident` loads the weights and leaves them in GPU memory, in the background. `resident --stop` frees them.
 - `serve` starts the HTTP server. Ctrl+C stops the server; the weights stay loaded. It takes the mode, normal or `--fast`, from the
-  resident.
-- In both modes the engine requires an NPU session, including for imported models. There is no GPU-only mode. The GPU still decodes
-  tokens and handles short prompts that do not fill an NPU block. On Qwen, `--fast` offloads projections, shared experts and routed MoE
-  across every layer for long prompts. The normal mode does the same on Qwen4-35B-A3B, and offloads part of the first layer on
-  Qwen3.8-Flash-Next. Mistral 5 Nano runs its own full-layer zero-drain NPU pipeline.
+  resident. A model that is not in memory yet is loaded by `serve` itself, in the fast mode (write `Qwen4-35B-A3B`, the name of the
+  normal one, to load that).
+- By default, all four engines use the XDNA 2 NPU for large-prompt prefill while the GPU decodes tokens and handles short prompts. On Qwen,
+  `--fast` offloads projections, shared experts and routed MoE across every layer for long prompts (and Normal mode does the same on
+  Qwen4-35B-A3B, while offloading part of layer 0 on Qwen3.8-Flash-Next). Mistral 5 Nano and Muse Glimmer 1.5 run their own full-layer
+  zero-drain NPU pipelines.
+- **GPU-only mode (`--no-npu`) & Strix Halo BIOS / FCLK protection (`ROCm/TheRock #8709`):** pass `--no-npu` to `napkin resident` (or
+  to `napkin serve`, when it loads the model) to run 100% on the GPU without touching XRT or `/dev/accel/accel*`. On Strix Halo (`gfx1151`) machines,
+  NAPKIN checks firmware safety once at startup and in `napkin doctor`:
+  - **Windows 11:** if SMBIOS reports `AGESA StrixHaloPI-FP11 <= 1.0.0.2` (before `1.0.0.2b`, `PMFW < 10.100.8.0`, e.g. GEEKOM A9 Mega
+    BIOS `0.13`), NAPKIN displays a prominent warning banner and automatically starts in `--no-npu` mode so concurrent GPU + NPU traffic
+    cannot hard-reset the PC. (If the AGESA version cannot be read from SMBIOS, NAPKIN prints a warning and starts with the NPU enabled.)
+    Update your BIOS to `PMFW >= 10.100.8.0` (`AGESA >= 1.0.0.2b`) to re-enable the NPU automatically, or pass `--force-npu` to override.
+  - **Native Linux:** NAPKIN reads `fw_version/smc_fw_version` (`PMFW`) directly from `sysfs`. When `smc_fw_version` is not exposed by the kernel,
+    the fallback reads the `AGESA` (`StrixHaloPI-FP11`) version via Linux DMI (`/sys/class/dmi/id` and `/sys/firmware/dmi/tables/DMI`; note that
+    `/sys/firmware/dmi/tables/DMI` has `0400 root:root` permissions). Machines confirmed on fixed firmware (`PMFW >= 10.100.8.0` or
+    `AGESA >= 1.0.0.2b`) skip `FCLK` pinning and print no warning. If neither `PMFW` nor `AGESA` can be read without `root` privileges (and `FCLK`
+    is not already locked at `2,000 MHz`), NAPKIN emits an explicit startup `WARNING` banner instructing you to verify your BIOS version
+    (`PMFW >= 10.100.8.0` / `AGESA >= 1.0.0.2b`) and configure the `udev` `FCLK` rule (`./installer/install.sh --configure-unified-memory`). When
+    defective Strix Halo firmware **is** detected (`PMFW < 10.100.8.0`, or DMI `AGESA StrixHaloPI-FP11 <= 1.0.0.2`) and the NPU is enabled
+    (`not --no-npu`), NAPKIN displays a prominent `WARNING` banner on `stderr`, saves the active DPM mode in `dados/fclk-npu-linux.json` (unless
+    `FCLK` was already pinned externally), **forces `FCLK = 2,000 MHz`** (`power_dpm_force_performance_level = manual` and top `pp_dpm_fclk` index
+    — writing directly to `sysfs` when `/etc/udev/rules.d/99-napkin-fclk.rules` from `./installer/install.sh --configure-unified-memory` is
+    installed, or elevating automatically via `sudo tee` when direct `sysfs` permission is missing), waits for the active `*` clock marker to
+    settle, and restores your previous DPM mode when the last NPU resident unloads. If `FCLK` still cannot be pinned on confirmed defective
+    firmware even after `sudo tee` (for example, an unprivileged headless service without the `udev` rule or `sudo`), NAPKIN refuses to start
+    rather than risking a whole-PC freeze or silently disabling the NPU (pass `--no-npu` for GPU-only mode, or `--force-npu` to override).
 
-### Eco mode (`--eco-mode`)
+### Eco mode (`--eco-mode` and `--apply-system-power`)
 
-`--eco-mode` shifts additional prefill work of any of the three models (`qwen4-35b-a3b`, `qwen3.8-flash-next`, `mistral-5-nano`) onto the
-~0.5 W XDNA 2 NPU. Where the system allows it, it also caps the APU at **36 W** (SPL/sPPT/fPPT):
+`--eco-mode` shifts additional prefill work of any of the four models (`qwen4-35b-a3b`, `qwen3.8-flash-next`, `mistral-5-nano`, `muse-glimmer-1.5`) onto the
+~0.5 W XDNA 2 NPU (incompatible with `--no-npu`).
 
-```powershell
-.\napkin resident --fast --eco-mode --model qwen4-35b-a3b
-.\napkin serve --model qwen4-35b-a3b
-```
+- **Default (100% read-only verification):** without `--apply-system-power`, NAPKIN **never modifies your system power settings** on Windows or
+  Linux — startup verifies in read-only mode that your machine is already configured at **`<= 40 W`** (or in an OS power-saving plan) and
+  **cancels startup if power is `> 40 W`**, asking you to lower your system power limit or pass `--apply-system-power`:
 
-- `--fast` is an option of `resident`, not of `serve`. Qwen3.8-Flash-Next and Mistral 5 Nano need it in eco mode; **Qwen4-35B-A3B runs `--eco-mode` in both Normal and `--fast` modes**. `serve` follows the mode of the resident.
-- **The power cap depends on the system.** Without it, NAPKIN prints a warning and continues with the additional NPU work only:
+  ```powershell
+  .\napkin resident --fast --eco-mode --model qwen4-35b-a3b
+  .\napkin serve --model qwen4-35b-a3b
+  ```
 
-  | System | 36 W cap |
-  | :--- | :--- |
-  | Windows 11 | Needs [G-Helper](https://github.com/seerge/g-helper), with **Apply Power Limits** enabled in the active profile (Fans + Power) |
-  | Native Linux | Not applied: the `amdgpu` driver does not offer `power1_cap` on this APU. Set the limit yourself, in the BIOS or with the ACPI `low-power` platform profile |
+- **Automatic host switch & restore (`--apply-system-power`):** add `--apply-system-power` alongside `--eco-mode` (on `napkin resident` or
+  `napkin serve`) to let NAPKIN switch your OS power profile automatically while the model is loaded and **restore your previous OS power mode
+  when the resident unloads** (works on any Windows 11 PC without G-Helper or Administrator rights, and on any Linux system):
 
-- **Restore:** on Windows 11, NAPKIN records the exact limits of the G-Helper profile in a local guard file before it applies 36 W, and
-  restores them on `Ctrl+C` (when owned by `serve`) or `napkin resident --stop`.
-- **Thermals and acoustics (Windows 11):** during sustained 16k–32k prefill at 35 W median, GPU temperature drops by **27–30 °C** (`56–58 °C` vs
-  `83–89 °C` at 93 W) and fan speed drops from `2,975 RPM` to `2,045–2,361 RPM`, while Qwen4-35B-A3B still sustains **2,429 tok/s**
-  prefill and **130 tok/s** code decode. See [BENCHMARKS.md](../BENCHMARKS.md#eco-mode---eco-mode-36-w-cap-speed-thermals--acoustics).
+  ```powershell
+  .\napkin resident --fast --eco-mode --apply-system-power --model qwen4-35b-a3b
+  # or directly in one command:
+  .\napkin serve qwen4-35b-a3b --eco-mode --apply-system-power
+  ```
+
+- `--fast` is an option of `resident`, not of `serve`. Qwen3.8-Flash-Next and Mistral 5 Nano need it in eco mode; **Qwen4-35B-A3B and Muse Glimmer 1.5 run `--eco-mode` in both Normal and `--fast` modes**. `serve` follows the mode of the resident (`--apply-system-power` requires `--eco-mode`).
+- **How `--eco-mode` verifies or applies `<= 40 W`:**
+
+  | System | Without `--apply-system-power` (read-only) | With `--apply-system-power` (applies & restores on unload) |
+  | :--- | :--- | :--- |
+  | Windows 11 | If [G-Helper](https://github.com/seerge/g-helper) has **Apply Power Limits** enabled, checks SPL/sPPT/fPPT `<= 40 W`; otherwise checks Windows **Best power efficiency** or **Power saver** | Saves your active scheme & overlay GUIDs (`dados\energia-eco-sistema.json`), switches Windows 11 via `powrprof.dll` to **Best power efficiency** (or **Power saver**), and restores your previous mode on unload |
+  | Native Linux | If APU `amdgpu` `hwmon/power1_cap` is present, checks `<= 40 W`; otherwise checks `/sys/firmware/acpi/platform_profile` is `low-power` or `quiet` | Saves your active profile (`dados/energia-eco-sistema.json`), switches via `powerprofilesctl set power-saver` (no `sudo` needed on desktop) or `/sys/firmware/acpi/platform_profile` + `power1_cap` (`36 W` when writable), and restores on unload |
+
+- **Thermals and throughput (at `<= 40 W`):** in `v3.0.0` (`2 GB` UMA) on Native Linux at a `36 W` package cap, peak SoC temperature drops by
+  **37–43 °C** (`53–56 °C` vs `90–98 °C` at `93 W`), while `Qwen4-35B-A3B --fast` still sustains **`2,000 tok/s`** prefill and
+  **`137.6 tok/s`** code decode (`255.2 tok/s` `4`-slot JSON) and `Mistral 5 Nano --fast` sustains **`1,403 tok/s`** prefill. See
+  [BENCHMARKS.md](../BENCHMARKS.md#eco-mode---eco-mode--40-w----apply-system-power-native-linux-36-w-speed--thermals).
 
 ## Slots, context and memory
 
-A slot is one request in progress. `--slots` is 1, 2 or 4 (4 by default on the Qwen models, 1 on Mistral 5 Nano), and `--context` is the
+A slot is one request in progress. `--slots` is 1, 2 or 4 (4 by default on the Qwen models and Muse Glimmer 1.5, 1 on Mistral 5 Nano), and `--context` is the
 number of tokens of each slot. Without `--context`, NAPKIN takes the largest that fits the free memory. A combination that does not fit is
 refused, with the numbers.
 
@@ -223,59 +261,76 @@ Memory of each combination, with the weights already loaded and the default KV c
 memory **plus 1 GiB of GPU memory and 1 GiB of RAM**. On Qwen3.8-Flash-Next the table includes a safety margin, so the engine uses less
 than this:
 
-| Slots × context | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
-| :--- | ---: | ---: | ---: |
-| `1 × 65,536` | 17.6 GiB GPU, 10.7 GiB RAM | 6.1 GiB GPU, 0.7 GiB RAM | 6.1 GiB GPU, 6.4 GiB RAM |
-| `1 × 131,072` | 22.0 GiB GPU, 12.7 GiB RAM | 7.9 GiB GPU, 0.6 GiB RAM | 6.1 GiB GPU, 6.4 GiB RAM |
-| `1 × 262,144` | 28.3 GiB GPU, 16.7 GiB RAM | 11.5 GiB GPU, 0.5 GiB RAM | 6.9 GiB GPU, 6.4 GiB RAM |
-| `1 × 524,288` | see *Longer contexts* | see *Longer contexts* | 8.3 GiB GPU, 6.4 GiB RAM |
-| `1 × 1,048,576` | see *Longer contexts* | see *Longer contexts* | 11.2 GiB GPU, 6.4 GiB RAM |
-| `2 × 131,072` | 29.6 GiB GPU, 16.9 GiB RAM | 11.5 GiB GPU, 0.7 GiB RAM | 7.0 GiB GPU, 6.4 GiB RAM |
-| `4 × 65,536` | 29.4 GiB GPU, 16.9 GiB RAM | 12.1 GiB GPU, 0.9 GiB RAM | 7.3 GiB GPU, 6.4 GiB RAM |
-| `4 × 131,072` | needs `fp8` | 18.6 GiB GPU, 0.7 GiB RAM | 9.1 GiB GPU, 6.4 GiB RAM |
-| `4 × 262,144` | needs `fp8` | 31.7 GiB GPU, 0.7 GiB RAM | 12.0 GiB GPU, 6.4 GiB RAM |
+| Slots × context | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano | Muse Glimmer 1.5 |
+| :--- | ---: | ---: | ---: | ---: |
+| `1 × 65,536` | 17.6 GiB GPU, 10.7 GiB RAM | 6.1 GiB GPU, 0.7 GiB RAM | 6.1 GiB GPU, 6.4 GiB RAM | 6.6 GiB GPU, 1.1 GiB RAM |
+| `1 × 131,072` | 22.0 GiB GPU, 12.7 GiB RAM | 7.9 GiB GPU, 0.6 GiB RAM | 6.1 GiB GPU, 6.4 GiB RAM | 7.0 GiB GPU, 1.1 GiB RAM |
+| `1 × 262,144` | 28.3 GiB GPU, 16.7 GiB RAM | 11.5 GiB GPU, 0.5 GiB RAM | 6.9 GiB GPU, 6.4 GiB RAM | 7.8 GiB GPU, 1.1 GiB RAM |
+| `1 × 524,288` | see *Longer contexts* | see *Longer contexts* | 8.3 GiB GPU, 6.4 GiB RAM | 9.5 GiB GPU, 1.1 GiB RAM |
+| `1 × 1,048,576` | see *Longer contexts* | see *Longer contexts* | 11.2 GiB GPU, 6.4 GiB RAM | 13.0 GiB GPU, 1.1 GiB RAM |
+| `2 × 131,072` | 29.6 GiB GPU, 16.9 GiB RAM | 11.5 GiB GPU, 0.7 GiB RAM | 7.0 GiB GPU, 6.4 GiB RAM | 8.1 GiB GPU, 1.2 GiB RAM |
+| `4 × 65,536` | 29.4 GiB GPU, 16.9 GiB RAM | 12.1 GiB GPU, 0.9 GiB RAM | 7.3 GiB GPU, 6.4 GiB RAM | 8.5 GiB GPU, 1.3 GiB RAM |
+| `4 × 131,072` | needs `fp8` | 18.6 GiB GPU, 0.7 GiB RAM | 9.1 GiB GPU, 6.4 GiB RAM | 10.2 GiB GPU, 1.3 GiB RAM |
+| `4 × 262,144` | needs `fp8` | 31.7 GiB GPU, 0.7 GiB RAM | 12.0 GiB GPU, 6.4 GiB RAM | 13.6 GiB GPU, 1.3 GiB RAM |
 
-**RAM of the NPU (`BO_XRT_E3`) on the Qwen models.** While the engine session is open, it pins XRT buffers in host RAM for zero-drain NPU prefill:
-- On **`Qwen4-35B-A3B`** (both Normal and `--fast`), `BO_XRT_E3` scales automatically by installed physical RAM: **`12.49 GiB`** on `128 GB` systems (`20.93 GiB` in `--eco-mode`), **`4.77 GiB`** on `64 GB` systems (and per co-resident engine on `128 GB`), and **`3.72 GiB`** on `48 GB` systems.
-- On **`Qwen3.8-Flash-Next`** (`--fast`), `BO_XRT_E3` pins **`12.05 GiB`** on `128 GB` systems.
-- On `128 GB` / `96 GB` machines where at least `table_bytes + 12 GiB` (`~32.5 GiB` on Qwen4) of RAM remains free after session startup, NAPKIN also warms the `20.48 GB` Engram table sequentially into the OS standby file cache in a low-priority background thread (pausing automatically whenever a request is active; disable with `NAPKIN_PREAQUECER_TABELA_ENGRAM=0`).
+**XDNA 2 NPU host buffers and background Engram warmup.** While an engine session with NPU acceleration is open, XRT/amdxdna buffers live in host RAM (immutable `B` weight slabs use zero-pin `host_only` buffers formatted at session startup without consuming `Segment 0` VRAM or permanent `DXCore` commit, while small activation/output rings are shared coherently):
+- All **four engines** (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Mistral 5 Nano`, and `Muse Glimmer 1.5`) automatically adapt their XRT ring budgets to installed physical RAM (`48 GB`, `64 GB`, `128 GB`), multi-model co-residency, and live free host RAM measured after loading the weights (`GlobalMemoryStatusEx` on Windows / `MemAvailable` on Linux), stepping down cleanly when other applications or WSL2 VMs hold system RAM. Pass `--no-npu` to skip all NPU host buffers.
+- On `128 GB` / `96 GB` machines where at least `table_bytes + 12 GiB` of RAM remains free after session startup, NAPKIN also warms the Qwen Engram table sequentially into the OS standby file cache in a low-priority background thread (pausing automatically whenever a request is active; disable with `NAPKIN_PREAQUECER_TABELA_ENGRAM=0`).
 
-**KV cache & automatic 48/64 GB fallback.** `--kv-cache bf16` is the default of the Qwen models when it fits, and `napkin serve` automatically falls back `4 → 2 → 1` slots and `bf16 → fp8` KV cache on 48 GB and 64 GB machines when `--slots` / `--kv-cache` are not fixed. Mistral 5 Nano defaults to `fp8` (`5.09 KiB/token`).
+**KV cache & automatic 48/64 GB fallback.** `--kv-cache bf16` is the default of the Qwen models when it fits, and `napkin serve` automatically falls back `4 → 2 → 1` slots and `bf16 → fp8` KV cache on 48 GB and 64 GB machines when `--slots` / `--kv-cache` are not fixed. Mistral 5 Nano (`5.09 KiB/token`) and Muse Glimmer 1.5 (`6.50 KiB/token` across its 13 global layers) default to `fp8`. On the Qwen models, the QSA prefill indexer runs exact `FP32` up to `65,536` tokens and switches automatically to `WMMA BF16` above `65,536` tokens (`NAPKIN_QSA_INDEXER_WMMA=0` forces `FP32` up to `1M`; `=1` forces `WMMA BF16` at all lengths).
 
-**Longer contexts (up to `1,048,576` tokens) & multi-model co-residency.** `--kv-pool` sets how many tokens all the slots share. `Qwen4-35B-A3B` and `Mistral 5 Nano` support **`1,048,576` (`1M`) tokens natively**; `Qwen3.8-Flash-Next` reaches `524,288` or `1,048,576` with `--yarn`:
+**Longer contexts (up to `1,048,576` tokens).** `--kv-pool` sets how many tokens all the slots share. `Qwen4-35B-A3B`, `Mistral 5 Nano` and `Muse Glimmer 1.5` support **`1,048,576` (`1M`) tokens natively**; `Qwen3.8-Flash-Next` reaches `524,288` or `1,048,576` with `--yarn`:
 
 ```powershell
 .\napkin serve --model qwen4-35b-a3b --slots 4 --context 1048576 --kv-cache fp8 --kv-pool 2097152
 .\napkin serve --model mistral-5-nano --slots 1 --context 1048576
+.\napkin serve --model muse-glimmer-1.5 --slots 1 --context 1048576
 .\napkin serve --model qwen3.8-flash-next --slots 1 --context 1048576 --kv-cache fp8 --yarn
 ```
 
-On 128 GB systems, you can also serve **multiple models at the same time** (for example `Qwen4-35B-A3B` + `Mistral 5 Nano`, or `Qwen4-35B-A3B` + an imported variant) through a single OpenAI/Anthropic HTTP port with zero reload latency, or enable automatic LRU loading/eviction across installed models:
+## Loading and changing models
+
+The server keeps as many models loaded as the memory allows, on the same HTTP port. Choose one in the model selector of the dashboard or of
+the chat page, which list the models you have downloaded:
+
+- **Load alongside** keeps the models that are loaded. If the new one does not fit, the page says so and nothing is unloaded.
+- **Replace** unloads the model you choose and then loads the new one. If the load fails, the previous model comes back.
+- The profile selector changes the slots and the context of a loaded model. The weights stay in memory.
+- **Unload**, on the dashboard, frees the memory of a model.
+
+A model that is answering a request is never unloaded. The normal and the `-fast` mode of the same model cannot be loaded together.
+
+You can also start with more than one:
 
 ```powershell
-.\napkin serve qwen4-35b-a3b mistral-5-nano
-.\napkin serve --auto-load-lru
+.\napkin serve qwen4-35b-a3b muse-glimmer-1.5
 ```
 
-## Switching the model from the chat
+A model that is alone uses the whole machine. When another one is loaded next to it, it keeps its slots and context, its cached prefixes are
+dropped, and the memory is divided. For two models to fit, load the first one with a context that leaves room (`--context`, or the profile
+selector). `--context`, `--kv-pool`, `--yarn` and `--no-memory-check` apply to the models of the command line; `--slots` and
+`--kv-cache` also to the ones loaded later, when they fit and accept them. While two or more are loaded, `--kv-pool` gives way to the division.
 
-The selectors at the top of the chat page change the model, the mode, the slots and the context without leaving the browser. They list the
-models you have downloaded. The server stops, `napkin serve` loads the new model and starts the server again, and the page shows each
-step. If the new combination does not fit, the previous model comes back. A generation in progress blocks the switch.
+A request is answered by the model in its `model` field, and a model that is not loaded gets an HTTP 404: a request never loads one. Write
+the ID as in `GET /v1/models`, which lists the loaded models. A name without the mode (`qwen4-35b-a3b`) goes to the mode that is loaded.
+A name that NAPKIN does not know, such as `gpt-4o`, is answered by the loaded model when there is only one, so programs that send a name
+of their own keep working; with two or more, it gets the 404. The routes are `POST /api/model/load` and `POST /api/model/unload`, described in the
+[engine interface](https://github.com/mavizao/llm-http-server/blob/main/docs/ENGINE-INTERFACE.md#multi-model-routing) of `llm-http-server`.
+
+`napkin update` restores one model: with more loaded, it asks you to unload the others first.
 
 ## API details
 
 The server is [`llm-http-server`](https://github.com/mavizao/llm-http-server). Its README describes the routes and the parameters. On
 NAPKIN:
 
-- `temperature`, `top_p`, `top_k` and `seed` work on the GPU. Without `temperature`, the default is `0.7`. With `temperature: 0`, the
-  output is greedy.
+- `temperature`, `top_p`, `top_k` and `seed` work on the GPU. When omitted, NAPKIN applies each model family's official `generation_config.json` defaults (`temperature: 1.0, top_p: 0.95, top_k: 20` on the Qwen models; `temperature: 1.0, top_p: 0.95, top_k: 64` on Muse Glimmer 1.5; `temperature: 1.0, top_p: 1.0` on Mistral 5 Nano), always preserving explicit client values. With `temperature: 0` (or `top_p: 0`), output is deterministic greedy.
 - The same `seed` gives the same text only when the other requests in progress are also the same. The distribution does not depend on them.
-- **Thinking levels.** The chat shows only the levels that the model has: `low`, `medium` and `xhigh` on Qwen3.8-Flash-Next, `low`, `high`
-  and `xhigh` on Qwen4-35B-A3B, and `low`, `high` and `max` on Mistral 5 Nano. In the OpenAI APIs,
+- **Thinking levels & multi-turn reasoning history.** The chat shows only the levels that the model has: `low`, `medium` and `xhigh` on Qwen3.8-Flash-Next, `low`, `high`
+  and `xhigh` on Qwen4-35B-A3B, `low`, `high` and `max` on Mistral 5 Nano, and `low`, `medium`, `high` and `xhigh` on Muse Glimmer 1.5. In the OpenAI APIs,
   a `reasoning_effort` that the model does not have becomes the closest one; inside `chat_template_kwargs` it is an error. The Anthropic API
-  ignores `output_config.effort` and uses the default level of the model.
-- **Images and scanned PDF files.** A request takes up to 2,048 image tokens on the Qwen models and Mistral 5 Nano, for all the images of the conversation together. Each scanned
+  maps `output_config.effort` to the model's supported thinking levels, and multi-turn conversations preserve prior assistant reasoning blocks (`thinking_history`, controllable via `preserve_thinking`).
+- **Images and scanned PDF files.** A request takes up to 2,048 image tokens on the Qwen models and Mistral 5 Nano (and up to 4,096 image tokens on Muse Glimmer 1.5), for all the images of the conversation together, and honors per-item `min_pixels` / `max_pixels` options on both images and scanned PDFs (plus `chat_template_kwargs.add_vision_id` on `Qwen3.8-Flash-Next`). Each scanned
   page of a PDF becomes an image, which takes up to 1,400 tokens and at least about 500. Four pages fit when they come in the same file, with
   less detail in each one. Sent one at a time, a page has more detail, but only two fit in a conversation. In a PDF that also has pages with
   text, the text is always read, and a note tells the model which scanned pages it did not get. Mistral 5 Nano takes images only in user
@@ -285,9 +340,11 @@ NAPKIN:
   never runs tools. When nothing usable is left, the client gets HTTP 422, or an error at the end of the stream. To go back to the earlier
   behavior, without the extra attempt, set `LLM_HTTP_TOOL_POLICY=compat` before `napkin serve` (in PowerShell,
   `$env:LLM_HTTP_TOOL_POLICY = "compat"`).
-- `thinking_budget`, `anti_loop`, `ignore_eos` and `cache_prompt` are supported. `cache_prompt: false` reads the whole prompt again.
-- `POST /v1/completions` takes a prompt without the chat template, as text or as token ids. On the Qwen models it returns up to 20 log
-  probabilities per token (`logprobs`); these requests do not use speculative decoding. Mistral 5 Nano answers `logprobs` with an error.
+- **Reasoning budget.** With a server advertising `thinking_budget`, set it to a non-negative integer on Chat Completions, Responses or Messages. For example, use `"reasoning_effort": "high", "thinking_budget": 512` on Qwen4. A positive budget caps thinking when enabled; it does not turn it on. Zero disables the private body. Do not combine zero with an explicit request to enable thinking or a nonzero reasoning effort; the API rejects that conflict. Messages also accepts `thinking: {"type": "enabled", "budget_tokens": 1024}`. Omit the budget for unrestricted thinking within the output limit.
+  At the cap the engine feeds the native closing token back into the same sequence. Glimmer counts only `to=self` bodies across channels. The model can then answer or call a tool. The closing token and response still need room in the total output limit; stops and EOS still apply.
+  Mistral requires a native engine that advertises safe anchor replacement (`ancora_substituivel=1`) for budgeted thinking. Older engines reject that request before slot admission. Glimmer engines with `fronteira_mensagem=1` can use the full speculative width outside thinking; older builds use shorter steps with a budget. A forced closing token has no measured log probability and is reported as `-9999` with no alternatives.
+- `n` (multiple choices), `anti_loop`, `ignore_eos`, `preserve_thinking`, and `cache_prompt` are supported. `cache_prompt: false` reads the whole prompt again.
+- The Qwen models and Muse Glimmer 1.5 support `logprobs` (up to `20` alternatives per token) on `/v1/chat/completions`, `/v1/responses` and raw `/v1/completions`. Requests with scores use single-token `M = 1` decoding without speculation. On Mistral 5 Nano, Chat and Responses report unsupported scores in `x-ignored-parameters`; raw Completions returns HTTP 400. With tools and the default `recover` policy, Chat and Responses omit scores and report the ignored options on every model.
 - The answer lists in the `x-ignored-parameters` header the parameters that NAPKIN does not support, such as `min_p`.
 
 ## Network access
@@ -320,6 +377,27 @@ do not trust, put a TLS proxy in front.
 - Thinking is off by default, which is faster. `-Thinking` turns it on.
 - Every other option goes to Claude Code as you typed it.
 - The wrapper sets its variables only for the program it starts. Your Claude account and your other sessions do not change.
+
+## Lemonade Server
+
+NAPKIN integrates with [Lemonade Server (`lemonade-sdk/lemonade`)](https://github.com/lemonade-sdk/lemonade) as a native hybrid RDNA 3.5 GPU + XDNA 2 NPU backend (`recipe: "napkin"`):
+
+```powershell
+.\napkin doctor --json                             # structured readiness JSON for Lemonade's BackendManager
+.\napkin lemonade status                           # checks NAPKIN + Unified Host Memory Mode + local lemond
+.\napkin lemonade install-user-models              # merges user.NAPKIN-* into ~/.cache/lemonade/user_models.json
+.\napkin lemonade models-json --output models.json # exports the 4 hybrid entries for server_models.json
+```
+
+- **Registering models in Lemonade.** `napkin lemonade install-user-models` safely merges `user.NAPKIN-Qwen4-35B-A3B`, `user.NAPKIN-Qwen3.8-Flash-Next`, `user.NAPKIN-Mistral-5-Nano`, and `user.NAPKIN-Muse-Glimmer-1.5-30B-INT4` into `~/.cache/lemonade/user_models.json` (or `--lemonade-cache <path>`), preserving every existing custom model in the file.
+- **Managed subprocess lifecycle (`--lemonade` and `--stop-resident-on-exit`).** Standalone `napkin serve` keeps `napkin-resident` loaded in the background when you stop the HTTP server. When `lemond` starts NAPKIN as a managed backend subprocess:
+
+  ```powershell
+  .\napkin serve Qwen4-35B-A3B-NAPKIN --lemonade --host 127.0.0.1 --port 8080 --context 131072
+  ```
+
+  `--lemonade` automatically turns on `--stop-resident-on-exit`, binds to `127.0.0.1` by default, accepts Lemonade catalog aliases (`Qwen4-35B-A3B-NAPKIN`, `Qwen3.8-Flash-Next-NAPKIN`, `Mistral-5-Nano-NAPKIN`, `Muse-Glimmer-1.5-30B-INT4-NAPKIN`, and `user.NAPKIN-*`), and accepts optional `--auto-pull` to download missing weights and engine binaries on first load. When `lemond` unloads the model (`SIGTERM`, `SIGINT`, or normal shutdown), `napkin serve` unloads all active models and stops every `napkin-resident` daemon (`napkin resident --stop`), freeing 100% of unified RAM/VRAM and the XDNA 2 NPU hardware context immediately for other backends (`llamacpp`, `flm`, `ryzenai-llm`). `napkin update` preserves `--lemonade`, `--auto-pull`, and `--stop-resident-on-exit` across automatic restarts without unloading live weights during the HTTP swap. If a model cannot be unloaded, `napkin serve` still unloads the others, prints the error, and exits with code `1`. If the server never starts serving (the port is in use, for example), only the models that this command loaded are unloaded: the ones already in memory stay there.
+- **Upstream C++ connector.** [`integrations/lemonade/`](../integrations/lemonade/README.md) holds `napkin_server.h`, `napkin_server.cpp`, `server_models.napkin.json`, and `backend_versions.napkin.json` ready for a pull request to `lemonade-sdk/lemonade`.
 
 ## Updating from an old clone
 

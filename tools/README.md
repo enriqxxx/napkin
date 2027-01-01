@@ -5,7 +5,7 @@ This directory contains the standalone offline source scripts used to reconstruc
 1. **[`npu_e3/`](npu_e3/)** — AMD XDNA 2 NPU dense prefill `.xclbin` & instruction generators (IRON / MLIR-AIE + AIE-MLv2 C++ microkernels).
 2. **[`draft_selection/`](draft_selection/)** — Reproducible CPU vocabulary frequency selector for the pruned `65,536`-token MTP draft head (`draft-selection/ids.i32le` = `262,144` bytes + `manifesto.json`).
 
-> **Note:** Neither tool is required to run NAPKIN. Prebuilt SHA-256-verified artifacts are downloaded automatically by `napkin pull`. Every engine requires the XDNA 2 NPU and its matching NPU programs on both Windows and native Linux.
+> **Note:** Neither tool is required to run NAPKIN. Prebuilt SHA-256-verified artifacts are downloaded automatically by `napkin pull`. By default, every engine uses the XDNA 2 NPU and its matching NPU programs on both Windows and native Linux (optional 100% GPU mode is available via `--no-npu`).
 
 ---
 
@@ -13,7 +13,7 @@ This directory contains the standalone offline source scripts used to reconstruc
 
 ### Files
 
-- [`gerar_densa_e3.py`](npu_e3/gerar_densa_e3.py) — Parametric shape planner, MLIR emitter, compiler orchestrator, and contract verifier for the dense projections of the prefill. The shapes without a suffix split the GDN input projection of layer `0` with the GPU (`K = 2560`, NPU slice `6,144` channels overlapped with `10,336` GPU channels on `Qwen3.8-Flash-Next`; `K = 2048`, NPU slice `4,096` / `8,256` GPU channels on `Qwen4-35B-A3B` via `MK395_MODELO=qwen4-35b-a3b`). The `_lr_urtp` shapes are the ones that `--fast` uses in every layer: they share one `.xclbin`, and the weights stay in the memory tiles of the NPU during a run.
+- [`gerar_densa_e3.py`](npu_e3/gerar_densa_e3.py) — Parametric shape planner, MLIR emitter, compiler orchestrator, and contract verifier for the dense projections of the prefill. The shapes without a suffix split the GDN input projection of layer `0` with the GPU (`K = 2560`, NPU slice `6,144` channels overlapped with `10,336` GPU channels on `Qwen3.8-Flash-Next`; `K = 2048`, NPU slice `4,096` / `8,256` GPU channels on `Qwen4-35B-A3B` via `MK395_MODELO=qwen4-35b-a3b`). The `_lr_urtp` shapes are the MemTile-resident universal-`.xclbin` contracts used across all layers (in both Normal and `--fast` modes on `Qwen4-35B-A3B`, `Mistral 5 Nano`, and `Muse Glimmer 1.5`, and in `--fast` on `Qwen3.8-Flash-Next`).
 - [`dimensoes_modelo.py`](npu_e3/dimensoes_modelo.py) — Single-source C++ header reader parsing `kernels/native/gfx1151/dimensoes_modelo.h` and `modelos/<model>.h` with `static_assert` verification.
 - [`montar_programas_moe_e3.py`](npu_e3/montar_programas_moe_e3.py) — Shared tiling rule (`ladrilho_por_K`) and `.e3` contract metadata writer imported by `gerar_densa_e3.py` (no command line of its own).
 - [`gemm_e3_npu.py`](npu_e3/gemm_e3_npu.py) — Canonical IRON/MLIR-AIE GEMM generator (`4×8` array = 4 rows × 8 columns / 32 AIE tiles, asymmetric tile buffering, `k = 128`, `bfp16ebs8` / `x1bf16` microkernel dispatch). Derived from AMD `mlir-aie` `programming_examples/ml/block_datatypes/gemm_asymmetric_tile_buffering` (**Apache-2.0 WITH LLVM-exception**). Imported by `gerar_densa_e3.py` (no command line of its own); validate compiled `.xclbin`/`.e3` artifacts end-to-end via `napkin serve`.
@@ -29,7 +29,7 @@ This directory contains the standalone offline source scripts used to reconstruc
 
 - **`qwen3.8-flash-next`** ([`models/engines/qwen3.8-flash-next.json`](../models/engines/qwen3.8-flash-next.json)): `npu/densa_M256_K2560_N6144.e3` and `npu/densa_M2048_K2560_N6144.e3` (`--projecoes entrada_GDN --M 256 2048`).
 - **`qwen4-35b-a3b`** ([`models/engines/qwen4-35b-a3b.json`](../models/engines/qwen4-35b-a3b.json)): `npu/densa_M256_K2048_N4096.e3`, `npu/densa_M2048_K2048_N4096.e3`, `npu/densa_M1024_K4096_N1024.e3`, and `npu/densa_M2048_K4096_N1024.e3` (`--projecoes entrada_GDN saida --M 256 2048`, producing all 4 shapes in a single `plano_densas.json`; `saida` rounds `M=256` up to `M=1024` tiles).
-- **Both models**, for `--fast`: the `npu/*_lr_urtp.e3` files listed in the same two templates, described in `plano_densas_lr_urtp.json`. The commands are in [Shapes of `--fast`](#shapes-of---fast).
+- **Both Qwen models**, MemTile-resident `_lr_urtp` shapes (`Qwen4-35B-A3B` Normal & `--fast`; `Qwen3.8-Flash-Next` `--fast`): the `npu/*_lr_urtp.e3` files listed in the same two templates, described in `plano_densas_lr_urtp.json`. (`Mistral 5 Nano` and `Muse Glimmer 1.5` package their own universal `K = 3,072` `_lr_urtp.e3` contracts in `models/engines/mistral-5-nano.json` and `models/engines/muse-glimmer-1.5.json`.) The Qwen commands are in [MemTile-Resident `_lr_urtp` Shapes](#memtile-resident-_lr_urtp-shapes).
 
 ### Reconstruction Workflow (`Qwen3.8-Flash-Next` default)
 
@@ -65,7 +65,7 @@ python tools\npu_e3\gerar_densa_e3.py verificar --projecoes entrada_GDN saida --
 Remove-Item Env:MK395_MODELO
 ```
 
-### Shapes of `--fast`
+### MemTile-Resident `_lr_urtp` Shapes
 
 `--universal-rtp --residente-b` gives the `_lr_urtp` shapes. These commands list the ones that NAPKIN publishes. To build them, replace `listar` with `compilar` and then `verificar`, and add `--gerador` and a new `--destino`, as above:
 
@@ -73,7 +73,7 @@ Remove-Item Env:MK395_MODELO
 $env:MK395_MODELO = "qwen4-35b-a3b"
 python tools\npu_e3\gerar_densa_e3.py listar --universal-rtp --residente-b --projecoes entrada_GDN entrada_QSA saida_metade_K saida_metade_K_parcial shared_gate_up shared_down moe_grouped_gu_8 moe_grouped_dn_8 --M 2048 --M-projecao shared_gate_up=2048,4096,8192 --M-projecao shared_down=2048,4096,8192 --M-projecao moe_grouped_gu_8=256,512 --M-projecao moe_grouped_dn_8=256,512
 $env:MK395_MODELO = "qwen3.8-flash-next"
-python tools\npu_e3\gerar_densa_e3.py listar --universal-rtp --residente-b --projecoes entrada_GDN entrada_QSA shared_gate_up saida_metade_K saida_metade_K_parcial --canais-npu entrada_GDN=6144 --canais-npu entrada_QSA=4096 --canais-npu shared_gate_up=1024 --canais-npu saida_metade_K=2048 --canais-npu saida_metade_K_parcial=1024 --M 2048
+python tools\npu_e3\gerar_densa_e3.py listar --universal-rtp --residente-b --projecoes saida_metade_K saida_metade_K_parcial entrada_GDN entrada_QSA entrada_QSA_cauda shared_gate_up shared_down moe_grouped_gu_8 moe_grouped_dn_8 --canais-npu entrada_GDN=6144 --canais-npu entrada_QSA=4096 --canais-npu entrada_QSA_cauda=1024 --canais-npu saida_metade_K_parcial=1024 --M 2048 --M-projecao shared_gate_up=2048,4096,8192 --M-projecao shared_down=2048,4096,8192 --M-projecao moe_grouped_gu_8=256,512 --M-projecao moe_grouped_dn_8=256,512
 Remove-Item Env:MK395_MODELO
 ```
 
@@ -135,4 +135,4 @@ The `DFlash2` block-diffusion drafters (`dflash2/model.safetensors` + `config.js
 | `qwen3.8-flash-next` | [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) | `99c1a314258760758f7a3a0a40172da1029d7289` | Apache-2.0 | `1,206,140,008` bytes, SHA-256 `d6723f2a359eaf33ec0c95f22ae8edda896774020c552296a85e1913b4d3186f` |
 | `qwen4-35b-a3b` | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8` | Apache-2.0 | `790,326,352` bytes, SHA-256 `50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d` |
 
-The drafter of `Qwen3.8-Flash-Next` has `5` sliding-attention layers, `H=2560`, `block_size=8` and `target_layer_ids=[5,15,25,35,45]`. Its native `gfx1151` inference kernels live openly in [`kernels/native/gfx1151/dflash2/`](../kernels/native/gfx1151/dflash2/) and [`kernels/host_win/executor_dflash2_hip.h`](../kernels/host_win/executor_dflash2_hip.h), while the weight file is distributed as a SHA-256-verified GitHub Release asset via `napkin pull`.
+The drafter of `Qwen3.8-Flash-Next` has `5` sliding-attention layers, `H=2560`, `block_size=8` and `target_layer_ids=[5,15,25,35,45]`. Its native `gfx1151` inference kernels live openly in [`kernels/native/gfx1151/dflash2/`](../kernels/native/gfx1151/dflash2/) and [`kernels/host_win/executor_dflash2_hip.h`](../kernels/host_win/executor_dflash2_hip.h), while the weight file is distributed as a SHA-256-verified GitHub Release asset via `napkin pull`. (`Muse Glimmer 1.5` downloads Meta's official `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` `DFlash2 T = 16` checkpoint directly from Hugging Face into `weights/muse-glimmer-1.5/dflash2/` under `muse-community`.)

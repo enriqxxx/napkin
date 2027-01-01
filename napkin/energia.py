@@ -1,393 +1,301 @@
-"""Controle de teto de potência da APU (`< 40 W`, padrão `36 W` SPL/sPPT/fPPT) para o `--eco-mode` dos motores
-`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next` e `Mistral 5 Nano`.
+"""Verificação somente-leitura (`<= 40 W`) e aplicação opcional no host (`--apply-system-power`) para o `--eco-mode`
+dos motores `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Mistral 5 Nano` e `Muse Glimmer 1.5`.
 
 Responsabilidades:
-- aplicar o teto de `36 W` (`SPL = sPPT = fPPT = 36 W`) na APU Strix Halo antes da inferência em `--eco-mode`,
-  mantendo o consumo total abaixo de `40 W` enquanto a NPU XDNA 2 opera a `100%` (`~1.460 MHz`, `~1 W`) e os `20 WGPs`
-  RDNA 3.5 operam no ponto ótimo da curva V/F (`~1.500–1.650 MHz`) com banda `LPDDR5X` (`256 GB/s`) intacta;
-- no Windows 11, quando o G-Helper estiver instalado com `auto_apply_power_<modo> = 1`, exigir os 3 limites explícitos
-  `limit_total_<modo>`, `limit_slow_<modo>`, `limit_fast_<modo>` (`>= 15 W`, sem inventar valores padrão), persistir o
-  estado anterior em `dados/energia-antes-do-eco.json` com reversão automática em falha ou `Ctrl+C`, reiniciar
-  `GHelper.exe` na bandeja (`cwd=SystemRoot`) e confirmar as 3 linhas `PowerLimit ... = 36 : OK` novas em
-  `%APPDATA%\\GHelper\\log.txt`; em máquinas sem G-Helper (ex.: Lenovo, HP, Framework, Beelink, Minisforum) ou em
-  laptops ASUS onde `auto_apply_power_<modo> != 1`, degradar graciosamente com `Warning:` em `stderr` e devolver `None`;
-- no Linux, localizar `power1_cap` em `/sys/class/drm/card*/device/hwmon/hwmon*/`, respeitar `power1_cap_min` e
-  `power1_cap_max` (limitando `alvo_uw` a `max_uw` e mantendo sem escrita/EINVAL quando `atual_uw <= alvo_uw`) ou
-  emitir aviso explícito em inglês caso o sysfs exija `root` ou não exponha `power1_cap` na APU;
-- restaurar de forma determinística os limites anteriores do usuário em `napkin resident --stop`, encerramento de
-  `--foreground`, `Ctrl+C` do `napkin serve --eco-mode` ou troca de modelo para fora do modo eco, preservando o
-  arquivo de guarda caso a restauração não possa ser concluída.
+- por padrão (sem `--apply-system-power`), garantir que o NAPKIN **nunca modifique** limites de potência, perfis de
+  energia do SO, arquivos do G-Helper nem atributos `sysfs` (`power1_cap` / `platform_profile`) em Windows ou Linux,
+  verificando em modo 100% somente-leitura se a máquina já está em `<= 40 W` ou em plano de economia e cancelando a
+  subida com `SystemExit` caso esteja acima de `40 W` (orientando sobre `--apply-system-power`);
+- com `--apply-system-power` junto de `--eco-mode`, capturar atomicamente o modo de energia anterior do sistema em
+  `dados/energia-eco-sistema.json` (sem sobrescrever uma guarda já ativa em co-residência ou após queda), alternar o SO
+  para o modo nativo de economia de energia **sem depender de G-Helper no Windows e funcionando em qualquer Linux**, e
+  restaurar exatamente o modo anterior quando o último residente `--eco-mode` for descarregado;
+- no Windows 11 com `--apply-system-power`: usar `powrprof.dll` (`PowerGetActiveScheme`, `PowerSetActiveScheme`,
+  `PowerGetActualOverlayScheme`, `PowerSetActiveOverlayScheme`, com fallback em `powercfg.exe`) para ativar o overlay
+  `Best power efficiency` sobre `Balanced` (ou o esquema `Power saver` em SKUs sem overlay), sem privilégio de
+  Administrador e sem tocar em aplicativos de terceiros;
+- no Linux com `--apply-system-power`: usar `powerprofilesctl` (`power-saver`, sem `sudo` via Polkit/D-Bus em sessões
+  desktop), com fallback direto em `/sys/firmware/acpi/platform_profile` (`low-power` / `quiet`) e ajuste opcional de
+  `hwmon/hwmon*/power1_cap` (`36 W`, respeitando `power1_cap_min` e `power1_cap_max`) quando gravável.
 
 @package napkin
-@llmdoc Quando o G-Helper existe no Windows mas está mal-configurado, elevado sem permissão de parada ou sem confirmação
-        no log, reverte `config.json` e `energia-antes-do-eco.json` e aborta com `SystemExit` explícito em inglês;
-        quando o G-Helper não existe na máquina, emite `Warning:` e devolve `None` para manter o offload NPU eco ativo.
-        Identificadores em português e mensagens para o usuário em inglês.
+@llmdoc Identificadores e `@llmdoc` 100% em português; mensagens exibidas ao usuário em `en-US`. Sem
+        `--apply-system-power`, `aplicar_limite_potencia_eco` permanece estritamente somente-leitura.
 """
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import json
 import os
 import re
+import secrets
+import shutil
 import subprocess
 import sys
-import time
+import threading
+import uuid
 from pathlib import Path
+from typing import Any
 
 from .plataforma import eh_windows
 
-LIMITE_POTENCIA_ECO_W = 36
-"""Teto de potência (`SPL = sPPT = fPPT = 36 W`) que mantém o pacote Strix Halo estritamente abaixo de `40 W`."""
+LIMITE_MAXIMO_ECO_W = 40
+"""Teto máximo permitido na verificação somente-leitura de subida do `--eco-mode` (`<= 40 W`)."""
+
+LIMITE_POTENCIA_ECO_W = 40
+"""Alias público de compatibilidade para o limite máximo aceito pelo `--eco-mode` (`<= 40 W`)."""
+
+LIMITE_ALVO_APLICAR_ECO_W = 36
+"""Alvo padrão em Watts (`36 W`) aplicado em `power1_cap` no Linux quando gravável com `--apply-system-power`."""
 
 NOME_ARQUIVO_GUARDA_ECO = "energia-antes-do-eco.json"
-"""Arquivo JSON em `dados/` que preserva os limites anteriores do usuário enquanto `--eco-mode` está ativo."""
+"""Nome legado do arquivo de guarda de versões antigas (somente avisado em modo leitura; nunca é criado)."""
+
+NOME_ARQUIVO_GUARDA_SISTEMA_ECO = "energia-eco-sistema.json"
+"""Arquivo atômico em `dados/` com o modo de energia anterior do SO capturado por `--apply-system-power`."""
+
+NOME_ARQUIVO_LEASES_SISTEMA_ECO = "leases-eco.json"
+"""Registro atômico em `dados/` dos processos `serve` com lease ativo de `--apply-system-power` (`PID + FILETIME`)."""
+
+_TRAVA_GERENCIADORES_LEASES_ECO = threading.Lock()
+"""Trava do cache por pasta de `GerenciadorLeasesEnergia` para `adquirir/liberar_lease_potencia_eco`."""
+
+_GERENCIADORES_LEASES_ECO: dict[Path, Any] = {}
+"""Instâncias compartilhadas de `GerenciadorLeasesEnergia` indexadas pela pasta `dados/` resolvida."""
+
+GUID_ESQUEMA_EQUILIBRADO_WINDOWS = "381b4222-f694-41f0-9685-ff5bb260df2e"
+"""GUID padrão do esquema `Balanced` do Windows (base exigida pelos overlays `Power Mode` do Windows 11)."""
+
+GUID_ESQUEMA_ECONOMIA_WINDOWS = "a1841308-3541-4fab-bc81-f71556f20b4a"
+"""GUID padrão do esquema `Power saver` do Windows."""
+
+GUID_ESQUEMA_ALTO_DESEMPENHO_WINDOWS = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+"""GUID padrão do esquema `High performance` do Windows."""
+
+GUID_ESQUEMA_DESEMPENHO_MAXIMO_WINDOWS = "e9a42b02-d5df-448d-aa00-03f14749eb61"
+"""GUID padrão do esquema `Ultimate performance` do Windows."""
+
+GUID_OVERLAY_EQUILIBRADO_WIN11 = "00000000-0000-0000-0000-000000000000"
+"""GUID nulo do overlay do Windows 11 que restaura o modo `Balanced` padrão."""
+
+GUID_OVERLAY_MELHOR_EFICIENCIA_WIN11 = "961cc777-2547-4f9d-8174-7d86181b8a7a"
+"""GUID do modo de energia `Best power efficiency` (overlay AC/DC do Windows 11)."""
+
+GUID_OVERLAY_MELHOR_DESEMPENHO_WIN11 = "ded574b5-45a0-4f42-8737-46345c09c238"
+"""GUID do modo de energia `Best performance` (overlay AC/DC do Windows 11)."""
+
+_PADRAO_GUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+"""Expressão regular para extrair GUIDs canônicos da saída do `powercfg` ou `reg query`."""
 
 
 def caminho_guarda_eco(pasta_dados: Path) -> Path:
-    """Devolve o caminho do arquivo de guarda dos limites de potência anteriores ao `--eco-mode`.
+    """Devolve o caminho legado de `energia-antes-do-eco.json` (somente cálculo de `Path`, sem E/S).
 
-    @param pasta_dados Pasta `dados/` (ou `dados/residente`, cujo pai `dados/` recebe a guarda compartilhada).
-    @return Path Caminho absoluto de `energia-antes-do-eco.json`.
+    @param pasta_dados Pasta `dados/` ou `dados/residente/`.
+    @return Path Caminho calculado.
     """
     base = pasta_dados.parent if pasta_dados.name == "residente" else pasta_dados
     return base / NOME_ARQUIVO_GUARDA_ECO
 
 
-def _gravar_atomico(caminho: Path, texto: str) -> None:
-    """Grava `texto` em `caminho` por substituição atômica no mesmo diretório.
+def caminho_guarda_sistema_eco(pasta_dados: Path) -> Path:
+    """Devolve o caminho de `energia-eco-sistema.json` usado por `--apply-system-power`.
 
-    @param caminho Destino final.
-    @param texto Conteúdo UTF-8.
-    @return None
+    @param pasta_dados Pasta `dados/` ou `dados/residente/`.
+    @return Path Caminho do arquivo de guarda do estado anterior do SO.
     """
-    caminho.parent.mkdir(parents=True, exist_ok=True)
-    temporario = caminho.with_name(f"{caminho.name}.tmp-{os.getpid()}")
+    base = pasta_dados.parent if pasta_dados.name == "residente" else pasta_dados
+    return base / NOME_ARQUIVO_GUARDA_SISTEMA_ECO
+
+
+def caminho_leases_sistema_eco(pasta_dados: Path) -> Path:
+    """Devolve o caminho de `leases-eco.json` que rastreia processos `serve` ativos com `--apply-system-power`.
+
+    @param pasta_dados Pasta `dados/` ou `dados/residente/`.
+    @return Path Caminho do arquivo de detentores vivos de `--apply-system-power`.
+    @llmdoc Só é criado quando `--apply-system-power` é utilizado; o modo `--eco-mode` padrão permanece 100% leitura.
+    """
+    base = pasta_dados.parent if pasta_dados.name == "residente" else pasta_dados
+    return base / NOME_ARQUIVO_LEASES_SISTEMA_ECO
+
+
+def gerar_id_instancia_lease_eco() -> str:
+    """Gera um identificador opaco único por instância de `GerenciadorLeasesEnergia`.
+
+    @return str Token hexadecimal de 16 caracteres.
+    @llmdoc Distingue múltiplos coordenadores dentro do mesmo processo ou entre processos distintos.
+    """
+    return secrets.token_hex(8)
+
+
+def registrar_detentor_lease_eco(pasta_dados: Path, instancia_id: str) -> None:
+    """Registra `(instancia_id, PID, criacao_FILETIME)` deste processo em `leases-eco.json` para co-residência.
+
+    @param pasta_dados Pasta `dados/` ou `dados/residente/`.
+    @param instancia_id Identificador único da instância de `GerenciadorLeasesEnergia`.
+    @return None
+    @llmdoc Impede que um `napkin resident --stop --model B` concorrente restaure o perfil de alto desempenho enquanto
+            outro processo `napkin serve A --eco-mode --apply-system-power` continua ativo.
+    """
+    from . import residente as modulo_residente
+
+    arq = caminho_leases_sistema_eco(pasta_dados)
     try:
-        temporario.write_text(texto, encoding="utf-8")
-        os.replace(temporario, caminho)
-    finally:
-        temporario.unlink(missing_ok=True)
-
-
-def _procurar_ghelper_windows(executavel_salvo: str | None = None) -> tuple[int | None, Path | None]:
-    """Procura o processo `GHelper.exe` em execução e o binário em disco no Windows, sem abortar se ausente.
-
-    @param executavel_salvo Caminho salvo na guarda anterior, usado se o processo estiver fechado ou elevado.
-    @return tuple[int | None, Path | None] `(pid_em_execucao, caminho_executavel)`, ou `(None, None)` quando o
-            `GHelper.exe` não está instalado nem em execução nesta máquina.
-    @throws SystemExit Se `GHelper.exe` estiver em execução (`pid_em_execucao is not None`) sem `ExecutablePath`
-            legível nem binário conhecido em disco (processo rodando elevado).
-    @llmdoc Distingue máquina não-ASUS sem G-Helper (`(None, None)`) de G-Helper instalado e rodando elevado.
-    """
-    script = (
-        "Get-CimInstance Win32_Process -Filter \"Name='GHelper.exe'\" "
-        "| Select-Object -First 1 ProcessId, ExecutablePath | ConvertTo-Json -Compress"
-    )
-    pasta_sistema = os.environ.get("SystemRoot", r"C:\Windows")
-    saida = subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-        cwd=pasta_sistema if os.path.isdir(pasta_sistema) else None,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    pid_encontrado: int | None = None
-    if saida.returncode == 0 and saida.stdout.strip():
-        try:
-            info = json.loads(saida.stdout.strip())
-            if isinstance(info, list):
-                info = info[0] if info else {}
-            pid_val = info.get("ProcessId")
-            if pid_val is not None:
-                pid_encontrado = int(pid_val)
-            exe_str = info.get("ExecutablePath")
-            if exe_str and Path(exe_str).is_file():
-                return pid_encontrado, Path(exe_str)
-        except (ValueError, TypeError, json.JSONDecodeError):
-            pass
-    candidatos: list[Path] = []
-    if executavel_salvo:
-        candidatos.append(Path(executavel_salvo))
-    perfil = os.environ.get("USERPROFILE", "")
-    if perfil:
-        candidatos.extend([
-            Path(perfil) / "OneDrive" / "Documentos" / "Downloads" / "GHelper.exe",
-            Path(perfil) / "Downloads" / "GHelper.exe",
-            Path(perfil) / "AppData" / "Local" / "Programs" / "GHelper" / "GHelper.exe",
-        ])
-    candidatos.append(Path(r"C:\Program Files\GHelper\GHelper.exe"))
-    for cand in candidatos:
-        if cand.is_file():
-            return pid_encontrado, cand
-    if pid_encontrado is not None:
-        raise SystemExit(
-            f"--eco-mode detected running GHelper.exe (PID {pid_encontrado}) without a readable ExecutablePath "
-            "(likely running elevated); run this terminal as Administrator or restart G-Helper without elevation"
-        )
-    return None, None
-
-
-def _localizar_ghelper_windows(executavel_salvo: str | None = None) -> tuple[int | None, Path]:
-    """Localiza o processo `GHelper.exe` em execução e o binário em disco, exigindo que o binário exista.
-
-    @param executavel_salvo Caminho salvo na guarda anterior, usado na restauração/rollback.
-    @return tuple[int | None, Path] `(pid_em_execucao, caminho_executavel)`.
-    @throws SystemExit Se `GHelper.exe` não for encontrado ou estiver rodando elevado sem caminho legível.
-    """
-    pid_encontrado, exe = _procurar_ghelper_windows(executavel_salvo)
-    if exe is not None:
-        return pid_encontrado, exe
-    raise SystemExit(
-        "--eco-mode on Windows requires G-Helper (%APPDATA%\\GHelper\\config.json and GHelper.exe) "
-        "to enforce the 36 W (< 40 W) APU power limit"
-    )
-
-
-def _parar_ghelper_windows(pid: int | None) -> None:
-    """Encerra a instância atual de `GHelper.exe` e confirma que o processo terminou antes de editar `config.json`.
-
-    @param pid PID obtido de `Win32_Process`, ou None se já fechado.
-    @return None
-    @throws SystemExit Se `GHelper.exe` continuar vivo após `Stop-Process` (ex.: processo elevado).
-    """
-    if pid is None:
-        return
-    pasta_sistema = os.environ.get("SystemRoot", r"C:\Windows")
-    script = (
-        f"Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue; "
-        f"Wait-Process -Id {pid} -Timeout 10 -ErrorAction SilentlyContinue; "
-        f"$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; "
-        f"if ($p -and -not $p.HasExited) {{ exit 3 }}"
-    )
-    res = subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-        cwd=pasta_sistema if os.path.isdir(pasta_sistema) else None,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res.returncode == 3:
-        raise SystemExit(
-            f"--eco-mode could not stop running GHelper.exe (PID {pid}, likely elevated); "
-            "run this terminal as Administrator or restart G-Helper without elevation"
-        )
-
-
-def _iniciar_ghelper_bandeja(executavel: Path) -> None:
-    """Inicia `GHelper.exe` em segundo plano na bandeja (`cwd=SystemRoot`).
-
-    @param executavel Caminho de `GHelper.exe`.
-    @return None
-    """
-    pasta_sistema = os.environ.get("SystemRoot", r"C:\Windows")
-    flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
-        subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
-    )
-    subprocess.Popen(
-        [str(executavel)],
-        cwd=pasta_sistema,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=flags,
-    )
-
-
-def _aplicar_ghelper_windows(
-    caminho_cfg: Path,
-    caminho_log: Path,
-    executavel: Path,
-    pid_atual: int | None,
-    chaves_limites: dict[str, int],
-    limites_confirmacao: list[int] | None,
-    *,
-    guarda_criada: Path | None = None,
-    guarda_anterior_texto: str | None = None,
-    fazer_rollback_config: bool = True,
-) -> None:
-    """Atualiza `config.json` do G-Helper, reinicia na bandeja e confirma os 3 limites em `log.txt`.
-
-    @param caminho_cfg `%APPDATA%\\GHelper\\config.json`.
-    @param caminho_log `%APPDATA%\\GHelper\\log.txt`.
-    @param executavel Caminho de `GHelper.exe`.
-    @param pid_atual PID vivo de `GHelper.exe` (ou None).
-    @param chaves_limites Dicionário `{limit_total_<m>: W, limit_slow_<m>: W, limit_fast_<m>: W}` a gravar.
-    @param limites_confirmacao Lista ordenada de 3 valores em Watts a exigir em `log.txt`, ou `None` quando o usuário
-           trocou `performance_mode` manualmente para outro perfil sem `auto_apply_power` durante o eco.
-    @param guarda_criada Caminho da guarda quando foi criada ou atualizada nesta tentativa.
-    @param guarda_anterior_texto Conteúdo anterior da guarda quando ela já existia e foi atualizada (restaurado se o rollback completar).
-    @param fazer_rollback_config Verdadeiro na aplicação do eco; falso na restauração (`restaurar_potencia_eco`), onde
-           um `Ctrl+C` ou timeout nunca deve regravar `36 W` por cima dos limites restaurados.
-    @return None
-    @throws SystemExit Se `GHelper.exe` não confirmar os 3 limites em 30 s.
-    """
-    texto_original = caminho_cfg.read_text(encoding="utf-8")
-    dados_cfg = json.loads(texto_original)
-    for ch, val in chaves_limites.items():
-        dados_cfg[ch] = int(val)
-
-    confirmado = False
-    tentou_parar_ghelper = False
-    config_gravado = False
-    rollback_completo = False
-    erro_rollback: BaseException | None = None
-    try:
-        if pid_atual is not None:
-            tentou_parar_ghelper = True
-        _parar_ghelper_windows(pid_atual)
-        offset_log = caminho_log.stat().st_size if caminho_log.is_file() else 0
-        config_gravado = True
-        _gravar_atomico(caminho_cfg, json.dumps(dados_cfg, indent=2, ensure_ascii=False))
-        _iniciar_ghelper_bandeja(executavel)
-        tentou_parar_ghelper = False
-        if limites_confirmacao is None:
-            confirmado = True
-            return
-
-        esperados = sorted(int(v) for v in limites_confirmacao)
-        padrao_ok = re.compile(r"PowerLimit\s+\w+\s*=\s*(\d+)\s*:\s*OK\b")
-        prazo = time.monotonic() + 30.0
-        while time.monotonic() < prazo:
-            time.sleep(0.5)
-            if not caminho_log.is_file():
-                continue
-            try:
-                with caminho_log.open("rb") as arq:
-                    tam = arq.seek(0, os.SEEK_END)
-                    inicio = offset_log if offset_log <= tam else 0
-                    arq.seek(inicio)
-                    trecho = arq.read().decode("utf-8", errors="replace")
-            except OSError:
-                continue
-            achados = [int(m.group(1)) for m in padrao_ok.finditer(trecho)]
-            if len(achados) >= 3 and sorted(achados[-3:]) == esperados:
-                confirmado = True
-                return
-    finally:
-        if not confirmado:
-            if not fazer_rollback_config:
-                if tentou_parar_ghelper:
-                    try:
-                        pid_fim, exe_fim = _localizar_ghelper_windows(str(executavel))
-                        if pid_fim is None:
-                            if not config_gravado:
-                                _gravar_atomico(caminho_cfg, json.dumps(dados_cfg, indent=2, ensure_ascii=False))
-                            _iniciar_ghelper_bandeja(exe_fim)
-                    except BaseException:
-                        pass
-                print(
-                    "napkin: warning: power limit restoration did not confirm completion; "
-                    "run 'napkin resident --stop' to restore your previous power limits.",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            else:
-                if not config_gravado:
-                    try:
-                        if tentou_parar_ghelper:
-                            pid_fim, exe_fim = _localizar_ghelper_windows(str(executavel))
-                            if pid_fim is None:
-                                _iniciar_ghelper_bandeja(exe_fim)
-                        rollback_completo = True
-                    except BaseException as exc_rb:
-                        erro_rollback = exc_rb
-                else:
-                    try:
-                        pid_novo, exe_vivo = _localizar_ghelper_windows(str(executavel))
-                        _parar_ghelper_windows(pid_novo)
-                        _gravar_atomico(caminho_cfg, texto_original)
-                        _iniciar_ghelper_bandeja(exe_vivo)
-                        rollback_completo = True
-                    except BaseException as exc_rb:
-                        erro_rollback = exc_rb
-                if guarda_criada is not None:
-                    if rollback_completo:
-                        if guarda_anterior_texto is not None:
-                            try:
-                                _gravar_atomico(guarda_criada, guarda_anterior_texto)
-                            except OSError:
-                                pass
-                        else:
-                            guarda_criada.unlink(missing_ok=True)
-                    else:
-                        print(
-                            f"napkin: warning: rollback of {caminho_cfg} did not complete ({erro_rollback}); "
-                            f"keeping {guarda_criada} so 'napkin resident --stop' can restore your previous power limits.",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-
-    alvo_txt = ",".join(str(x) for x in sorted(int(v) for v in (limites_confirmacao or ())))
-    if not fazer_rollback_config:
-        raise SystemExit(
-            f"G-Helper did not confirm restored PowerLimit = {alvo_txt} W in {caminho_log} within 30 s; "
-            "guard file kept so 'napkin resident --stop' can retry"
-        )
-    if rollback_completo:
-        raise SystemExit(
-            f"G-Helper did not confirm PowerLimit = {alvo_txt} W in {caminho_log} within 30 s; "
-            "previous config.json restored"
-        )
-    raise SystemExit(
-        f"G-Helper did not confirm PowerLimit = {alvo_txt} W in {caminho_log} within 30 s and rollback failed "
-        f"({erro_rollback}); run 'napkin resident --stop' to restore previous power limits"
-    )
-
-
-def _log_ghelper_confirma_limites(caminho_log: Path, limites_confirmacao: list[int]) -> bool:
-    """Verifica se os últimos 3 registros `PowerLimit ... = W : OK` de `log.txt` casam com `limites_confirmacao`.
-
-    @param caminho_log Caminho `%APPDATA%\\GHelper\\log.txt`.
-    @param limites_confirmacao Lista de 3 limites em Watts esperados no hardware.
-    @return bool Verdadeiro somente quando `log.txt` existe e seus 3 últimos `PowerLimit ... : OK` batem com o alvo.
-    """
-    if not caminho_log.is_file():
-        return False
-    try:
-        with caminho_log.open("rb") as arq:
-            tam = arq.seek(0, os.SEEK_END)
-            arq.seek(max(0, tam - 65536))
-            trecho = arq.read().decode("utf-8", errors="replace")
+        ident = modulo_residente.obter_identidade_pid(os.getpid())
     except OSError:
-        return False
-    padrao_ok = re.compile(r"PowerLimit\s+\w+\s*=\s*(\d+)\s*:\s*OK\b")
-    achados = [int(m.group(1)) for m in padrao_ok.finditer(trecho)]
-    return len(achados) >= 3 and sorted(achados[-3:]) == sorted(int(v) for v in limites_confirmacao)
+        ident = {"PID": os.getpid(), "criacao_FILETIME": 0}
+    atuais: list[dict[str, Any]] = []
+    if arq.is_file():
+        try:
+            lido = json.loads(arq.read_text(encoding="utf-8"))
+            lista = lido.get("detentores") if isinstance(lido, dict) else (lido if isinstance(lido, list) else [])
+            if isinstance(lista, list):
+                for item in lista:
+                    if not isinstance(item, dict) or item.get("instancia") == instancia_id:
+                        continue
+                    pid_i = item.get("PID")
+                    ft_i = item.get("criacao_FILETIME")
+                    if isinstance(pid_i, int) and isinstance(ft_i, int):
+                        try:
+                            if modulo_residente.obter_identidade_pid(pid_i) == {"PID": pid_i, "criacao_FILETIME": ft_i}:
+                                atuais.append(item)
+                        except OSError:
+                            continue
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            atuais = []
+    atuais.append(
+        {
+            "instancia": str(instancia_id),
+            "PID": int(ident["PID"]),
+            "criacao_FILETIME": int(ident["criacao_FILETIME"]),
+        }
+    )
+    with contextlib.suppress(OSError):
+        _gravar_guarda_atomica(arq, {"detentores": atuais})
 
 
-def _validar_perfil_ghelper_explicito(dados_cfg: dict, caminho_cfg: Path) -> tuple[int, tuple[str, str, str] | None]:
-    """Valida `performance_mode` e, quando `auto_apply_power_<modo> == 1`, exige os 3 `limit_*_<modo>` explícitos.
+def remover_detentor_lease_eco(pasta_dados: Path, instancia_id: str) -> None:
+    """Remove `instancia_id` de `leases-eco.json`, apagando o arquivo quando nenhum detentor vivo restar.
 
-    @param dados_cfg Conteúdo JSON de `config.json` do G-Helper.
-    @param caminho_cfg Caminho do `config.json` para mensagem de erro.
-    @return tuple[int, tuple[str, str, str] | None] `(modo, (limit_total_<m>, limit_slow_<m>, limit_fast_<m>))` quando
-            `auto_apply_power_<modo> == 1`; ou `(modo, None)` quando `auto_apply_power_<modo> != 1` (para degradação
-            graciosa com `Warning:` sem tocar `config.json`).
-    @throws SystemExit Se `performance_mode` não for inteiro explícito, ou se `auto_apply_power_<modo> == 1` estiver
-            ativo com algum dos 3 limites ausente ou `< 15 W`.
+    @param pasta_dados Pasta `dados/` ou `dados/residente/`.
+    @param instancia_id Identificador único da instância de `GerenciadorLeasesEnergia`.
+    @return None
     """
-    modo = dados_cfg.get("performance_mode")
-    if not isinstance(modo, int) or isinstance(modo, bool):
-        raise SystemExit(
-            f"G-Helper config {caminho_cfg} has no explicit integer performance_mode; "
-            "open G-Helper once and configure your active profile before using --eco-mode"
-        )
-    chave_auto = f"auto_apply_power_{modo}"
-    if dados_cfg.get(chave_auto) != 1:
-        return modo, None
-    chaves = (f"limit_total_{modo}", f"limit_slow_{modo}", f"limit_fast_{modo}")
-    faltando = [
-        ch for ch in chaves
-        if not isinstance(dados_cfg.get(ch), int) or isinstance(dados_cfg.get(ch), bool) or int(dados_cfg[ch]) < 15
-    ]
-    if faltando:
-        raise SystemExit(
-            f"G-Helper profile {modo} in {caminho_cfg} has {chave_auto}=1 without explicit "
-            f"{', '.join(chaves)} >= 15 W (missing/invalid: {', '.join(faltando)}); configure all 3 power limits "
-            "in G-Helper so your exact previous limits can be restored without guessing defaults"
-        )
-    return modo, chaves
+    from . import residente as modulo_residente
+
+    arq = caminho_leases_sistema_eco(pasta_dados)
+    if not arq.is_file():
+        return
+    restantes: list[dict[str, Any]] = []
+    try:
+        lido = json.loads(arq.read_text(encoding="utf-8"))
+        lista = lido.get("detentores") if isinstance(lido, dict) else (lido if isinstance(lido, list) else [])
+        if isinstance(lista, list):
+            for item in lista:
+                if not isinstance(item, dict) or item.get("instancia") == instancia_id:
+                    continue
+                pid_i = item.get("PID")
+                ft_i = item.get("criacao_FILETIME")
+                if isinstance(pid_i, int) and isinstance(ft_i, int):
+                    try:
+                        if modulo_residente.obter_identidade_pid(pid_i) == {"PID": pid_i, "criacao_FILETIME": ft_i}:
+                            restantes.append(item)
+                    except OSError:
+                        continue
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        restantes = []
+    with contextlib.suppress(OSError):
+        if restantes:
+            _gravar_guarda_atomica(arq, {"detentores": restantes})
+        else:
+            arq.unlink(missing_ok=True)
+
+
+def algum_detentor_eco_externo_vivo(
+    pasta_dados: Path,
+    *,
+    ignorar_instancia: str | None = None,
+    pasta_residente: Path | None = None,
+) -> bool:
+    """Verifica se há algum residente `modo_eco=True` vivo em disco ou outro `serve` vivo em `leases-eco.json`.
+
+    @param pasta_dados Pasta `dados/` ou `dados/residente/`.
+    @param ignorar_instancia `instancia_id` opcional do coordenador que acabou de encerrar seus próprios leases.
+    @param pasta_residente Pasta explícita de registros de residentes (quando diferente de `dados/residente`).
+    @return bool Verdadeiro quando outro processo vivo ainda exige o modo de economia do sistema ativo.
+    @llmdoc Poda automaticamente entradas órfãs de processos encerrados por `SIGKILL` usando `(PID, criacao_FILETIME)`.
+    """
+    from . import residente as modulo_residente
+
+    dir_res = (
+        pasta_residente
+        if pasta_residente is not None
+        else (pasta_dados if pasta_dados.name == "residente" else (pasta_dados / "residente"))
+    )
+    if dir_res.is_dir():
+        vivos_res = modulo_residente.consultar_residentes_vivos(dir_res)
+        if any(bool(d.get("modo_eco")) for d in vivos_res.values()):
+            return True
+
+    arq = caminho_leases_sistema_eco(pasta_dados)
+    if not arq.is_file():
+        return False
+    vivos_srv: list[dict[str, Any]] = []
+    alterou = False
+    try:
+        lido = json.loads(arq.read_text(encoding="utf-8"))
+        lista = lido.get("detentores") if isinstance(lido, dict) else (lido if isinstance(lido, list) else None)
+        if not isinstance(lista, list):
+            return False
+        for item in lista:
+            if not isinstance(item, dict):
+                alterou = True
+                continue
+            if ignorar_instancia is not None and item.get("instancia") == ignorar_instancia:
+                continue
+            pid_i = item.get("PID")
+            ft_i = item.get("criacao_FILETIME")
+            if isinstance(pid_i, int) and isinstance(ft_i, int):
+                try:
+                    if modulo_residente.obter_identidade_pid(pid_i) == {"PID": pid_i, "criacao_FILETIME": ft_i}:
+                        vivos_srv.append(item)
+                        continue
+                except OSError:
+                    pass
+            alterou = True
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+
+    if alterou and ignorar_instancia is None:
+        with contextlib.suppress(OSError):
+            if vivos_srv:
+                _gravar_guarda_atomica(arq, {"detentores": vivos_srv})
+            else:
+                arq.unlink(missing_ok=True)
+    return bool(vivos_srv)
+
+
+def _gravar_guarda_atomica(destino: Path, dados: dict[str, Any]) -> None:
+    """Persiste `dados` em JSON UTF-8 de forma atômica via temporário irmão, `fsync` e `os.replace`.
+
+    @param destino Caminho final do arquivo JSON.
+    @param dados Estrutura serializável com o estado de energia anterior do sistema.
+    @return None
+    @throws OSError Se a gravação ou substituição falhar.
+    """
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    tmp = destino.with_name(f".{destino.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as arq:
+            arq.write(json.dumps(dados, indent=2, ensure_ascii=False) + "\n")
+            arq.flush()
+            os.fsync(arq.fileno())
+        os.replace(tmp, destino)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _prefixos_pci_apu_rdna35_kfd(
@@ -435,9 +343,6 @@ def _localizar_power1_cap_linux(
     @param raiz_drm Raiz `/sys/class/drm` a inspecionar.
     @param raiz_kfd Raiz `/sys/class/kfd/kfd/topology/nodes` para casar o endereço PCI da APU RDNA 3.5.
     @return Path | None Caminho do `power1_cap` da APU, ou None quando o kernel/APU não o expõe.
-    @llmdoc Quando o KFD enumera a APU RDNA 3.5, aceita exclusivamente o `card*/device` cujo `PCI_SLOT_NAME` casa com
-            ela. Sem KFD legível, só aceita quando há um único adaptador AMD `0x1002` (ou o marcado `boot_vga=1` com
-            `power1_cap_max < 150 W`).
     """
     if not raiz_drm.is_dir():
         return None
@@ -497,376 +402,1069 @@ def _localizar_power1_cap_linux(
     return None
 
 
-def aplicar_limite_potencia_eco(pasta_dados: Path, watts: int = LIMITE_POTENCIA_ECO_W) -> int | None:
-    """Aplica o limite `< 40 W` (`36 W` padrão) para `--eco-mode` e registra os valores anteriores para restauração.
+def _windows_em_bateria() -> bool:
+    """Informa se o Windows está operando na bateria (`ACLineStatus == 0` via `GetSystemPowerStatus`).
 
-    @param pasta_dados Pasta `dados/` ou `dados/residente/`.
-    @param watts Potência alvo em Watts (`15 .. 39`).
-    @return int | None Watts efetivamente aplicados no hardware (`36`), ou `None` no Linux sem `power1_cap` gravável.
-    @throws SystemExit Em parâmetros inválidos, conflito de modo com guarda existente ou falha do G-Helper/`power1_cap_min`.
+    @return bool Verdadeiro somente quando `GetSystemPowerStatus` reporta `ACLineStatus == 0` (DC/bateria).
     """
-    if not (15 <= int(watts) < 40):
-        raise SystemExit(f"--eco-mode power cap must be between 15 and 39 W (< 40 W), got {watts} W")
+    if os.name != "nt" or not hasattr(ctypes, "windll"):
+        return False
 
-    guarda = caminho_guarda_eco(pasta_dados)
-    if eh_windows():
-        appdata = os.environ.get("APPDATA", "")
-        pasta_gh = Path(appdata) / "GHelper"
-        caminho_cfg = pasta_gh / "config.json"
-        caminho_log = pasta_gh / "log.txt"
-        if not appdata or not caminho_cfg.is_file():
-            print(
-                f"Warning: OS power cap via G-Helper is not available on this machine ({caminho_cfg} not found); "
-                "continuing with eco NPU prefill offload (no OS power cap).",
-                file=sys.stderr,
-                flush=True,
-            )
-            return None
-        pid_gh, exe_gh_opt = _procurar_ghelper_windows()
-        if exe_gh_opt is None:
-            print(
-                "Warning: OS power cap via G-Helper is not available on this machine (GHelper.exe not found); "
-                "continuing with eco NPU prefill offload (no OS power cap).",
-                file=sys.stderr,
-                flush=True,
-            )
-            return None
-        exe_gh = exe_gh_opt
-        dados_cfg = json.loads(caminho_cfg.read_text(encoding="utf-8"))
-        modo, chaves_opt = _validar_perfil_ghelper_explicito(dados_cfg, caminho_cfg)
-        if chaves_opt is None:
-            chave_auto = f"auto_apply_power_{modo}"
-            print(
-                f"Warning: G-Helper profile {modo} in {caminho_cfg} does not have 'Apply Power Limits' enabled "
-                f"({chave_auto}={dados_cfg.get(chave_auto)!r} != 1); continuing with eco NPU prefill offload "
-                "(enable 'Apply Power Limits' in G-Helper Fans + Power to enforce the 36 W OS power cap).",
-                file=sys.stderr,
-                flush=True,
-            )
-            return None
-        chaves = chaves_opt
-        guarda_preexistente = guarda.is_file()
-        criou_guarda = False
-        guarda_ant_txt: str | None = None
-        if guarda_preexistente:
-            try:
-                guarda_ant_txt = guarda.read_text(encoding="utf-8")
-                salvo_existente = json.loads(guarda_ant_txt)
-            except (OSError, json.JSONDecodeError) as erro:
-                raise SystemExit(f"unreadable eco power guard {guarda}: {erro}") from None
-            if salvo_existente.get("plataforma") != "windows_ghelper" or salvo_existente.get("modo") != modo:
-                raise SystemExit(
-                    f"existing eco power guard {guarda} belongs to G-Helper performance_mode="
-                    f"{salvo_existente.get('modo')!r} (platform={salvo_existente.get('plataforma')!r}), "
-                    f"while G-Helper is currently in performance_mode={modo}; "
-                    "run 'napkin resident --stop' to restore it before switching G-Helper profiles"
-                )
-            lim_salvos = salvo_existente.get("limites_anteriores")
-            if not isinstance(lim_salvos, dict) or not all(
-                isinstance(lim_salvos.get(ch), int) and not isinstance(lim_salvos.get(ch), bool) for ch in chaves
-            ):
-                raise SystemExit(f"invalid limites_anteriores in eco power guard {guarda}")
-            lim_anteriores_atuais = {ch: int(lim_salvos[ch]) for ch in chaves}
-            aplicados_salvos = salvo_existente.get("limites_aplicados")
-            if isinstance(aplicados_salvos, dict) and all(
-                isinstance(aplicados_salvos.get(ch), int) and not isinstance(aplicados_salvos.get(ch), bool)
-                for ch in chaves
-            ):
-                lim_aplicados_ant = {ch: int(aplicados_salvos[ch]) for ch in chaves}
-            else:
-                lim_aplicados_ant = {ch: int(watts) for ch in chaves}
-            lim_base = {
-                ch: (int(dados_cfg[ch]) if int(dados_cfg[ch]) != lim_aplicados_ant[ch] else lim_anteriores_atuais[ch])
-                for ch in chaves
-            }
-            novos = {ch: min(int(watts), lim_base[ch]) for ch in chaves}
-            registro_novo = {
-                "plataforma": "windows_ghelper",
-                "executavel": str(exe_gh),
-                "modo": modo,
-                "limites_anteriores": lim_base,
-                "limites_aplicados": novos,
-            }
-            if registro_novo != salvo_existente:
-                _gravar_atomico(guarda, json.dumps(registro_novo, indent=2, ensure_ascii=False) + "\n")
-                criou_guarda = True
-            else:
-                guarda_ant_txt = None
-        else:
-            lim_base = {ch: int(dados_cfg[ch]) for ch in chaves}
-            novos = {ch: min(int(watts), lim_base[ch]) for ch in chaves}
-            registro_ant = {
-                "plataforma": "windows_ghelper",
-                "executavel": str(exe_gh),
-                "modo": modo,
-                "limites_anteriores": lim_base,
-                "limites_aplicados": novos,
-            }
-            _gravar_atomico(guarda, json.dumps(registro_ant, indent=2, ensure_ascii=False) + "\n")
-            criou_guarda = True
+    class _EstadoEnergiaSistema(ctypes.Structure):
+        _fields_ = [
+            ("ACLineStatus", ctypes.c_ubyte),
+            ("BatteryFlag", ctypes.c_ubyte),
+            ("BatteryLifePercent", ctypes.c_ubyte),
+            ("SystemStatusFlag", ctypes.c_ubyte),
+            ("BatteryLifeTime", ctypes.c_ulong),
+            ("BatteryFullLifeTime", ctypes.c_ulong),
+        ]
 
-        watts_ef = max(novos.values())
-        atuais_cfg = {ch: int(dados_cfg[ch]) for ch in chaves}
-        esperados_hw = [novos[ch] for ch in chaves]
-        if (
-            atuais_cfg == novos
-            and pid_gh is not None
-            and not guarda_preexistente
-            and _log_ghelper_confirma_limites(caminho_log, esperados_hw)
-        ):
-            print(f"Eco mode power cap active: {watts_ef} W (SPL/sPPT/fPPT < 40 W via G-Helper)", flush=True)
-            return watts_ef
-
-        _aplicar_ghelper_windows(
-            caminho_cfg,
-            caminho_log,
-            exe_gh,
-            pid_gh,
-            novos,
-            esperados_hw,
-            guarda_criada=guarda if criou_guarda else None,
-            guarda_anterior_texto=guarda_ant_txt,
-        )
-        print(f"Eco mode power cap applied: {watts_ef} W (SPL/sPPT/fPPT < 40 W via G-Helper)", flush=True)
-        return watts_ef
-
-    cap = _localizar_power1_cap_linux()
-    if cap is None:
-        print(
-            f"napkin: warning: --eco-mode found no amdgpu power1_cap under /sys/class/drm/card*/device/hwmon/; "
-            f"set ACPI platform_profile=low-power or BIOS PPT <= {watts} W to enforce < 40 W. "
-            "Continuing with eco NPU prefill offload.",
-            file=sys.stderr,
-            flush=True,
-        )
-        return None
-    if not os.access(cap, os.W_OK):
-        alvo_uw = int(watts) * 1_000_000
-        print(
-            f"napkin: warning: --eco-mode cannot write {watts} W cap to {cap} (permission denied; "
-            f"run: echo {alvo_uw} | sudo tee {cap}). Continuing with eco NPU prefill offload.",
-            file=sys.stderr,
-            flush=True,
-        )
-        return None
-    cap_min_arq = cap.with_name("power1_cap_min")
-    cap_max_arq = cap.with_name("power1_cap_max")
-    alvo_uw = int(watts) * 1_000_000
-    if cap_min_arq.is_file():
-        min_uw = int(cap_min_arq.read_text(encoding="ascii").strip())
-        if min_uw >= 40_000_000:
-            raise SystemExit(
-                f"--eco-mode requires < 40 W, but {cap_min_arq} enforces minimum {min_uw / 1_000_000:.1f} W"
-            )
-        alvo_uw = max(alvo_uw, min_uw)
-    if cap_max_arq.is_file():
-        max_uw = int(cap_max_arq.read_text(encoding="ascii").strip())
-        if max_uw > 0 and alvo_uw > max_uw:
-            alvo_uw = max_uw
-    atual_uw = int(cap.read_text(encoding="ascii").strip())
-    criou_guarda_lnx = False
-    guarda_ant_lnx_txt: str | None = None
-    if guarda.is_file():
-        try:
-            guarda_ant_lnx_txt = guarda.read_text(encoding="utf-8")
-            salvo_lnx = json.loads(guarda_ant_lnx_txt)
-        except (OSError, json.JSONDecodeError) as erro:
-            raise SystemExit(f"unreadable eco power guard {guarda}: {erro}") from None
-        if salvo_lnx.get("plataforma") != "linux_hwmon":
-            raise SystemExit(
-                f"existing eco power guard {guarda} belongs to platform {salvo_lnx.get('plataforma')!r}; "
-                "restore or remove it before running --eco-mode on Linux"
-            )
-        uw_salvo = salvo_lnx.get("microwatts_anterior")
-        if not isinstance(uw_salvo, int) or isinstance(uw_salvo, bool):
-            raise SystemExit(f"invalid microwatts_anterior in eco power guard {guarda}")
-        uw_base = atual_uw if atual_uw != alvo_uw else uw_salvo
-        if salvo_lnx.get("arquivo") != str(cap) or uw_base != uw_salvo:
-            _gravar_atomico(
-                guarda,
-                json.dumps(
-                    {"plataforma": "linux_hwmon", "arquivo": str(cap), "microwatts_anterior": uw_base},
-                    indent=2,
-                )
-                + "\n",
-            )
-            criou_guarda_lnx = True
-        else:
-            guarda_ant_lnx_txt = None
-    else:
-        _gravar_atomico(
-            guarda,
-            json.dumps(
-                {"plataforma": "linux_hwmon", "arquivo": str(cap), "microwatts_anterior": atual_uw},
-                indent=2,
-            )
-            + "\n",
-        )
-        criou_guarda_lnx = True
-    if atual_uw <= alvo_uw:
-        watts_ef = round(atual_uw / 1_000_000)
-        print(f"Eco mode power cap active: {watts_ef} W (< 40 W via {cap})", flush=True)
-        return watts_ef
-    cap_gravado = False
+    estado = _EstadoEnergiaSistema()
     try:
-        cap_gravado = True
-        cap.write_text(f"{alvo_uw}\n", encoding="ascii")
-        lido_uw = int(cap.read_text(encoding="ascii").strip())
-        if lido_uw >= 40_000_000:
-            raise SystemExit(f"--eco-mode wrote {alvo_uw} uW to {cap}, but hardware reports {lido_uw} uW (>= 40 W)")
-    except BaseException:
-        if criou_guarda_lnx:
-            revertido_lnx = not cap_gravado
-            if cap_gravado:
+        ok = ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(estado))
+    except Exception:
+        return False
+    return bool(ok) and int(estado.ACLineStatus) == 0
+
+
+def _ler_plano_economia_windows() -> tuple[bool, str]:
+    """Lê de forma somente-leitura o esquema `powercfg` e o overlay AC/DC ativo do Windows 11.
+
+    @return tuple[bool, str] `(em_economia, descricao_atual)`.
+    """
+    powercfg_exe = shutil.which("powercfg") or shutil.which("powercfg.exe") or r"C:\Windows\System32\powercfg.exe"
+    esquema_txt = ""
+    try:
+        res_p = subprocess.run(
+            [powercfg_exe, "/getactivescheme"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+        if res_p.returncode == 0:
+            esquema_txt = res_p.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        esquema_txt = ""
+
+    esquema_low = esquema_txt.lower()
+    if GUID_ESQUEMA_ECONOMIA_WINDOWS in esquema_low or "power saver" in esquema_low:
+        return True, esquema_txt or "Power saver"
+
+    # Se o esquema base for High performance ou Ultimate performance, o overlay de economia não se aplica.
+    if (
+        GUID_ESQUEMA_ALTO_DESEMPENHO_WINDOWS in esquema_low
+        or GUID_ESQUEMA_DESEMPENHO_MAXIMO_WINDOWS in esquema_low
+    ):
+        return False, esquema_txt or "High performance"
+
+    em_bateria = _windows_em_bateria()
+    nome_valor_overlay = "ActiveOverlayDcPowerScheme" if em_bateria else "ActiveOverlayAcPowerScheme"
+    fonte_txt = "DC/battery" if em_bateria else "AC"
+    reg_exe = shutil.which("reg") or shutil.which("reg.exe") or r"C:\Windows\System32\reg.exe"
+    overlay_txt = ""
+    try:
+        res_r = subprocess.run(
+            [
+                reg_exe,
+                "query",
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes",
+                "/v",
+                nome_valor_overlay,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+        if res_r.returncode == 0:
+            overlay_txt = res_r.stdout.strip().lower()
+    except (OSError, subprocess.TimeoutExpired):
+        overlay_txt = ""
+
+    # Em builds do Windows 11 onde `PowerSetActiveOverlayScheme` atualiza o overlay efetivo em memória antes/sem a
+    # subchave específica de AC/DC, confirma também via `powrprof.PowerGetActualOverlayScheme` se disponível.
+    if not overlay_txt and os.name == "nt":
+        ov_dll = _powrprof_ler_overlay_windows()
+        if ov_dll:
+            overlay_txt = ov_dll.lower()
+
+    if GUID_OVERLAY_MELHOR_EFICIENCIA_WIN11 in overlay_txt:
+        return True, f"Windows 11 Power Mode ({fonte_txt}): Best power efficiency"
+    if GUID_OVERLAY_MELHOR_DESEMPENHO_WIN11 in overlay_txt:
+        detalhe = f"{esquema_txt}; overlay ({fonte_txt})=Best performance" if esquema_txt else f"Best performance ({fonte_txt})"
+        return False, detalhe
+    return False, (esquema_txt or "unverified Windows power plan")
+
+
+def _powrprof_ler_esquema_windows() -> str | None:
+    """Lê o GUID do esquema de energia ativo via `powrprof.PowerGetActiveScheme` (fallback em `powercfg`).
+
+    @return str | None GUID canônico em minúsculas, ou `None` se indisponível.
+    """
+    if os.name == "nt" and hasattr(ctypes, "WinDLL"):
+        try:
+            powr = ctypes.WinDLL("powrprof.dll")
+            k32 = ctypes.WinDLL("kernel32.dll")
+            fn = powr.PowerGetActiveScheme
+            fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            fn.restype = ctypes.c_uint32
+            k32.LocalFree.argtypes = [ctypes.c_void_p]
+            k32.LocalFree.restype = ctypes.c_void_p
+            ptr = ctypes.c_void_p()
+            rc = fn(None, ctypes.byref(ptr))
+            if rc == 0 and ptr.value:
                 try:
-                    cap.write_text(f"{atual_uw}\n", encoding="ascii")
-                    revertido_lnx = True
-                except BaseException as erro_rb:
-                    print(
-                        f"napkin: warning: could not roll back {cap} ({erro_rb}); keeping {guarda} so "
-                        "'napkin resident --stop' can restore the previous power limit.",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-            if revertido_lnx:
-                if guarda_ant_lnx_txt is not None:
-                    try:
-                        _gravar_atomico(guarda, guarda_ant_lnx_txt)
-                    except OSError:
-                        pass
-                else:
-                    guarda.unlink(missing_ok=True)
-        raise
-    watts_ef = round(lido_uw / 1_000_000)
-    print(f"Eco mode power cap applied: {watts_ef} W (< 40 W via {cap})", flush=True)
-    return watts_ef
-
-
-def restaurar_potencia_eco(pasta_dados: Path) -> bool:
-    """Restaura os limites de potência salvos antes do `--eco-mode` e remove a guarda somente após confirmação.
-
-    @param pasta_dados Pasta `dados/` ou `dados/residente/`.
-    @return bool Verdadeiro quando uma guarda ativa existia e foi restaurada; falso quando nada havia a restaurar ou falhou.
-    """
-    guarda = caminho_guarda_eco(pasta_dados)
-    if not guarda.is_file():
-        return False
+                    bruto = ctypes.string_at(ptr.value, 16)
+                    return str(uuid.UUID(bytes_le=bruto)).lower()
+                finally:
+                    k32.LocalFree(ptr)
+        except Exception:
+            pass
+    powercfg_exe = shutil.which("powercfg") or shutil.which("powercfg.exe") or r"C:\Windows\System32\powercfg.exe"
     try:
-        salvo = json.loads(guarda.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as erro:
-        print(f"napkin: warning: could not read eco power guard {guarda} ({erro})", file=sys.stderr, flush=True)
-        return False
-
-    plat = salvo.get("plataforma")
-    if plat == "windows_ghelper" and eh_windows():
-        appdata = os.environ.get("APPDATA", "")
-        pasta_gh = Path(appdata) / "GHelper"
-        caminho_cfg = pasta_gh / "config.json"
-        caminho_log = pasta_gh / "log.txt"
-        if not caminho_cfg.is_file():
-            raise SystemExit(
-                f"cannot restore eco power guard {guarda}: G-Helper config {caminho_cfg} is missing"
-            )
-        pid_gh, exe_gh = _localizar_ghelper_windows(salvo.get("executavel"))
-        dados_atuais = json.loads(caminho_cfg.read_text(encoding="utf-8"))
-        modo_salvo = salvo.get("modo")
-        modo_atual = dados_atuais.get("performance_mode")
-        limites = {k: int(v) for k, v in (salvo.get("limites_anteriores") or {}).items()}
-        if not limites:
-            raise SystemExit(f"cannot restore eco power guard {guarda}: missing limites_anteriores")
-        confirmar: list[int] | None
-        if modo_atual == modo_salvo and dados_atuais.get(f"auto_apply_power_{modo_salvo}") == 1:
-            confirmar = list(limites.values())
-        elif isinstance(modo_atual, int) and not isinstance(modo_atual, bool) and dados_atuais.get(f"auto_apply_power_{modo_atual}") == 1:
-            chaves_atuais = (f"limit_total_{modo_atual}", f"limit_slow_{modo_atual}", f"limit_fast_{modo_atual}")
-            if all(isinstance(dados_atuais.get(c), int) for c in chaves_atuais):
-                confirmar = [int(dados_atuais[c]) for c in chaves_atuais]
-            else:
-                confirmar = None
-        else:
-            confirmar = None
-        _aplicar_ghelper_windows(
-            caminho_cfg,
-            caminho_log,
-            exe_gh,
-            pid_gh,
-            limites,
-            confirmar,
-            fazer_rollback_config=False,
+        res = subprocess.run(
+            [powercfg_exe, "/getactivescheme"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
         )
-        resumo = ",".join(str(v) for v in limites.values())
-        print(f"Restored previous power limits: {resumo} W", flush=True)
-        guarda.unlink(missing_ok=True)
-        return True
+        if res.returncode == 0:
+            achado = _PADRAO_GUID.search(res.stdout)
+            if achado:
+                return achado.group(0).lower()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
 
-    if plat == "linux_hwmon" and not eh_windows():
-        arq = Path(salvo.get("arquivo", ""))
-        if not arq.is_file():
-            atual_cap = _localizar_power1_cap_linux()
-            if atual_cap is not None:
-                arq = atual_cap
-        uw = salvo.get("microwatts_anterior")
-        if not arq.is_file() or not isinstance(uw, int) or isinstance(uw, bool):
-            print(
-                f"napkin: warning: invalid Linux eco power guard {guarda} (target={arq}, uW={uw!r}); keeping guard file.",
-                file=sys.stderr,
-                flush=True,
-            )
-            return False
-        if not os.access(arq, os.W_OK):
-            print(
-                f"napkin: warning: permission denied restoring {uw / 1_000_000:.0f} W to {arq} "
-                f"(run: echo {uw} | sudo tee {arq} && rm -f {guarda}); keeping guard file.",
-                file=sys.stderr,
-                flush=True,
-            )
-            return False
+
+def _powrprof_definir_esquema_windows(guid_esquema: str) -> bool:
+    """Ativa o esquema de energia `guid_esquema` via `powrprof.PowerSetActiveScheme` ou `powercfg /setactive`.
+
+    @param guid_esquema GUID canônico do esquema de energia do Windows.
+    @return bool Verdadeiro quando o esquema foi aplicado com código `0`.
+    """
+    guid_limpo = str(uuid.UUID(guid_esquema)).lower()
+    if os.name == "nt" and hasattr(ctypes, "WinDLL"):
         try:
-            atual_lido = int(arq.read_text(encoding="ascii").strip())
-            if atual_lido != uw:
-                arq.write_text(f"{uw}\n", encoding="ascii")
-        except (OSError, ValueError) as erro:
-            print(
-                f"napkin: warning: could not restore {arq} ({erro}); keeping guard file {guarda}.",
-                file=sys.stderr,
-                flush=True,
+            powr = ctypes.WinDLL("powrprof.dll")
+            fn = powr.PowerSetActiveScheme
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            fn.restype = ctypes.c_uint32
+            if fn(None, uuid.UUID(guid_limpo).bytes_le) == 0:
+                return True
+        except Exception:
+            pass
+    powercfg_exe = shutil.which("powercfg") or shutil.which("powercfg.exe") or r"C:\Windows\System32\powercfg.exe"
+    try:
+        res = subprocess.run(
+            [powercfg_exe, "/setactive", guid_limpo],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            check=False,
+        )
+        if res.returncode == 0:
+            return True
+        if guid_limpo == GUID_ESQUEMA_ECONOMIA_WINDOWS:
+            subprocess.run(
+                [powercfg_exe, "-duplicatescheme", guid_limpo, guid_limpo],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=6.0,
+                check=False,
             )
-            return False
-        print(f"Restored previous power limit: {uw / 1_000_000:.0f} W", flush=True)
-        guarda.unlink(missing_ok=True)
-        return True
-
-    print(
-        f"napkin: warning: eco power guard {guarda} belongs to platform {plat!r}, which does not match this OS; "
-        "keeping guard file.",
-        file=sys.stderr,
-        flush=True,
-    )
+            res2 = subprocess.run(
+                [powercfg_exe, "/setactive", guid_limpo],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=6.0,
+                check=False,
+            )
+            return res2.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     return False
 
 
-def adquirir_lease_potencia_eco(pasta_dados: Path, modelo_id: str, identidade: dict[str, int],
-                                watts: int = LIMITE_POTENCIA_ECO_W) -> int | None:
-    """Adquire ou renova um lease refcounted `(PID, criacao_FILETIME)` de `--eco-mode` para um residente co-residente.
+def _powrprof_ler_overlay_windows() -> str | None:
+    """Lê o GUID do overlay `Power Mode` ativo no Windows 11 (`PowerGetActualOverlayScheme` ou registro).
 
-    @param pasta_dados Pasta `dados/residente` ou `dados/` onde os leases e a guarda eco residem.
+    @return str | None GUID canônico do overlay ativo (`00000000-...` para `Balanced`), ou `None` se indisponível.
+    """
+    if os.name == "nt" and hasattr(ctypes, "WinDLL"):
+        try:
+            powr = ctypes.WinDLL("powrprof.dll")
+            if hasattr(powr, "PowerGetActualOverlayScheme"):
+                fn = powr.PowerGetActualOverlayScheme
+                fn.argtypes = [ctypes.c_char_p]
+                fn.restype = ctypes.c_uint32
+                buf = ctypes.create_string_buffer(16)
+                if fn(buf) == 0:
+                    return str(uuid.UUID(bytes_le=buf.raw)).lower()
+        except Exception:
+            pass
+    nome_valor = "ActiveOverlayDcPowerScheme" if _windows_em_bateria() else "ActiveOverlayAcPowerScheme"
+    reg_exe = shutil.which("reg") or shutil.which("reg.exe") or r"C:\Windows\System32\reg.exe"
+    try:
+        res_r = subprocess.run(
+            [reg_exe, "query", r"HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes", "/v", nome_valor],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+        if res_r.returncode == 0:
+            achado = _PADRAO_GUID.search(res_r.stdout)
+            if achado:
+                return achado.group(0).lower()
+            return None
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _powrprof_definir_overlay_windows(guid_overlay: str) -> bool:
+    """Define o overlay `Power Mode` do Windows 11 via `powrprof.PowerSetActiveOverlayScheme`.
+
+    @param guid_overlay GUID canônico do overlay (`961cc777-...` para `Best power efficiency`, `00000000-...` para `Balanced`).
+    @return bool Verdadeiro quando `PowerSetActiveOverlayScheme` existe e retornou `0`.
+    """
+    if os.name != "nt" or not hasattr(ctypes, "WinDLL"):
+        return False
+    try:
+        guid_limpo = str(uuid.UUID(guid_overlay)).lower()
+        powr = ctypes.WinDLL("powrprof.dll")
+        if not hasattr(powr, "PowerSetActiveOverlayScheme"):
+            return False
+        fn = powr.PowerSetActiveOverlayScheme
+        fn.argtypes = [ctypes.c_char_p]
+        fn.restype = ctypes.c_uint32
+        return fn(uuid.UUID(guid_limpo).bytes_le) == 0
+    except Exception:
+        return False
+
+
+def _avisar_override_ghelper_se_ativo(teto_w: int) -> None:
+    """Emite aviso informativo no `stderr` caso exista `GHelper\\config.json` com override customizado `> teto_w`.
+
+    @param teto_w Limite máximo de referência do modo Eco (`40 W`).
+    @return None
+    @llmdoc `--apply-system-power` nunca depende de G-Helper nem modifica `config.json`; apenas alerta o usuário caso um
+            perfil customizado do G-Helper esteja configurado para sobrescrever o modo de energia do Windows.
+    """
+    appdata = os.environ.get("APPDATA", "")
+    if not appdata:
+        return
+    caminho_cfg = Path(appdata) / "GHelper" / "config.json"
+    if not caminho_cfg.is_file():
+        return
+    try:
+        dados_cfg = json.loads(caminho_cfg.read_text(encoding="utf-8"))
+        modo = dados_cfg.get("performance_mode")
+        if isinstance(modo, int) and not isinstance(modo, bool) and dados_cfg.get(f"auto_apply_power_{modo}") == 1:
+            limites = [
+                int(dados_cfg[ch])
+                for ch in (f"limit_total_{modo}", f"limit_slow_{modo}", f"limit_fast_{modo}")
+                if isinstance(dados_cfg.get(ch), int) and not isinstance(dados_cfg.get(ch), bool)
+            ]
+            if limites and max(limites) > teto_w:
+                print(
+                    f"napkin: notice: Windows Power Mode switched to power-saving, while G-Helper profile {modo} has "
+                    f"custom power limits ({max(limites)} W > {teto_w} W) configured in {caminho_cfg}.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        pass
+
+
+def _ler_perfil_powerprofilesctl_linux() -> str | None:
+    """Lê o perfil ativo do `powerprofilesctl` no Linux (`power-saver`, `balanced` ou `performance`), se disponível.
+
+    @return str | None Nome do perfil ativo em minúsculas, ou `None` quando o utilitário/daemon não está ativo.
+    """
+    exe = shutil.which("powerprofilesctl")
+    if not exe:
+        return None
+    try:
+        res = subprocess.run(
+            [exe, "get"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+        if res.returncode == 0:
+            val = res.stdout.strip().lower()
+            if val:
+                return val
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _definir_perfil_powerprofilesctl_linux(perfil: str) -> bool:
+    """Aplica `perfil` via `powerprofilesctl set <perfil>` no Linux (funciona sem `sudo` via D-Bus/Polkit em desktop).
+
+    @param perfil Perfil desejado (ex.: `"power-saver"`, `"balanced"`, `"performance"`).
+    @return bool Verdadeiro quando o comando retornou código `0`.
+    """
+    exe = shutil.which("powerprofilesctl")
+    if not exe:
+        return False
+    try:
+        res = subprocess.run(
+            [exe, "set", str(perfil)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _calcular_alvo_uw_power1_cap(cap: Path, alvo_w: int) -> int:
+    """Calcula o valor em microwatts para `power1_cap`, respeitando `power1_cap_min` e `power1_cap_max` para evitar `EINVAL`.
+
+    @param cap Caminho de `hwmon/hwmon*/power1_cap`.
+    @param alvo_w Meta em Watts (ex.: `36 W`).
+    @return int Valor em microwatts ajustado aos limites expostos pelo driver `amdgpu`.
+    """
+    alvo_uw = int(alvo_w) * 1_000_000
+    cap_min = cap.with_name("power1_cap_min")
+    cap_max = cap.with_name("power1_cap_max")
+    if cap_min.is_file():
+        try:
+            min_uw = int(cap_min.read_text(encoding="ascii").strip())
+            if min_uw > 0:
+                alvo_uw = max(alvo_uw, min_uw)
+        except (OSError, ValueError):
+            pass
+    if cap_max.is_file():
+        try:
+            max_uw = int(cap_max.read_text(encoding="ascii").strip())
+            if max_uw > 0:
+                alvo_uw = min(alvo_uw, max_uw)
+        except (OSError, ValueError):
+            pass
+    return alvo_uw
+
+
+def aplicar_modo_economia_sistema(
+    pasta_dados: Path,
+    limite_max_w: int = LIMITE_MAXIMO_ECO_W,
+    *,
+    alvo_aplicar_w: int = LIMITE_ALVO_APLICAR_ECO_W,
+    raiz_drm: Path = Path("/sys/class/drm"),
+    raiz_kfd: Path = Path("/sys/class/kfd/kfd/topology/nodes"),
+    caminho_perfil_acpi: Path = Path("/sys/firmware/acpi/platform_profile"),
+) -> int | None:
+    """Aplica o modo de economia do SO (`--apply-system-power`) salvando o estado anterior para restauração na saída.
+
+    @param pasta_dados Pasta `dados/` ou `dados/residente/` onde `energia-eco-sistema.json` será gravado.
+    @param limite_max_w Limite máximo aceito pelo modo Eco (`40 W` padrão).
+    @param alvo_aplicar_w Meta em Watts (`36 W` padrão) caso `power1_cap` seja gravável no Linux.
+    @param raiz_drm Raiz `/sys/class/drm` no Linux.
+    @param raiz_kfd Raiz `/sys/class/kfd/kfd/topology/nodes` no Linux.
+    @param caminho_perfil_acpi Caminho `/sys/firmware/acpi/platform_profile` no Linux.
+    @return int | None Watts efetivos aplicados quando mensuráveis em `power1_cap`, ou `None` quando aplicado via perfil do SO.
+    @throws SystemExit Se o sistema operacional não permitir aplicar o modo de economia nem já estiver em `<= 40 W`.
+    """
+    teto_w = int(limite_max_w)
+    if not (1 <= teto_w <= LIMITE_MAXIMO_ECO_W):
+        raise SystemExit(
+            f"--eco-mode maximum allowed power threshold must be between 1 and {LIMITE_MAXIMO_ECO_W} W, got {limite_max_w} W"
+        )
+    guarda = caminho_guarda_sistema_eco(pasta_dados)
+    plat_esperada = "windows" if eh_windows() else "linux"
+    guarda_existente: dict[str, Any] | None = None
+    if guarda.exists():
+        try:
+            lido = json.loads(guarda.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as erro:
+            raise SystemExit(
+                f"--apply-system-power refused to overwrite unreadable power guard {guarda}: {erro}. "
+                f"Restore your system power settings and fix or remove {guarda} before retrying."
+            ) from None
+        if not isinstance(lido, dict) or lido.get("plataforma") != plat_esperada:
+            raise SystemExit(
+                f"--apply-system-power found invalid or cross-platform power guard {guarda} "
+                f"(expected platform '{plat_esperada}'). Restore your system power settings and remove {guarda}."
+            )
+        guarda_existente = lido
+
+    if eh_windows():
+        ja_em_eco, desc_atual = _ler_plano_economia_windows()
+        if ja_em_eco and guarda_existente is None:
+            _avisar_override_ghelper_se_ativo(teto_w)
+            print(f"Eco mode system power already active: {desc_atual}", flush=True)
+            return None
+
+        em_bateria_atual = bool(_windows_em_bateria())
+        fonte_chave = "dc" if em_bateria_atual else "ac"
+        esquema_ativo_agora = _powrprof_ler_esquema_windows()
+        esquema_ant = (
+            str(guarda_existente["esquema_anterior_guid"])
+            if guarda_existente and guarda_existente.get("esquema_anterior_guid")
+            else esquema_ativo_agora
+        )
+        overlay_lido_agora = _powrprof_ler_overlay_windows()
+        overlays_salvos: dict[str, str] = {}
+        if guarda_existente is not None:
+            if isinstance(guarda_existente.get("overlays_anteriores"), dict):
+                overlays_salvos = {
+                    str(k): str(v)
+                    for k, v in guarda_existente["overlays_anteriores"].items()
+                    if k in ("ac", "dc") and isinstance(v, str) and v
+                }
+            elif isinstance(guarda_existente.get("overlay_anterior_guid"), str) and guarda_existente["overlay_anterior_guid"]:
+                f_ant = "dc" if bool(guarda_existente.get("em_bateria_anterior", em_bateria_atual)) else "ac"
+                overlays_salvos[f_ant] = str(guarda_existente["overlay_anterior_guid"])
+        overlay_ant: str | None = overlays_salvos.get(fonte_chave, overlay_lido_agora)
+        if not esquema_ant:
+            raise SystemExit(
+                "--apply-system-power could not read the active Windows power scheme GUID (powrprof.dll / powercfg)."
+            )
+
+        criou_guarda = guarda_existente is None
+        adicionou_fonte_guarda = False
+        if criou_guarda:
+            if overlay_ant is not None:
+                overlays_salvos[fonte_chave] = overlay_ant
+            _gravar_guarda_atomica(
+                guarda,
+                {
+                    "plataforma": "windows",
+                    "esquema_anterior_guid": esquema_ant,
+                    "overlay_anterior_guid": overlay_ant,
+                    "em_bateria_anterior": em_bateria_atual,
+                    "overlays_anteriores": overlays_salvos,
+                    "descricao_anterior": desc_atual,
+                },
+            )
+        elif (
+            not ja_em_eco
+            and (
+                (overlay_ant is not None and fonte_chave not in overlays_salvos)
+                or not guarda_existente.get("esquema_anterior_guid")
+            )
+        ):
+            if overlay_ant is not None and fonte_chave not in overlays_salvos:
+                overlays_salvos[fonte_chave] = overlay_ant
+            dados_atualizados = dict(guarda_existente)
+            dados_atualizados["esquema_anterior_guid"] = esquema_ant
+            dados_atualizados["overlays_anteriores"] = dict(overlays_salvos)
+            if overlay_ant is not None and not dados_atualizados.get("overlay_anterior_guid"):
+                dados_atualizados["overlay_anterior_guid"] = overlay_ant
+                dados_atualizados["em_bateria_anterior"] = em_bateria_atual
+            _gravar_guarda_atomica(guarda, dados_atualizados)
+            adicionou_fonte_guarda = True
+
+        aplicou_win = False
+        desc_pos = desc_atual
+        try:
+            # Só altera o overlay `Power Mode` quando o GUID anterior da fonte atual pôde ser lido com segurança (`overlay_ant is not None`).
+            if overlay_ant is not None:
+                esquema_base_ok = (
+                    (esquema_ativo_agora is not None and esquema_ativo_agora.lower() == GUID_ESQUEMA_EQUILIBRADO_WINDOWS)
+                    or _powrprof_definir_esquema_windows(GUID_ESQUEMA_EQUILIBRADO_WINDOWS)
+                )
+                if esquema_base_ok and _powrprof_definir_overlay_windows(GUID_OVERLAY_MELHOR_EFICIENCIA_WIN11):
+                    ok_pos, desc_pos = _ler_plano_economia_windows()
+                    if ok_pos:
+                        aplicou_win = True
+            # Fallback para SKUs/máquinas sem suporte/leitura de overlay: ativa diretamente o esquema `Power saver`.
+            if not aplicou_win and _powrprof_definir_esquema_windows(GUID_ESQUEMA_ECONOMIA_WINDOWS):
+                ok_pos, desc_pos = _ler_plano_economia_windows()
+                if ok_pos:
+                    aplicou_win = True
+        except BaseException:
+            if criou_guarda:
+                restaurar_potencia_eco(pasta_dados)
+            elif adicionou_fonte_guarda and guarda_existente is not None:
+                with contextlib.suppress(OSError):
+                    _gravar_guarda_atomica(guarda, guarda_existente)
+            raise
+
+        if not aplicou_win:
+            if criou_guarda:
+                restaurar_potencia_eco(pasta_dados)
+            elif adicionou_fonte_guarda and guarda_existente is not None:
+                with contextlib.suppress(OSError):
+                    _gravar_guarda_atomica(guarda, guarda_existente)
+            raise SystemExit(
+                f"--apply-system-power failed to switch Windows 11 from '{desc_atual}' to power-saving mode "
+                "('Best power efficiency' / 'Power saver'). Switch your Windows Power Mode manually or check group policy."
+            )
+
+        _avisar_override_ghelper_se_ativo(teto_w)
+        print(
+            f"Eco mode system power applied (--apply-system-power): {desc_pos} "
+            f"(previous mode saved to {guarda.name} and will be restored on unload)",
+            flush=True,
+        )
+        return None
+
+    # Linux: verifica estado atual de `power1_cap` e `platform_profile` / `powerprofilesctl`.
+    cap = _localizar_power1_cap_linux(raiz_drm=raiz_drm, raiz_kfd=raiz_kfd)
+    atual_uw = 0
+    if cap is not None:
+        try:
+            atual_uw = int(cap.read_text(encoding="ascii").strip())
+        except (OSError, ValueError):
+            atual_uw = 0
+
+    perfil_acpi_atual: str | None = None
+    if caminho_perfil_acpi.is_file():
+        try:
+            perfil_acpi_atual = caminho_perfil_acpi.read_text(encoding="ascii", errors="replace").strip().lower()
+        except OSError:
+            perfil_acpi_atual = None
+
+    perfil_ppd_atual = _ler_perfil_powerprofilesctl_linux()
+    cap_ja_ok = atual_uw > 0 and atual_uw <= (teto_w * 1_000_000)
+    perfil_ja_ok = (perfil_acpi_atual in ("low-power", "quiet")) or (perfil_ppd_atual == "power-saver")
+
+    if guarda_existente is None and (
+        (cap_ja_ok and (perfil_acpi_atual is None or perfil_ja_ok))
+        or (atual_uw <= 0 and perfil_ja_ok)
+    ):
+        watts_atuais = max(1, round(atual_uw / 1_000_000.0)) if cap_ja_ok else None
+        detalhe_ja = f"{watts_atuais} W via {cap}" if watts_atuais is not None else (
+            f"powerprofilesctl='{perfil_ppd_atual}'" if perfil_ppd_atual == "power-saver" else f"ACPI='{perfil_acpi_atual}'"
+        )
+        print(f"Eco mode system power already active: {detalhe_ja}", flush=True)
+        return watts_atuais
+
+    dados_guarda_lnx: dict[str, Any] = (
+        dict(guarda_existente)
+        if guarda_existente is not None
+        else {"plataforma": "linux"}
+    )
+    criou_guarda_lnx = False
+    completou_guarda_lnx = False
+    campos_novos_lnx: set[str] = set()
+    if "perfil_ppd_anterior" not in dados_guarda_lnx and perfil_ppd_atual and perfil_ppd_atual != "power-saver":
+        dados_guarda_lnx["perfil_ppd_anterior"] = perfil_ppd_atual
+        campos_novos_lnx.add("ppd")
+    if "perfil_acpi_anterior" not in dados_guarda_lnx and perfil_acpi_atual and perfil_acpi_atual not in ("low-power", "quiet"):
+        dados_guarda_lnx["perfil_acpi_anterior"] = perfil_acpi_atual
+        dados_guarda_lnx["caminho_perfil_acpi"] = str(caminho_perfil_acpi)
+        campos_novos_lnx.add("acpi")
+    if "microwatts_anterior" not in dados_guarda_lnx and cap is not None and atual_uw > (teto_w * 1_000_000):
+        dados_guarda_lnx["microwatts_anterior"] = atual_uw
+        dados_guarda_lnx["caminho_power1_cap"] = str(cap)
+        campos_novos_lnx.add("cap")
+    if guarda_existente is None:
+        if len(dados_guarda_lnx) > 1:
+            _gravar_guarda_atomica(guarda, dados_guarda_lnx)
+            criou_guarda_lnx = True
+    elif campos_novos_lnx:
+        _gravar_guarda_atomica(guarda, dados_guarda_lnx)
+        completou_guarda_lnx = True
+
+    acoes_aplicadas: list[str] = []
+    watts_aplicados: int | None = None
+    try:
+        # 1) Tenta `powerprofilesctl set power-saver` (funciona sem root em desktops Linux via D-Bus/Polkit).
+        if (
+            perfil_ppd_atual is not None
+            and perfil_ppd_atual != "power-saver"
+            and _definir_perfil_powerprofilesctl_linux("power-saver")
+        ):
+            acoes_aplicadas.append("powerprofilesctl='power-saver'")
+            if caminho_perfil_acpi.is_file():
+                try:
+                    perfil_acpi_atual = caminho_perfil_acpi.read_text(encoding="ascii", errors="replace").strip().lower()
+                except OSError:
+                    pass
+
+        # 2) Fallback direto em `/sys/firmware/acpi/platform_profile` (servidores/terminais com permissão de escrita).
+        if (
+            perfil_acpi_atual is not None
+            and perfil_acpi_atual not in ("low-power", "quiet")
+            and caminho_perfil_acpi.is_file()
+        ):
+            escolhas_arq = caminho_perfil_acpi.with_name("platform_profile_choices")
+            escolhas: list[str] = []
+            if escolhas_arq.is_file():
+                try:
+                    escolhas = escolhas_arq.read_text(encoding="ascii", errors="replace").strip().lower().split()
+                except OSError:
+                    escolhas = []
+            candidatos_acpi = [c for c in ("low-power", "quiet") if (not escolhas or c in escolhas)] or ["low-power", "quiet"]
+            for cand in candidatos_acpi:
+                try:
+                    caminho_perfil_acpi.write_text(f"{cand}\n", encoding="ascii")
+                    perfil_acpi_atual = cand
+                    acoes_aplicadas.append(f"platform_profile='{cand}'")
+                    break
+                except OSError:
+                    continue
+
+        # 3) Re-lê `power1_cap` (o perfil ACPI pode já tê-lo reduzido) e grava `alvo_aplicar_w` (`36 W`) se ainda `> teto_w` e gravável.
+        if cap is not None:
+            try:
+                atual_uw = int(cap.read_text(encoding="ascii").strip())
+            except (OSError, ValueError):
+                atual_uw = 0
+            if atual_uw > (teto_w * 1_000_000):
+                alvo_uw = _calcular_alvo_uw_power1_cap(cap, min(teto_w, max(1, int(alvo_aplicar_w))))
+                if alvo_uw <= (teto_w * 1_000_000):
+                    try:
+                        cap.write_text(f"{alvo_uw}\n", encoding="ascii")
+                        atual_uw = int(cap.read_text(encoding="ascii").strip())
+                        acoes_aplicadas.append(f"power1_cap={atual_uw // 1_000_000} W")
+                    except OSError:
+                        pass
+            if 0 < atual_uw <= (teto_w * 1_000_000):
+                watts_aplicados = max(1, round(atual_uw / 1_000_000.0))
+
+        # Confere se o sistema efetivamente entrou em `<= 40 W` ou em perfil de economia (`power-saver` / `low-power` / `quiet`).
+        perfil_ppd_pos = _ler_perfil_powerprofilesctl_linux()
+        em_eco_pos = (
+            watts_aplicados is not None
+            or (atual_uw <= 0 and (perfil_acpi_atual in ("low-power", "quiet") or perfil_ppd_pos == "power-saver"))
+            or (acoes_aplicadas and atual_uw <= (teto_w * 1_000_000))
+        )
+        if not em_eco_pos or (cap is not None and atual_uw > (teto_w * 1_000_000)):
+            detalhe_falha = (
+                f"APU power1_cap is still {atual_uw / 1_000_000.0:.1f} W (> {teto_w} W, permission denied or min cap > {teto_w} W on {cap})"
+                if (cap is not None and atual_uw > (teto_w * 1_000_000))
+                else "neither 'powerprofilesctl' nor writable '/sys/firmware/acpi/platform_profile' / 'power1_cap' is available"
+            )
+            raise SystemExit(
+                f"--apply-system-power could not switch Linux to <= {teto_w} W power-saving mode ({detalhe_falha}). "
+                "Install power-profiles-daemon ('powerprofilesctl') or grant write access to power1_cap / platform_profile."
+            )
+    except BaseException:
+        if criou_guarda_lnx:
+            restaurar_potencia_eco(pasta_dados)
+        elif completou_guarda_lnx and guarda_existente is not None:
+            if "ppd" in campos_novos_lnx and isinstance(dados_guarda_lnx.get("perfil_ppd_anterior"), str):
+                _definir_perfil_powerprofilesctl_linux(str(dados_guarda_lnx["perfil_ppd_anterior"]))
+            if "acpi" in campos_novos_lnx and caminho_perfil_acpi.is_file() and isinstance(dados_guarda_lnx.get("perfil_acpi_anterior"), str):
+                with contextlib.suppress(OSError):
+                    caminho_perfil_acpi.write_text(f"{dados_guarda_lnx['perfil_acpi_anterior']}\n", encoding="ascii")
+            with contextlib.suppress(OSError):
+                _gravar_guarda_atomica(guarda, guarda_existente)
+        raise
+
+    resumo_acoes = ", ".join(acoes_aplicadas) if acoes_aplicadas else "verified active eco profile"
+    print(
+        f"Eco mode system power applied (--apply-system-power): {resumo_acoes} "
+        f"(previous mode saved to {guarda.name} and will be restored on unload)",
+        flush=True,
+    )
+    return watts_aplicados
+
+
+def verificar_potencia_eco_somente_leitura(
+    limite_max_w: int = LIMITE_MAXIMO_ECO_W,
+    *,
+    raiz_drm: Path = Path("/sys/class/drm"),
+    raiz_kfd: Path = Path("/sys/class/kfd/kfd/topology/nodes"),
+    caminho_perfil_acpi: Path = Path("/sys/firmware/acpi/platform_profile"),
+) -> int | None:
+    """Confere em modo 100% somente-leitura que o sistema está limitado a `<= limite_max_w` (`40 W`) ou em economia.
+
+    @param limite_max_w Teto máximo aceito em Watts (padrão `40 W`).
+    @param raiz_drm Raiz `/sys/class/drm` no Linux.
+    @param raiz_kfd Raiz `/sys/class/kfd/kfd/topology/nodes` no Linux.
+    @param caminho_perfil_acpi Caminho `/sys/firmware/acpi/platform_profile` no Linux.
+    @return int | None Watts lidos do sistema quando há leitura numérica `<= limite_max_w`, ou `None` quando confirmado
+            pelo perfil de economia de energia do SO (`Power saver` / `Best power efficiency` / `low-power`).
+    @throws SystemExit Se a potência configurada for `> limite_max_w` ou o sistema estiver fora do plano de economia.
+    """
+    teto_w = int(limite_max_w)
+    if not (1 <= teto_w <= LIMITE_MAXIMO_ECO_W):
+        raise SystemExit(
+            f"--eco-mode maximum allowed power threshold must be between 1 and {LIMITE_MAXIMO_ECO_W} W, got {limite_max_w} W"
+        )
+
+    if eh_windows():
+        appdata = os.environ.get("APPDATA", "")
+        caminho_cfg = Path(appdata) / "GHelper" / "config.json" if appdata else Path()
+        if appdata and caminho_cfg.is_file():
+            try:
+                dados_cfg = json.loads(caminho_cfg.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as erro:
+                raise SystemExit(f"--eco-mode could not read {caminho_cfg}: {erro}") from None
+            modo = dados_cfg.get("performance_mode")
+            if not isinstance(modo, int) or isinstance(modo, bool):
+                raise SystemExit(
+                    f"--eco-mode cancelled: {caminho_cfg} has no valid integer performance_mode. "
+                    f"Without --apply-system-power, NAPKIN never modifies your system power settings; configure a "
+                    f"<= {teto_w} W power profile in your system power plan / G-Helper or pass --apply-system-power."
+                )
+            chave_auto = f"auto_apply_power_{modo}"
+            if dados_cfg.get(chave_auto) == 1:
+                chaves = (f"limit_total_{modo}", f"limit_slow_{modo}", f"limit_fast_{modo}")
+                faltando = [
+                    ch for ch in chaves
+                    if not isinstance(dados_cfg.get(ch), int) or isinstance(dados_cfg.get(ch), bool) or int(dados_cfg[ch]) < 1
+                ]
+                if faltando:
+                    raise SystemExit(
+                        f"--eco-mode cancelled: G-Helper profile {modo} in {caminho_cfg} has {chave_auto}=1 without "
+                        f"valid power limits ({', '.join(faltando)}). Set all power limits <= {teto_w} W in your "
+                        "system power plan / G-Helper (or pass --apply-system-power) before starting --eco-mode."
+                    )
+                valores = {ch: int(dados_cfg[ch]) for ch in chaves}
+                maior_w = max(valores.values())
+                if maior_w > teto_w:
+                    resumo_lim = ", ".join(f"{ch}={val} W" for ch, val in valores.items())
+                    raise SystemExit(
+                        f"--eco-mode cancelled: current system power limit is {maior_w} W (> {teto_w} W) in G-Helper "
+                        f"profile {modo} ({resumo_lim}). Without --apply-system-power, NAPKIN never modifies your user "
+                        f"power settings; set your maximum power to <= {teto_w} W or pass --eco-mode --apply-system-power."
+                    )
+                print(
+                    f"Eco mode power verified (read-only): {maior_w} W (<= {teto_w} W in G-Helper profile {modo})",
+                    flush=True,
+                )
+                return maior_w
+
+        em_economia, detalhe_win = _ler_plano_economia_windows()
+        if not em_economia:
+            raise SystemExit(
+                f"--eco-mode cancelled: system power plan is not in power-saving mode ({detalhe_win}) and no "
+                f"<= {teto_w} W power cap is active. Without --apply-system-power, NAPKIN never modifies your user "
+                f"power settings; switch Windows Power Mode to 'Best power efficiency' / 'Power saver' or pass "
+                "--eco-mode --apply-system-power."
+            )
+        print(f"Eco mode power plan verified (read-only): {detalhe_win}", flush=True)
+        return None
+
+    cap = _localizar_power1_cap_linux(raiz_drm=raiz_drm, raiz_kfd=raiz_kfd)
+    if cap is not None:
+        try:
+            atual_uw = int(cap.read_text(encoding="ascii").strip())
+        except (OSError, ValueError) as erro:
+            raise SystemExit(f"--eco-mode could not read APU power cap from {cap}: {erro}") from None
+        if atual_uw > 0:
+            teto_uw = teto_w * 1_000_000
+            atual_w = atual_uw / 1_000_000.0
+            if atual_uw > teto_uw:
+                raise SystemExit(
+                    f"--eco-mode cancelled: current APU power limit is {atual_w:.1f} W (> {teto_w} W in {cap}). "
+                    f"Without --apply-system-power, NAPKIN never modifies your user power settings; set your maximum "
+                    f"power <= {teto_w} W or pass --eco-mode --apply-system-power."
+                )
+            watts_ef = max(1, round(atual_w))
+            print(f"Eco mode power verified (read-only): {watts_ef} W (<= {teto_w} W via {cap})", flush=True)
+            return watts_ef
+
+    if caminho_perfil_acpi.is_file():
+        try:
+            perfil = caminho_perfil_acpi.read_text(encoding="ascii", errors="replace").strip().lower()
+        except OSError as erro:
+            raise SystemExit(f"--eco-mode could not read {caminho_perfil_acpi}: {erro}") from None
+        if perfil in ("low-power", "quiet"):
+            print(f"Eco mode power profile verified (read-only): ACPI platform_profile='{perfil}'", flush=True)
+            return None
+        raise SystemExit(
+            f"--eco-mode cancelled: Linux system power profile is '{perfil}' (expected 'low-power' or 'quiet', "
+            f"<= {teto_w} W). Without --apply-system-power, NAPKIN never modifies your user power settings; switch "
+            "your system power plan (e.g. 'powerprofilesctl set power-saver') or pass --eco-mode --apply-system-power."
+        )
+
+    raise SystemExit(
+        f"--eco-mode cancelled: could not confirm a <= {teto_w} W power limit on Linux (neither amdgpu power1_cap "
+        f"nor {caminho_perfil_acpi} is available). Configure <= {teto_w} W in your system/BIOS power plan or pass "
+        "--eco-mode --apply-system-power."
+    )
+
+
+def aplicar_limite_potencia_eco(
+    pasta_dados: Path | None = None,
+    watts: int = LIMITE_MAXIMO_ECO_W,
+    *,
+    aplicar_no_host: bool = False,
+) -> int | None:
+    """Valida `<= watts` em modo somente-leitura ou, com `aplicar_no_host=True`, aplica o perfil de economia no SO.
+
+    @param pasta_dados Pasta `dados/` ou `dados/residente/` (obrigatória quando `aplicar_no_host=True`).
+    @param watts Limite máximo aceito em Watts (padrão `40 W`).
+    @param aplicar_no_host Verdadeiro quando o usuário passou `--apply-system-power`.
+    @return int | None Watts lidos/aplicados quando disponíveis (`<= watts`), ou `None` quando validado por perfil do SO.
+    @throws SystemExit Se a verificação falhar (sem `aplicar_no_host`) ou o SO recusar a troca (com `aplicar_no_host`).
+    """
+    teto = min(LIMITE_MAXIMO_ECO_W, max(1, int(watts)))
+    if aplicar_no_host:
+        if pasta_dados is None:
+            raise ValueError("pasta_dados is required when aplicar_no_host=True (--apply-system-power)")
+        return aplicar_modo_economia_sistema(pasta_dados, limite_max_w=teto)
+    return verificar_potencia_eco_somente_leitura(limite_max_w=teto)
+
+
+def restaurar_potencia_eco(pasta_dados: Path | None = None) -> bool:
+    """Restaura o modo de energia anterior do SO salvo por `--apply-system-power` (ou avisa sobre guarda legada).
+
+    @param pasta_dados Pasta `dados/` ou `dados/residente/`.
+    @return bool Verdadeiro quando uma guarda ativa de `--apply-system-power` (`energia-eco-sistema.json`) foi restaurada.
+    """
+    if pasta_dados is None:
+        return False
+
+    restaurou_sistema = False
+    guarda_sis = caminho_guarda_sistema_eco(pasta_dados)
+    if guarda_sis.exists():
+        try:
+            dados = json.loads(guarda_sis.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as erro:
+            with contextlib.suppress(OSError, ValueError):
+                print(
+                    f"napkin: warning: could not read {guarda_sis} while restoring system power mode: {erro}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            dados = None
+
+        plat_esperada = "windows" if eh_windows() else "linux"
+        if dados is not None and (not isinstance(dados, dict) or dados.get("plataforma") != plat_esperada):
+            with contextlib.suppress(OSError, ValueError):
+                print(
+                    f"napkin: warning: retained power guard {guarda_sis} because its platform "
+                    f"({dados.get('plataforma') if isinstance(dados, dict) else type(dados).__name__!r}) "
+                    f"does not match current platform '{plat_esperada}'.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        elif isinstance(dados, dict):
+            plat = dados.get("plataforma")
+            erros_rest: list[str] = []
+            detalhes_rest: list[str] = []
+            dados_pendentes: dict[str, Any] = dict(dados)
+            if plat == "windows" and eh_windows():
+                fonte_atual = "dc" if _windows_em_bateria() else "ac"
+                overlays_map: dict[str, str] = {}
+                if isinstance(dados.get("overlays_anteriores"), dict):
+                    overlays_map = {
+                        str(k): str(v)
+                        for k, v in dados["overlays_anteriores"].items()
+                        if k in ("ac", "dc") and isinstance(v, str) and v
+                    }
+                elif isinstance(dados.get("overlay_anterior_guid"), str) and dados["overlay_anterior_guid"]:
+                    f_salva = (
+                        ("dc" if bool(dados["em_bateria_anterior"]) else "ac")
+                        if "em_bateria_anterior" in dados
+                        else fonte_atual
+                    )
+                    overlays_map[f_salva] = str(dados["overlay_anterior_guid"])
+
+                if fonte_atual in overlays_map:
+                    ov_ant = overlays_map[fonte_atual]
+                    # Overlays do Windows 11 exigem `Balanced` ativo no momento da aplicação/limpeza.
+                    esq_agora = _powrprof_ler_esquema_windows()
+                    ok_base = (
+                        (esq_agora is not None and esq_agora.lower() == GUID_ESQUEMA_EQUILIBRADO_WINDOWS)
+                        or _powrprof_definir_esquema_windows(GUID_ESQUEMA_EQUILIBRADO_WINDOWS)
+                    )
+                    if not ok_base:
+                        erros_rest.append("failed to activate Windows Balanced scheme before restoring power overlay")
+                    elif _powrprof_definir_overlay_windows(ov_ant):
+                        detalhes_rest.append(f"overlay({fonte_atual.upper()})={ov_ant}")
+                        overlays_map.pop(fonte_atual, None)
+                    else:
+                        erros_rest.append(f"failed to restore Windows {fonte_atual.upper()} power overlay {ov_ant}")
+
+                for outra_fonte, ov_pend in overlays_map.items():
+                    if outra_fonte != fonte_atual:
+                        erros_rest.append(
+                            f"cannot restore Windows {outra_fonte.upper()} power overlay ({ov_pend}) "
+                            f"while running on {fonte_atual.upper()} power"
+                        )
+
+                if overlays_map:
+                    dados_pendentes["overlays_anteriores"] = dict(overlays_map)
+                    prim_f, prim_ov = next(iter(overlays_map.items()))
+                    dados_pendentes["overlay_anterior_guid"] = prim_ov
+                    dados_pendentes["em_bateria_anterior"] = prim_f == "dc"
+                else:
+                    dados_pendentes.pop("overlays_anteriores", None)
+                    dados_pendentes.pop("overlay_anterior_guid", None)
+                    dados_pendentes.pop("em_bateria_anterior", None)
+
+                esq_ant = dados.get("esquema_anterior_guid")
+                if isinstance(esq_ant, str) and esq_ant:
+                    if _powrprof_definir_esquema_windows(esq_ant):
+                        detalhes_rest.append(f"scheme={esq_ant}")
+                        if not overlays_map:
+                            dados_pendentes.pop("esquema_anterior_guid", None)
+                    else:
+                        erros_rest.append(f"failed to restore Windows power scheme {esq_ant}")
+            elif plat == "linux" and not eh_windows():
+                ppd_ant = dados.get("perfil_ppd_anterior")
+                if isinstance(ppd_ant, str) and ppd_ant:
+                    if _definir_perfil_powerprofilesctl_linux(ppd_ant) or _ler_perfil_powerprofilesctl_linux() == ppd_ant.lower():
+                        detalhes_rest.append(f"powerprofilesctl='{ppd_ant}'")
+                        dados_pendentes.pop("perfil_ppd_anterior", None)
+                    else:
+                        erros_rest.append(f"failed to restore powerprofilesctl profile '{ppd_ant}'")
+
+                acpi_ant = dados.get("perfil_acpi_anterior")
+                arq_acpi_str = dados.get("caminho_perfil_acpi")
+                if isinstance(acpi_ant, str) and acpi_ant and isinstance(arq_acpi_str, str) and arq_acpi_str:
+                    arq_acpi = Path(arq_acpi_str)
+                    if not arq_acpi.is_file():
+                        erros_rest.append(f"missing ACPI profile path {arq_acpi}")
+                    else:
+                        ja_acpi = False
+                        try:
+                            ja_acpi = arq_acpi.read_text(encoding="ascii", errors="replace").strip().lower() == acpi_ant.lower()
+                        except OSError:
+                            ja_acpi = False
+                        if ja_acpi:
+                            detalhes_rest.append(f"platform_profile='{acpi_ant}'")
+                            dados_pendentes.pop("perfil_acpi_anterior", None)
+                            dados_pendentes.pop("caminho_perfil_acpi", None)
+                        else:
+                            try:
+                                arq_acpi.write_text(f"{acpi_ant}\n", encoding="ascii")
+                                detalhes_rest.append(f"platform_profile='{acpi_ant}'")
+                                dados_pendentes.pop("perfil_acpi_anterior", None)
+                                dados_pendentes.pop("caminho_perfil_acpi", None)
+                            except OSError as erro:
+                                erros_rest.append(f"failed to restore {arq_acpi}: {erro}")
+
+                uw_ant = dados.get("microwatts_anterior")
+                arq_cap_str = dados.get("caminho_power1_cap")
+                if isinstance(uw_ant, int) and uw_ant > 0 and isinstance(arq_cap_str, str) and arq_cap_str:
+                    arq_cap = Path(arq_cap_str)
+                    if not arq_cap.is_file():
+                        erros_rest.append(f"missing power1_cap path {arq_cap}")
+                    else:
+                        ja_cap = False
+                        try:
+                            ja_cap = int(arq_cap.read_text(encoding="ascii").strip()) == uw_ant
+                        except (OSError, ValueError):
+                            ja_cap = False
+                        if ja_cap:
+                            detalhes_rest.append(f"power1_cap={uw_ant // 1_000_000} W")
+                            dados_pendentes.pop("microwatts_anterior", None)
+                            dados_pendentes.pop("caminho_power1_cap", None)
+                        else:
+                            try:
+                                arq_cap.write_text(f"{uw_ant}\n", encoding="ascii")
+                                detalhes_rest.append(f"power1_cap={uw_ant // 1_000_000} W")
+                                dados_pendentes.pop("microwatts_anterior", None)
+                                dados_pendentes.pop("caminho_power1_cap", None)
+                            except OSError as erro:
+                                erros_rest.append(f"failed to restore {arq_cap}: {erro}")
+
+            if not erros_rest and not detalhes_rest:
+                erros_rest.append("power guard contains no restorable state fields")
+
+            if erros_rest:
+                if detalhes_rest:
+                    with contextlib.suppress(OSError):
+                        _gravar_guarda_atomica(guarda_sis, dados_pendentes)
+                parcial_txt = f" (restored so far: {', '.join(detalhes_rest)})" if detalhes_rest else ""
+                with contextlib.suppress(OSError, ValueError):
+                    print(
+                        f"napkin: warning: incomplete restoration of previous system power profile from {guarda_sis}"
+                        f"{parcial_txt}: {'; '.join(erros_rest)}. Guard retained for retry.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            else:
+                guarda_sis.unlink(missing_ok=True)
+                restaurou_sistema = True
+                resumo = ", ".join(detalhes_rest)
+                with contextlib.suppress(OSError, ValueError):
+                    print(f"Restored previous system power profile ({resumo}).", flush=True)
+
+    guarda_leg = caminho_guarda_eco(pasta_dados)
+    if guarda_leg.is_file():
+        detalhe = ""
+        try:
+            salvo = json.loads(guarda_leg.read_text(encoding="utf-8"))
+            if isinstance(salvo, dict):
+                if isinstance(salvo.get("limites_anteriores"), dict):
+                    lim_txt = ", ".join(f"{k}={v} W" for k, v in salvo["limites_anteriores"].items())
+                    detalhe = f" (previous G-Helper limits recorded: {lim_txt})"
+                elif isinstance(salvo.get("microwatts_anterior"), int):
+                    w_ant = salvo["microwatts_anterior"] / 1_000_000.0
+                    detalhe = f" (previous Linux power1_cap recorded: {w_ant:.0f} W)"
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            detalhe = ""
+        with contextlib.suppress(OSError, ValueError):
+            print(
+                f"napkin: notice: found legacy eco power guard {guarda_leg}{detalhe}. "
+                "Without --apply-system-power, NAPKIN is read-only and never modifies your power settings; restore your "
+                f"preferred power limits in G-Helper / OS settings and delete {guarda_leg}.",
+                file=sys.stderr,
+                flush=True,
+            )
+    return restaurou_sistema
+
+
+def _obter_gerenciador_leases_eco(pasta_dados: Path) -> Any:
+    """Devolve a instância compartilhada de `GerenciadorLeasesEnergia` associada à pasta `dados/` normalizada.
+
+    @param pasta_dados Pasta `dados/` ou `dados/residente/`.
+    @return Any Instância compartilhada de `GerenciadorLeasesEnergia`.
+    @llmdoc Garante que pares `adquirir_lease_potencia_eco` / `liberar_lease_potencia_eco` operem sobre os mesmos
+            leases refcounted em memória.
+    """
+    from .coordenador_multimodelo import GerenciadorLeasesEnergia
+
+    base = (pasta_dados.parent if pasta_dados.name == "residente" else pasta_dados).resolve()
+    with _TRAVA_GERENCIADORES_LEASES_ECO:
+        existente = _GERENCIADORES_LEASES_ECO.get(base)
+        if existente is None:
+            existente = GerenciadorLeasesEnergia(base)
+            _GERENCIADORES_LEASES_ECO[base] = existente
+        return existente
+
+
+def adquirir_lease_potencia_eco(
+    pasta_dados: Path,
+    modelo_id: str,
+    identidade: dict[str, int],
+    watts: int = LIMITE_MAXIMO_ECO_W,
+    *,
+    aplicar_no_host: bool = False,
+) -> int | None:
+    """Valida (ou aplica com `aplicar_no_host=True`) a potência eco e registra o vínculo no `GerenciadorLeasesEnergia`.
+
+    @param pasta_dados Pasta `dados/residente` ou `dados/`.
     @param modelo_id Identificador do modelo co-residente.
     @param identidade Dicionário `{"PID": ..., "criacao_FILETIME": ...}` do processo residente.
-    @param watts Teto de potência eco desejado (padrão `LIMITE_POTENCIA_ECO_W`).
-    @return int | None Teto efetivo aplicado em watts, ou `None` quando o sistema não expõe controle de potência.
+    @param watts Teto máximo aceito em Watts (`40 W` padrão).
+    @param aplicar_no_host Verdadeiro quando `--apply-system-power` foi solicitado.
+    @return int | None Watts verificados/aplicados no hardware, ou `None` quando confirmado via perfil de energia do SO.
     """
-    from .coordenador_multimodelo import GerenciadorLeasesEnergia
-    return GerenciadorLeasesEnergia(pasta_dados).adquirir_lease(modelo_id, identidade, watts=watts)
+    return _obter_gerenciador_leases_eco(pasta_dados).adquirir_lease(
+        modelo_id, identidade, watts=watts, aplicar_no_host=aplicar_no_host
+    )
 
 
-def liberar_lease_potencia_eco(pasta_dados: Path, modelo_id: str | None = None,
-                               identidade: dict[str, int] | None = None) -> bool:
-    """Libera um lease refcounted de `--eco-mode` e restaura o limite original apenas quando o último lease vivo sair.
+def liberar_lease_potencia_eco(
+    pasta_dados: Path,
+    modelo_id: str | None = None,
+    identidade: dict[str, int] | None = None,
+) -> bool:
+    """Remove o vínculo eco em memória do `GerenciadorLeasesEnergia` e restaura o SO se restarem 0 residentes eco.
 
-    @param pasta_dados Pasta `dados/residente` ou `dados/` onde os leases e a guarda eco residem.
+    @param pasta_dados Pasta `dados/residente` ou `dados/`.
     @param modelo_id Identificador opcional do modelo a liberar.
     @param identidade Dicionário opcional `{"PID": ..., "criacao_FILETIME": ...}` do processo encerrado.
-    @return bool Verdadeiro quando o limite original de potência foi restaurado (zero leases vivos restantes).
+    @return bool Verdadeiro quando a transição `N -> 0` restaurou `energia-eco-sistema.json`.
     """
-    from .coordenador_multimodelo import GerenciadorLeasesEnergia
-    return GerenciadorLeasesEnergia(pasta_dados).liberar_lease(modelo_id, identidade)
+    return _obter_gerenciador_leases_eco(pasta_dados).liberar_lease(modelo_id, identidade)

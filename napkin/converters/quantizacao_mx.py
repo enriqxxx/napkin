@@ -195,78 +195,146 @@ def expoente_e8m0_mse(grupos: np.ndarray) -> np.ndarray:
     return melhor_e
 
 
-def quantizar_mxfp4_f32(valores: np.ndarray, *, modo_escala: str = "even") -> tuple[np.ndarray, np.ndarray]:
-    """Quantiza uma matriz 2D `float32` em MXFP4 (`even` do Quark ou busca ótima `mse` em E8M0).
+BLOCO_LINHAS_MXFP4 = 512
+"""Linhas processadas por fatia na quantização MXFP4 2D (`δ = 0`, elimina picos de múltiplos GiB de RAM em matrizes grandes)."""
+
+
+def _quantizar_fatia_mxfp4_f32(
+    fatia_f32: np.ndarray,
+    modo_escala: str,
+    out_empacotado: np.ndarray,
+    out_escala: np.ndarray,
+) -> None:
+    """Quantiza uma fatia contígua de linhas `float32 [m, entrada]` em MXFP4 direto nos buffers de saída (`δ = 0`).
+
+    @param fatia_f32 Fatia `np.float32 [m, entrada]` finita com `entrada` múltipla de 32.
+    @param modo_escala `"even"` ou `"mse"`.
+    @param out_empacotado Fatia de destino `np.uint8 [m, entrada // 2]`.
+    @param out_escala Fatia de destino `np.uint8 [m, entrada // 32]`.
+    @return None
+    @llmdoc Cada linha é independente das demais; gravar nos slices pré-alocados mantém paridade bit a bit (`δ = 0`).
+    """
+    m, entrada = fatia_f32.shape
+    grupos = fatia_f32.reshape(m, entrada // GRUPO_MX, GRUPO_MX)
+    if modo_escala == "mse":
+        cod_esc = expoente_e8m0_mse(grupos)
+    else:
+        amax = np.abs(grupos).max(axis=-1)
+        cod_esc = expoente_e8m0_par(amax)
+    indice, sinal, _ = _quantizar_grupos_com_escala(grupos, cod_esc)
+    codigos = (indice | (sinal << np.uint8(3))).reshape(m, entrada)
+    out_escala[:] = cod_esc
+    out_empacotado[:] = codigos[:, 0::2] | (codigos[:, 1::2] << np.uint8(4))
+
+
+def quantizar_mxfp4_f32(
+    valores: np.ndarray,
+    *,
+    modo_escala: str = "even",
+    bloco_linhas: int = BLOCO_LINHAS_MXFP4,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Quantiza uma matriz 2D `float32` em MXFP4 (`even` do Quark ou busca ótima `mse` em E8M0) em blocos de linhas.
 
     @param valores Array `np.float32 [saida, entrada]`, com `entrada` múltipla de 32 e finito.
     @param modo_escala `"even"` (paridade Quark `even_round`) ou `"mse"` (menor MSE em `{e_ceil, e_ceil-1, e_ceil-2}`).
+    @param bloco_linhas Quantidade de linhas processadas por bloco (`>= 1`, padrão `512`, `δ = 0`).
     @return tuple[np.ndarray, np.ndarray] `(peso uint8 [saida, entrada/2], escala uint8 [saida, entrada/32])`.
     @throws TypeError Se o dtype não for `np.float32`.
-    @throws ValueError Se a forma for inválida, houver valor não finito ou `modo_escala` for desconhecido.
+    @throws ValueError Se a forma for inválida, houver valor não finito, `bloco_linhas < 1` ou `modo_escala` desconhecido.
     @llmdoc Empate nos pontos médios arredonda para o código de mantissa par; zero sai sempre como `+0` (código 0,
-            nunca `-0`/código 8).
+            nunca `-0`/código 8). O processamento em blocos limita os temporários `float64`/`int64` a poucas dezenas de MiB.
     """
     if not isinstance(valores, np.ndarray) or valores.dtype != np.float32:
         raise TypeError(f"quantizar_mxfp4_f32 requires float32 ndarray, got {getattr(valores, 'dtype', None)}")
     if valores.ndim != 2 or valores.shape[1] % GRUPO_MX != 0:
         raise ValueError(f"MXFP4 requires 2D weight with input width multiple of {GRUPO_MX}, got {valores.shape}")
-    if not np.isfinite(valores).all():
-        raise ValueError("Non-finite weight cannot be quantized to MXFP4")
     if modo_escala not in ("even", "mse"):
         raise ValueError(f"MXFP4 scale mode must be 'even' or 'mse', got {modo_escala!r}")
+    if not isinstance(bloco_linhas, int) or isinstance(bloco_linhas, bool) or bloco_linhas < 1:
+        raise ValueError(f"bloco_linhas must be a positive integer, got {bloco_linhas!r}")
     saida, entrada = valores.shape
-    grupos = valores.reshape(saida, entrada // GRUPO_MX, GRUPO_MX)
-    if modo_escala == "mse":
-        codigos_escala = expoente_e8m0_mse(grupos)
-    else:
-        amax = np.abs(grupos).max(axis=-1)
-        codigos_escala = expoente_e8m0_par(amax)
-    indice, sinal, _ = _quantizar_grupos_com_escala(grupos, codigos_escala)
-    codigos = (indice | (sinal << np.uint8(3))).reshape(saida, entrada)
-    empacotado = (codigos[:, 0::2] | (codigos[:, 1::2] << np.uint8(4))).astype(np.uint8)
+    for ini in range(0, saida, bloco_linhas):
+        if not np.isfinite(valores[ini : ini + bloco_linhas]).all():
+            raise ValueError("Non-finite weight cannot be quantized to MXFP4")
+    empacotado = np.empty((saida, entrada // 2), dtype=np.uint8)
+    codigos_escala = np.empty((saida, entrada // GRUPO_MX), dtype=np.uint8)
+    for ini in range(0, saida, bloco_linhas):
+        fim = min(saida, ini + bloco_linhas)
+        _quantizar_fatia_mxfp4_f32(valores[ini:fim], modo_escala, empacotado[ini:fim], codigos_escala[ini:fim])
     return empacotado, codigos_escala
 
 
-def quantizar_mxfp4_f32_mse(valores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def quantizar_mxfp4_f32_mse(
+    valores: np.ndarray,
+    *,
+    bloco_linhas: int = BLOCO_LINHAS_MXFP4,
+) -> tuple[np.ndarray, np.ndarray]:
     """Quantiza uma matriz 2D `float32` em MXFP4 escolhendo a escala E8M0 por menor erro quadrático (MSE).
 
     @param valores Array `np.float32 [saida, entrada]`, com `entrada` múltipla de 32 e finito.
+    @param bloco_linhas Linhas por bloco de memória (`>= 1`, `δ = 0`).
     @return tuple[np.ndarray, np.ndarray] `(peso uint8 [saida, entrada/2], escala uint8 [saida, entrada/32])`.
     @throws TypeError Se o dtype não for `np.float32`.
     @throws ValueError Se a forma for inválida ou houver valor não finito.
     @llmdoc Avalia `{e_ceil, max(0, e_ceil - 1), max(0, e_ceil - 2)}` por grupo de 32 elementos e escolhe o código E8M0
             que minimiza `sum((x - dequant(q, e))^2)`.
     """
-    return quantizar_mxfp4_f32(valores, modo_escala="mse")
+    return quantizar_mxfp4_f32(valores, modo_escala="mse", bloco_linhas=bloco_linhas)
 
 
-def quantizar_mxfp4_bf16(bits_u16: np.ndarray, *, modo_escala: str = "even") -> tuple[np.ndarray, np.ndarray]:
-    """Quantiza uma matriz 2D BF16 (`uint16`) em MXFP4 (`even` do Quark ou `mse`).
+def quantizar_mxfp4_bf16(
+    bits_u16: np.ndarray,
+    *,
+    modo_escala: str = "even",
+    bloco_linhas: int = BLOCO_LINHAS_MXFP4,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Quantiza uma matriz 2D BF16 (`uint16`) em MXFP4 (`even` do Quark ou `mse`) convertendo para FP32 por fatia (`δ = 0`).
 
     @param bits_u16 Array `np.uint16 [saida, entrada]` com bits BF16 e `entrada` múltipla de 32.
     @param modo_escala `"even"` (paridade Quark) ou `"mse"` (busca por menor MSE).
+    @param bloco_linhas Linhas convertidas e quantizadas por vez (`>= 1`, padrão `512`, `δ = 0`).
     @return tuple[np.ndarray, np.ndarray] `(peso uint8 [saida, entrada/2], escala uint8 [saida, entrada/32])`.
     @throws TypeError Se o dtype não for `np.uint16`.
-    @throws ValueError Se a forma for inválida, houver Inf/NaN ou `modo_escala` for desconhecido.
-    @llmdoc Converte BF16 para FP32 sem perda e delega a `quantizar_mxfp4_f32`.
+    @throws ValueError Se a forma for inválida, houver Inf/NaN, `bloco_linhas < 1` ou `modo_escala` desconhecido.
+    @llmdoc Evita materializar a matriz inteira em `float32`/`float64` (reduzindo o pico de ~17,5 GiB em `[39936, 6656]`
+            para < 250 MiB) com resultado byte a byte idêntico (`δ = 0`).
     """
     if not isinstance(bits_u16, np.ndarray) or bits_u16.dtype != np.uint16:
         raise TypeError(f"quantizar_mxfp4_bf16 requires uint16 ndarray, got {getattr(bits_u16, 'dtype', None)}")
-    if bf16_tem_nao_finito(bits_u16):
-        raise ValueError("Non-finite BF16 weight cannot be quantized to MXFP4")
-    return quantizar_mxfp4_f32(bf16_para_f32(bits_u16), modo_escala=modo_escala)
+    if bits_u16.ndim != 2 or bits_u16.shape[1] % GRUPO_MX != 0:
+        raise ValueError(f"MXFP4 requires 2D BF16 weight with input width multiple of {GRUPO_MX}, got {bits_u16.shape}")
+    if modo_escala not in ("even", "mse"):
+        raise ValueError(f"MXFP4 scale mode must be 'even' or 'mse', got {modo_escala!r}")
+    if not isinstance(bloco_linhas, int) or isinstance(bloco_linhas, bool) or bloco_linhas < 1:
+        raise ValueError(f"bloco_linhas must be a positive integer, got {bloco_linhas!r}")
+    saida, entrada = bits_u16.shape
+    for ini in range(0, saida, bloco_linhas):
+        if bf16_tem_nao_finito(bits_u16[ini : ini + bloco_linhas]):
+            raise ValueError("Non-finite BF16 weight cannot be quantized to MXFP4")
+    empacotado = np.empty((saida, entrada // 2), dtype=np.uint8)
+    codigos_escala = np.empty((saida, entrada // GRUPO_MX), dtype=np.uint8)
+    for ini in range(0, saida, bloco_linhas):
+        fim = min(saida, ini + bloco_linhas)
+        fatia_f32 = bf16_para_f32(bits_u16[ini:fim])
+        _quantizar_fatia_mxfp4_f32(fatia_f32, modo_escala, empacotado[ini:fim], codigos_escala[ini:fim])
+    return empacotado, codigos_escala
 
 
-def quantizar_mxfp4_bf16_mse(bits_u16: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Quantiza uma matriz 2D BF16 (`uint16`) em MXFP4 com escala E8M0 escolhida por menor MSE.
+def quantizar_mxfp4_bf16_mse(
+    bits_u16: np.ndarray,
+    *,
+    bloco_linhas: int = BLOCO_LINHAS_MXFP4,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Quantiza uma matriz 2D BF16 (`uint16`) em MXFP4 com escala E8M0 escolhida por menor MSE em blocos de linhas.
 
     @param bits_u16 Array `np.uint16 [saida, entrada]` com bits BF16 e `entrada` múltipla de 32.
+    @param bloco_linhas Linhas por bloco de memória (`>= 1`, `δ = 0`).
     @return tuple[np.ndarray, np.ndarray] `(peso uint8 [saida, entrada/2], escala uint8 [saida, entrada/32])`.
     @throws TypeError Se o dtype não for `np.uint16`.
     @throws ValueError Se a forma for inválida ou houver Inf/NaN.
-    @llmdoc Converte BF16 para FP32 exato e delega a `quantizar_mxfp4_f32_mse`.
+    @llmdoc Converte BF16 para FP32 exato por fatia e delega a `quantizar_mxfp4_bf16(..., modo_escala="mse")`.
     """
-    return quantizar_mxfp4_bf16(bits_u16, modo_escala="mse")
+    return quantizar_mxfp4_bf16(bits_u16, modo_escala="mse", bloco_linhas=bloco_linhas)
 
 
 def desquantizar_mxfp4_f32(empacotado: np.ndarray, codigos_escala: np.ndarray) -> np.ndarray:

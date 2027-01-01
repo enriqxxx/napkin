@@ -67,6 +67,7 @@ public:
      * @llmdoc Lê só o cabeçalho de 16 B de cada banco elegível. Não aloca memória do dispositivo.
      */
     explicit BancoDeltaE8M0SessaoHIP(const Plano& plano) {
+        exigir_hip_banco_delta_e8m0(hipDeviceSynchronize(), "pre-header sync");
         size_t bancos_moe = 0u, bancos_densos = 0u;
         uint64_t bytes_brutos = 0u, bytes_comp = 0u;
         for (const auto& b : plano.bancos) {
@@ -87,12 +88,20 @@ public:
                 const auto* ptr = reinterpret_cast<const uint8_t*>(b.endereco);
                 mxfp4_delta_e8m0::CabecalhoBancoDeltaE8M0 hdr{};
                 exigir_hip_banco_delta_e8m0(hipMemcpy(&hdr, ptr, sizeof(hdr), hipMemcpyDeviceToHost), "D2H header");
+                const size_t bytes_comp_lidos =
+                    mxfp4_delta_e8m0::calcular_bytes_banco_delta_e8m0(hdr.num_superblocos, hdr.bytes_fluxo_exc);
                 if (hdr.magica != mxfp4_delta_e8m0::MAGICA_DELTA_E8M0 ||
                     hdr.bytes_brutos != b.bytes ||
                     hdr.num_superblocos != NUM_SB_MOE_ESPERADO ||
-                    mxfp4_delta_e8m0::calcular_bytes_banco_delta_e8m0(hdr.num_superblocos, hdr.bytes_fluxo_exc) !=
-                        size_t(b.bytes_delta_e8m0)) {
-                    throw std::runtime_error("BancoDeltaE8M0: invalid Delta-E8M0 header at " + b.nome);
+                    bytes_comp_lidos != size_t(b.bytes_delta_e8m0)) {
+                    char diag[256] = {};
+                    std::snprintf(diag, sizeof(diag),
+                                  " (magic=0x%08x exp=0x%08x raw=%u exp_raw=%llu sb=%u exp_sb=%u comp=%zu exp_comp=%llu)",
+                                  unsigned(hdr.magica), unsigned(mxfp4_delta_e8m0::MAGICA_DELTA_E8M0),
+                                  unsigned(hdr.bytes_brutos), (unsigned long long)b.bytes,
+                                  unsigned(hdr.num_superblocos), unsigned(NUM_SB_MOE_ESPERADO),
+                                  bytes_comp_lidos, (unsigned long long)b.bytes_delta_e8m0);
+                    throw std::runtime_error("BancoDeltaE8M0: invalid Delta-E8M0 header at " + b.nome + diag);
                 }
                 const FatiaDeltaE8M0Prefill fatia{ptr, uint32_t(b.bytes_delta_e8m0)};
                 por_nome_.emplace(b.nome, fatia);

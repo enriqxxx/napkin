@@ -11,8 +11,10 @@ Responsabilidades:
 - gravar manifestos e configurações isoladas por modelo em `dados/motor/multimodelo/`, instanciar `N` objetos
   `MotorReal` no mesmo processo Python sem `BancadaOcupada` (cada um com `identificador_posse=<modelo_id>`) e montar o
   `MultiEngineRouter` com `N` `MultiplexedQueue(MotorReal)` e `ArbitroExecucaoGPU`;
-- gerenciar hot-load sob demanda e evicção LRU in-process (`--auto-load-lru`, protegendo modelos com `in_flight > 0`)
-  e leases refcounted `(PID, criacao_FILETIME)` de teto de potência `--eco-mode` (`< 40 W`).
+- dar ao modelo que está sozinho a máquina inteira, dimensionado por `pacote.escolher_perfil`, e dividir a memória quando
+  outro entra;
+- carregar, trocar, redimensionar e descarregar modelos com o servidor no ar, a pedido da pessoa (`MultiEngineRouter`),
+  oferecer os perfis de cada um (`perfis_catalogo`) e manter os leases refcounted `(PID, criacao_FILETIME)` de teto de potência `--eco-mode` (`< 40 W`).
 
 @package napkin.coordenador_multimodelo
 @llmdoc Todas as dependências de processo, memória física, moldes e fábrica de `MotorReal` são injetáveis para testes
@@ -22,6 +24,7 @@ Responsabilidades:
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, replace
 import ctypes
 from functools import partial
@@ -30,7 +33,10 @@ import json
 import math
 import os
 from pathlib import Path
+import re
+import sys
 import threading
+import time
 from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
 from llm_http_server.contract import Engine
@@ -41,9 +47,10 @@ from . import energia as modulo_energia
 from . import pacote as modulo_pacote
 from . import plataforma as modulo_plataforma
 from . import residente as modulo_residente
+from . import variantes
 from .server import catalogo_modelos
 from .server.motor.base import id_no_modo_gdn
-from .server.motor.real import MotorReal, conferir_perfis_vagas
+from .server.motor.real import ErroResidente, MotorReal, conferir_perfis_vagas
 
 GIB = 1 << 30
 """1 GiB em bytes."""
@@ -56,6 +63,38 @@ DEGRAU_RAM_XRT_128_GB = 128
 
 DEGRAU_RAM_XRT_64_GB = 64
 """Degrau XRT intermediário (`56..96 GiB` por modelo: `4,77 GiB` de BOs XRT por modelo em host `128 GB` co-residente)."""
+
+
+def validar_contrato_llm_http_server() -> None:
+    """Confere antes de subir qualquer residente se o pacote `llm_http_server` carregado expõe as APIs exigidas pela v3.0.0.
+
+    @return None
+    @throws RuntimeError Se o `llm-http-server` instalado for anterior a `1.5.0` (sem `MultiEngineRouter(conflicts=...)`,
+            `stop_loads`, `wait_for_change` ou `Engine.pending_work`).
+    """
+    faltando: list[str] = []
+    try:
+        params = inspect.signature(MultiEngineRouter.__init__).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "conflicts" not in params:
+        faltando.append("MultiEngineRouter(conflicts=...)")
+    if not callable(getattr(MultiEngineRouter, "stop_loads", None)):
+        faltando.append("MultiEngineRouter.stop_loads")
+    if not callable(getattr(MultiEngineRouter, "wait_for_change", None)):
+        faltando.append("MultiEngineRouter.wait_for_change")
+    if not callable(getattr(Engine, "pending_work", None)):
+        faltando.append("Engine.pending_work")
+    if faltando:
+        import llm_http_server
+
+        ver_atual = getattr(llm_http_server, "__version__", "unknown")
+        raise RuntimeError(
+            f"NAPKIN 3.0.0 requires llm-http-server >= 1.5.0, but the active environment loaded "
+            f"llm_http_server {ver_atual!r} missing {', '.join(faltando)}. "
+            "Re-run the installer ('./installer/install.sh' on Linux or '.\\installer\\install.ps1' on Windows) "
+            "to upgrade llm-http-server."
+        )
 
 DEGRAU_RAM_XRT_48_GB = 48
 """Degrau XRT compacto (`< 56 GiB` por modelo: `3,72 GiB` de BOs XRT por modelo para 3+ modelos ou RAM restrita)."""
@@ -71,7 +110,13 @@ RAM_SESSAO_QWEN_GIB = 1.1
 """RAM do host que a sessão dos motores Qwen gasta além dos BOs XRT (medida no Qwen4, no Windows: 1,04 a 1,13 GiB)."""
 
 FOLGA_CARGA_SOB_DEMANDA_GIB = 1.0
-"""Folga da previsão da carga sob demanda sobre o plano feito depois dela: a RAM livre oscila enquanto os pesos carregam."""
+"""Folga da previsão de uma carga ao lado de outros modelos sobre o plano feito depois dela: a RAM livre oscila enquanto os pesos carregam."""
+
+PRAZO_MUDANCA_S = 120.0
+"""Espera do encerramento pela carga ou descarga em curso: cobre a derrubada de um residente que não coopera."""
+
+VALIDADE_PERFIS_S = 5.0
+"""Por quanto tempo os perfis oferecidos valem sem medir a memória de novo (a medida custa um PowerShell no Windows)."""
 
 MARGEM_GPU_SISTEMA_GIB = 1.5
 """Reserva mínima global de VRAM/UMA deixada livre após somar todas as arenas dos motores co-residentes."""
@@ -119,10 +164,11 @@ class ErroOrcamentoMultimodelo(RuntimeError):
 
 @dataclass(frozen=True)
 class EspecificacaoModeloPedido:
-    """Especificação normalizada de um modelo pedido para co-residência ou hot-load.
+    """Especificação normalizada de um modelo pedido para carga.
 
     @llmdoc `modelo_id` é o identificador base do catálogo (`qwen4-35b-a3b`, `mistral-5-nano`, `qwen3.8-flash-next`);
-            `api_id` é o ID público servido nas rotas HTTP (`Qwen4-35B-A3B-fast`, etc.).
+            `api_id` é o ID público servido nas rotas HTTP (`Qwen4-35B-A3B-fast`, etc.). `kv_pool` e `conferir_memoria` só
+            valem com o modelo sozinho: com outro ao lado, o pool sai da divisão da memória, que é sempre conferida.
     """
 
     modelo_id: str
@@ -134,11 +180,17 @@ class EspecificacaoModeloPedido:
     kv_cache: str | None = None
     modo_eco: bool = False
     usar_yarn: bool = False
+    kv_pool: int | None = None
+    conferir_memoria: bool = True
 
 
 @dataclass(frozen=True)
 class PlanoModeloCoResidente:
-    """Orçamento determinístico calculado na Fase 2 do boot para um modelo co-residente."""
+    """Orçamento de um modelo carregado.
+
+    @llmdoc `multi_residente` falso é o do modelo sozinho: o motor usa a máquina inteira, e os números de memória são a
+            estimativa do molde, para as contas de um modelo que entre depois.
+    """
 
     modelo_id: str
     api_id: str
@@ -207,7 +259,7 @@ def normalizar_especificacao_modelo(
     @return EspecificacaoModeloPedido Especificação validada contra `catalogo_modelos`.
     @throws ValueError Se o modelo não existir no catálogo.
     @llmdoc Mantém objetos `EspecificacaoModeloPedido` explícitos intocados e propaga `vagas`, `contexto` e `usar_yarn`
-            quando `item` é fornecido como string na CLI ou em hot-load `--auto-load-lru`. Com `--eco-mode`, o motor que
+            quando `item` é fornecido como texto na CLI ou num pedido de carga. Com `--eco-mode`, o motor que
             não o aceita no modo Normal vira `-fast` mesmo pedido pelo id normal.
     """
     if isinstance(item, EspecificacaoModeloPedido):
@@ -215,16 +267,26 @@ def normalizar_especificacao_modelo(
     texto = str(item or "").strip()
     if not texto:
         raise ValueError("model identifier cannot be empty")
-    entrada = catalogo_modelos.resolver_entrada_catalogo(texto)
+    texto_busca = texto
+    entrada = catalogo_modelos.resolver_entrada_catalogo(texto_busca) or next(
+        (m for m in catalogo_modelos.modelos_catalogo() if m["family"].lower() == texto_busca.lower()), None)
+    if entrada is None:
+        from . import lemonade as modulo_lemonade
+
+        traduzido = modulo_lemonade.traduzir_identificador_lemonade(texto_busca)
+        if traduzido is not None:
+            texto_busca = traduzido
+            entrada = catalogo_modelos.resolver_entrada_catalogo(texto_busca) or next(
+                (m for m in catalogo_modelos.modelos_catalogo() if m["family"].lower() == texto_busca.lower()), None)
     if entrada is None:
         validos = ", ".join(m["id"] for m in catalogo_modelos.modelos_catalogo())
         raise ValueError(f"unknown model {texto!r}; available models: {validos}")
     from . import cli
     familia = str(entrada["family"])
     modelo_base = cli.modelo_por_id(entrada.get("base") or familia)
-    texto_low = texto.lower()
+    texto_low = texto_busca.lower()
     explicitou_fast = texto_low.endswith("-fast") or entrada["gdn_mxfp4_mode"] != 0
-    explicitou_id_exato_normal = (texto == entrada["id"] and entrada["gdn_mxfp4_mode"] == 0)
+    explicitou_id_exato_normal = (texto_busca == entrada["id"] and entrada["gdn_mxfp4_mode"] == 0)
     eco_so_fast = modo_eco_padrao and not cli.eco_aceita_modo_normal(modelo_base)
     usar_fast = explicitou_fast or eco_so_fast or (rapido_padrao and not explicitou_id_exato_normal)
     # O modo que o residente e o motor aceitam é o `fast_mode` do catálogo, o mesmo do `napkin resident --fast`.
@@ -268,21 +330,23 @@ def escolher_degrau_ram_xrt(num_modelos: int, ram_total_host_gib: float, livre_r
     return DEGRAU_RAM_XRT_48_GB
 
 
-def _custo_ram_host_modelo_gib(molde: dict[str, Any], degrau_ram: int) -> float:
+def _custo_ram_host_modelo_gib(molde: dict[str, Any], degrau_ram: int, *, sem_npu: bool = False) -> float:
     """Calcula a RAM física do host exigida pela sessão do motor no degrau XRT escolhido.
 
     @param molde Molde `models/engines/<id>.json` do modelo.
     @param degrau_ram Degrau `orcamento_ram_gb` (`128`, `64` ou `48`).
+    @param sem_npu Verdadeiro em modo `--no-npu` (sem BOs XRT fixados na RAM do host).
     @return float Consumo de RAM do host em GiB.
     """
     if molde.get("motor_nativo") == "mistral5":
-        medidas = molde.get("memoria") or {}
-        if medidas:
-            return max(float(v["host_gib"]) for v in medidas.values())
-        return 6.42
+        if sem_npu:
+            return 0.9
+        return max(float(v["host_gib"]) for v in molde["memoria"].values())
     kv_mod = molde.get("kv_modelo") or {}
     base_host = float(kv_mod.get("base_host_gib", 0.9))
     fora_dos_bos = RAM_SESSAO_QWEN_GIB if kv_mod.get("exigencia_motor") else 0.0
+    if sem_npu:
+        return round(max(base_host, fora_dos_bos), 2)
     return round(max(base_host, BOS_XRT_GIB_POR_DEGRAU[degrau_ram] + fora_dos_bos), 2)
 
 
@@ -502,7 +566,7 @@ def _teto_util_gpu_modelo_gib(
     kv_efetivo: str,
     num_modelos: int,
 ) -> float:
-    """Teto físico útil de VRAM/UMA aproveitado pelo modelo, preservando a folga excedente para hot-loads futuros.
+    """Teto físico útil de VRAM/UMA aproveitado pelo modelo, preservando a folga excedente para outros modelos.
 
     @param molde Molde do modelo.
     @param espec Especificação pedida.
@@ -573,6 +637,7 @@ def planejar_particao_pos_pesos(
     forcar_multi_residente: bool = False,
     gpu_livre_da_ram_bytes: int = 0,
     degrau_ram_maximo: int = DEGRAU_RAM_XRT_128_GB,
+    sem_npu: bool = False,
 ) -> PlanoCoResidencia:
     """Particiona deterministicamente GPU, RAM/BOs XRT, `lote_kv_paginas` e `quente_linhas` na Fase 2 do boot.
 
@@ -584,7 +649,7 @@ def planejar_particao_pos_pesos(
     @param pasta_dados_residente Pasta `dados/residente` onde vivem os `<modelo_id>.json`.
     @param margem_gpu_gib Margem global de segurança de GPU em GiB.
     @param margem_ram_gib Margem global de segurança de RAM em GiB.
-    @param forcar_multi_residente Verdadeiro para ativar `multi_residente=1` mesmo com 1 modelo inicial (ex.: `--auto-load-lru`).
+    @param forcar_multi_residente Verdadeiro para ativar `multi_residente=1` mesmo com 1 modelo na lista (há outro fora dela).
     @param gpu_livre_da_ram_bytes Parte de `livre_gpu_pos_pesos_bytes` que sai da RAM livre (`MemoriaLivre.gpu_da_ram`): o
            orçamento de GPU só a usa até onde a RAM das sessões e a margem deixam.
     @param degrau_ram_maximo Maior degrau `orcamento_ram_gb` permitido, quando há outros modelos residentes fora da lista.
@@ -598,10 +663,10 @@ def planejar_particao_pos_pesos(
                      escolher_degrau_ram_xrt(n_modelos, ram_total_host_gib, livre_ram_pos_pesos_bytes))
     orc_ram_util_gib = (livre_ram_pos_pesos_bytes / GIB) - float(margem_ram_gib)
 
-    custos_ram = [_custo_ram_host_modelo_gib(moldes_por_modelo[e.modelo_id], degrau_ram) for e in especificacoes]
+    custos_ram = [_custo_ram_host_modelo_gib(moldes_por_modelo[e.modelo_id], degrau_ram, sem_npu=sem_npu) for e in especificacoes]
     if sum(custos_ram) > orc_ram_util_gib + 1e-6 and degrau_ram > DEGRAU_RAM_XRT_48_GB:
         degrau_ram = DEGRAU_RAM_XRT_48_GB
-        custos_ram = [_custo_ram_host_modelo_gib(moldes_por_modelo[e.modelo_id], degrau_ram) for e in especificacoes]
+        custos_ram = [_custo_ram_host_modelo_gib(moldes_por_modelo[e.modelo_id], degrau_ram, sem_npu=sem_npu) for e in especificacoes]
     if sum(custos_ram) > orc_ram_util_gib + 1e-6:
         raise ErroOrcamentoMultimodelo(
             f"post-weights free host RAM ({livre_ram_pos_pesos_bytes / GIB:.2f} GiB, usable {max(0.0, orc_ram_util_gib):.2f} GiB "
@@ -638,7 +703,7 @@ def planejar_particao_pos_pesos(
                 )
             kv_ef = espec.kv_cache
         else:
-            # Em co-residência (`N >= 2` ou hot-load `multi_residente`), prefere FP8 KV para dobrar a folga na memória unificada.
+            # Em co-residência (`multi_residente`), prefere FP8 KV para dobrar a folga na memória unificada.
             kv_ef = "fp8" if (multi_flag and "fp8" in suportados) else modulo_pacote.kv_cache_padrao(molde)
         kvs_efetivos.append(kv_ef)
         piso_gib, _, _ = _minimo_gpu_modelo_gib(molde, espec, kv_ef)
@@ -650,7 +715,7 @@ def planejar_particao_pos_pesos(
     soma_pisos = sum(pisos_gpu_bytes)
     if soma_pisos > orc_gpu_util_bytes and gpu_livre_da_ram_bytes and degrau_ram > DEGRAU_RAM_XRT_48_GB:
         degrau_ram = DEGRAU_RAM_XRT_48_GB
-        custos_ram = [_custo_ram_host_modelo_gib(moldes_por_modelo[e.modelo_id], degrau_ram) for e in especificacoes]
+        custos_ram = [_custo_ram_host_modelo_gib(moldes_por_modelo[e.modelo_id], degrau_ram, sem_npu=sem_npu) for e in especificacoes]
         orc_gpu_util_bytes = orcamento_gpu(custos_ram)
     if soma_pisos > orc_gpu_util_bytes:
         raise ErroOrcamentoMultimodelo(
@@ -711,11 +776,10 @@ def planejar_particao_pos_pesos(
 
 
 class GerenciadorLeasesEnergia:
-    """Controle refcounted por `(PID, criacao_FILETIME)` do teto de potência `--eco-mode` (`< 40 W`).
+    """Controle refcounted em memória por `(PID, criacao_FILETIME)` da verificação somente-leitura do `--eco-mode` (`<= 40 W`).
 
-    @llmdoc Aplica o limite de potência na transição `0 -> 1` lease vivo e só restaura os limites anteriores na
-            transição `1 -> 0` (após podar automaticamente leases de processos encerrados ou PIDs reciclados), evitando
-            que o unload/evicção LRU de um residente eco remova o teto de `36 W` enquanto outro residente eco segue vivo.
+    @llmdoc Verifica uma vez na transição `0 -> 1` lease vivo que o sistema está `<= 40 W` / em plano de economia, sem
+            gravar arquivos em disco nem alterar configurações de potência do usuário.
     """
 
     def __init__(
@@ -726,11 +790,11 @@ class GerenciadorLeasesEnergia:
         restaurador: Callable[[Path], bool] | None = None,
         leitor_identidade_pid: Callable[[int], dict[str, int]] | None = None,
     ) -> None:
-        """Inicializa o gerenciador sobre `pasta_dados`.
+        """Inicializa o gerenciador em memória sobre `pasta_dados`.
 
-        @param pasta_dados Pasta `dados/` (ou `dados/residente/`, cujo pai `dados/` armazena o arquivo de leases).
-        @param aplicador Função `(pasta_dados, watts) -> watts_aplicados | None` (padrão `energia.aplicar_limite_potencia_eco`).
-        @param restaurador Função `(pasta_dados) -> bool` (padrão `energia.restaurar_potencia_eco`).
+        @param pasta_dados Pasta `dados/` ou `dados/residente/`.
+        @param aplicador Função `(pasta_dados, watts) -> watts_verificados | None` (padrão `energia.aplicar_limite_potencia_eco`, somente-leitura).
+        @param restaurador Função `(pasta_dados) -> bool` (padrão `energia.restaurar_potencia_eco`, no-op `False`).
         @param leitor_identidade_pid Função `(pid) -> {"PID", "criacao_FILETIME"}` (padrão `residente.obter_identidade_pid`).
         """
         base = pasta_dados.parent if pasta_dados.name == "residente" else pasta_dados
@@ -740,7 +804,26 @@ class GerenciadorLeasesEnergia:
         self._restaurador = restaurador or modulo_energia.restaurar_potencia_eco
         self._leitor_identidade = leitor_identidade_pid or modulo_residente.obter_identidade_pid
         self._trava = threading.RLock()
+        self._id_instancia = modulo_energia.gerar_id_instancia_lease_eco()
         self._watts_ativos: int | None = None
+        self._verificado_pre_subida = False
+        self._aplicou_pre_subida_no_host = False
+        self._criou_guarda_pre_subida = False
+        self._registrou_detentor_disco = False
+        self._leases_memoria: list[dict[str, Any]] = []
+
+    def _chamar_aplicador(self, watts: int, *, aplicar_no_host: bool = False) -> int | None:
+        """Invoca `_aplicador`, repassando `aplicar_no_host` quando suportado pela assinatura da função."""
+        try:
+            params = inspect.signature(self._aplicador).parameters
+            aceita_kw = "aplicar_no_host" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            aceita_kw = False
+        if aceita_kw:
+            return self._aplicador(self.pasta_dados, int(watts), aplicar_no_host=bool(aplicar_no_host))
+        return self._aplicador(self.pasta_dados, int(watts))
 
     def _identidade_ainda_viva(self, pid: int, filetime: int) -> bool:
         """Confere se `(pid, filetime)` continua vivo sem reciclagem de PID."""
@@ -750,42 +833,19 @@ class GerenciadorLeasesEnergia:
             return False
         return int(atual.get("PID", -1)) == int(pid) and int(atual.get("criacao_FILETIME", -1)) == int(filetime)
 
-    def _ler_leases_brutos_locked(self) -> list[dict[str, Any]]:
-        """Lê a lista persistida no disco sob `self._trava`."""
-        if not self.caminho_leases.is_file():
-            return []
-        try:
-            dados = json.loads(self.caminho_leases.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return []
-        itens = dados.get("leases") if isinstance(dados, dict) else None
-        return [dict(x) for x in itens if isinstance(x, dict)] if isinstance(itens, list) else []
-
-    def _gravar_leases_locked(self, leases: list[dict[str, Any]]) -> None:
-        """Persiste ou remove `energia-eco-leases.json` atomicamente sob `self._trava`."""
-        if not leases:
-            self.caminho_leases.unlink(missing_ok=True)
-            return
-        payload = {"watts": self._watts_ativos, "leases": leases}
-        modulo_residente.gravar_texto_atomico(
-            self.caminho_leases, json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-        )
-
     def _podar_mortos_locked(self) -> tuple[list[dict[str, Any]], bool]:
-        """Remove leases cujos processos `(PID, criacao_FILETIME)` já encerraram.
+        """Remove leases em memória cujos processos `(PID, criacao_FILETIME)` já encerraram.
 
         @return tuple `(leases_vivos, havia_algum_antes)`.
         """
-        brutos = self._ler_leases_brutos_locked()
-        vivos = [
-            item for item in brutos
+        havia_antes = bool(self._leases_memoria)
+        self._leases_memoria = [
+            item for item in self._leases_memoria
             if isinstance(item.get("PID"), int)
             and isinstance(item.get("criacao_FILETIME"), int)
             and self._identidade_ainda_viva(item["PID"], item["criacao_FILETIME"])
         ]
-        if len(vivos) != len(brutos):
-            self._gravar_leases_locked(vivos)
-        return vivos, bool(brutos)
+        return list(self._leases_memoria), havia_antes
 
     def leases_ativos(self) -> list[dict[str, Any]]:
         """Devolve os leases `(PID, criacao_FILETIME, modelo)` atualmente vivos."""
@@ -793,19 +853,85 @@ class GerenciadorLeasesEnergia:
             vivos, _ = self._podar_mortos_locked()
             return [dict(x) for x in vivos]
 
+    def verificar_subida_eco(
+        self,
+        watts: int = modulo_energia.LIMITE_POTENCIA_ECO_W,
+        *,
+        aplicar_no_host: bool = False,
+    ) -> int | None:
+        """Valida `<= 40 W` (ou aplica o perfil eco no SO com `aplicar_no_host=True`) antes de carregar o residente.
+
+        @param watts Limite máximo aceito em Watts (`40 W` padrão).
+        @param aplicar_no_host Verdadeiro quando `--apply-system-power` foi solicitado.
+        @return int | None Watts verificados/aplicados no hardware, ou `None` quando confirmado pelo plano de economia do SO.
+        @throws RuntimeError Se a verificação ou aplicação no SO cancelar com `SystemExit`.
+        """
+        with self._trava:
+            vivos, _ = self._podar_mortos_locked()
+            if not vivos and not self._verificado_pre_subida:
+                if aplicar_no_host:
+                    modulo_energia.registrar_detentor_lease_eco(self.pasta_dados, self._id_instancia)
+                    self._registrou_detentor_disco = True
+                try:
+                    self._watts_ativos = self._chamar_aplicador(int(watts), aplicar_no_host=bool(aplicar_no_host))
+                except SystemExit as erro:
+                    if self._registrou_detentor_disco:
+                        modulo_energia.remover_detentor_lease_eco(self.pasta_dados, self._id_instancia)
+                        self._registrou_detentor_disco = False
+                    raise RuntimeError(str(erro) or "eco-mode power verification failed") from None
+                except BaseException:
+                    if self._registrou_detentor_disco:
+                        modulo_energia.remover_detentor_lease_eco(self.pasta_dados, self._id_instancia)
+                        self._registrou_detentor_disco = False
+                    raise
+                self._verificado_pre_subida = True
+                self._aplicou_pre_subida_no_host = bool(aplicar_no_host)
+            return self._watts_ativos
+
+    def limpar_pre_subida_eco(self) -> None:
+        """Encerra a janela de pré-subida e restaura a energia do SO caso a carga tenha falhado sem nenhum detentor eco vivo."""
+        with self._trava:
+            vivos, _ = self._podar_mortos_locked()
+            if not vivos and self._registrou_detentor_disco:
+                modulo_energia.remover_detentor_lease_eco(self.pasta_dados, self._id_instancia)
+                self._registrou_detentor_disco = False
+            outro_eco_vivo = (
+                modulo_energia.algum_detentor_eco_externo_vivo(
+                    self.pasta_dados, ignorar_instancia=self._id_instancia
+                )
+                if (self._aplicou_pre_subida_no_host and not vivos)
+                else False
+            )
+            precisa_restaurar = (
+                self._aplicou_pre_subida_no_host
+                and not vivos
+                and not outro_eco_vivo
+            )
+            self._verificado_pre_subida = False
+            self._aplicou_pre_subida_no_host = False
+            self._criou_guarda_pre_subida = False
+            if precisa_restaurar:
+                self._watts_ativos = None
+                try:
+                    self._restaurador(self.pasta_dados)
+                except SystemExit as erro:
+                    raise RuntimeError(str(erro) or "failed during eco pre-load power rollback") from None
+
     def adquirir_lease(
         self,
         modelo_id: str,
         identidade: Mapping[str, int],
         *,
         watts: int = modulo_energia.LIMITE_POTENCIA_ECO_W,
+        aplicar_no_host: bool = False,
     ) -> int | None:
-        """Registra um lease `(PID, criacao_FILETIME)` para `modelo_id` e aplica o teto eco em `0 -> 1`.
+        """Registra um lease `(PID, criacao_FILETIME)` para `modelo_id` e valida/aplica o teto eco (`<= 40 W`) em `0 -> 1`.
 
         @param modelo_id Identificador do modelo residente.
         @param identidade Par `{"PID": int, "criacao_FILETIME": int}` do processo residente.
-        @param watts Limite de potência alvo em Watts (`36 W` padrão).
-        @return int | None Watts efetivamente ativos no hardware.
+        @param watts Limite máximo aceito em Watts (`40 W` padrão).
+        @param aplicar_no_host Verdadeiro quando `--apply-system-power` foi solicitado.
+        @return int | None Watts verificados no hardware, ou `None` quando confirmado pelo plano de economia do SO.
         """
         pid = int(identidade["PID"])
         ft = int(identidade["criacao_FILETIME"])
@@ -816,13 +942,27 @@ class GerenciadorLeasesEnergia:
                 x for x in vivos
                 if not (x.get("modelo") == modelo_id or (x.get("PID") == pid and x.get("criacao_FILETIME") == ft))
             ]
-            if estava_vazio or self._watts_ativos is None:
+            if aplicar_no_host and not self._registrou_detentor_disco:
+                modulo_energia.registrar_detentor_lease_eco(self.pasta_dados, self._id_instancia)
+                self._registrou_detentor_disco = True
+            if estava_vazio and not self._verificado_pre_subida:
                 try:
-                    self._watts_ativos = self._aplicador(self.pasta_dados, int(watts))
+                    self._watts_ativos = self._chamar_aplicador(int(watts), aplicar_no_host=bool(aplicar_no_host))
                 except SystemExit as erro:
-                    raise RuntimeError(str(erro) or "failed to apply eco power limit") from None
+                    if not vivos and self._registrou_detentor_disco:
+                        modulo_energia.remover_detentor_lease_eco(self.pasta_dados, self._id_instancia)
+                        self._registrou_detentor_disco = False
+                    raise RuntimeError(str(erro) or "eco-mode power verification failed") from None
+                except BaseException:
+                    if not vivos and self._registrou_detentor_disco:
+                        modulo_energia.remover_detentor_lease_eco(self.pasta_dados, self._id_instancia)
+                        self._registrou_detentor_disco = False
+                    raise
+            self._verificado_pre_subida = False
+            self._aplicou_pre_subida_no_host = False
+            self._criou_guarda_pre_subida = False
             vivos.append({"modelo": str(modelo_id), "PID": pid, "criacao_FILETIME": ft, "watts": int(watts)})
-            self._gravar_leases_locked(vivos)
+            self._leases_memoria = vivos
             return self._watts_ativos
 
     def liberar_lease(
@@ -830,12 +970,11 @@ class GerenciadorLeasesEnergia:
         modelo_id: str | None = None,
         identidade: Mapping[str, int] | None = None,
     ) -> bool:
-        """Libera o lease de `modelo_id`/`identidade` e restaura a potência anterior somente quando restarem 0 vivos.
+        """Libera o lease em memória de `modelo_id`/`identidade` e invoca `_restaurador` apenas quando restarem 0 vivos.
 
         @param modelo_id Identificador opcional do modelo cujo residente parou.
         @param identidade Par opcional `{"PID": int, "criacao_FILETIME": int}` a remover.
-        @return bool Verdadeiro somente quando o último lease saiu (`N -> 0`) e o restaurador foi acionado.
-        @throws RuntimeError Se o restaurador abortar com `SystemExit` ao restaurar os limites de potência.
+        @return bool Resultado de `_restaurador` na transição `N -> 0` (`False` por padrão, já que o NAPKIN é somente-leitura).
         """
         with self._trava:
             vivos, havia_antes = self._podar_mortos_locked()
@@ -850,13 +989,21 @@ class GerenciadorLeasesEnergia:
                 )
                 if not (bate_modelo or bate_ident):
                     filtrados.append(item)
-            self._gravar_leases_locked(filtrados)
+            self._leases_memoria = filtrados
+            if not filtrados and self._registrou_detentor_disco:
+                modulo_energia.remover_detentor_lease_eco(self.pasta_dados, self._id_instancia)
+                self._registrou_detentor_disco = False
             if not filtrados and (tinha_vivos or havia_antes):
                 self._watts_ativos = None
+                self._verificado_pre_subida = False
+                if modulo_energia.algum_detentor_eco_externo_vivo(
+                    self.pasta_dados, ignorar_instancia=self._id_instancia
+                ):
+                    return False
                 try:
                     return bool(self._restaurador(self.pasta_dados))
                 except SystemExit as erro:
-                    raise RuntimeError(str(erro) or "failed to restore eco power limit") from None
+                    raise RuntimeError(str(erro) or "failed during eco lease cleanup") from None
             return False
 
 
@@ -892,6 +1039,7 @@ def montar_configuracao_co_residente(
     pasta_motor_multi: Path,
     usar_yarn: bool = False,
     modo_eco: bool = False,
+    sem_npu: bool = False,
 ) -> Path:
     """Gera o manifesto e o arquivo JSON de configuração do `MotorReal` para um modelo co-residente.
 
@@ -915,10 +1063,24 @@ def montar_configuracao_co_residente(
         plano.gdn_mxfp4,
         incluir_yarn=usar_yarn,
     )
+    from .server.motor.protocolo_lote import ROTA_LOTE_GPU
+
+    estado_reg = dados_registro.get("estado") or {}
+    sem_npu_efetivo = bool(
+        sem_npu
+        or dados_registro.get("sem_npu")
+        or estado_reg.get("sem_npu")
+        or (estado_reg.get("npu_xrt_disponivel") is False)
+    )
     motor_nativo = molde.get("motor_nativo")
     if plano.quente_linhas is not None and motor_nativo not in ("mistral5", "glimmer15"):
         argv = [f"quente_linhas={plano.quente_linhas}" if a.startswith("quente_linhas=") else a for a in argv]
-    if modo_eco:
+    if sem_npu_efetivo:
+        if modo_eco:
+            raise ValueError(f"{plano.modelo_id}: --eco-mode cannot be combined with --no-npu")
+        argv = [a for a in argv if not (a.startswith("prefill_NPU=") or a.startswith("prefill_NPU_"))]
+        argv.append("prefill_NPU=nao")
+    elif modo_eco:
         if motor_nativo == "mistral5":
             argv = [a for a in argv if not a.startswith("prefill_NPU_lookahead=")]
             argv.append("prefill_NPU_lookahead=maximo")
@@ -931,7 +1093,8 @@ def montar_configuracao_co_residente(
 
     prog = molde["programas"][str(plano.contexto)]
     yarn_fator = float(prog["yarn_fator"]) if prog.get("yarn_fator") else None
-    nome_base = f"{plano.modelo_id}-{plano.modo}-{plano.vagas}x{plano.contexto}-multi"
+    sufixo_nonpu = "-nonpu" if sem_npu_efetivo else ""
+    nome_base = f"{plano.modelo_id}-{plano.modo}{sufixo_nonpu}-{plano.vagas}x{plano.contexto}-multi"
     pasta_motor_multi.mkdir(parents=True, exist_ok=True)
     caminho_manifesto = pasta_motor_multi / f"{nome_base}-manifest.json"
     modulo_pacote.gravar_json(
@@ -959,6 +1122,8 @@ def montar_configuracao_co_residente(
         "orcamento_ram_gb": plano.orcamento_ram_gb,
         "multi_residente": plano.multi_residente,
     }
+    if sem_npu_efetivo:
+        entrada_perfil["lote_rota"] = ROTA_LOTE_GPU
     if motor_nativo:
         entrada_perfil["motor_nativo"] = motor_nativo
     # Sem a opção, o motor do Glimmer sobe em FP8 e os do Qwen em BF16.
@@ -1103,9 +1268,17 @@ def medir_memoria_livre_atual() -> MemoriaLivre:
 
     medida_wddm: MemoriaLivre | None = None
     try:
+        from . import memoria_unificada
+
         dedicada_total = int(cli.memoria_gpu_gb() * GIB)
         fisica_total = int(cli.memoria_fisica_gb() * GIB)
-        compartilhada_orc = max(0, (fisica_total - dedicada_total) // 2)
+        reg_mem = memoria_unificada.ler_registro_memoria_windows()
+        compartilhada_orc = memoria_unificada.calcular_orcamento_compartilhado_wddm_bytes(
+            max(0, fisica_total - dedicada_total),
+            pct=reg_mem.pct if reg_mem.coleta_ok else None,
+            pct_max=reg_mem.pct_max if reg_mem.coleta_ok else None,
+            cpu_only_mib=reg_mem.cpu_only_mib if reg_mem.coleta_ok else None,
+        )
         contadores = cli.como_lista(
             cli.powershell_json(
                 "Get-CimInstance Win32_PerfRawData_GPUPerformanceCounters_GPUAdapterMemory "
@@ -1136,7 +1309,7 @@ def medir_memoria_livre_atual() -> MemoriaLivre:
 
 
 class CoordenadorMultimodelo:
-    """Orquestrador completo de Boot em 2 Fases, `MultiEngineRouter`, hot-load/LRU e leases de energia."""
+    """Orquestrador completo de Boot em 2 Fases, `MultiEngineRouter`, carga e descarga com o servidor no ar e energia."""
 
     def __init__(
         self,
@@ -1164,8 +1337,8 @@ class CoordenadorMultimodelo:
         @param pasta_dados_residente Pasta `dados/residente`.
         @param pasta_dados_motor Pasta `dados/motor`.
         @param pasta_kernels Pasta `kernels/`.
-        @param pasta_pesos Pasta opcional `weights/` para validação pré-evicção em testes ou sobrescrita.
-        @param carregador_molde Função `modelo_id -> molde` (padrão `pacote.carregar_molde`).
+        @param pasta_pesos Pasta opcional `weights/` para validação antes da carga em testes ou sobrescrita.
+        @param carregador_molde Função `modelo_id -> molde` (padrão `pacote.molde_do_modelo`, que aceita variante importada).
         @param subidor_residente Callback opcional para subir um residente ausente e devolver seu registro vivo.
         @param parador_residente Callback `(pasta_dados_residente, modelo_id) -> int` (padrão `residente.parar_residente` sem tocar eco direto).
         @param consultor_residente Callback `(pasta_dados_residente, modelo_id) -> dict | None` (padrão `residente.consultar_residente`).
@@ -1175,8 +1348,8 @@ class CoordenadorMultimodelo:
         @param medidor_gpu_livre Callback opcional compatível `(registros_vivos) -> bytes_gpu_livres` (ou `() -> int`).
         @param medidor_ram_livre Callback opcional `() -> bytes_ram_livres` (padrão `plataforma.memoria_host_livre`).
         @param medidor_ram_total_gb Callback `() -> gib_total` (padrão `plataforma.memoria_host_total_gb`).
-        @param validador_instalacao Callback opcional `(espec) -> None` executado antes de qualquer evicção LRU.
-        @param pesos_bytes_estimados Mapa opcional `modelo_id -> bytes_pesos_gpu` usado por `memory_fits` no hot-load LRU.
+        @param validador_instalacao Callback opcional `(espec) -> None` executado antes de qualquer descarga.
+        @param pesos_bytes_estimados Mapa opcional `modelo_id -> bytes_pesos_gpu` usado por `memory_fits`.
         @param gerenciador_energia Instância de `GerenciadorLeasesEnergia` (criada automaticamente quando `None`).
         @param arbitro_gpu Instância opcional de `GPUExecutionArbiter`.
         """
@@ -1185,7 +1358,7 @@ class CoordenadorMultimodelo:
         self.pasta_dados_motor = pasta_dados_motor or (raiz / "dados" / "motor")
         self.pasta_kernels = pasta_kernels or (raiz / "kernels")
         self.pasta_pesos = pasta_pesos
-        self._carregar_molde = carregador_molde or modulo_pacote.carregar_molde
+        self._carregar_molde = carregador_molde or self._molde_instalado
         self._usa_subidor_padrao = subidor_residente is None
         self._subidor_residente = subidor_residente or self._subir_residente_via_cli
         self._parador_residente = parador_residente or (
@@ -1212,16 +1385,54 @@ class CoordenadorMultimodelo:
         self._planos_ativos: dict[str, PlanoModeloCoResidente] = {}
         self._registros_ativos: dict[str, dict[str, Any]] = {}
         self._motores_ativos: dict[str, Engine] = {}
-        self._subidos_nesta_sessao: set[str] = set()
+        # Modelo -> identidade (PID e criação) do residente que este serviço para na saída.
+        self._residentes_sob_guarda: dict[str, dict[str, int]] = {}
+        # Modelos que já estavam na memória quando o serviço subiu. Com `manter_reaproveitados`, `encerrar` não os para.
+        self._reaproveitados: set[str] = set()
+        self.manter_reaproveitados = False
+        self._encerrando = threading.Event()
+        self._trava_mudanca = threading.Lock()
         self._leases_eco_desta_sessao: dict[str, dict[str, int]] = {}
         self._modo_eco_sessao = False
+        self._aplicar_potencia_sistema_sessao = False
         self._rapido_padrao = True
         self._kv_cache_padrao: str | None = None
         self._vagas_padrao: int | None = None
         self._contexto_padrao: int | None = None
         self._usar_yarn_padrao = False
+        self._kv_pool_padrao: int | None = None
+        self._conferir_memoria_padrao = True
+        self._modelos_iniciais: frozenset[str] | None = None
         self._max_modelos_carregados: int | None = None
+        self._no_npu_pedido = False
+        self._sem_npu_sessao = False
+        self._force_npu_sessao = False
+        self._aviso_sem_npu_sessao: str | None = None
+        self._configs_ativas: dict[str, Path] = {}
+        self._subidos_com_vizinho: set[str] = set()
+        self._perfis_vivos: tuple[float, dict[str, dict[str, Any]]] | None = None
+        self._motores_presos: dict[str, MotorReal] = {}
+        self._trava_cota = threading.Lock()
         self._trava = threading.RLock()
+
+    @staticmethod
+    def _molde_instalado(modelo_id: str) -> dict[str, Any]:
+        """Molde do motor de um modelo do catálogo ou de uma variante importada."""
+        from . import cli
+
+        return modulo_pacote.molde_do_modelo(cli.modelo_por_id(modelo_id))
+
+    def _pasta_pacote(self, modelo_id: str) -> Path:
+        """Pasta do motor de um modelo: a da variante importada é a do modelo base."""
+        from . import cli
+
+        return self.pasta_kernels / variantes.id_motor(cli.modelo_por_id(modelo_id))
+
+    def _pesos_estimados(self, modelo_id: str) -> int:
+        """Bytes de GPU dos pesos de um modelo, pela medida do motor que ele usa."""
+        from . import cli
+
+        return int(self._pesos_bytes_estimados.get(variantes.id_motor(cli.modelo_por_id(modelo_id)), int(20 * GIB)))
 
     def _obter_memoria_livre_atual(self, registros: Sequence[dict[str, Any]] = ()) -> MemoriaLivre:
         """Consulta a memória livre física atual pelos medidores configurados.
@@ -1251,14 +1462,16 @@ class CoordenadorMultimodelo:
         return livre
 
     def _validar_instalacao_antes_de_carga(self, espec: EspecificacaoModeloPedido) -> dict[str, Any]:
-        """Valida em disco pesos, binários, pacote e compatibilidade do residente ANTES de qualquer evicção LRU.
+        """Valida em disco pesos, binários, pacote e compatibilidade do residente ANTES de qualquer descarga.
 
         @param espec Especificação normalizada do modelo alvo.
         @return dict Molde validado do modelo (`self._carregar_molde(espec.modelo_id)`).
         @throws ModelLoadError (subclasse de `RuntimeError`) com status `400`/`409`/`503` se faltar peso, binário ou
                 pacote, ou se houver residente vivo em modo `gdn_mxfp4` incompatível.
-        @llmdoc Garante que um pedido para um modelo não instalado nunca evicte modelos já carregados nem deixe
-                `SystemExit` escapar para a thread HTTP.
+        @llmdoc Garante que um pedido para um modelo não instalado nunca descarregue modelos já carregados nem deixe
+                `SystemExit` escapar para a thread HTTP. O residente que este serviço carregou em outro modo não recusa: ele
+                sai antes da carga, e a conferência é a de um modelo ainda não carregado. O inutilizado por um erro da GPU
+                também não recusa quando atende um modelo deste serviço: `_carregar_modelo` o troca por outro.
         """
         try:
             molde = self._carregar_molde(espec.modelo_id)
@@ -1270,17 +1483,42 @@ class CoordenadorMultimodelo:
         except SystemExit as erro:
             raise ModelLoadError(503, str(erro) or f"unreadable resident registry for {espec.modelo_id}") from None
 
-        if existente is not None:
-            gdn_vivo = int((existente.get("estado") or {}).get("gdn_mxfp4_modo", 0))
+        if self._usa_subidor_padrao:
+            from . import memoria_unificada
+
+            try:
+                memoria_unificada.exigir_modo_memoria_unificada(comando="napkin serve")
+            except SystemExit as erro_mem:
+                raise ModelLoadError(503, str(erro_mem)) from None
+
+        if existente is not None and not self._outro_modo_carregado(espec):
+            estado_ex = existente.get("estado") or {}
+            gdn_vivo = int(estado_ex.get("gdn_mxfp4_modo", 0))
             if gdn_vivo != espec.gdn_mxfp4:
                 raise ModelLoadError(
                     409,
                     f"resident for {espec.modelo_id} is already running with gdn_mxfp4_modo={gdn_vivo}, "
                     f"requested {espec.gdn_mxfp4} ({espec.api_id}); stop it first",
                 )
+            sem_npu_vivo = bool(
+                existente.get("sem_npu") or estado_ex.get("sem_npu") or (estado_ex.get("npu_xrt_disponivel") is False)
+            )
+            if self._sem_npu_sessao and not sem_npu_vivo:
+                raise ModelLoadError(
+                    409,
+                    f"resident for {espec.modelo_id} is already running with NPU active, while this server is in "
+                    f"--no-npu mode; stop it first with 'napkin resident --stop --model {espec.modelo_id}'",
+                )
+            if self._force_npu_sessao and sem_npu_vivo:
+                raise ModelLoadError(
+                    409,
+                    f"resident for {espec.modelo_id} is already running without NPU (--no-npu), while --force-npu "
+                    f"was requested; stop it first with 'napkin resident --stop --model {espec.modelo_id}'",
+                )
             inutilizado = modulo_residente.motivo_inutilizado(
                 self.pasta_dados_residente, {"modelo": espec.modelo_id, **existente})
-            if inutilizado is not None:
+            deste_servico = espec.api_id in self._planos_ativos or espec.modelo_id in self._motores_presos
+            if inutilizado is not None and not deste_servico:
                 raise ModelLoadError(
                     409,
                     f"the running resident of {espec.modelo_id} accepts no new session after an engine error "
@@ -1320,15 +1558,20 @@ class CoordenadorMultimodelo:
                 opcoes = ["resident", "--model", espec.modelo_id]
                 if self.pasta_pesos is not None:
                     opcoes.extend(["--weights", str(self.pasta_pesos / espec.modelo_id)])
-                opcoes.extend(["--kernels", str(self.pasta_kernels / espec.modelo_id)])
+                opcoes.extend(["--kernels", str(self._pasta_pacote(espec.modelo_id))])
                 if espec.rapido:
                     opcoes.append("--fast")
                 if espec.modo_eco:
                     opcoes.append("--eco-mode")
+                if self._sem_npu_sessao:
+                    opcoes.append("--no-npu")
+                elif self._force_npu_sessao:
+                    opcoes.append("--force-npu")
                 args = cli.montar_argumentos().parse_args(opcoes)
                 argv, modelo_res, _ = cli.argv_residente(args)
-                cli.validar_politica_npu_modelo(modelo_res, molde)
-                pasta_pacote = self.pasta_kernels / espec.modelo_id
+                if not self._sem_npu_sessao and "sem_npu=1" not in argv:
+                    cli.validar_politica_npu_modelo(modelo_res, molde)
+                pasta_pacote = self._pasta_pacote(espec.modelo_id)
                 dll_motor = Path(os.path.dirname(argv[0])) / modulo_pacote.NOME_DLL_MOTOR
                 if not dll_motor.is_file():
                     raise SystemExit(
@@ -1354,7 +1597,7 @@ class CoordenadorMultimodelo:
                 503,
                 f"weights folder {self.pasta_pesos / espec.modelo_id} not found for {espec.api_id}",
             )
-        pasta_mod_k = self.pasta_kernels / espec.modelo_id
+        pasta_mod_k = self._pasta_pacote(espec.modelo_id)
         nomes_dll_aceitos = (modulo_pacote.NOME_DLL_MOTOR, "libnapkin-engine.so", "napkin-engine.dll")
         if not pasta_mod_k.is_dir() or not any((pasta_mod_k / n).is_file() for n in nomes_dll_aceitos):
             raise ModelLoadError(
@@ -1364,16 +1607,18 @@ class CoordenadorMultimodelo:
         return molde
 
     def _subir_residente_via_cli(self, espec: EspecificacaoModeloPedido, pasta_dados: Path) -> dict[str, Any]:
-        """Sobe um processo `napkin-resident` real via `napkin.cli` quando ausente na Fase 1 ou no hot-load.
+        """Sobe um processo `napkin-resident` real via `napkin.cli` quando ausente na subida do serviço ou numa carga.
 
         @param espec Especificação do modelo a carregar.
         @param pasta_dados Pasta `dados/residente`.
         @return dict Registro vivo recém-gravado em `dados/residente/<modelo_id>.json`.
         @throws RuntimeError Se a subida falhar (inclusive `SystemExit` de validação/carga) ou não produzir registro vivo.
         @llmdoc Grava `modo_eco=False` no registro do residente auto-subido pelo `serve`, mantendo a posse do teto de
-                potência `--eco-mode` sob `GerenciadorLeasesEnergia` para restauração limpa ao encerrar o `serve`.
+                potência `--eco-mode` sob `GerenciadorLeasesEnergia` para restauração limpa ao encerrar o `serve`. A
+                receita da carga fica registrada para o `napkin update` a refazer, como a do `napkin resident`.
         """
         from . import cli
+        from .estado_atualizacao import registrar_residente
 
         try:
             if espec.modo_eco:
@@ -1381,13 +1626,20 @@ class CoordenadorMultimodelo:
             opcoes = ["resident", "--model", espec.modelo_id]
             if self.pasta_pesos is not None:
                 opcoes.extend(["--weights", str(self.pasta_pesos / espec.modelo_id)])
-            opcoes.extend(["--kernels", str(self.pasta_kernels / espec.modelo_id)])
+            opcoes.extend(["--kernels", str(self._pasta_pacote(espec.modelo_id))])
             if espec.rapido:
                 opcoes.append("--fast")
+            if self._sem_npu_sessao:
+                opcoes.append("--no-npu")
+            elif self._force_npu_sessao:
+                opcoes.append("--force-npu")
             args = cli.montar_argumentos().parse_args(opcoes)
             argv, modelo_cat, modo_gdn = cli.argv_residente(args)
-            cli.validar_politica_npu_modelo(modelo_cat, self._carregar_molde(espec.modelo_id))
+            sem_npu_subida = "sem_npu=1" in argv
+            if not sem_npu_subida:
+                cli.validar_politica_npu_modelo(modelo_cat, self._carregar_molde(espec.modelo_id))
             motor_dll = os.path.join(os.path.dirname(argv[0]), modulo_pacote.NOME_DLL_MOTOR)
+            registrar_residente(cli.RAIZ, argv, modelo_cat, args)
             codigo = modulo_residente.rodar_residente(
                 argv,
                 modelo=modelo_cat,
@@ -1396,6 +1648,9 @@ class CoordenadorMultimodelo:
                 gdn_mxfp4=modo_gdn,
                 primeiro_plano=False,
                 modo_eco=False,
+                sem_npu=sem_npu_subida,
+                aviso_sem_npu=self._aviso_sem_npu_sessao or getattr(args, "_aviso_sem_npu", None),
+                cancelar=self._encerrando,
             )
             if codigo != 0:
                 raise RuntimeError(f"resident for {espec.api_id} exited with code {codigo}")
@@ -1430,23 +1685,104 @@ class CoordenadorMultimodelo:
             raise ModelLoadError(503, str(erro) or f"failed to start resident for {espec.api_id}") from None
 
     def _normalizar_pedido_sessao(self, item: str | EspecificacaoModeloPedido) -> EspecificacaoModeloPedido:
-        """Normaliza `item` herdando as preferências de modo, KV, vagas, contexto e YaRN desta sessão `serve`."""
-        return normalizar_especificacao_modelo(
+        """Normaliza `item` com as opções da linha de comando desta sessão `serve`.
+
+        @param item Nome do modelo, ou especificação pronta, que volta intocada.
+        @return EspecificacaoModeloPedido Especificação do modelo.
+        @llmdoc `--context`, `--kv-pool`, `--yarn` e `--no-memory-check` são dos modelos da linha de comando. As vagas, o KV e o
+                modo eco valem para qualquer um carregado depois.
+        """
+        espec = normalizar_especificacao_modelo(
             item,
             rapido_padrao=self._rapido_padrao,
             modo_eco_padrao=self._modo_eco_sessao,
             kv_cache_padrao=self._kv_cache_padrao,
             vagas_padrao=self._vagas_padrao,
-            contexto_padrao=self._contexto_padrao,
-            usar_yarn_padrao=self._usar_yarn_padrao,
         )
+        if isinstance(item, EspecificacaoModeloPedido) or (
+                self._modelos_iniciais is not None and espec.modelo_id not in self._modelos_iniciais):
+            return espec
+        return replace(espec, contexto=self._contexto_padrao, usar_yarn=self._usar_yarn_padrao, kv_pool=self._kv_pool_padrao,
+                       conferir_memoria=self._conferir_memoria_padrao)
+
+    def _pedido_inicial(self, item: str | EspecificacaoModeloPedido) -> EspecificacaoModeloPedido:
+        """Especificação de um modelo da linha de comando.
+
+        @param item Nome pedido, ou especificação pronta.
+        @return EspecificacaoModeloPedido Com o nome sem modo (`qwen4-35b-a3b`) e o modelo já na memória, o modo é o dele.
+        @llmdoc O id de catálogo (`modelo_id`) é nome sem modo mesmo quando é igual ao id público do modo normal, como numa
+                variante importada com nome em minúsculas.
+        """
+        espec = self._normalizar_pedido_sessao(item)
+        nome = item.strip() if isinstance(item, str) else None
+        if nome is None or nome.lower().endswith("-fast") or (nome != espec.modelo_id and nome in self._ids_catalogo()):
+            return espec
+        vivo = self._consultor_residente(self.pasta_dados_residente, espec.modelo_id)
+        if vivo is None:
+            tem_fast = nome == espec.modelo_id and self._rapido_padrao and f"{espec.api_id}-fast" in self._ids_catalogo()
+            return self._normalizar_pedido_sessao(f"{espec.api_id}-fast") if tem_fast and not espec.rapido else espec
+        gdn = int((vivo.get("estado") or {}).get("gdn_mxfp4_modo", 0))
+        id_vivo = next((m["id"] for m in catalogo_modelos.modelos_catalogo()
+                        if m["family"] == espec.modelo_id and catalogo_modelos._modo_pertence_a_entrada(gdn, m)), None)
+        return espec if id_vivo is None else self._normalizar_pedido_sessao(id_vivo)
+
+    def _pedido_com_perfil(self, espec: EspecificacaoModeloPedido, molde: dict[str, Any],
+                           perfil: str | None) -> EspecificacaoModeloPedido:
+        """Aplica a um pedido de carga o perfil escolhido e o KV que o modelo aceita.
+
+        @param espec Pedido com as opções da sessão.
+        @param molde Molde do modelo.
+        @param perfil `<vagas>x<contexto>`, ou None para o serviço escolher.
+        @return EspecificacaoModeloPedido Pedido ajustado. O `--kv-cache` da sessão que o modelo não aceita dá lugar ao dele.
+        @throws ModelLoadError 400 com perfil fora da forma ou que o modelo não tem.
+        """
+        if espec.kv_cache is not None and espec.kv_cache not in modulo_pacote.kv_caches_suportados(molde):
+            espec = replace(espec, kv_cache=None)
+        if perfil is None:
+            return espec
+        forma = re.fullmatch(r"(\d+)x(\d+)", perfil.strip().lower())
+        oferecidas = modulo_pacote.combinacoes_medidas(molde, kv_cache=espec.kv_cache, incluir_yarn=espec.usar_yarn)
+        if forma is None or (int(forma[1]), int(forma[2])) not in oferecidas:
+            raise ModelLoadError(400, f"Profile {perfil!r} is not available for {espec.api_id}. Available profiles: "
+                                      f"{', '.join(f'{v}x{c}' for v, c in oferecidas)}.")
+        contexto = int(forma[2])
+        pool = espec.kv_pool if espec.kv_pool is not None and espec.kv_pool >= contexto else None
+        return replace(espec, vagas=int(forma[1]), contexto=contexto, kv_pool=pool)
+
+    def _espec_do_plano(self, plano: PlanoModeloCoResidente) -> EspecificacaoModeloPedido:
+        """Pedido que repete as vagas, o contexto e o KV de um modelo carregado."""
+        espec = self._normalizar_pedido_sessao(plano.api_id)
+        pool = espec.kv_pool if espec.kv_pool is not None and espec.kv_pool >= plano.contexto else None
+        return replace(espec, vagas=plano.vagas, contexto=plano.contexto, kv_cache=plano.kv_cache, kv_pool=pool)
+
+    def _ids_catalogo(self) -> list[str]:
+        """Ids públicos que este serviço conhece agora, inclusive os das variantes importadas com ele no ar."""
+        return list(dict.fromkeys(self._id_servido(m["id"]) for m in catalogo_modelos.modelos_catalogo()))
 
     def _id_servido(self, id_catalogo: str) -> str:
         """Id público que esta sessão serve para um id do catálogo: em `--eco-mode`, o `-fast` do motor que só o aceita nele."""
-        return self._normalizar_pedido_sessao(id_catalogo).api_id if self._modo_eco_sessao else id_catalogo
+        if not self._modo_eco_sessao:
+            return id_catalogo
+        return normalizar_especificacao_modelo(id_catalogo, rapido_padrao=self._rapido_padrao, modo_eco_padrao=True).api_id
+
+    def _modos_conflitam(self, id_alvo: str, id_carregado: str) -> bool:
+        """Predicado `conflicts` do `MultiEngineRouter`: os dois ids são modos do mesmo modelo, que tem um residente só."""
+        return (id_alvo != id_carregado and self._normalizar_pedido_sessao(id_alvo).modelo_id
+                == self._normalizar_pedido_sessao(id_carregado).modelo_id)
+
+    def _outro_modo_carregado(self, espec: EspecificacaoModeloPedido) -> bool:
+        """Diz se este serviço tem o modelo de `espec` carregado em outro modo, que só dá lugar a ele numa troca."""
+        with self._trava:
+            return any(p.modelo_id == espec.modelo_id and p.api_id != espec.api_id for p in self._planos_ativos.values())
 
     def _aliases_catalogo(self, carregados: Sequence[PlanoModeloCoResidente]) -> dict[str, str]:
-        """Monta o mapa `alias -> api_id` para o `MultiEngineRouter`."""
+        """Monta o mapa `alias -> api_id` para o `MultiEngineRouter`.
+
+        @param carregados Planos dos modelos carregados.
+        @return dict[str, str] Apelido em minúsculas -> id público.
+        @llmdoc Os nomes sem modo (`qwen4`, `qwen4-35b-a3b`) valem para o modo carregado. Os apelidos `-fast` continuam a pedir o `-fast` mesmo com o
+                normal carregado: outro modo é outra conta, e o pedido dele é recusado, não atendido por quem está na memória.
+        """
         aliases: dict[str, str] = {}
         familias_carregadas: dict[str, list[str]] = {}
         for plano in carregados:
@@ -1463,10 +1799,14 @@ class CoordenadorMultimodelo:
                 unico = ids_api[0]
                 aliases[familia.lower()] = unico
                 for entrada in catalogo_modelos.modelos_catalogo():
-                    if entrada["family"] == familia:
-                        for al in entrada.get("aliases") or ():
-                            if al.lower() == familia.lower() or not unico.endswith("-fast"):
-                                aliases[al.lower()] = unico
+                    if entrada["family"] == familia and not entrada["id"].endswith("-fast"):
+                        aliases.update((al.lower(), unico) for al in entrada.get("aliases") or ())
+                from . import lemonade as modulo_lemonade
+
+                for apelido_lem in modulo_lemonade.apelidos_lemonade_por_familia(familia):
+                    aliases.setdefault(apelido_lem, unico)
+                    if unico.endswith("-fast"):
+                        aliases.setdefault(f"{apelido_lem}-fast", unico)
         return aliases
 
     def iniciar(
@@ -1476,17 +1816,21 @@ class CoordenadorMultimodelo:
         registry: Any = None,
         rapido_padrao: bool = True,
         modo_eco: bool = False,
+        aplicar_potencia_sistema: bool = False,
         kv_cache: str | None = None,
         vagas: int | None = None,
         contexto: int | None = None,
         usar_yarn: bool = False,
-        auto_load_lru: bool = False,
+        kv_pool: int | None = None,
+        conferir_memoria: bool = True,
         max_modelos_carregados: int | None = None,
         iniciar_sessoes: bool = False,
+        no_npu: bool = False,
+        force_npu: bool = False,
     ) -> MultiEngineRouter:
         """Executa o Boot em 2 Fases completo e devolve o `MultiEngineRouter` pronto para servir na porta HTTP.
 
-        @param modelos Lista de `1..N` modelos co-residentes iniciais (ou vazia quando `auto_load_lru=True`).
+        @param modelos Lista de `1..N` modelos iniciais. Um sozinho fica com a máquina inteira; dois ou mais a dividem.
         @param registry Instância opcional de `Registry` de métricas.
         @param rapido_padrao Usa `--fast` por padrão quando o nome do modelo não fixa o modo.
         @param modo_eco Aplica leases refcounted `(PID, criacao_FILETIME)` de `--eco-mode` (`< 40 W`).
@@ -1494,11 +1838,12 @@ class CoordenadorMultimodelo:
         @param vagas Quantidade opcional de vagas (`--slots`) repassada a cada modelo pedido por nome.
         @param contexto Contexto por vaga (`--context`) opcional repassado a cada modelo pedido por nome.
         @param usar_yarn Habilita perfis YaRN (`--yarn`) nos modelos pedidos.
-        @param auto_load_lru Habilita hot-load / evicção LRU sob demanda (`--auto-load-lru`).
-        @param max_modelos_carregados Teto opcional de modelos simultâneos antes de evicção LRU.
+        @param kv_pool Capacidade do pool KV em tokens (`--kv-pool`), só com um modelo inicial.
+        @param conferir_memoria Falso com `--no-memory-check`, só com um modelo inicial.
+        @param max_modelos_carregados Teto opcional de modelos simultâneos.
         @param iniciar_sessoes Verdadeiro para abrir `start_engine()` de todas as filas já no boot.
         @return MultiEngineRouter Roteador multi-modelo com `N` `MultiplexedQueue(MotorReal)`.
-        @throws ValueError Lista vazia sem `auto_load_lru=True`, família duplicada ou `max_modelos_carregados` inválido.
+        @throws ValueError Lista vazia, família duplicada ou `max_modelos_carregados` inválido.
         """
         if max_modelos_carregados is not None and (
             isinstance(max_modelos_carregados, bool)
@@ -1506,141 +1851,178 @@ class CoordenadorMultimodelo:
             or max_modelos_carregados < 1
         ):
             raise ValueError(f"max_modelos_carregados must be None or an integer >= 1, got {max_modelos_carregados!r}")
-        if not modelos and not auto_load_lru:
-            raise ValueError("CoordenadorMultimodelo.iniciar requires at least one model unless auto_load_lru=True")
+        if not modelos:
+            raise ValueError("CoordenadorMultimodelo.iniciar requires at least one model")
+        from . import seguranca_npu
+
+        sem_npu_resolvido, aviso_sem_npu = seguranca_npu.resolver_modo_sem_npu_subida(
+            no_npu=bool(no_npu),
+            force_npu=bool(force_npu),
+            modo_eco=bool(modo_eco),
+            emitir_aviso=True,
+        )
+        if aplicar_potencia_sistema and not modo_eco:
+            raise ValueError("--apply-system-power requires --eco-mode")
+        validar_contrato_llm_http_server()
+        self._no_npu_pedido = bool(no_npu)
+        self._sem_npu_sessao = sem_npu_resolvido
+        self._force_npu_sessao = bool(force_npu)
+        self._aviso_sem_npu_sessao = aviso_sem_npu
         self._modo_eco_sessao = bool(modo_eco)
+        self._aplicar_potencia_sistema_sessao = bool(aplicar_potencia_sistema)
         self._rapido_padrao = bool(rapido_padrao)
         self._kv_cache_padrao = kv_cache
         self._vagas_padrao = vagas
         self._contexto_padrao = contexto
         self._usar_yarn_padrao = bool(usar_yarn)
+        self._kv_pool_padrao = kv_pool
+        self._conferir_memoria_padrao = bool(conferir_memoria)
         self._max_modelos_carregados = max_modelos_carregados
 
-        catalogo_ids = list(dict.fromkeys(self._id_servido(m["id"]) for m in catalogo_modelos.modelos_catalogo()))
-        if not modelos:
-            self.ultimo_plano = None
-            roteador_vazio = MultiEngineRouter(
-                engines={},
-                registry=registry,
-                default_model=None,
-                auto_load_lru=True,
-                max_loaded_models=None,
-                loader=self._carregar_modelo_sob_demanda,
-                unloader=self._descarregar_modelo_evictado,
-                catalog_models=catalogo_ids,
-                aliases=self._aliases_catalogo(()),
-                memory_fits=self._cabe_sem_eviccao,
-                arbiter=self.arbitro_gpu,
-            )
-            self.roteador = roteador_vazio
-            return roteador_vazio
-
-        especs = [self._normalizar_pedido_sessao(m) for m in modelos]
+        self._modelos_iniciais = None
+        especs = [self._pedido_inicial(m) for m in modelos]
+        self._modelos_iniciais = frozenset(esp.modelo_id for esp in especs)
         familias_vistas: set[str] = set()
         for esp in especs:
             if esp.modelo_id in familias_vistas:
                 raise ValueError(f"duplicate model family in co-resident boot list: {esp.modelo_id}")
             familias_vistas.add(esp.modelo_id)
 
-        moldes = {esp.modelo_id: self._validar_instalacao_antes_de_carga(esp) for esp in especs}
+        registros_pre_existentes = {
+            esp.modelo_id: self._consultor_residente(self.pasta_dados_residente, esp.modelo_id)
+            for esp in especs
+        }
+        residente_eco_ja_aplicou_host = any(
+            isinstance(r_pre, dict) and bool(r_pre.get("modo_eco")) and bool(r_pre.get("aplicar_potencia_sistema"))
+            for r_pre in registros_pre_existentes.values()
+        )
         registros_fase1: list[dict[str, Any]] = []
         recem_subidos: list[tuple[EspecificacaoModeloPedido, dict[str, Any]]] = []
         leases_adquiridos_boot: list[tuple[str, dict[str, int]]] = []
 
-        # FASE 1: Sobe todos os processos `napkin-resident` e adquire leases `(PID, FILETIME)` de energia.
+        self._encerrando.clear()
+        id_lease_fclk_boot: str | None = None
+        tentou_fclk_boot = False
         try:
-            for esp in especs:
-                reg, subiu_agora = self._garantir_residente_fase1(esp)
-                registros_fase1.append(reg)
-                if subiu_agora:
-                    recem_subidos.append((esp, reg))
-                    self._subidos_nesta_sessao.add(esp.modelo_id)
-                residente_pre_eco = (not subiu_agora) and bool(reg.get("modo_eco"))
-                if esp.modo_eco or residente_pre_eco:
-                    ident_ctrl = dict(reg["identidade_servidor_controle"])
-                    self.gerenciador_energia.adquirir_lease(esp.modelo_id, ident_ctrl)
-                    if not residente_pre_eco:
-                        leases_adquiridos_boot.append((esp.modelo_id, ident_ctrl))
-                        with self._trava:
-                            self._leases_eco_desta_sessao[esp.modelo_id] = ident_ctrl
+            if self._modo_eco_sessao:
+                self.gerenciador_energia.verificar_subida_eco(
+                    aplicar_no_host=bool(self._aplicar_potencia_sistema_sessao or residente_eco_ja_aplicou_host)
+                )
+            moldes = {esp.modelo_id: self._validar_instalacao_antes_de_carga(esp) for esp in especs}
+            if self._usa_subidor_padrao and not self._sem_npu_sessao and not modulo_plataforma.eh_windows():
+                id_lease_fclk_boot = seguranca_npu.gerar_id_instancia_lease_fclk()
+                seguranca_npu.registrar_detentor_lease_fclk_linux(self.pasta_dados_residente, id_lease_fclk_boot)
+                tentou_fclk_boot = True
+                seguranca_npu.garantir_fclk_npu_subida_linux(
+                    self.pasta_dados_residente,
+                    no_npu=False,
+                    force_npu=self._force_npu_sessao,
+                    instancia_id=id_lease_fclk_boot,
+                    pasta_residente=self.pasta_dados_residente,
+                )
 
-            # FASE 2: Mede folga real atual pós-pesos e particiona deterministicamente GPU, RAM/BOs XRT, KV e Engram.
-            livre = self._obter_memoria_livre_atual(registros_fase1)
-            ram_total_gib = self._medidor_ram_total_gb()
-            plano_co = planejar_particao_pos_pesos(
-                especs,
-                moldes,
-                livre_gpu_pos_pesos_bytes=livre.gpu,
-                livre_ram_pos_pesos_bytes=livre.ram,
-                gpu_livre_da_ram_bytes=livre.gpu_da_ram,
-                ram_total_host_gib=ram_total_gib,
-                pasta_dados_residente=self.pasta_dados_residente,
-                forcar_multi_residente=bool(auto_load_lru or (max_modelos_carregados or 0) > 1),
-            )
-            self.ultimo_plano = plano_co
-
-            filas: dict[str, MultiplexedQueue] = {}
-            motores_criados: list[Engine] = []
+            # FASE 1: Sobe todos os processos `napkin-resident` e adquire leases `(PID, FILETIME)` de energia.
             try:
-                for esp, reg, plano_mod in zip(especs, registros_fase1, plano_co.modelos):
-                    cfg_path = montar_configuracao_co_residente(
-                        moldes[esp.modelo_id],
-                        reg,
-                        plano_mod,
-                        pasta_pacote=self.pasta_kernels / esp.modelo_id,
-                        pasta_motor_multi=self.pasta_dados_motor / "multimodelo",
-                        usar_yarn=esp.usar_yarn,
-                        modo_eco=bool(esp.modo_eco or reg.get("modo_eco")),
+                for esp in especs:
+                    reg, subiu_agora = self._garantir_residente_fase1(esp)
+                    # A memória que o residente mediu ao carregar só é a da máquina vazia no primeiro que sobe aqui.
+                    vazia = subiu_agora and not registros_fase1
+                    (self._subidos_com_vizinho.discard if vazia or len(especs) == 1 else self._subidos_com_vizinho.add)(esp.modelo_id)
+                    registros_fase1.append(reg)
+                    if subiu_agora:
+                        recem_subidos.append((esp, reg))
+                        self._residentes_sob_guarda[esp.modelo_id] = reg["identidade_servidor_controle"]
+                    residente_pre_eco = (not subiu_agora) and bool(reg.get("modo_eco"))
+                    if esp.modo_eco or residente_pre_eco:
+                        ident_ctrl = dict(reg["identidade_servidor_controle"])
+                        aplicar_deste = bool(
+                            self._aplicar_potencia_sistema_sessao
+                            or (residente_pre_eco and reg.get("aplicar_potencia_sistema"))
+                        )
+                        self.gerenciador_energia.adquirir_lease(
+                            esp.modelo_id, ident_ctrl, aplicar_no_host=aplicar_deste
+                        )
+                        if not residente_pre_eco:
+                            leases_adquiridos_boot.append((esp.modelo_id, ident_ctrl))
+                            with self._trava:
+                                self._leases_eco_desta_sessao[esp.modelo_id] = ident_ctrl
+
+                # FASE 2: Mede folga real atual pós-pesos e particiona deterministicamente GPU, RAM/BOs XRT, KV e Engram.
+                livre = self._obter_memoria_livre_atual(registros_fase1)
+                ram_total_gib = self._medidor_ram_total_gb()
+                if len(especs) == 1:
+                    sozinho, cfg_sozinho = self._planejar_sozinho(especs[0], moldes[especs[0].modelo_id], registros_fase1[0], livre)
+                    plano_co = PlanoCoResidencia(livre.gpu, livre.ram, ram_total_gib, (sozinho,))
+                    configs = [cfg_sozinho]
+                else:
+                    plano_co = planejar_particao_pos_pesos(
+                        especs,
+                        moldes,
+                        livre_gpu_pos_pesos_bytes=livre.gpu,
+                        livre_ram_pos_pesos_bytes=livre.ram,
+                        gpu_livre_da_ram_bytes=livre.gpu_da_ram,
+                        ram_total_host_gib=ram_total_gib,
+                        pasta_dados_residente=self.pasta_dados_residente,
+                        sem_npu=self._sem_npu_sessao,
                     )
-                    motor = self._fabrica_motor(cfg_path, plano_mod, reg)
-                    motores_criados.append(motor)
-                    filas[plano_mod.api_id] = MultiplexedQueue(motor, registry, model_id=plano_mod.api_id)
-                    self._planos_ativos[plano_mod.api_id] = plano_mod
-                    self._registros_ativos[plano_mod.api_id] = reg
-                    self._motores_ativos[plano_mod.api_id] = motor
-                    if isinstance(motor, MotorReal):
-                        motor.refazer_cota = partial(self._refazer_cota, plano_mod.api_id)
-            except BaseException:
-                with self._trava:
-                    self._planos_ativos.clear()
-                    self._registros_ativos.clear()
-                    self._motores_ativos.clear()
-                for motor_parcial in motores_criados:
+                    configs = [self._montar_co_residente(esp, moldes[esp.modelo_id], reg, plano_mod)
+                               for esp, reg, plano_mod in zip(especs, registros_fase1, plano_co.modelos)]
+                self.ultimo_plano = plano_co
+
+                filas: dict[str, MultiplexedQueue] = {}
+                motores_criados: list[Engine] = []
+                try:
+                    for reg, plano_mod, cfg_path in zip(registros_fase1, plano_co.modelos, configs):
+                        motor = self._fabrica_motor(cfg_path, plano_mod, reg)
+                        motores_criados.append(motor)
+                        filas[plano_mod.api_id] = MultiplexedQueue(motor, registry, model_id=plano_mod.api_id)
+                        self._ativar(plano_mod, reg, motor, cfg_path)
+                except BaseException:
+                    with self._trava:
+                        self._planos_ativos.clear()
+                        self._registros_ativos.clear()
+                        self._motores_ativos.clear()
+                        self._configs_ativas.clear()
+                    for motor_parcial in motores_criados:
+                        try:
+                            motor_parcial.shut_down()
+                        except Exception:
+                            pass
+                    raise
+            except BaseException as erro:
+                for esp_rb, _reg_rb in reversed(recem_subidos):
+                    self._parar_apos_falha(esp_rb.modelo_id)
+                for mod_lease, ident_lease in reversed(leases_adquiridos_boot):
+                    with self._trava:
+                        self._leases_eco_desta_sessao.pop(mod_lease, None)
                     try:
-                        motor_parcial.shut_down()
-                    except Exception:
+                        self.gerenciador_energia.liberar_lease(mod_lease, ident_lease)
+                    except BaseException:
                         pass
+                if isinstance(erro, SystemExit):
+                    raise RuntimeError(str(erro) or "co-resident boot aborted") from None
                 raise
-        except BaseException as erro:
-            for esp_rb, _reg_rb in reversed(recem_subidos):
-                self._subidos_nesta_sessao.discard(esp_rb.modelo_id)
-                try:
-                    self._parador_residente(self.pasta_dados_residente, esp_rb.modelo_id)
-                except BaseException:
-                    pass
-            for mod_lease, ident_lease in reversed(leases_adquiridos_boot):
-                with self._trava:
-                    self._leases_eco_desta_sessao.pop(mod_lease, None)
-                try:
-                    self.gerenciador_energia.liberar_lease(mod_lease, ident_lease)
-                except BaseException:
-                    pass
-            if isinstance(erro, SystemExit):
-                raise RuntimeError(str(erro) or "co-resident boot aborted") from None
-            raise
+        finally:
+            if id_lease_fclk_boot is not None:
+                seguranca_npu.remover_detentor_lease_fclk_linux(self.pasta_dados_residente, id_lease_fclk_boot)
+            if tentou_fclk_boot:
+                seguranca_npu.restaurar_fclk_npu_se_nenhum_vivo(
+                    self.pasta_dados_residente, pasta_residente=self.pasta_dados_residente
+                )
+            self.gerenciador_energia.limpar_pre_subida_eco()
 
         roteador = MultiEngineRouter(
             engines=filas,
             registry=registry,
             default_model=plano_co.modelos[0].api_id,
-            auto_load_lru=auto_load_lru,
-            max_loaded_models=None,
-            loader=self._carregar_modelo_sob_demanda,
-            unloader=self._descarregar_modelo_evictado,
-            catalog_models=catalogo_ids,
+            max_loaded_models=max_modelos_carregados,
+            loader=self._carregar_modelo,
+            unloader=self._descarregar_modelo,
+            catalog_models=self._ids_catalogo,
             aliases=self._aliases_catalogo(plano_co.modelos),
-            memory_fits=self._cabe_sem_eviccao,
+            memory_fits=self._cabe_junto,
             preflight_check=self._validar_preflight_roteador,
+            conflicts=self._modos_conflitam,
             arbiter=self.arbitro_gpu,
         )
         self.roteador = roteador
@@ -1649,7 +2031,126 @@ class CoordenadorMultimodelo:
             if res_ini.get("phase") == "failed":
                 self.encerrar(parar_residentes=False)
                 raise RuntimeError(f"failed to start co-resident engine sessions: {res_ini.get('error')}")
+        # O residente que já estava na memória só passa a ser deste serviço aqui: uma subida que falha não o para.
+        self._reaproveitados = {esp.modelo_id for esp in especs} - {esp.modelo_id for esp, _reg in recem_subidos}
+        for esp, reg in zip(especs, registros_fase1):
+            self._residentes_sob_guarda[esp.modelo_id] = reg["identidade_servidor_controle"]
         return roteador
+
+    def _parar_residente(self, familia: str) -> None:
+        """Para o residente de um modelo, que só então deixa de ser responsabilidade deste serviço.
+
+        @param familia Id do modelo.
+        @throws SystemExit ou RuntimeError Ele não parou: continua em `_residentes_sob_guarda`, e `encerrar` tenta de novo.
+        @llmdoc Se o processo da guarda já saiu e o modelo está na memória com outro, quem o carregou foi outro serviço: não há o
+                que parar.
+        """
+        guardado = self._residentes_sob_guarda.get(familia)
+        vivo = self._consultor_residente(self.pasta_dados_residente, familia) if guardado is not None else None
+        if vivo is None or vivo["identidade_servidor_controle"] == guardado:
+            self._parador_residente(self.pasta_dados_residente, familia)
+        self._residentes_sob_guarda.pop(familia, None)
+
+    def _parar_apos_falha(self, familia: str) -> None:
+        """Para o residente de uma carga que falhou, sem trocar o erro dela pelo da parada, que vai ao stderr.
+
+        @param familia Id do modelo.
+        """
+        try:
+            self._parar_residente(familia)
+        except BaseException as erro:
+            with contextlib.suppress(OSError, ValueError):
+                print(f"napkin: failed to unload {familia}: {str(erro) or type(erro).__name__}", file=sys.stderr, flush=True)
+
+    def _ativar(self, plano: PlanoModeloCoResidente, registro: dict[str, Any], motor: Engine, configuracao: Path) -> None:
+        """Registra um modelo carregado e liga nele o cálculo da cota de cada sessão.
+
+        @param plano Plano com que ele sobe.
+        @param registro Registro do residente dele.
+        @param motor Motor criado sobre `configuracao`.
+        @param configuracao Configuração do motor.
+        """
+        with self._trava:
+            self._planos_ativos[plano.api_id] = plano
+            self._registros_ativos[plano.api_id] = registro
+            self._motores_ativos[plano.api_id] = motor
+            self._configs_ativas[plano.api_id] = configuracao
+            self._perfis_vivos = None
+        if isinstance(motor, MotorReal):
+            motor.refazer_cota = partial(self._refazer_cota, plano.api_id)
+        estado = registro.get("estado") or {}
+        sem_npu = self._sem_npu_sessao or registro.get("sem_npu") or estado.get("sem_npu")
+        print(f"Serving {plano.api_id} ({plano.vagas} slot{'s' if plano.vagas > 1 else ''} of {plano.contexto:,} tokens, "
+              f"{plano.kv_cache.upper()} KV cache, {'GPU only' if sem_npu else 'NPU'})", flush=True)
+
+    def _planejar_sozinho(self, espec: EspecificacaoModeloPedido, molde: dict[str, Any], registro: dict[str, Any],
+                          livre: MemoriaLivre) -> tuple[PlanoModeloCoResidente, Path]:
+        """Dimensiona o modelo que tem a máquina só para ele e monta a configuração do motor.
+
+        @param espec Pedido. @param molde Molde. @param registro Registro do residente vivo.
+        @param livre Memória livre com a sessão dele fechada.
+        @return tuple Plano e configuração.
+        @throws SystemExit Nenhuma combinação pedida cabe, ou opção que o motor recusa.
+        @llmdoc A memória da GPU é a que o residente mediu ao terminar a carga (`estado.pronto.livre_GPU`), a base das
+                combinações do molde. Se havia outro modelo na memória naquela hora, ela já não vale, e entra a medida de agora.
+        """
+        pronto = ((registro.get("estado") or {}).get("pronto") or {}).get("livre_GPU")
+        livre_gpu = pronto if isinstance(pronto, int) and espec.modelo_id not in self._subidos_com_vizinho else livre.gpu
+        vagas, contexto, kv = modulo_pacote.escolher_perfil(
+            molde, espec.vagas, espec.contexto, livre_gpu, livre.ram, kv_cache=espec.kv_cache, kv_pool_tokens=espec.kv_pool,
+            incluir_yarn=espec.usar_yarn, conferir_memoria=espec.conferir_memoria)
+        gdn = espec.gdn_mxfp4
+        caminho_registro = modulo_residente.caminho_registro_modelo(self.pasta_dados_residente, espec.modelo_id)
+        configuracao = modulo_pacote.montar_configuracao(
+            molde, caminho_registro, registro, vagas, contexto, self._pasta_pacote(espec.modelo_id),
+            self.pasta_dados_motor / "multimodelo", gdn, "fast" if gdn != 0 else "normal", kv_cache=kv,
+            kv_pool_tokens=espec.kv_pool, usar_yarn=espec.usar_yarn, modo_eco=bool(espec.modo_eco or registro.get("modo_eco")),
+            sem_npu=self._sem_npu_sessao, identificador_posse=espec.modelo_id)
+        medida = modulo_pacote.memoria_combinacao(molde, vagas, contexto, kv_cache=kv, kv_pool_tokens=espec.kv_pool)
+        medida = medida or {"gpu_gib": 0.0, "host_gib": 0.0}
+        return PlanoModeloCoResidente(
+            modelo_id=espec.modelo_id, api_id=espec.api_id, modo="fast" if gdn != 0 else "normal", gdn_mxfp4=gdn, vagas=vagas,
+            contexto=contexto, kv_cache=kv, orcamento_gpu_mb=math.ceil(float(medida["gpu_gib"]) * 1024),
+            orcamento_ram_gb=DEGRAU_RAM_XRT_128_GB, bos_xrt_estimados_gib=float(medida["host_gib"]), lote_kv_paginas=None,
+            quente_linhas=None, multi_residente=False, registro_residente=caminho_registro), configuracao
+
+    def _montar_co_residente(self, espec: EspecificacaoModeloPedido, molde: dict[str, Any], registro: dict[str, Any],
+                             plano: PlanoModeloCoResidente) -> Path:
+        """Monta a configuração do motor de um modelo que divide a memória (`montar_configuracao_co_residente`)."""
+        return montar_configuracao_co_residente(
+            molde,
+            registro,
+            plano,
+            pasta_pacote=self._pasta_pacote(plano.modelo_id),
+            pasta_motor_multi=self.pasta_dados_motor / "multimodelo",
+            usar_yarn=espec.usar_yarn,
+            modo_eco=bool(espec.modo_eco or registro.get("modo_eco")),
+            sem_npu=self._sem_npu_sessao,
+        )
+
+    def _planejar_ao_lado(self, espec: EspecificacaoModeloPedido, molde: dict[str, Any], livre: MemoriaLivre,
+                          n_modelos: int) -> PlanoModeloCoResidente:
+        """Dimensiona um modelo com o que sobra dos outros, que não mudam.
+
+        @param espec Pedido. @param molde Molde.
+        @param livre Memória livre com a sessão dele fechada, já sem a cota das outras sessões fechadas.
+        @param n_modelos Modelos carregados, contando este.
+        @return PlanoModeloCoResidente Plano.
+        @throws ErroOrcamentoMultimodelo Quando nada cabe.
+        """
+        ram_total = self._medidor_ram_total_gb()
+        return planejar_particao_pos_pesos(
+            [espec],
+            {espec.modelo_id: molde},
+            livre_gpu_pos_pesos_bytes=livre.gpu,
+            livre_ram_pos_pesos_bytes=livre.ram,
+            gpu_livre_da_ram_bytes=livre.gpu_da_ram,
+            ram_total_host_gib=ram_total,
+            pasta_dados_residente=self.pasta_dados_residente,
+            forcar_multi_residente=True,
+            degrau_ram_maximo=escolher_degrau_ram_xrt(n_modelos, ram_total, livre.ram),
+            sem_npu=self._sem_npu_sessao,
+        ).modelos[0]
 
     def _sessao_motor_ja_alocada(self, api_id: str, motor: Engine | None) -> bool:
         """Indica se a `SessaoTroca` de `api_id` já está aberta (`session == 'ready'`), ocupando sua arena na GPU."""
@@ -1666,6 +2167,30 @@ class CoordenadorMultimodelo:
             return False
         real_eng = estado.get("real_engine")
         return isinstance(real_eng, dict) and real_eng.get("session") == "ready"
+
+    def _livre_sem_a_sessao(self, livre: MemoriaLivre, plano: PlanoModeloCoResidente, registro: dict[str, Any]) -> MemoriaLivre:
+        """Memória livre que haverá quando a sessão aberta de um modelo fechar.
+
+        @param livre Memória livre agora.
+        @param plano Plano do modelo.
+        @param registro Registro do residente dele.
+        @return MemoriaLivre `livre` mais o que a sessão ocupa.
+        @throws ModelLoadError 503 se a memória do residente não puder ser lida no Windows.
+        @llmdoc No Windows é medido: o quanto o residente cresceu desde que terminou de carregar os pesos. Com a memória
+                unificada, a GPU, os buffers da NPU e o resto da sessão saem da mesma RAM e contam nele. Nas sessões medidas em
+                `benchmarks/results_v3.0.0_win_93w.json`, isso dá de 0,1 a 0,6 GiB menos do que a RAM livre caiu. No Linux, a
+                memória da GPU não aparece no processo, e vale a estimativa do plano.
+        """
+        if not modulo_plataforma.eh_windows():
+            return livre._replace(gpu=livre.gpu + int(plano.orcamento_gpu_mb) * MIB,
+                                  ram=livre.ram + int(plano.bos_xrt_estimados_gib * GIB))
+        try:
+            agora = modulo_plataforma.memoria_processo_windows(int(registro["identidade_servidor_controle"]["PID"]))
+            sessao = max(0, agora - int(registro["estado"]["pronto"]["conjunto_host"]))
+        except (KeyError, TypeError, OSError) as erro:
+            raise ModelLoadError(503, f"Cannot measure the memory used by the session of '{plano.api_id}': "
+                                      f"{type(erro).__name__}: {erro}") from erro
+        return MemoriaLivre(livre.gpu + sessao, livre.ram + sessao, livre.gpu_da_ram + sessao)
 
     def _memoria_comprometida_nao_alocada_bytes(self, exceto: str | None = None) -> tuple[int, int]:
         """Soma as cotas de GPU e de RAM do host apenas dos motores ativos cuja `SessaoTroca` ainda não está `ready`.
@@ -1688,94 +2213,232 @@ class CoordenadorMultimodelo:
         """Refaz a cota de um modelo carregado com a memória livre de agora, nas mesmas vagas e no mesmo contexto.
 
         @param api_id ID público do modelo, com a sessão fechada.
-        @return Path | None Configuração nova, ou None para o modelo que já saiu ou que não cabe agora com as margens: a
-                sessão então tenta abrir com a cota da carga.
+        @return Path | None Configuração da sessão que vai abrir; None deixa a que o motor já tem: o modelo saiu, ou está
+                sozinho desde a carga.
         @llmdoc Chamado pelo `MotorReal` antes de abrir cada sessão, para a cota acompanhar os modelos que saíram ou
                 entraram depois da carga. O pool KV, as linhas quentes e o rascunhador mudam; as vagas e o contexto, que os
-                clientes já conhecem, não.
+                clientes já conhecem, não. O modelo que ficou sozinho volta a ter a máquina inteira. Enquanto outro entra ou
+                sai, espera: a memória ainda está mudando. Sem caber agora com as margens, vale o último plano dele.
         """
+        while True:
+            roteador = self.roteador
+            if roteador is not None:
+                roteador.wait_for_change(api_id)
+            with self._trava_cota:
+                if roteador is None or roteador.wait_for_change(api_id, 0):
+                    return self._cota_de_agora(api_id)
+
+    def _cota_de_agora(self, api_id: str) -> Path | None:
+        """Calcula e registra a cota de `_refazer_cota`, com a memória parada."""
         with self._trava:
             plano = self._planos_ativos.get(api_id)
             reg = self._registros_ativos.get(api_id)
+            em_vigor = self._configs_ativas.get(api_id)
             registros = list(self._registros_ativos.values())
             n_ativos = len(self._planos_ativos)
-        if plano is None or reg is None:
+        if plano is None or reg is None or (n_ativos == 1 and not plano.multi_residente):
             return None
-        espec = replace(self._normalizar_pedido_sessao(api_id), vagas=plano.vagas, contexto=plano.contexto,
-                        kv_cache=plano.kv_cache)
+        espec = self._espec_do_plano(plano)
         molde = self._carregar_molde(plano.modelo_id)
         livre = self._obter_memoria_livre_atual(registros).reservar(
             *self._memoria_comprometida_nao_alocada_bytes(exceto=api_id))
-        ram_total = self._medidor_ram_total_gb()
-        try:
-            novo = planejar_particao_pos_pesos(
-                [espec],
-                {plano.modelo_id: molde},
-                livre_gpu_pos_pesos_bytes=livre.gpu,
-                livre_ram_pos_pesos_bytes=livre.ram,
-                gpu_livre_da_ram_bytes=livre.gpu_da_ram,
-                ram_total_host_gib=ram_total,
-                pasta_dados_residente=self.pasta_dados_residente,
-                forcar_multi_residente=plano.multi_residente,
-                degrau_ram_maximo=escolher_degrau_ram_xrt(n_ativos, ram_total, livre.ram),
-            ).modelos[0]
-        except ErroOrcamentoMultimodelo:
-            return None
-        caminho = montar_configuracao_co_residente(
-            molde,
-            reg,
-            novo,
-            pasta_pacote=self.pasta_kernels / plano.modelo_id,
-            pasta_motor_multi=self.pasta_dados_motor / "multimodelo",
-            usar_yarn=espec.usar_yarn,
-            modo_eco=bool(espec.modo_eco or reg.get("modo_eco")),
-        )
+        novo: PlanoModeloCoResidente | None = None
+        if n_ativos == 1:
+            try:
+                novo, caminho = self._planejar_sozinho(espec, molde, reg, livre)
+            except SystemExit:
+                novo = None
+        if novo is None:
+            try:
+                novo = self._planejar_ao_lado(espec, molde, livre, n_ativos)
+            except ErroOrcamentoMultimodelo:
+                return em_vigor
+            caminho = self._montar_co_residente(espec, molde, reg, novo)
         with self._trava:
             if api_id in self._planos_ativos:
                 self._planos_ativos[api_id] = novo
+                self._configs_ativas[api_id] = caminho
         return caminho
 
-    def _validar_preflight_roteador(self, id_modelo_alvo: str) -> None:
-        """Callback `preflight_check` do `MultiEngineRouter`: valida pesos/binários antes de qualquer evicção LRU."""
-        espec = self._normalizar_pedido_sessao(id_modelo_alvo)
-        self._validar_instalacao_antes_de_carga(espec)
+    def _validar_preflight_roteador(self, id_modelo_alvo: str, perfil: str | None = None) -> None:
+        """Callback `preflight_check` do `MultiEngineRouter`: valida pesos, motor e perfil antes de qualquer descarga.
 
-    def carregavel(self, id_modelo: str) -> bool:
-        """Diz se um id do catálogo pode ser oferecido para carga sob demanda.
+        @param id_modelo_alvo ID público canônico. @param perfil Perfil pedido, ou None.
+        @throws ModelLoadError As de `_validar_instalacao_antes_de_carga` e `_pedido_com_perfil`; 507 com o perfil que não cabe
+                no lugar do atual de um modelo carregado.
+        """
+        espec = self._normalizar_pedido_sessao(id_modelo_alvo)
+        molde = self._validar_instalacao_antes_de_carga(espec)
+        if perfil is None:
+            return
+        espec = self._pedido_com_perfil(espec, molde, perfil)
+        if id_modelo_alvo in self._planos_ativos:
+            codigo = catalogo_modelos.codigo_producao(espec.modelo_id, "fast" if espec.gdn_mxfp4 != 0 else "normal",
+                                                      espec.vagas, espec.contexto)
+            fora = next((p for p in self.perfis_catalogo()[id_modelo_alvo]["unavailable"] if p["production"] == codigo), None)
+            if fora is not None:
+                raise ModelLoadError(507, f"Profile {perfil} of {espec.api_id} does not fit now: {fora['reason']}")
+
+    def _motivo_indisponivel(self, id_modelo: str) -> str | None:
+        """Diz por que um id do catálogo não pode ser oferecido para carga.
 
         @param id_modelo ID público do catálogo.
-        @return bool Verdadeiro com a pasta de pesos e o motor instalados e sem residente vivo do mesmo modelo que recuse
-                a sessão (outro modo, inutilizado ou com registro ilegível).
+        @return str | None Motivo em inglês; None quando dá para carregar.
         @llmdoc Responde a cada leitura da lista de modelos, por isso só olha pastas e registros. A conferência completa
                 (pesos, pacote, NPU) é a do pedido que carrega (`_validar_preflight_roteador`).
         """
         from . import cli
 
+        if self._id_servido(id_modelo) != id_modelo:
+            return "this server runs in --eco-mode, which needs the fast mode of this model"
         espec = self._normalizar_pedido_sessao(id_modelo)
+        try:
+            modelo = cli.modelo_por_id(espec.modelo_id)
+        except SystemExit:
+            return "its import record is missing or invalid in the weights folder in use"
         pesos = (self.pasta_pesos or cli.pasta_pesos_raiz()) / espec.modelo_id
-        if not pesos.is_dir() or not (self.pasta_kernels / espec.modelo_id / modulo_pacote.NOME_DLL_MOTOR).is_file():
-            return False
+        if not pesos.is_dir() or not (self._pasta_pacote(espec.modelo_id) / modulo_pacote.NOME_DLL_MOTOR).is_file():
+            return f"not downloaded, or its engine is not installed: run 'napkin pull {variantes.id_motor(modelo)}'"
         try:
             vivo = self._consultor_residente(self.pasta_dados_residente, espec.modelo_id)
-        except SystemExit:
-            return False
-        if vivo is None:
-            return True
-        return (int((vivo.get("estado") or {}).get("gdn_mxfp4_modo", 0)) == espec.gdn_mxfp4
-                and modulo_residente.motivo_inutilizado(
-                    self.pasta_dados_residente, {"modelo": espec.modelo_id, **vivo}) is None)
+        except SystemExit as erro:
+            return str(erro)
+        if vivo is None or self._outro_modo_carregado(espec):
+            return None
+        if int((vivo.get("estado") or {}).get("gdn_mxfp4_modo", 0)) != espec.gdn_mxfp4:
+            return f"a resident outside this server holds the other mode: 'napkin resident --stop --model {espec.modelo_id}'"
+        inutilizado = modulo_residente.motivo_inutilizado(self.pasta_dados_residente, {"modelo": espec.modelo_id, **vivo})
+        return None if inutilizado is None else f"its resident accepts no new session after an engine error ({inutilizado})"
 
-    def _cabe_sem_eviccao(self, id_modelo_alvo: str, residentes_simulados: Sequence[str] | None = None) -> bool:
-        """Predicado `memory_fits(target, resident_ids)` do `MultiEngineRouter`: simula a folga após evictar vítimas LRU.
+    def perfis_catalogo(self, somente_cache: bool = False) -> dict[str, dict[str, Any]]:
+        """Perfis de vagas e contexto que cada modelo do catálogo pode ter agora, para o `ControladorCatalogo`.
 
-        @param id_modelo_alvo ID público canônico do modelo pedido em hot-load.
-        @param residentes_simulados Subconjunto de IDs públicos que permaneceriam residentes (ou `None` para todos os atuais).
-        @return bool Verdadeiro quando o limite de modelos e a folga física (atual + bytes liberados pelas vítimas) comportam o alvo.
+        @param somente_cache Verdadeiro devolve a última resposta, sem medir a memória, se houver uma.
+        @return dict `{id_modelo: {profiles, unavailable, default_production, dll_por_producao}}`.
+        @llmdoc No modelo carregado, a combinação que não caberia no lugar da sessão dele fica em `unavailable`, com a conta. Nos
+                outros, todas são oferecidas: a memória deles só se sabe depois da carga, que confere de novo. O modelo que não
+                pode ser lido, como o importado que saiu da pasta de pesos, fica sem perfis e com o motivo; os outros seguem.
+        """
+        guardados = self._perfis_vivos
+        if guardados is not None and (somente_cache or time.monotonic() - guardados[0] < VALIDADE_PERFIS_S):
+            return guardados[1]
+        with self._trava:
+            planos = dict(self._planos_ativos)
+            registros = dict(self._registros_ativos)
+        medida = self._obter_memoria_livre_atual(list(registros.values())) if planos else None
+        perfis = {}
+        for base in catalogo_modelos.modelos_catalogo():
+            plano = planos.get(base["id"])
+            motivo = None if plano is not None else self._motivo_indisponivel(base["id"])
+            if motivo is None:
+                try:
+                    perfis[base["id"]] = self._perfis_do_modelo(base["id"], plano, registros.get(base["id"]), medida, len(planos))
+                    continue
+                except SystemExit as erro:
+                    motivo = str(erro)
+            perfis[base["id"]] = {"profiles": [], "unavailable": [{"production": None, "reason": motivo}],
+                                  "default_production": None, "dll_por_producao": {}}
+        self._perfis_vivos = (time.monotonic(), perfis)
+        return perfis
+
+    def _perfis_do_modelo(self, id_modelo: str, plano: PlanoModeloCoResidente | None, registro: dict[str, Any] | None,
+                          medida: MemoriaLivre | None, n_modelos: int) -> dict[str, Any]:
+        """Perfis de um modelo que pode ser carregado, na forma de `perfis_catalogo`.
+
+        @param id_modelo ID público. @param plano Plano dele, ou None fora da memória. @param registro Registro do residente.
+        @param medida Memória livre agora. @param n_modelos Modelos carregados.
+        @return dict Entrada do modelo.
+        """
+        espec = self._normalizar_pedido_sessao(id_modelo)
+        molde = self._carregar_molde(espec.modelo_id)
+        espec = self._pedido_com_perfil(espec, molde, None)
+        dll = catalogo_modelos.chave_dll(str(self._pasta_pacote(espec.modelo_id) / modulo_pacote.NOME_DLL_MOTOR))
+        livre = medida
+        if plano is not None and livre is not None:
+            livre = livre.reservar(*self._memoria_comprometida_nao_alocada_bytes(exceto=id_modelo))
+            if self._sessao_motor_ja_alocada(id_modelo, self._motores_ativos.get(id_modelo)):
+                livre = livre._replace(gpu=livre.gpu + plano.orcamento_gpu_mb * MIB,
+                                       ram=livre.ram + int(plano.bos_xrt_estimados_gib * GIB))
+        perfis: list[dict[str, Any]] = []
+        indisponiveis: list[dict[str, Any]] = []
+        dlls: dict[str, Any] = {}
+        modo = "fast" if espec.gdn_mxfp4 != 0 else "normal"
+        for vagas, contexto in modulo_pacote.combinacoes_medidas(molde, kv_cache=espec.kv_cache, incluir_yarn=espec.usar_yarn):
+            codigo = catalogo_modelos.codigo_producao(espec.modelo_id, modo, vagas, contexto)
+            dlls[codigo] = dll
+            kv: str | None = None
+            if plano is not None:
+                try:
+                    kv = (plano.kv_cache if (vagas, contexto) == (plano.vagas, plano.contexto)
+                          else self._kv_do_perfil(replace(espec, vagas=vagas, contexto=contexto, kv_pool=None), molde, registro,
+                                                  livre, n_modelos))
+                except (SystemExit, ErroOrcamentoMultimodelo) as erro:
+                    indisponiveis.append({"production": codigo, "reason": str(erro)})
+                    continue
+            perfis.append({"id": catalogo_modelos.id_perfil(vagas, contexto), "slots": vagas, "context": contexto,
+                           "label": catalogo_modelos.rotulo_perfil(vagas, contexto, [kv] if kv else None),
+                           "production": codigo, "switchable": True, "on_trial": False, "default": False})
+        perfis.sort(key=lambda p: (p["context"], p["slots"]))
+        vagas_padrao = plano.vagas if plano is not None else espec.vagas or int(molde["vagas_padrao"])
+        padrao = max((p for p in perfis if p["slots"] == vagas_padrao), key=lambda p: p["context"], default=None)
+        if padrao is not None:
+            padrao["default"] = True
+        return {"profiles": perfis, "unavailable": indisponiveis,
+                "default_production": padrao["production"] if padrao is not None else None, "dll_por_producao": dlls}
+
+    def _kv_do_perfil(self, espec: EspecificacaoModeloPedido, molde: dict[str, Any], registro: dict[str, Any] | None,
+                      livre: MemoriaLivre | None, n_modelos: int) -> str:
+        """KV com que um modelo carregado subiria num perfil, pela mesma conta da carga.
+
+        @throws SystemExit ou ErroOrcamentoMultimodelo Quando o perfil não cabe.
+        """
+        assert registro is not None and livre is not None
+        if n_modelos > 1:
+            return self._planejar_ao_lado(espec, molde, livre, n_modelos).kv_cache
+        pronto = ((registro.get("estado") or {}).get("pronto") or {}).get("livre_GPU")
+        livre_gpu = pronto if isinstance(pronto, int) and espec.modelo_id not in self._subidos_com_vizinho else livre.gpu
+        return modulo_pacote.escolher_perfil(molde, espec.vagas, espec.contexto, livre_gpu, livre.ram,
+                                             kv_cache=espec.kv_cache, incluir_yarn=espec.usar_yarn)[2]
+
+    def receitas(self) -> list[tuple[str, list[str]]]:
+        """Modelos carregados e as opções de `napkin serve` que recriam cada um sozinho, para o `napkin update`.
+
+        @return list `(id do catálogo, [id público, --slots, ...])` na ordem de carga.
+        @llmdoc Consultada várias vezes por segundo (`estado_atualizacao.registrar_servidor`): só usa o que está na memória.
+        """
+        with self._trava:
+            planos = list(self._planos_ativos.values())
+        receitas = []
+        for plano in planos:
+            inicial = self._modelos_iniciais is None or plano.modelo_id in self._modelos_iniciais
+            opcoes = [plano.api_id, "--slots", str(plano.vagas), "--context", str(plano.contexto), "--kv-cache", plano.kv_cache]
+            if inicial and self._kv_pool_padrao is not None and self._kv_pool_padrao >= plano.contexto:
+                opcoes += ["--kv-pool", str(self._kv_pool_padrao)]
+            for ligada, opcao in ((inicial and self._usar_yarn_padrao, "--yarn"), (self._modo_eco_sessao, "--eco-mode"),
+                                  (self._aplicar_potencia_sistema_sessao, "--apply-system-power"),
+                                  (self._no_npu_pedido, "--no-npu"), (self._force_npu_sessao, "--force-npu"),
+                                  (inicial and not self._conferir_memoria_padrao, "--no-memory-check")):
+                if ligada:
+                    opcoes.append(opcao)
+            receitas.append((plano.modelo_id, opcoes))
+        return receitas
+
+    def _cabe_junto(self, id_modelo_alvo: str, residentes_simulados: Sequence[str] | None = None,
+                    perfil: str | None = None) -> bool:
+        """Predicado `memory_fits(target, kept_ids, profile)` do `MultiEngineRouter`: simula a folga com os modelos que ficam.
+
+        @param id_modelo_alvo ID público canônico do modelo pedido.
+        @param residentes_simulados IDs públicos que continuam carregados (ou `None` para todos os atuais).
+        @param perfil Perfil pedido, ou None: aí valem as menores vagas, que são o recuo de `_carregar_com_espaco`.
+        @return bool Verdadeiro quando a folga física (a atual mais a dos modelos que saem) comporta o alvo.
         @throws ModelLoadError Se os pesos/binários do modelo alvo não existirem ou houver conflito de modo residente.
+        @llmdoc O modelo que tem a máquina só para ele conta pelo mínimo nas mesmas vagas e no mesmo contexto: quando outro
+                entra, a sessão dele fecha (`_livre_sem_a_sessao`) e a memória é dividida de novo.
         """
         try:
             espec = self._normalizar_pedido_sessao(id_modelo_alvo)
             molde = self._validar_instalacao_antes_de_carga(espec)
+            espec = self._pedido_com_perfil(replace(espec, vagas=None), molde, perfil)
             with self._trava:
                 todos_planos = dict(self._planos_ativos)
                 todos_regs = dict(self._registros_ativos)
@@ -1787,11 +2450,8 @@ class CoordenadorMultimodelo:
                 mantidos = {mid for mid in residentes_simulados if mid in todos_planos}
 
             regs_atuais = list(todos_regs.values())
-            qtd_mantidos = len(mantidos)
             if not regs_atuais and len(todos_planos) == 0:
                 return True
-            if self._max_modelos_carregados is not None and qtd_mantidos >= self._max_modelos_carregados:
-                return False
 
             kv_ef = espec.kv_cache or ("fp8" if "fp8" in modulo_pacote.kv_caches_suportados(molde) else "bf16")
             piso_gib, _, _ = _minimo_gpu_modelo_gib(molde, espec, kv_ef)
@@ -1799,27 +2459,33 @@ class CoordenadorMultimodelo:
                 espec.modelo_id not in {p.modelo_id for p in todos_planos.values()}
                 and self._consultor_residente(self.pasta_dados_residente, espec.modelo_id) is not None
             )
-            bytes_pesos = 0 if ja_residente_mantido else int(self._pesos_bytes_estimados.get(espec.modelo_id, int(20 * GIB)))
+            bytes_pesos = 0 if ja_residente_mantido else self._pesos_estimados(espec.modelo_id)
 
-            # Soma a reserva de sessões preguiçosas dos modelos mantidos e credita os pesos + arenas já abertas
+            # Soma a reserva de sessões ainda fechadas dos modelos mantidos e credita as sessões que vão fechar e os pesos
             # dos modelos atuais que seriam descarregados fora de `mantidos`.
+            livre = self._obter_memoria_livre_atual(regs_atuais)
             comprometido_mantidos = 0
             ram_comprometida_mantidos = 0
-            credito_evictados = 0
+            credito_gpu = 0
             for api_id, plano_m in todos_planos.items():
-                motor_m = todos_motores.get(api_id)
-                alocada = self._sessao_motor_ja_alocada(api_id, motor_m)
-                if api_id in mantidos:
-                    if not alocada:
-                        comprometido_mantidos += int(plano_m.orcamento_gpu_mb) * MIB
-                        ram_comprometida_mantidos += int(plano_m.bos_xrt_estimados_gib * GIB)
-                else:
-                    credito_evictados += int(self._pesos_bytes_estimados.get(plano_m.modelo_id, int(20 * GIB)))
-                    if alocada:
-                        credito_evictados += int(plano_m.orcamento_gpu_mb) * MIB
+                alocada = self._sessao_motor_ja_alocada(api_id, todos_motores.get(api_id))
+                gpu_m, ram_m = int(plano_m.orcamento_gpu_mb) * MIB, int(plano_m.bos_xrt_estimados_gib * GIB)
+                fica = api_id in mantidos
+                if not fica:
+                    credito_gpu += self._pesos_estimados(plano_m.modelo_id)
+                if alocada and not (fica and plano_m.multi_residente):
+                    livre = self._livre_sem_a_sessao(livre, plano_m, todos_regs[api_id])
+                if fica and not plano_m.multi_residente:
+                    molde_m = self._carregar_molde(plano_m.modelo_id)
+                    piso_m, _, _ = _minimo_gpu_modelo_gib(molde_m, self._espec_do_plano(plano_m), plano_m.kv_cache)
+                    comprometido_mantidos += int(piso_m * GIB) + 16 * MIB
+                    ram_comprometida_mantidos += int(GIB * _custo_ram_host_modelo_gib(
+                        molde_m, DEGRAU_RAM_XRT_48_GB, sem_npu=self._sem_npu_sessao))
+                elif fica and not alocada:
+                    comprometido_mantidos += gpu_m
+                    ram_comprometida_mantidos += ram_m
 
-            livre = self._obter_memoria_livre_atual(regs_atuais)
-            so_da_gpu = livre.gpu - livre.gpu_da_ram + credito_evictados - comprometido_mantidos
+            so_da_gpu = livre.gpu - livre.gpu_da_ram + credito_gpu - comprometido_mantidos
             precisa_gpu = bytes_pesos + int(piso_gib * GIB) + (16 * MIB)
             if so_da_gpu + livre.gpu_da_ram - int(MARGEM_GPU_SISTEMA_GIB * GIB) < precisa_gpu:
                 return False
@@ -1828,71 +2494,180 @@ class CoordenadorMultimodelo:
             gpu_tirada_da_ram = max(0, precisa_gpu - so_da_gpu)
             sobra_ram_gib = (livre.ram - ram_comprometida_mantidos - gpu_tirada_da_ram) / GIB - MARGEM_RAM_SISTEMA_GIB
             folga_gib = FOLGA_CARGA_SOB_DEMANDA_GIB if mantidos else 0.0
-            return sobra_ram_gib >= _custo_ram_host_modelo_gib(molde, DEGRAU_RAM_XRT_48_GB) + folga_gib
+            return sobra_ram_gib >= _custo_ram_host_modelo_gib(
+                molde, DEGRAU_RAM_XRT_48_GB, sem_npu=self._sem_npu_sessao
+            ) + folga_gib
         except ModelLoadError:
             raise
         except SystemExit as erro:
-            raise ModelLoadError(503, str(erro) or f"hot-load check exited for {id_modelo_alvo}") from None
+            raise ModelLoadError(503, str(erro) or f"load check exited for {id_modelo_alvo}") from None
 
-    def _carregar_modelo_sob_demanda(self, id_modelo_alvo: str) -> Engine:
-        """Callback `loader` do `MultiEngineRouter`: sobe o residente do novo modelo e instancia seu `MotorReal`.
+    def _carregar_modelo(self, id_modelo_alvo: str, perfil: str | None = None) -> Engine:
+        """Callback `loader` do `MultiEngineRouter`: carrega um modelo, ou o sobe de novo com outro perfil.
 
         @param id_modelo_alvo ID público canônico (ex.: `Qwen3.8-Flash-Next-fast`).
-        @return Engine Instância de `MotorReal` dimensionada sobre a folga física livre atual pós-pesos.
-        @throws ModelLoadError / RuntimeError Em qualquer falha de validação, residente, lease eco ou orçamento.
+        @param perfil Vagas e contexto (`<vagas>x<contexto>`), ou None para o que couber.
+        @return Engine `MotorReal` dimensionado com a memória livre depois dos pesos.
+        @throws ModelLoadError 400 perfil inexistente, 409 modelo ao lado atendendo, 507 sem memória, 503 instalação,
+                residente ou serviço encerrando; RuntimeError nas demais falhas.
+        @llmdoc Sozinho na máquina, o modelo é dimensionado por `_planejar_sozinho`. Se o que está carregado tinha a máquina toda, a
+                sessão dele fecha, e a memória é dividida entre os dois sem mudar as vagas nem o contexto dele. Com o
+                residente do modelo já vivo (troca só de perfil), os pesos ficam onde estão, salvo se um erro da GPU o
+                inutilizou: aí ele para e os pesos sobem de novo.
         """
         espec = self._normalizar_pedido_sessao(id_modelo_alvo)
         molde = self._validar_instalacao_antes_de_carga(espec)
-        reg, subiu_agora = self._garantir_residente_fase1(espec)
+        espec = self._pedido_com_perfil(espec, molde, perfil)
+        reg_pre_alvo = self._consultor_residente(self.pasta_dados_residente, espec.modelo_id)
+        pre_alvo_aplicou_host = (
+            isinstance(reg_pre_alvo, dict)
+            and bool(reg_pre_alvo.get("modo_eco"))
+            and bool(reg_pre_alvo.get("aplicar_potencia_sistema"))
+        )
+        id_lease_fclk_carga: str | None = None
+        aplicou_fclk_carga = False
+        try:
+            if espec.modo_eco:
+                self.gerenciador_energia.verificar_subida_eco(
+                    aplicar_no_host=bool(self._aplicar_potencia_sistema_sessao or pre_alvo_aplicou_host)
+                )
+            if self._usa_subidor_padrao and not self._sem_npu_sessao and not modulo_plataforma.eh_windows():
+                from . import seguranca_npu
+
+                id_lease_fclk_carga = seguranca_npu.gerar_id_instancia_lease_fclk()
+                seguranca_npu.registrar_detentor_lease_fclk_linux(self.pasta_dados_residente, id_lease_fclk_carga)
+                aplicou_fclk_carga = True
+                try:
+                    seguranca_npu.garantir_fclk_npu_subida_linux(
+                        self.pasta_dados_residente,
+                        no_npu=False,
+                        force_npu=self._force_npu_sessao,
+                        instancia_id=id_lease_fclk_carga,
+                        pasta_residente=self.pasta_dados_residente,
+                    )
+                except SystemExit as erro_fclk:
+                    raise ModelLoadError(503, str(erro_fclk) or "failed to pin Linux Strix Halo FCLK for NPU") from None
+            with self._trava_mudanca:
+                if self._encerrando.is_set():
+                    raise ModelLoadError(503, f"Cannot load '{espec.api_id}': the server is stopping.")
+                with self._trava_cota, self._trava:
+                    anterior = self._motores_ativos.get(espec.api_id)
+                    for tabela in (self._planos_ativos, self._registros_ativos, self._motores_ativos, self._configs_ativas):
+                        tabela.pop(espec.api_id, None)
+                    vizinho = next((p for p in self._planos_ativos.values() if not p.multi_residente), None)
+                    if isinstance(anterior, MotorReal) and anterior.trava_retida:
+                        self._motores_presos[espec.modelo_id] = anterior
+                try:
+                    self._soltar_motor_preso(espec.modelo_id, anterior)
+                    if vizinho is not None:
+                        self._fechar_sessao_do_vizinho(vizinho, espec)
+                    return self._carregar_com_espaco(espec, molde, vizinho, perfil)
+                finally:
+                    self._perfis_vivos = None
+        finally:
+            if id_lease_fclk_carga is not None:
+                from . import seguranca_npu
+
+                seguranca_npu.remover_detentor_lease_fclk_linux(self.pasta_dados_residente, id_lease_fclk_carga)
+            if aplicou_fclk_carga:
+                from . import seguranca_npu
+
+                seguranca_npu.restaurar_fclk_npu_se_nenhum_vivo(
+                    self.pasta_dados_residente, pasta_residente=self.pasta_dados_residente
+                )
+            if espec.modo_eco:
+                self.gerenciador_energia.limpar_pre_subida_eco()
+
+    def _soltar_motor_preso(self, modelo_id: str, anterior: Engine | None) -> None:
+        """Para o residente que não serve mais a um motor encerrado, para o modelo carregar de novo.
+
+        @param modelo_id Id do modelo. @param anterior Motor que o modelo tinha até esta carga, já encerrado, ou None.
+        @throws ModelLoadError 500 se o residente não para.
+        @llmdoc É o do motor que ainda segura a trava da GPU, ou o que um erro da GPU inutilizou. Só com o processo fora some a
+                dúvida sobre o estado da GPU que faz o `shut_down()` manter a trava. Os pesos sobem outra vez.
+        """
+        preso = modelo_id in self._motores_presos
+        motor = self._motores_presos.get(modelo_id, anterior)
+        if not isinstance(motor, MotorReal):
+            return
+        try:
+            vivo = self._consultor_residente(self.pasta_dados_residente, modelo_id)
+            if not preso and (vivo is None or modulo_residente.motivo_inutilizado(
+                    self.pasta_dados_residente, {"modelo": modelo_id, **vivo}) is None):
+                return
+            self._motores_presos[modelo_id] = motor
+            if vivo is not None:
+                self._parar_residente(modelo_id)
+        except SystemExit as erro:
+            raise ModelLoadError(500, f"Failed to stop the resident of {modelo_id}, whose session did not end: {erro}") from None
+        self.gerenciador_energia.liberar_lease(modelo_id)
+        motor.soltar_trava_residente_parado()
+        del self._motores_presos[modelo_id]
+
+    def _fechar_sessao_do_vizinho(self, vizinho: PlanoModeloCoResidente, espec: EspecificacaoModeloPedido) -> None:
+        """Fecha a sessão do modelo que tinha a máquina só para ele, antes de outro entrar.
+
+        @param vizinho Plano dele. @param espec Pedido do modelo que entra.
+        @throws ModelLoadError 409 com ele atendendo; 500 se a sessão não fecha direito.
+        """
+        motor = self._motores_ativos.get(vizinho.api_id)
+        if not isinstance(motor, MotorReal):
+            return
+        try:
+            fechou = motor.fechar_sessao_ociosa()
+        except ErroResidente as erro:
+            raise ModelLoadError(500, f"Failed to close the session of '{vizinho.api_id}': {erro}") from erro
+        if not fechou:
+            raise ModelLoadError(409, f"Cannot load '{espec.api_id}' now: '{vizinho.api_id}' is answering a request, and its "
+                                      "memory has to be divided. Try again when it is idle.")
+
+    def _carregar_com_espaco(self, espec: EspecificacaoModeloPedido, molde: dict[str, Any],
+                             vizinho: PlanoModeloCoResidente | None, perfil: str | None) -> Engine:
+        """Sobe o residente, divide a memória e cria o motor (`_carregar_modelo`).
+
+        @param espec Pedido com o perfil aplicado. @param molde Molde.
+        @param vizinho Plano do modelo que tinha a máquina só para ele, com a sessão já fechada, ou None.
+        @param perfil Perfil escolhido pela pessoa, ou None.
+        @return Engine Motor criado e registrado.
+        """
+        try:
+            reg, subiu_agora = self._garantir_residente_fase1(espec)
+        except BaseException:
+            self.gerenciador_energia.limpar_pre_subida_eco()
+            raise
         residente_pre_eco = (not subiu_agora) and bool(reg.get("modo_eco"))
         adquiriu_lease_sessao = False
 
         try:
+            with self._trava:
+                outros = len(self._planos_ativos)
             if subiu_agora:
-                self._subidos_nesta_sessao.add(espec.modelo_id)
+                self._residentes_sob_guarda[espec.modelo_id] = reg["identidade_servidor_controle"]
+                (self._subidos_com_vizinho.add if outros else self._subidos_com_vizinho.discard)(espec.modelo_id)
             if espec.modo_eco or residente_pre_eco:
                 ident_ctrl = dict(reg["identidade_servidor_controle"])
-                self.gerenciador_energia.adquirir_lease(espec.modelo_id, ident_ctrl)
+                aplicar_deste = bool(
+                    self._aplicar_potencia_sistema_sessao
+                    or (residente_pre_eco and reg.get("aplicar_potencia_sistema"))
+                )
+                self.gerenciador_energia.adquirir_lease(
+                    espec.modelo_id, ident_ctrl, aplicar_no_host=aplicar_deste
+                )
                 if not residente_pre_eco:
                     adquiriu_lease_sessao = True
                     with self._trava:
                         self._leases_eco_desta_sessao[espec.modelo_id] = ident_ctrl
-
-            with self._trava:
-                regs_todos = [*self._registros_ativos.values(), reg]
-                n_ativos = len(self._planos_ativos) + 1
-            livre = self._obter_memoria_livre_atual(regs_todos).reservar(*self._memoria_comprometida_nao_alocada_bytes())
-            ram_total = self._medidor_ram_total_gb()
-            degrau_ram = escolher_degrau_ram_xrt(n_ativos, ram_total, livre.ram)
-
-            plano_unico = planejar_particao_pos_pesos(
-                [espec],
-                {espec.modelo_id: molde},
-                livre_gpu_pos_pesos_bytes=livre.gpu,
-                livre_ram_pos_pesos_bytes=livre.ram,
-                gpu_livre_da_ram_bytes=livre.gpu_da_ram,
-                ram_total_host_gib=ram_total,
-                pasta_dados_residente=self.pasta_dados_residente,
-                forcar_multi_residente=True,
-                degrau_ram_maximo=degrau_ram,
-            ).modelos[0]
-            cfg_path = montar_configuracao_co_residente(
-                molde,
-                reg,
-                plano_unico,
-                pasta_pacote=self.pasta_kernels / espec.modelo_id,
-                pasta_motor_multi=self.pasta_dados_motor / "multimodelo",
-                usar_yarn=espec.usar_yarn,
-                modo_eco=bool(espec.modo_eco or reg.get("modo_eco")),
-            )
-            motor = self._fabrica_motor(cfg_path, plano_unico, reg)
+            try:
+                plano, configuracao, plano_vizinho = self._dividir_memoria(espec, molde, reg, vizinho)
+            except (SystemExit, ErroOrcamentoMultimodelo):
+                # As vagas de `--slots` valem para os modelos seguintes só enquanto couberem.
+                if perfil is not None or espec.vagas is None:
+                    raise
+                plano, configuracao, plano_vizinho = self._dividir_memoria(replace(espec, vagas=None), molde, reg, vizinho)
+            motor = self._fabrica_motor(configuracao, plano, reg)
         except BaseException as erro:
             if subiu_agora:
-                self._subidos_nesta_sessao.discard(espec.modelo_id)
-                try:
-                    self._parador_residente(self.pasta_dados_residente, espec.modelo_id)
-                except BaseException:
-                    pass
+                self._parar_apos_falha(espec.modelo_id)
             if adquiriu_lease_sessao:
                 with self._trava:
                     self._leases_eco_desta_sessao.pop(espec.modelo_id, None)
@@ -1900,50 +2675,98 @@ class CoordenadorMultimodelo:
                     self.gerenciador_energia.liberar_lease(espec.modelo_id, reg.get("identidade_servidor_controle"))
                 except BaseException:
                     pass
-            if isinstance(erro, SystemExit):
-                raise ModelLoadError(503, str(erro) or f"hot-load exited while loading {espec.api_id}") from None
+            if isinstance(erro, (SystemExit, ErroOrcamentoMultimodelo)):
+                raise ModelLoadError(507, f"Cannot load '{espec.api_id}': {erro}.") from None
             raise
 
+        if plano_vizinho is not None:
+            assert vizinho is not None
+            with self._trava:
+                self._planos_ativos[vizinho.api_id], self._configs_ativas[vizinho.api_id] = plano_vizinho
+        self._ativar(plano, reg, motor, configuracao)
+        self._residentes_sob_guarda[espec.modelo_id] = reg["identidade_servidor_controle"]
         with self._trava:
-            self._planos_ativos[plano_unico.api_id] = plano_unico
-            self._registros_ativos[plano_unico.api_id] = reg
-            self._motores_ativos[plano_unico.api_id] = motor
-            if isinstance(motor, MotorReal):
-                motor.refazer_cota = partial(self._refazer_cota, plano_unico.api_id)
             planos_atuais = list(self._planos_ativos.values())
         if self.roteador is not None:
             self.roteador.register_aliases(self._aliases_catalogo(planos_atuais))
         return motor
 
-    def _descarregar_modelo_evictado(self, id_modelo_evictado: str, _motor: Engine) -> None:
-        """Callback `unloader` do `MultiEngineRouter`: para o residente do modelo evictado e libera seu lease eco.
+    def _dividir_memoria(
+        self, espec: EspecificacaoModeloPedido, molde: dict[str, Any], registro: dict[str, Any],
+        vizinho: PlanoModeloCoResidente | None,
+    ) -> tuple[PlanoModeloCoResidente, Path, tuple[PlanoModeloCoResidente, Path] | None]:
+        """Planeja o modelo que entra: sozinho, junto com o que tinha a máquina toda, ou com o que sobra dos outros.
 
-        @param id_modelo_evictado ID público canônico removido pelo roteador (já com `in_flight == 0` e `shut_down()`).
+        @param espec Pedido. @param molde Molde. @param registro Registro do residente já carregado.
+        @param vizinho Plano do modelo que tinha a máquina só para ele, ou None.
+        @return tuple Plano e configuração do modelo que entra, e os novos do `vizinho`, ou None.
+        @throws SystemExit ou ErroOrcamentoMultimodelo Quando não cabe.
+        """
+        with self._trava:
+            registros = [*self._registros_ativos.values(), registro]
+            n_modelos = len(self._planos_ativos) + 1
+            registro_vizinho = self._registros_ativos.get(vizinho.api_id) if vizinho is not None else None
+        livre = self._obter_memoria_livre_atual(registros)
+        if n_modelos == 1:
+            return *self._planejar_sozinho(espec, molde, registro, livre), None
+        if vizinho is None or registro_vizinho is None:
+            livre = livre.reservar(*self._memoria_comprometida_nao_alocada_bytes())
+            plano = self._planejar_ao_lado(espec, molde, livre, n_modelos)
+            return plano, self._montar_co_residente(espec, molde, registro, plano), None
+        espec_v, molde_v = self._espec_do_plano(vizinho), self._carregar_molde(vizinho.modelo_id)
+        plano_v, plano = planejar_particao_pos_pesos(
+            [espec_v, espec],
+            {vizinho.modelo_id: molde_v, espec.modelo_id: molde},
+            livre_gpu_pos_pesos_bytes=livre.gpu,
+            livre_ram_pos_pesos_bytes=livre.ram,
+            gpu_livre_da_ram_bytes=livre.gpu_da_ram,
+            ram_total_host_gib=self._medidor_ram_total_gb(),
+            pasta_dados_residente=self.pasta_dados_residente,
+            sem_npu=self._sem_npu_sessao,
+        ).modelos
+        return (plano, self._montar_co_residente(espec, molde, registro, plano),
+                (plano_v, self._montar_co_residente(espec_v, molde_v, registro_vizinho, plano_v)))
+
+    def _descarregar_modelo(self, id_modelo: str, _motor: Engine) -> None:
+        """Callback `unloader` do `MultiEngineRouter`: para o residente do modelo que saiu e libera seu lease eco.
+
+        @param id_modelo ID público canônico removido pelo roteador (já com `in_flight == 0` e `shut_down()`).
         @param _motor Instância do motor já encerrada pela fila.
         @llmdoc A trava do motor só é solta aqui quando o residente para de verdade: `shut_down()` a deixa tomada se a
                 troca não terminou limpa, e sem isto o mesmo modelo não carregaria de novo neste processo. Os apelidos são
                 refeitos porque o da família apontava para o modo que saiu, e o id do modo normal, igual a ele em
                 minúsculas, carregaria o `-fast`.
         """
+        with self._trava_mudanca:
+            self._descarregar_modelo_travado(id_modelo)
+
+    def _descarregar_modelo_travado(self, id_modelo: str) -> None:
+        """`_descarregar_modelo` com `_trava_mudanca`, que o encerramento espera.
+
+        @param id_modelo ID público canônico.
+        """
         with self._trava:
-            plano = self._planos_ativos.pop(id_modelo_evictado, None)
-            reg = self._registros_ativos.pop(id_modelo_evictado, None)
-            motor = self._motores_ativos.pop(id_modelo_evictado, None)
+            plano = self._planos_ativos.pop(id_modelo, None)
+            reg = self._registros_ativos.pop(id_modelo, None)
+            motor = self._motores_ativos.pop(id_modelo, None)
+            self._configs_ativas.pop(id_modelo, None)
+            self._perfis_vivos = None
             planos_atuais = list(self._planos_ativos.values())
         if self.roteador is not None:
             self.roteador.register_aliases(self._aliases_catalogo(planos_atuais))
-        familia = plano.modelo_id if plano is not None else self._normalizar_pedido_sessao(id_modelo_evictado).modelo_id
+        familia = plano.modelo_id if plano is not None else self._normalizar_pedido_sessao(id_modelo).modelo_id
         with self._trava:
             self._leases_eco_desta_sessao.pop(familia, None)
         try:
-            self._parador_residente(self.pasta_dados_residente, familia)
-        except SystemExit as erro:
-            raise RuntimeError(str(erro) or f"failed to stop evicted resident {familia}") from None
+            self._parar_residente(familia)
+        except (SystemExit, Exception) as erro:
+            if isinstance(motor, MotorReal) and motor.trava_retida:
+                self._motores_presos[familia] = motor
+            raise RuntimeError(str(erro) or f"failed to stop resident {familia}") from None
         else:
             if motor is not None:
                 motor.soltar_trava_residente_parado()
         finally:
-            self._subidos_nesta_sessao.discard(familia)
             identidade = reg.get("identidade_servidor_controle") if isinstance(reg, dict) else None
             self.gerenciador_energia.liberar_lease(familia, identidade)
 
@@ -1951,40 +2774,74 @@ class CoordenadorMultimodelo:
         """Encerra todas as sessões de motores, libera os leases eco deste `serve` e opcionalmente para os residentes.
 
         @param parar_residentes Verdadeiro para parar os processos `napkin-resident` ativos e liberar todos os leases.
+        @return None
+        @throws RuntimeError Algum residente não parou, ou a carga ou descarga em curso não terminou em `PRAZO_MUDANCA_S`; os
+                outros já foram parados, e os leases, liberados.
         @llmdoc Mesmo com `parar_residentes=False` (modo padrão de `napkin serve`), libera todos os leases `--eco-mode`
                 adquiridos por este processo servidor (`_leases_eco_desta_sessao`), restaurando os limites de potência
-                anteriores quando nenhum outro lease eco permanecer vivo.
+                anteriores quando nenhum outro lease eco permanecer vivo. Com `parar_residentes=True`
+                (`--stop-resident-on-exit` / `--lemonade`), para todos os residentes ativos e presos, solta suas travas
+                locais e libera integralmente a memória unificada e o contexto da NPU XDNA 2. São os de
+                `_residentes_sob_guarda`, que inclui o de uma descarga ou mudança de perfil que falhou, menos os que já
+                estavam na memória, se o serviço não chegou a atender (`manter_reaproveitados`). Nos dois modos, a
+                carga em curso é cancelada: o residente dela ainda não tem registro, e ninguém mais o encontraria.
         """
+        self._encerrando.set()
         roteador, self.roteador = self.roteador, None
         if roteador is not None:
             roteador.shut_down()
-        if not parar_residentes:
+        avisos: list[str] = []
+        if self._trava_mudanca.acquire(timeout=PRAZO_MUDANCA_S):
+            self._trava_mudanca.release()
+        else:
+            avisos.append(f"a model was still loading or unloading after {PRAZO_MUDANCA_S:.0f} s")
+        if parar_residentes:
+            falhas = self._parar_todos()
+            if falhas:
+                avisos.append(f"failed to unload {'; '.join(falhas)}")
+        else:
             with self._trava:
                 leases_sessao = list(self._leases_eco_desta_sessao.items())
                 self._leases_eco_desta_sessao.clear()
                 self._motores_ativos.clear()
             for modelo_id, ident in leases_sessao:
                 self.gerenciador_energia.liberar_lease(modelo_id, ident)
-            return
+        if avisos:
+            raise RuntimeError(f"{'; '.join(avisos)}. Run 'napkin resident --stop' to try again")
+
+    def _parar_todos(self) -> list[str]:
+        """Para os residentes sob a guarda deste serviço e solta as travas e os leases deles.
+
+        @return list[str] `<modelo>: <erro>` de cada um que não parou.
+        """
         with self._trava:
-            pares = list(zip(self._planos_ativos.values(), self._registros_ativos.values()))
+            motores = {plano.modelo_id: self._motores_ativos.get(api_id) for api_id, plano in self._planos_ativos.items()}
+            motores.update(self._motores_presos)
+            if self.manter_reaproveitados:
+                for familia in self._reaproveitados:
+                    self._residentes_sob_guarda.pop(familia, None)
+            guarda = dict(self._residentes_sob_guarda)
+            a_parar = dict.fromkeys([*guarda, *self._motores_presos])
             leases_extras = list(self._leases_eco_desta_sessao.items())
             self._planos_ativos.clear()
             self._registros_ativos.clear()
             self._motores_ativos.clear()
+            self._configs_ativas.clear()
+            self._motores_presos.clear()
             self._leases_eco_desta_sessao.clear()
-            self._subidos_nesta_sessao.clear()
-        liberados: set[str] = set()
-        for plano, reg in pares:
+            self._perfis_vivos = None
+        falhas: list[str] = []
+        for familia in a_parar:
+            motor = motores.get(familia)
             try:
-                self._parador_residente(self.pasta_dados_residente, plano.modelo_id)
-            except SystemExit:
-                pass
+                self._parar_residente(familia)
+                if hasattr(motor, "soltar_trava_residente_parado"):
+                    motor.soltar_trava_residente_parado()
+            except (SystemExit, Exception) as erro:
+                falhas.append(f"{familia}: {erro}")
             finally:
-                liberados.add(plano.modelo_id)
-                self.gerenciador_energia.liberar_lease(
-                    plano.modelo_id, reg.get("identidade_servidor_controle")
-                )
+                self.gerenciador_energia.liberar_lease(familia, guarda.get(familia))
         for modelo_id, ident in leases_extras:
-            if modelo_id not in liberados:
+            if modelo_id not in a_parar:
                 self.gerenciador_energia.liberar_lease(modelo_id, ident)
+        return falhas

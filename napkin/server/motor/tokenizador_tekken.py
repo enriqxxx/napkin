@@ -548,6 +548,11 @@ class TokenizadorTekken:
                         ids.append(ID_FIM_PENSAR)
                     else:
                         texto_comum(txt.rstrip(" ") if len(segmentos) == 1 else txt)
+                # O contrato vincula os resultados ao último assistente, inclusive em
+                # grupos contíguos. Um system tardio não encerra as chamadas pendentes.
+                vigentes = _extrair_campo_mensagem(grupo[-1], 'chamadas', 'tool_calls') or []
+                ordem_chamadas = {str(ch['id']): i for i, ch in enumerate(vigentes)
+                                  if isinstance(ch, dict) and 'id' in ch}
                 for ch in [c for msg in grupo for c in _extrair_campo_mensagem(msg, "chamadas", "tool_calls") or []]:
                     if not isinstance(ch, dict):
                         raise ValueError("assistant call must be a JSON object")
@@ -560,7 +565,6 @@ class TokenizadorTekken:
                     ids.append(ID_ARGS)
                     texto_comum(_argumentos_chamada(fn.get("arguments") if "arguments" in fn
                                                     else fn.get("argumentos", {})))
-                    ordem_chamadas.setdefault(str(ch.get("id")), len(ordem_chamadas))
                 ids.append(ID_EOS)
             elif papel == "tool":
                 # Sem o id no prompt, o modelo liga cada resultado à chamada só pela ordem.
@@ -570,7 +574,6 @@ class TokenizadorTekken:
                     for _, txt in _juntar_mensagens([msg], permitir_imagens=False):
                         texto_comum(txt)
                     ids.append(ID_FIM_RESULTADOS_FERRAMENTA)
-                ordem_chamadas = {}
             else:
                 raise ValueError(f"message role not supported in Tekken v15: {papel!r}")
         if posicao_cabecalho == len(grupos):

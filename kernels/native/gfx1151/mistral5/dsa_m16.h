@@ -20,29 +20,40 @@
 
 namespace megakernel::mistral5 {
 
+/** Mapa de até 4 vagas para lançamentos vetorizados multi-vaga do preparo KV, indexador e atenção DSA (`P3`). */
+struct MapaVagasDSAM5 {
+    const int32_t* tabela_paginas[4];
+    uint8_t* k_fp8[4];
+    float* k_esc[4];
+    uint8_t* v_fp8[4];
+    float* v_esc[4];
+    uint8_t* idx_k_fp8[4];
+    float* idx_k_esc[4];
+    uint32_t linha_ini[4];    ///< primeira linha da vaga no passo (`0..15`)
+    uint32_t pos_ini[4];      ///< posição inicial no banco KV da vaga
+    uint32_t num_vagas;       ///< vagas válidas (`1..4`)
+
+    /** @param t linha no passo @return uint32_t índice da vaga dona (`0..num_vagas-1`) */
+    __device__ __forceinline__ uint32_t vaga_da_linha(uint32_t t) const {
+        uint32_t v = 0u;
+        #pragma unroll
+        for (uint32_t j = 1u; j < 4u; ++j) {
+            if (j < num_vagas && t >= linha_ini[j]) v = j;
+        }
+        return v;
+    }
+};
+
 /**
- * Quantiza `K[256]`, `V[256]` (NoPE) e `idx_k[128]` (pós LayerNorm `k_norm`) em FP8 E4M3FN e grava na página física.
+ * Núcleo de quantização `K[256]`, `V[256]` (NoPE) e `idx_k[128]` (pós LayerNorm `k_norm`) em FP8 E4M3FN para um token `t`.
  *
- * @param k_bruto [M, 256] BF16 chave MQA
- * @param v_bruto [M, 256] BF16 valor MQA
- * @param idx_k_bruto [M, 128] BF16 chave bruta do indexador (`indexer.wk`)
- * @param idx_knorm_w [128] BF16 peso da LayerNorm `k_norm`
- * @param idx_knorm_b [128] BF16 viés da LayerNorm `k_norm`
- * @param tabela_paginas mapa `pagina_logica -> pagina_fisica` da vaga (16 tokens/página)
- * @param k_fp8_pool [num_paginas, 16, 256] U8 FP8 E4M3FN
- * @param k_esc_pool [num_paginas, 16] FP32 escala por token
- * @param v_fp8_pool [num_paginas, 16, 256] U8 FP8 E4M3FN
- * @param v_esc_pool [num_paginas, 16] FP32 escala por token
- * @param idx_k_fp8_pool [num_paginas, 16, 128] U8 FP8 E4M3FN
- * @param idx_k_esc_pool [num_paginas, 16] FP32 escala por token
- * @param pos_inicial posição absoluta do primeiro token deste passo/bloco
- * @param tokens quantidade M de tokens
+ * @param t índice da linha nos buffers brutos `[tokens, ...]`
+ * @param pos posição absoluta no KV da vaga dona
  * @return void
- * @llmdoc Grid: `(tokens)`, Block: `(256)` (8 waves32). Detecção de NaN/Inf via `__any(!isfinite)` preserva fail-loud
- *   gravando escala NaN (mesmo contrato de `qsahc_device.h`).
  */
-__global__ __launch_bounds__(256, 8)
-void dsa_preparar_fp8_m16(
+__device__ __forceinline__ void corpo_dsa_preparar_fp8_m16(
+    uint32_t t,
+    uint32_t pos,
     const uint16_t* __restrict__ k_bruto,
     const uint16_t* __restrict__ v_bruto,
     const uint16_t* __restrict__ idx_k_bruto,
@@ -55,22 +66,16 @@ void dsa_preparar_fp8_m16(
     float* __restrict__ v_esc_pool,
     uint8_t* __restrict__ idx_k_fp8_pool,
     float* __restrict__ idx_k_esc_pool,
-    uint32_t pos_inicial,
-    uint32_t tokens
+    float (&lds_max)[8],
+    float (&lds_aux)[8]
 ) {
-    const uint32_t t = blockIdx.x;
-    if (t >= tokens) return;
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t onda = tid >> 5;
 
-    const uint32_t pos = pos_inicial + t;
     const uint32_t pag_fis = uint32_t(tabela_paginas[pos >> 4]);
     const uint32_t slot = pos & 15u;
     const uint64_t tok_off = uint64_t(pag_fis) * 16ull + uint64_t(slot);
-
-    __shared__ float lds_max[8];
-    __shared__ float lds_aux[8];
 
     // 1) K [256] -> FP8 E4M3FN
     const float kv = bf16_para_f32(k_bruto[uint64_t(t) * 256u + tid]);
@@ -120,7 +125,7 @@ void dsa_preparar_fp8_m16(
     v_fp8_pool[tok_off * 256ull + tid] = megakernel::f3_qsahc::f32_para_fp8_e4m3fn(vv / esc_v);
     __syncthreads();
 
-    // 3) indexer_k [128] -> LayerNorm (k_norm) -> FP8 E4M3FN (barreiras convergentes para todas as 256 threads)
+    // 3) indexer_k [128] -> LayerNorm (k_norm) -> FP8 E4M3FN
     float ik = 0.0f;
     int ik_nfin_onda = 0;
     if (tid < 128u) {
@@ -169,6 +174,88 @@ void dsa_preparar_fp8_m16(
         if (tid == 0u) idx_k_esc_pool[tok_off] = esc_i;
         idx_k_fp8_pool[tok_off * 128ull + tid] = megakernel::f3_qsahc::f32_para_fp8_e4m3fn(norm_k / esc_i);
     }
+}
+
+/**
+ * Quantiza `K[256]`, `V[256]` (NoPE) e `idx_k[128]` (pós LayerNorm `k_norm`) em FP8 E4M3FN e grava na página física.
+ *
+ * @param k_bruto [M, 256] BF16 chave MQA
+ * @param v_bruto [M, 256] BF16 valor MQA
+ * @param idx_k_bruto [M, 128] BF16 chave bruta do indexador (`indexer.wk`)
+ * @param idx_knorm_w [128] BF16 peso da LayerNorm `k_norm`
+ * @param idx_knorm_b [128] BF16 viés da LayerNorm `k_norm`
+ * @param tabela_paginas mapa `pagina_logica -> pagina_fisica` da vaga (16 tokens/página)
+ * @param k_fp8_pool [num_paginas, 16, 256] U8 FP8 E4M3FN
+ * @param k_esc_pool [num_paginas, 16] FP32 escala por token
+ * @param v_fp8_pool [num_paginas, 16, 256] U8 FP8 E4M3FN
+ * @param v_esc_pool [num_paginas, 16] FP32 escala por token
+ * @param idx_k_fp8_pool [num_paginas, 16, 128] U8 FP8 E4M3FN
+ * @param idx_k_esc_pool [num_paginas, 16] FP32 escala por token
+ * @param pos_inicial posição absoluta do primeiro token deste passo/bloco
+ * @param tokens quantidade M de tokens
+ * @return void
+ * @llmdoc Grid: `(tokens)`, Block: `(256)` (8 waves32). Detecção de NaN/Inf via `__any(!isfinite)` preserva fail-loud
+ *   gravando escala NaN (mesmo contrato de `qsahc_device.h`).
+ */
+__global__ __launch_bounds__(256, 8)
+void dsa_preparar_fp8_m16(
+    const uint16_t* __restrict__ k_bruto,
+    const uint16_t* __restrict__ v_bruto,
+    const uint16_t* __restrict__ idx_k_bruto,
+    const uint16_t* __restrict__ idx_knorm_w,
+    const uint16_t* __restrict__ idx_knorm_b,
+    const int32_t* __restrict__ tabela_paginas,
+    uint8_t* __restrict__ k_fp8_pool,
+    float* __restrict__ k_esc_pool,
+    uint8_t* __restrict__ v_fp8_pool,
+    float* __restrict__ v_esc_pool,
+    uint8_t* __restrict__ idx_k_fp8_pool,
+    float* __restrict__ idx_k_esc_pool,
+    uint32_t pos_inicial,
+    uint32_t tokens
+) {
+    const uint32_t t = blockIdx.x;
+    if (t >= tokens) return;
+    __shared__ float lds_max[8];
+    __shared__ float lds_aux[8];
+    corpo_dsa_preparar_fp8_m16(t, pos_inicial + t, k_bruto, v_bruto, idx_k_bruto, idx_knorm_w, idx_knorm_b,
+                               tabela_paginas, k_fp8_pool, k_esc_pool, v_fp8_pool, v_esc_pool,
+                               idx_k_fp8_pool, idx_k_esc_pool, lds_max, lds_aux);
+}
+
+/**
+ * Quantiza e grava `K`, `V` e `idx_k` em FP8 E4M3FN para múltiplas vagas (`1..4` vagas, `tokens <= 16`) num único
+ * lançamento (`0 ULP` idêntico a `dsa_preparar_fp8_m16`).
+ *
+ * @param k_bruto `[tokens, 256]` BF16
+ * @param v_bruto `[tokens, 256]` BF16
+ * @param idx_k_bruto `[tokens, 128]` BF16
+ * @param idx_knorm_w `[128]` BF16 peso `k_norm`
+ * @param idx_knorm_b `[128]` BF16 viés `k_norm`
+ * @param mapa ponteiros de tabelas de páginas e pools KV/indexador de até 4 vagas
+ * @param tokens total de linhas somando todas as vagas
+ * @return void
+ * @llmdoc Grid: `(tokens)`, Block: `(256)`, `0 B/lane` spill.
+ */
+__global__ __launch_bounds__(256, 8)
+void dsa_preparar_fp8_vagas_m16(
+    const uint16_t* __restrict__ k_bruto,
+    const uint16_t* __restrict__ v_bruto,
+    const uint16_t* __restrict__ idx_k_bruto,
+    const uint16_t* __restrict__ idx_knorm_w,
+    const uint16_t* __restrict__ idx_knorm_b,
+    MapaVagasDSAM5 mapa,
+    uint32_t tokens
+) {
+    const uint32_t t = blockIdx.x;
+    if (t >= tokens) return;
+    const uint32_t v = mapa.vaga_da_linha(t);
+    const uint32_t pos = mapa.pos_ini[v] + (t - mapa.linha_ini[v]);
+    __shared__ float lds_max[8];
+    __shared__ float lds_aux[8];
+    corpo_dsa_preparar_fp8_m16(t, pos, k_bruto, v_bruto, idx_k_bruto, idx_knorm_w, idx_knorm_b,
+                               mapa.tabela_paginas[v], mapa.k_fp8[v], mapa.k_esc[v], mapa.v_fp8[v], mapa.v_esc[v],
+                               mapa.idx_k_fp8[v], mapa.idx_k_esc[v], lds_max, lds_aux);
 }
 
 }  // namespace megakernel::mistral5

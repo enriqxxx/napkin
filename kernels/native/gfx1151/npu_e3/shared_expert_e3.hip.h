@@ -5,10 +5,11 @@
  * VRAM persistente adicional).
  *
  * Responsabilidades:
- * - pré-formatar sem perda (`δ_W = 0` em `MXFP4 + E8M0/Delta-E8M0`, ou `INT8` bruto exato em `bfp16ebs8` com
- *   `escala_f32` aplicada nos consumidores `GU`/`DN` em checkpoints v2 BF16) na montagem da sessão E3 os pesos de
- *   `gate|up` (`[1024, 2048]`) e `down` (`[2048, 512]`) do `shared_expert`
- *   em BOs XRT `host_only`, dimensionando caches e anéis adaptativamente pela RAM física (`128 GB` / `64 GB` / `48 GB`);
+ * - pré-formatar sem perda (`δ_W = 0` em `MXFP4 + E8M0/Delta-E8M0`, ou `INT8` bruto / `Int8-6b-Patch` exato em
+ *   `bfp16ebs8` com `escala_f32` aplicada nos consumidores `GU`/`DN` em checkpoints v2 BF16) na montagem da sessão E3
+ *   os pesos estáticos de `gate|up` e `down` do `shared_expert` diretamente em BOs `BufferPesoSomenteNPUE3`
+ *   (`host_only`) via `RegistroEfemeroCoarseNPU` (`0 B` de pin GPU permanente), dimensionando caches e anéis
+ *   adaptativamente pela RAM física (`128 GB` / `64 GB` / `48 GB`);
  * - executar `shared_expert` em chamada única `M=8192` (`28,87 TOPS` GU / `21,55 TOPS` DN), `M=4096` ou `M=2048`, com
  *   ponte assíncrona CPU AVX2+FMA `PonteSwiGLUCPUAVX2E3` sobre BOs XRT `host_only` (`20/20` WGPs livres durante
  *   `calcular_porta_expansao` e `calcular_reducao` e `0` lançamentos GPU de ponte);
@@ -62,6 +63,9 @@
 #endif
 #if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
+#if !defined(_MSC_VER) || defined(__clang__)
+#include <cpuid.h>
+#endif
 #endif
 
 namespace cadeia_NPU_E3 {
@@ -79,21 +83,21 @@ inline constexpr int N_SHARED_DN_REAL_E3 = dimensoes_modelo::OCULTO;
 /** @llmdoc Colunas físicas `N` múltiplas de `1024` de `down` (`2048` no `Qwen4`, `3072` com zero-pad no `Flash-Next`). */
 inline constexpr int N_SHARED_DN_E3 = ((N_SHARED_DN_REAL_E3 + 1023) / 1024) * 1024;
 
-/** @llmdoc Macro-slots do `shared_expert`: cada macro-slot comporta até `8192` linhas (`4 × 2048`), cobrindo `S = 1..16` sem reuso intra-camada (`5` slots no `Flash-Next` preservando orçamento de RAM/GTT para `4 × 65536` BF16; `8` no `Qwen4`). */
-inline constexpr uint32_t SLOTS_ANEL_SHARED_E3 = propriedades_modelo::FLASH_NEXT ? 5u : 8u;
+/** @llmdoc Macro-slots do `shared_expert`: cada macro-slot comporta até `8192` linhas (`4 × 2048`); `6` macro-slots no `Qwen4` (`5` no `Flash-Next`) eliminam sobreposição entre meias-ondas cruzadas em `4k..32k`. */
+inline constexpr uint32_t SLOTS_ANEL_SHARED_E3 = propriedades_modelo::FLASH_NEXT ? 5u : 6u;
 /** @llmdoc Capacidade máxima de linhas por macro-slot do `shared_expert` (`8192`). */
 inline constexpr uint32_t LINHAS_MACRO_SHARED_E3 = 8192u;
 
-/** @llmdoc Slots do anel de lotes agrupados (`8` especialistas por lote) do MoE roteado na NPU (`8` slots no `Flash-Next` cobrindo `auto`/`eco` com `0` sobreposição; `20` slots > `MAX_LOTES_MOE_NPU` no `Qwen4`). */
-inline constexpr uint32_t SLOTS_ANEL_MOE_ROTEADO_E3 = propriedades_modelo::FLASH_NEXT ? 8u : 20u;
+/** @llmdoc Slots do anel de lotes agrupados (`8` especialistas por lote) do MoE roteado na NPU (`12` slots no `Flash-Next` e `20` slots no `Qwen4`, zerando 100% dos stalls de wrap-around em ondas consecutivas `4k..32k`). */
+inline constexpr uint32_t SLOTS_ANEL_MOE_ROTEADO_E3 = propriedades_modelo::FLASH_NEXT ? 12u : 20u;
 /** @llmdoc Especialistas agrupados por chamada XRT de MoE roteado (`8`). */
 inline constexpr uint32_t GRUPOS_MOE_ROTEADO_E3 = moe_grande::SLOTS_POR_LOTE_MOE_NPU;
 /** @llmdoc Altura máxima de linhas por especialista num slot do anel de MoE roteado (`256` no `Flash-Next`, `512` no `Qwen4`). */
 inline constexpr uint32_t M_MAX_SLOT_MOE_ROTEADO_E3 = propriedades_modelo::FLASH_NEXT ? 256u : 512u;
-/** @llmdoc Quantidade máxima de especialistas roteados mais quentes por camada pré-formatados e pré-sincronizados em `B_pool` (`128` no `Qwen4` 128 GB, `32` em 64 GB / `Flash-Next`, `16` em 48 GB). */
+/** @llmdoc Quantidade máxima de especialistas roteados mais quentes por camada pré-formatados e pré-sincronizados em `B_pool` (`128` no `Qwen4` 128 GB `< 20` WGPs, `64` em `>= 20` WGPs / 96 GB, `32` em 64 GB / `Flash-Next`, `16` em 48 GB). */
 inline constexpr uint32_t E_CACHE_MOE_ROTEADO_E3 = propriedades_modelo::FLASH_NEXT ? 32u : 128u;
-/** @llmdoc Teto de slots dos anéis coerentes `lookahead_denso` e `saida_densa` (`16` em 128 GB, `8` em 64/48 GB). */
-inline constexpr uint32_t TETO_SLOTS_ANEL_DENSO_E3 = 16u;
+/** @llmdoc Teto de slots ativos dos anéis coerentes `lookahead_denso` e `saida_densa` (`12` slots no `Flash-Next` com `>= 38 GiB` livres e `16` slots no `Qwen4` com `>= 80 GiB` de RAM instalada e `>= 40 GiB` livres). */
+inline constexpr uint32_t TETO_SLOTS_ANEL_DENSO_E3 = propriedades_modelo::FLASH_NEXT ? 12u : 16u;
 
 /**
  * Detecta a quantidade de Workgroup Processors (WGPs) da GPU HIP corrente, respeitando o override `NAPKIN_SIMULAR_WGPS`.
@@ -134,6 +138,31 @@ inline double detectar_ram_fisica_gb_E3(int dev_hip = 0) {
 #endif
 }
 
+inline double consultar_ram_livre_host_gb_E3() noexcept {
+#if !defined(__HIP_DEVICE_COMPILE__)
+  constexpr double BYTES_POR_GIB = static_cast<double>(1ull << 30);
+#if defined(_WIN32)
+  MEMORYSTATUSEX st{};
+  st.dwLength = sizeof(st);
+  if (GlobalMemoryStatusEx(&st) && st.ullAvailPhys > 0ull) {
+    return static_cast<double>(st.ullAvailPhys) / BYTES_POR_GIB;
+  }
+#elif defined(__linux__)
+  std::ifstream f("/proc/meminfo");
+  std::string chave;
+  uint64_t valor_kib = 0ull;
+  std::string unidade;
+  while (f >> chave >> valor_kib) {
+    std::getline(f, unidade);
+    if (chave == "MemAvailable:") {
+      return static_cast<double>(valor_kib * 1024ull) / BYTES_POR_GIB;
+    }
+  }
+#endif
+#endif
+  return 0.0;
+}
+
 /** Orçamento ativo em runtime dos caches `B_pool` e anéis coerentes XRT dimensionado pela RAM física instalada. */
 struct OrcamentoBOE3 {
   uint32_t e_cache_roti = E_CACHE_MOE_ROTEADO_E3;
@@ -148,15 +177,27 @@ struct OrcamentoBOE3 {
 
 /**
  * Calcula deterministicamente o orçamento ativo de BOs XRT para sistemas de `128 GB` (`>= 112 GiB`), `96 GB`
- * (`84..112 GiB`, `~6,5 GiB` de BOs), `64 GB` (`56..84 GiB`), `48 GB` (`> 36..56 GiB`) e `<= 36 GiB` enxuto,
+ * (`80..112 GiB`), `64 GB` (`56..80 GiB`), `48 GB` (`> 36..56 GiB`) e `<= 36 GiB` enxuto,
  * respeitando os tetos `constexpr` de compilação do modelo.
  *
  * @param dev_hip índice do dispositivo HIP (`0` por padrão)
+ * @param teto_ram_gb teto explícito de RAM em GiB (`<= 0.0` usa a RAM física detectada e o escopo ativo)
  * @return OrcamentoBOE3 contagens ativas para alocação de BOs, indexação modular e planejamento de lotes MoE
  * @throws std::invalid_argument se `NAPKIN_SIMULAR_WGPS` ou `NAPKIN_SIMULAR_RAM_GB` contiver valor inválido
  * @throws std::runtime_error se a consulta de propriedades do dispositivo HIP falhar
- * @llmdoc Reduz os BOs XRT fixados do `Qwen4` para `12,49 GiB` em `128 GB` (`>= 112 GiB`), `~6,5 GiB` em `96 GB`
- *   (`84..112 GiB`), `4,77–6,88 GiB` em `64 GB`, `3,72–4,77 GiB` em `48 GB` e faixa enxuta em `<= 36 GiB`.
+ * @llmdoc Diferencia estaticamente `Qwen4-35B-A3B` (`!FLASH_NEXT`) de `Qwen3.8-Flash-Next` (`FLASH_NEXT`, tabela Engram
+ *   de `51,2 GB` no disco):
+ *   - No `Qwen4` com `ram_fisica_gb >= 80.0` e `ram_livre_gb >= 40.0` ancorada na abertura da sessão (`~89 GiB` livres
+ *     antes da sessão e `~72 GiB` após em `128 GB`), mantém `e_cache_roti = 64` em GPUs `>= 20` WGPs (`128` em `< 20` WGPs)
+ *     e ativa o amortecedor elástico completo `slots_lookahead = 16`, `slots_saida = 16`, `slots_shared = 6` e
+ *     `slots_roti = 20` (`0` wrap-around em `4k`, `8k` e `32k`); caso a RAM livre pós-pesos esteja abaixo de `40 GiB` em
+ *     co-residência (`80..112 GiB`), usa `9 / 9 / 5 / 12`.
+ *   - No `Flash-Next` em `>= 112 GiB`, preserva page cache de host para a tabela Engram de `51,2 GB`: com `ram_livre >= 60 GiB`
+ *     (`>= 192 GB` instalados) usa `e_cache_roti = 32` e `12 / 12 / 5 / 12`; em `128 GB` (`38..60 GiB` livres pós-pesos)
+ *     dimensiona exatamente à janela M8B `8192` (`e_cache_roti = 24` cobrindo `100%` dos `3 × 8` lotes QSA e anéis sem
+ *     wrap-around `8 / 8 / 4 / 8`, poupando `~2,16 GiB` fixados e `~4 s` na abertura da sessão); em `30..38 GiB` recua
+ *     para `16` especialistas e `8 / 8 / 4 / 8` (`~3,61 GiB` poupados), e abaixo de `30 GiB` para o degrau de `64 GB`.
+ *   - Nas faixas `56..80 GiB` (`64 GB`), `> 36..56 GiB` (`48 GB`) e `<= 36 GiB` (`32 GB`), preserva os perfis compactos.
  */
 inline OrcamentoBOE3 calcular_orcamento_bo_E3(int dev_hip = 0, double teto_ram_gb = 0.0) {
   OrcamentoBOE3 o{};
@@ -165,20 +206,143 @@ inline OrcamentoBOE3 calcular_orcamento_bo_E3(int dev_hip = 0, double teto_ram_g
   const double teto_escopo = orcamento_ram_gb_ativo_E3();
   if (teto_escopo > 0.0 && teto_escopo < o.ram_fisica_gb) o.ram_fisica_gb = teto_escopo;
   if (teto_ram_gb > 0.0 && teto_ram_gb < o.ram_fisica_gb) o.ram_fisica_gb = teto_ram_gb;
+  double ram_livre_ancorada_gb = -1.0;
+#if !defined(__HIP_DEVICE_COMPILE__)
+  const bool sem_override_ram =
+      (teto_ram_gb <= 0.0 && teto_escopo <= 0.0 && std::getenv("NAPKIN_SIMULAR_RAM_GB") == nullptr);
+  if (sem_override_ram && o.ram_fisica_gb >= 80.0) {
+    auto &ancora = ram_livre_ancorada_mili_gib_escopo_E3();
+    uint64_t cod_livre = ancora.load(std::memory_order_acquire);
+    if (cod_livre == 0ull) {
+      const double amostrada_gb = consultar_ram_livre_host_gb_E3();
+      const uint64_t novo_cod = (amostrada_gb > 0.0)
+          ? std::max<uint64_t>(1ull, static_cast<uint64_t>(amostrada_gb * 1024.0 + 0.5))
+          : ~0ull;
+      uint64_t esperado = 0ull;
+      if (ancora.compare_exchange_strong(esperado, novo_cod, std::memory_order_acq_rel)) {
+        cod_livre = novo_cod;
+        if constexpr (propriedades_modelo::FLASH_NEXT) {
+          if (o.ram_fisica_gb >= 112.0 && cod_livre != ~0ull) {
+            const double livre_gib = static_cast<double>(cod_livre) / 1024.0;
+            if (livre_gib < 30.0) {
+              std::printf(
+                  "serve E3 BO budget stepped down to compact 64 GB tier 8/8/5/8 (post-weights free host RAM = %.2f GiB < 30.0 GiB)\n",
+                  livre_gib);
+              std::fflush(stdout);
+            } else if (livre_gib < 38.0) {
+              std::printf(
+                  "serve E3 BO budget stepped down to compact tier 8/8/4/8 e_cache=16 (post-weights free host RAM = %.2f GiB < 38.0 GiB)\n",
+                  livre_gib);
+              std::fflush(stdout);
+            } else if (livre_gib < 60.0) {
+              std::printf(
+                  "serve E3 BO budget right-sized to M8B-8k tier 8/8/4/8 e_cache=24 (post-weights free host RAM = %.2f GiB < 60.0 GiB)\n",
+                  livre_gib);
+              std::fflush(stdout);
+            }
+          }
+        } else {
+          if (o.ram_fisica_gb >= 80.0 && cod_livre != ~0ull) {
+            const double livre_gib = static_cast<double>(cod_livre) / 1024.0;
+            if (livre_gib < 22.0) {
+              std::printf(
+                  "serve E3 BO budget stepped down to compact 64 GB tier 8/8/5/8 (post-weights free host RAM = %.2f GiB < 22.0 GiB)\n",
+                  livre_gib);
+              std::fflush(stdout);
+            } else if (o.ram_fisica_gb >= 112.0 && livre_gib < 40.0) {
+              std::printf(
+                  "serve E3 BO budget stepped down to 80 GB tier 9/9/5/12 (post-weights free host RAM = %.2f GiB < 40.0 GiB)\n",
+                  livre_gib);
+              std::fflush(stdout);
+            }
+          }
+        }
+      } else {
+        cod_livre = esperado;
+      }
+    }
+    if (cod_livre != 0ull && cod_livre != ~0ull) {
+      ram_livre_ancorada_gb = static_cast<double>(cod_livre) / 1024.0;
+    }
+  }
+  if constexpr (propriedades_modelo::FLASH_NEXT) {
+    if (o.ram_fisica_gb >= 112.0 && ram_livre_ancorada_gb >= 0.0 && ram_livre_ancorada_gb < 30.0) {
+      o.ram_fisica_gb = 64.0;
+    }
+  } else {
+    if (o.ram_fisica_gb >= 80.0 && ram_livre_ancorada_gb >= 0.0) {
+      if (ram_livre_ancorada_gb < 22.0) {
+        o.ram_fisica_gb = 64.0;
+      } else if (ram_livre_ancorada_gb < 40.0 && o.ram_fisica_gb > 80.0) {
+        o.ram_fisica_gb = 80.0;
+      }
+    }
+  }
+#endif
+  if constexpr (!propriedades_modelo::FLASH_NEXT) {
+    const bool ram_ampla_qwen4 = (o.ram_fisica_gb >= 80.0) &&
+        ((ram_livre_ancorada_gb >= 0.0) ? (ram_livre_ancorada_gb >= 40.0) : (o.ram_fisica_gb >= 112.0));
+    if (ram_ampla_qwen4) {
+      o.e_cache_roti = (o.wgps_dispositivo >= 20u && 64u <= E_CACHE_MOE_ROTEADO_E3)
+          ? 64u
+          : ((o.ram_fisica_gb >= 112.0) ? E_CACHE_MOE_ROTEADO_E3 : 64u);
+      o.slots_roti = 20u;
+      o.m_max_roti = M_MAX_SLOT_MOE_ROTEADO_E3;
+      o.slots_shared = 6u;
+      o.slots_lookahead = 16u;
+      o.slots_saida = 16u;
+      return o;
+    }
+  } else {
+    if (o.ram_fisica_gb >= 112.0) {
+      o.m_max_roti = M_MAX_SLOT_MOE_ROTEADO_E3;
+      if (ram_livre_ancorada_gb >= 0.0 && ram_livre_ancorada_gb < 38.0) {
+        o.e_cache_roti = (16u <= E_CACHE_MOE_ROTEADO_E3) ? 16u : E_CACHE_MOE_ROTEADO_E3;
+        o.slots_shared = (4u <= SLOTS_ANEL_SHARED_E3) ? 4u : SLOTS_ANEL_SHARED_E3;
+        o.slots_roti = (8u <= SLOTS_ANEL_MOE_ROTEADO_E3) ? 8u : SLOTS_ANEL_MOE_ROTEADO_E3;
+        o.slots_lookahead = (8u <= TETO_SLOTS_ANEL_DENSO_E3) ? 8u : TETO_SLOTS_ANEL_DENSO_E3;
+        o.slots_saida = (8u <= TETO_SLOTS_ANEL_DENSO_E3) ? 8u : TETO_SLOTS_ANEL_DENSO_E3;
+      } else if (ram_livre_ancorada_gb >= 0.0 && ram_livre_ancorada_gb < 60.0) {
+        o.e_cache_roti = (24u <= E_CACHE_MOE_ROTEADO_E3) ? 24u : E_CACHE_MOE_ROTEADO_E3;
+        o.slots_shared = (4u <= SLOTS_ANEL_SHARED_E3) ? 4u : SLOTS_ANEL_SHARED_E3;
+        o.slots_roti = (8u <= SLOTS_ANEL_MOE_ROTEADO_E3) ? 8u : SLOTS_ANEL_MOE_ROTEADO_E3;
+        o.slots_lookahead = (8u <= TETO_SLOTS_ANEL_DENSO_E3) ? 8u : TETO_SLOTS_ANEL_DENSO_E3;
+        o.slots_saida = (8u <= TETO_SLOTS_ANEL_DENSO_E3) ? 8u : TETO_SLOTS_ANEL_DENSO_E3;
+      } else {
+        o.e_cache_roti = E_CACHE_MOE_ROTEADO_E3;
+        o.slots_shared = SLOTS_ANEL_SHARED_E3;
+        o.slots_roti = 12u;
+        o.slots_lookahead = 12u;
+        o.slots_saida = 12u;
+      }
+      return o;
+    }
+  }
   if (o.ram_fisica_gb >= 112.0) {
-    o.e_cache_roti = E_CACHE_MOE_ROTEADO_E3;
+    o.e_cache_roti = (!propriedades_modelo::FLASH_NEXT && o.wgps_dispositivo >= 20u && 64u <= E_CACHE_MOE_ROTEADO_E3)
+        ? 64u
+        : E_CACHE_MOE_ROTEADO_E3;
     o.slots_roti = SLOTS_ANEL_MOE_ROTEADO_E3;
     o.m_max_roti = M_MAX_SLOT_MOE_ROTEADO_E3;
     o.slots_shared = SLOTS_ANEL_SHARED_E3;
     o.slots_lookahead = TETO_SLOTS_ANEL_DENSO_E3;
     o.slots_saida = TETO_SLOTS_ANEL_DENSO_E3;
-  } else if (o.ram_fisica_gb >= 84.0) {
-    o.e_cache_roti = (48u <= E_CACHE_MOE_ROTEADO_E3) ? 48u : E_CACHE_MOE_ROTEADO_E3;
-    o.slots_roti = (12u <= SLOTS_ANEL_MOE_ROTEADO_E3) ? 12u : SLOTS_ANEL_MOE_ROTEADO_E3;
-    o.m_max_roti = (512u <= M_MAX_SLOT_MOE_ROTEADO_E3) ? 512u : M_MAX_SLOT_MOE_ROTEADO_E3;
-    o.slots_shared = (6u <= SLOTS_ANEL_SHARED_E3) ? 6u : SLOTS_ANEL_SHARED_E3;
-    o.slots_lookahead = (8u <= TETO_SLOTS_ANEL_DENSO_E3) ? 8u : TETO_SLOTS_ANEL_DENSO_E3;
-    o.slots_saida = (8u <= TETO_SLOTS_ANEL_DENSO_E3) ? 8u : TETO_SLOTS_ANEL_DENSO_E3;
+  } else if (o.ram_fisica_gb >= 80.0) {
+    if constexpr (propriedades_modelo::FLASH_NEXT) {
+      o.e_cache_roti = E_CACHE_MOE_ROTEADO_E3;
+      o.slots_roti = (8u <= SLOTS_ANEL_MOE_ROTEADO_E3) ? 8u : SLOTS_ANEL_MOE_ROTEADO_E3;
+      o.m_max_roti = 256u;
+      o.slots_shared = (5u <= SLOTS_ANEL_SHARED_E3) ? 5u : SLOTS_ANEL_SHARED_E3;
+      o.slots_lookahead = (8u <= TETO_SLOTS_ANEL_DENSO_E3) ? 8u : TETO_SLOTS_ANEL_DENSO_E3;
+      o.slots_saida = (8u <= TETO_SLOTS_ANEL_DENSO_E3) ? 8u : TETO_SLOTS_ANEL_DENSO_E3;
+    } else {
+      o.e_cache_roti = (64u <= E_CACHE_MOE_ROTEADO_E3) ? 64u : E_CACHE_MOE_ROTEADO_E3;
+      o.slots_roti = (12u <= SLOTS_ANEL_MOE_ROTEADO_E3) ? 12u : SLOTS_ANEL_MOE_ROTEADO_E3;
+      o.m_max_roti = (512u <= M_MAX_SLOT_MOE_ROTEADO_E3) ? 512u : M_MAX_SLOT_MOE_ROTEADO_E3;
+      o.slots_shared = (5u <= SLOTS_ANEL_SHARED_E3) ? 5u : SLOTS_ANEL_SHARED_E3;
+      o.slots_lookahead = (9u <= TETO_SLOTS_ANEL_DENSO_E3) ? 9u : TETO_SLOTS_ANEL_DENSO_E3;
+      o.slots_saida = (9u <= TETO_SLOTS_ANEL_DENSO_E3) ? 9u : TETO_SLOTS_ANEL_DENSO_E3;
+    }
   } else if (o.ram_fisica_gb >= 56.0) {
     o.e_cache_roti = (32u <= E_CACHE_MOE_ROTEADO_E3) ? 32u : E_CACHE_MOE_ROTEADO_E3;
     o.slots_roti = (8u <= SLOTS_ANEL_MOE_ROTEADO_E3) ? 8u : SLOTS_ANEL_MOE_ROTEADO_E3;
@@ -197,7 +361,7 @@ inline OrcamentoBOE3 calcular_orcamento_bo_E3(int dev_hip = 0, double teto_ram_g
     o.e_cache_roti = (8u <= E_CACHE_MOE_ROTEADO_E3) ? 8u : E_CACHE_MOE_ROTEADO_E3;
     o.slots_roti = (4u <= SLOTS_ANEL_MOE_ROTEADO_E3) ? 4u : SLOTS_ANEL_MOE_ROTEADO_E3;
     o.m_max_roti = 256u;
-    o.slots_shared = (4u <= SLOTS_ANEL_SHARED_E3) ? 4u : SLOTS_ANEL_SHARED_E3;
+    o.slots_shared = (5u <= SLOTS_ANEL_SHARED_E3) ? 5u : SLOTS_ANEL_SHARED_E3;
     o.slots_lookahead = 4u;
     o.slots_saida = 4u;
   }
@@ -244,7 +408,7 @@ inline std::string nome_metadados_moe_lr_urtp_E3(int m_exp, int k, int n) {
          "_K" + std::to_string(k) + "_N" + std::to_string(n) + "_lr_urtp.e3";
 }
 
-/** Ponteiros GPU dos bancos MXFP4 ladrilhados, escalas (`E8M0` ou `Delta-E8M0`), bancos INT8 opcionais do `shared_expert` (checkpoints v2 BF16) e roteador BF16 de uma camada MoE. */
+/** Ponteiros GPU dos bancos MXFP4 ladrilhados, escalas (`E8M0` ou `Delta-E8M0`), bancos INT8 opcionais do `shared_expert` (checkpoints v2 BF16, `I8` bruto ou `Int8-6b-Patch`) e roteador BF16 de uma camada MoE. */
 struct EntradaCamadaSharedMontagemE3 {
   uint32_t camada = 0;
   const uint8_t *gate_w = nullptr;
@@ -260,6 +424,11 @@ struct EntradaCamadaSharedMontagemE3 {
   const float *shared_up_esc = nullptr;
   const int8_t *shared_down_i8 = nullptr;
   const float *shared_down_esc = nullptr;
+  uint64_t bytes_shared_gate_p6b = 0;
+  uint64_t bytes_shared_up_p6b = 0;
+  uint64_t bytes_shared_down_p6b = 0;
+  uint32_t passo_shared_gu_i8 = 0;
+  uint32_t passo_shared_dn_i8 = 0;
 };
 
 /** Caixa coerente de 64 B de um macro-slot do `shared_expert` (`GU -> Ponte GPU co-residente -> DN -> acúmulo 512 B`). */
@@ -508,6 +677,17 @@ __device__ __forceinline__ void converter_matriz_mxfp4_para_B_coalescido_E3(
 
 /**
  * Pré-formata `gate`, `up` ou `down` do `EXPERT_COMPARTILHADO` a partir de bancos MXFP4 durante `SessaoE3::montar()`.
+ *
+ * @param peso_banco banco `Lii.moe.{g,u,d}w`
+ * @param escala_banco banco `Lii.moe.{g,u,d}s` (`E8M0` ou `Delta-E8M0`)
+ * @param B_out destino `bfp16ebs8` alinhado a `16 B` (registrado efemeramente em `CoarseGrained`)
+ * @param linhas_mat linhas lógicas da sub-matriz (`MOE_INTERMEDIARIO` em `gate`/`up`, `OCULTO` em `down`)
+ * @param k_mat colunas `K` (`OCULTO` em `gate`/`up`, `MOE_INTERMEDIARIO` em `down`)
+ * @param lanes `L` do leiaute F3 (`8` em `gate`/`up`, `4` em `down`)
+ * @param desl_coluna_B deslocamento de coluna em `B_out` (`0` em `gate`/`down`, `MOE_INTERMEDIARIO` em `up`)
+ * @param colunas_unidade `128` (`forma.colunas_unidade`)
+ * @return void
+ * @llmdoc Preserva `0 B/lane` de scratch e `0` spill com escrita coalescida de `144 B` via LDS.
  */
 __global__ __launch_bounds__(256) void preparar_B_shared_MXFP4_E3(
     const uint8_t *peso_banco, const uint8_t *escala_banco, uint8_t *B_out,
@@ -519,17 +699,19 @@ __global__ __launch_bounds__(256) void preparar_B_shared_MXFP4_E3(
 }
 
 /**
- * Pré-formata sem perda (`δ_W = 0`) `shared_gate_proj`, `shared_up_proj` ou `shared_down_proj` a partir de bancos INT8
- * por canal contíguos (`passo = k_mat`, como carregados por `destino_int8_com_passo(..., k)` em `leiaute_pesos.h:596`,
- * valores em `[-127, +127]`, checkpoints v2 com `shared_expert` em BF16) durante `SessaoE3::montar()`, convertendo os
- * inteiros INT8 exatos para `bfp16ebs8` na ordem física `indice_B` com escrita coalescida de `144 B` pela LDS.
+ * Pré-formata sem perda (`δ_W = 0`, `0 ULP`) `shared_gate_proj`, `shared_up_proj` ou `shared_down_proj` a partir de
+ * bancos INT8 por canal (`I8` bruto contíguo `passo = k_mat` ou comprimido `Int8-6b-Patch`, checkpoints v2 com
+ * `shared_expert` em BF16) durante `SessaoE3::montar()`, convertendo os inteiros INT8 exatos para `bfp16ebs8` na ordem
+ * física `indice_B` com escrita coalescida de `144 B` pela LDS.
  *
- * @param peso_i8 banco INT8 contíguo `[linhas_mat, k_mat]` (sem a folga `+256 B` de `passo_linha_int8`)
- * @param B_out destino `bfp16ebs8` alinhado a 16 B (`B_gu` ou `B_dn`)
+ * @param peso_i8 banco INT8 (`I8` contíguo `[linhas_mat, k_mat]` ou `CabecalhoBancoInt8Fixo6bPatch`)
+ * @param B_out destino `bfp16ebs8` alinhado a 16 B (`B_gu` ou `B_dn` registrado efemeramente em `CoarseGrained`)
  * @param linhas_mat linhas lógicas da matriz (`MOE_INTERMEDIARIO` em `gate`/`up`, `OCULTO` em `down`)
  * @param k_mat colunas `K` (`OCULTO` em `gate`/`up`, `MOE_INTERMEDIARIO` em `down`)
  * @param desl_coluna_B deslocamento de coluna em `B_out` (`0` em `gate`/`down`, `MOE_INTERMEDIARIO` em `up`)
  * @param colunas_unidade `128` (`forma.colunas_unidade`)
+ * @param bytes_int8_p6b bytes do banco comprimido `Int8-6b-Patch` quando `> 0` (`0` = autodetectar mágica / `I8` bruto)
+ * @param passo_linha_int8 passo em bytes por linha quando `I8` bruto (`0` = `k_mat`)
  * @return void
  * @llmdoc Todo inteiro em `[-127, +127]` cabe exatamente em 7 bits de mantissa explícita BF16 com expoente `<= 133`,
  *   garantindo `δ_W = 0` em qualquer bloco `bfp16ebs8` de 8 pesos; as escalas FP32 por linha (`shared_{gate,up,down}_esc`,
@@ -538,14 +720,15 @@ __global__ __launch_bounds__(256) void preparar_B_shared_MXFP4_E3(
  */
 __global__ __launch_bounds__(256) void preparar_B_shared_INT8_bruto_E3(
     const int8_t *__restrict__ peso_i8, uint8_t *__restrict__ B_out,
-    uint32_t linhas_mat, uint32_t k_mat, uint32_t desl_coluna_B, int colunas_unidade) {
+    uint32_t linhas_mat, uint32_t k_mat, uint32_t desl_coluna_B, int colunas_unidade,
+    uint64_t bytes_int8_p6b = 0ull, uint32_t passo_linha_int8 = 0u) {
   constexpr uint32_t GRUPOS_CTA = 16u;
   __shared__ alignas(16) uint8_t lds_144[GRUPOS_CTA][144];
   const uint32_t grupos_k8 = k_mat >> 3;
   const uint32_t blocos_l16 = linhas_mat >> 4;
   const uint32_t total_tiles = blocos_l16 * grupos_k8;
-  const size_t passo_peso = static_cast<size_t>(k_mat);
-  const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(peso_i8);
+  const size_t passo_peso = (passo_linha_int8 != 0u) ? static_cast<size_t>(passo_linha_int8) : static_cast<size_t>(k_mat);
+  const bool eh_p6b = (bytes_int8_p6b != 0ull) || int8_6b_patch_lossless::eh_banco_int8_6b_patch(peso_i8);
   int8_6b_patch_lossless::VisaoInt8Fixo6bPatch visao_p6b{};
   if (eh_p6b) visao_p6b = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(peso_i8);
   const uint32_t g_cta = threadIdx.x >> 4;
@@ -990,7 +1173,9 @@ inline __m256i computar_mantissa_bf16_avx2_e3(__m256i yb, __m256i v_exp) noexcep
  * @param q_ini primeiro bloco `qchunk` da fatia
  * @param q_fim limite exclusivo `qchunk` da fatia
  * @return uint32_t máscara de erro (`bit 0` = NaN/Inf, `bit 1` = expoente 255)
- * @llmdoc Lê `C_gu` (`8×8` BF16) e grava blocos contíguos de `576 B` em `A_dn` sobre BOs `host_only` WB-cacheados.
+ * @llmdoc Lê `C_gu` (`8×8` BF16) e grava blocos contíguos de `576 B` em `A_dn` sobre BOs `host_only` via escritas
+ *   não-temporais `_mm256_stream_si256` drenadas por `_mm_sfence()` ao fim da fatia, evitando poluição do L3 da CPU e
+ *   snooping extra durante o DMA XDNA 2.
  */
 __attribute__((target("avx2,fma")))
 inline uint32_t executar_fatia_ponte_swiglu_avx2_e3(
@@ -1011,6 +1196,7 @@ inline uint32_t executar_fatia_ponte_swiglu_avx2_e3(
   const __m256i v1 = _mm256_set1_epi32(1);
   uint32_t erro_local = 0u;
   uint32_t s_grp = 0u;
+  bool usou_nt = false;
 
   for (uint32_t qchunk = q_ini; qchunk < q_fim; ++qchunk) {
     while (s_grp + 1u < t.num_grupos && qchunk >= t.pref_q32[s_grp + 1u]) ++s_grp;
@@ -1096,10 +1282,346 @@ inline uint32_t executar_fatia_ponte_swiglu_avx2_e3(
     uint8_t *const dst_grp =
         t.a_dn + static_cast<size_t>(s_grp) * static_cast<size_t>(t.m_por_grupo) * size_t(GRUPOS_K_DN) * 9u;
     uint8_t *const dst_chunk = dst_grp + indice_A(static_cast<int>(base_r), static_cast<int>(gk0), forma_dn) * 9u;
-    std::memcpy(dst_chunk, buf_576, 576u);
+    if (__builtin_expect((reinterpret_cast<uintptr_t>(dst_chunk) & 31u) == 0u, 1)) {
+      const auto *src_v = reinterpret_cast<const __m256i *>(buf_576);
+      auto *dst_v = reinterpret_cast<__m256i *>(dst_chunk);
+      for (uint32_t v = 0u; v < 18u; ++v) {
+        _mm256_stream_si256(&dst_v[v], _mm256_load_si256(&src_v[v]));
+      }
+      usou_nt = true;
+    } else {
+      std::memcpy(dst_chunk, buf_576, 576u);
+    }
   }
+  if (usou_nt) _mm_sfence();
   return erro_local;
 }
+
+#if !defined(_MSC_VER) || defined(__clang__)
+/**
+ * Detecta em runtime se a CPU e o SO suportam `AVX-512F + AVX-512DQ + AVX-512BW + AVX-512VL + FMA` com estado `ZMM` ativo no XCR0
+ * (datapath nativo de 512 bits do Zen 5 no Ryzen AI Max+ 395).
+ * @return bool `true` se as instruções `ZMM` de 512 bits estiverem habilitadas na CPU e no sistema operacional
+ * @llmdoc Verifica `OSXSAVE`, `FMA`, `XGETBV(0)` (`XMM|YMM|opmask|ZMM` = `0xE6`) e folha `CPUID(7, 0)` (`AVX512F/DQ/BW/VL`).
+ */
+inline bool host_suporta_avx512_ponte_e3() noexcept {
+  unsigned int eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+  if (!__get_cpuid(0u, &eax, &ebx, &ecx, &edx) || eax < 7u) return false;
+  if (!__get_cpuid(1u, &eax, &ebx, &ecx, &edx)) return false;
+  constexpr unsigned int MASC_OSXSAVE_FMA = (1u << 27) | (1u << 12);
+  if ((ecx & MASC_OSXSAVE_FMA) != MASC_OSXSAVE_FMA) return false;
+  unsigned int xcr0_lo = 0u, xcr0_hi = 0u;
+  __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0u));
+  if ((xcr0_lo & 0xE6u) != 0xE6u) return false;
+  __cpuid_count(7u, 0u, eax, ebx, ecx, edx);
+  constexpr unsigned int MASC_AVX512_FDQBWVL = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);
+  return (ebx & MASC_AVX512_FDQBWVL) == MASC_AVX512_FDQBWVL;
+}
+
+/**
+ * Aproximação polinomial `exp(x)` em FP32 para 16 lanes (`__m512`) com paridade bit a bit (`0 ULP`) frente a
+ * `exp256_swiglu_e3_ps`.
+ * @param x argumento FP32 de 16 lanes
+ * @return __m512 `exp(x)` em 16 lanes FP32
+ * @llmdoc Usa exatamente os mesmos coeficientes de Cody-Waite e grau 6 com `vrndscaleps` RNE sem exceções.
+ */
+__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
+inline __m512 exp512_swiglu_e3_ps(__m512 x) noexcept {
+  const __m512 max_x = _mm512_set1_ps(88.72283905206835f);
+  const __m512 min_x = _mm512_set1_ps(-87.33654475055310f);
+  x = _mm512_max_ps(_mm512_min_ps(x, max_x), min_x);
+
+  const __m512 log2e = _mm512_set1_ps(1.44269504088896341f);
+  const __m512 c1 = _mm512_set1_ps(0.693145751953125f);
+  const __m512 c2 = _mm512_set1_ps(1.428606765330187045e-6f);
+
+  __m512 kf = _mm512_roundscale_ps(_mm512_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m512 r = _mm512_fnmadd_ps(kf, c1, x);
+  r = _mm512_fnmadd_ps(kf, c2, r);
+
+  const __m512 p6 = _mm512_set1_ps(1.3888888888888889e-3f);
+  const __m512 p5 = _mm512_set1_ps(8.3333333333333333e-3f);
+  const __m512 p4 = _mm512_set1_ps(4.1666666666666664e-2f);
+  const __m512 p3 = _mm512_set1_ps(1.6666666666666666e-1f);
+  const __m512 p2 = _mm512_set1_ps(5.0000000000000000e-1f);
+  const __m512 um = _mm512_set1_ps(1.0f);
+
+  __m512 poly = _mm512_fmadd_ps(p6, r, p5);
+  poly = _mm512_fmadd_ps(poly, r, p4);
+  poly = _mm512_fmadd_ps(poly, r, p3);
+  poly = _mm512_fmadd_ps(poly, r, p2);
+  poly = _mm512_fmadd_ps(poly, _mm512_mul_ps(r, r), _mm512_add_ps(r, um));
+
+  __m512i ki = _mm512_max_epi32(_mm512_cvtps_epi32(kf), _mm512_set1_epi32(-126));
+  __m512i k_hi = _mm512_min_epi32(ki, _mm512_set1_epi32(127));
+  __m512i k_lo = _mm512_sub_epi32(ki, k_hi);
+  __m512 pow2_hi = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(k_hi, _mm512_set1_epi32(127)), 23));
+  __m512 pow2_lo = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(k_lo, _mm512_set1_epi32(127)), 23));
+  return _mm512_mul_ps(_mm512_mul_ps(poly, pow2_hi), pow2_lo);
+}
+
+/**
+ * Calcula `mantissa_BF16(yb, v_exp)` sem desvios para 16 canais BF16 (`2` linhas de `8` canais) em paralelo em AVX-512,
+ * com paridade bit a bit (`0 ULP`) frente a `computar_mantissa_bf16_avx2_e3`.
+ * @param yb 16 palavras BF16 `uint16_t` estendidas a zero em lanes de 32 bits
+ * @param v_exp expoentes compartilhados (`exp_max0` nas 8 lanes baixas, `exp_max1` nas 8 lanes altas)
+ * @return __m512i 16 mantissas inteiras assinadas (`-128 .. +128`)
+ * @llmdoc Preserva subnormais BF16 e arredondamento `conv_even` idênticos a `controle_f4_e3.h`.
+ */
+__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
+inline __m512i computar_mantissa_bf16_avx512_e3(__m512i yb, __m512i v_exp) noexcept {
+  const __m512i zero = _mm512_setzero_si512();
+  const __m512i um = _mm512_set1_epi32(1);
+  __m512i origem = _mm512_and_si512(_mm512_srli_epi32(yb, 7), _mm512_set1_epi32(255));
+  const __mmask16 eh_norm = _mm512_cmpgt_epi32_mask(origem, zero);
+  __m512i mag = _mm512_and_si512(yb, _mm512_set1_epi32(127));
+  mag = _mm512_mask_or_epi32(mag, eh_norm, mag, _mm512_set1_epi32(128));
+  __m512i desl_norm = _mm512_add_epi32(_mm512_sub_epi32(v_exp, origem), um);
+  __m512i desloc = _mm512_mask_blend_epi32(eh_norm, v_exp, desl_norm);
+  const __mmask16 mag_ok = _mm512_cmpgt_epi32_mask(_mm512_set1_epi32(9), desloc);
+  __m512i sh = _mm512_srlv_epi32(_mm512_maskz_slli_epi32(mag_ok, mag, 8), desloc);
+  __m512i inteira = _mm512_srli_epi32(sh, 8);
+  __m512i resto = _mm512_and_si512(sh, _mm512_set1_epi32(0xFF));
+  const __mmask16 c_gt = _mm512_cmpgt_epi32_mask(resto, _mm512_set1_epi32(0x80));
+  const __mmask16 c_eq = _mm512_cmpeq_epi32_mask(resto, _mm512_set1_epi32(0x80)) &
+                         _mm512_cmpeq_epi32_mask(_mm512_and_si512(inteira, um), um);
+  inteira = _mm512_mask_add_epi32(inteira, static_cast<__mmask16>(c_gt | c_eq), inteira, um);
+  const __mmask16 neg = _mm512_cmpeq_epi32_mask(_mm512_and_si512(yb, _mm512_set1_epi32(0x8000)),
+                                                _mm512_set1_epi32(0x8000));
+  return _mm512_mask_sub_epi32(inteira, neg, zero, inteira);
+}
+
+/**
+ * Executa uma fatia `[q_ini, q_fim)` de blocos `16 × 32` (`576 B`) da ponte `SwiGLU + quant A_dn` no datapath nativo
+ * `AVX-512` (512 bits) do Zen 5, processando pares de linhas (`16` canais) por iteração e gravando linhas de cache
+ * cheias de `64 B` (`9 × _mm512_stream_si512`) com paridade bit a bit (`0 ULP`) frente ao caminho AVX2.
+ * @param t descritor imutável da tarefa corrente
+ * @param q_ini primeiro bloco `qchunk` da fatia
+ * @param q_fim limite exclusivo `qchunk` da fatia
+ * @return uint32_t máscara de erro (`bit 0` = NaN/Inf, `bit 1` = expoente 255)
+ * @llmdoc Reduz pela metade as iterações de `exp + SwiGLU + quant bfp16ebs8`, as leituras de `escala_gate/up` e as
+ *   instruções de escrita não-temporal (`9 × 64 B` quando `dst_chunk` é alinhado a `64 B`, `18 × 32 B` em `32 B`).
+ */
+__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
+inline uint32_t executar_fatia_ponte_swiglu_avx512_e3(
+    const TarefaPonteSwiGLUCPUE3 &t, uint32_t q_ini, uint32_t q_fim) noexcept {
+  if (q_ini >= q_fim) return 0u;
+  constexpr uint32_t GRUPOS_GU = uint32_t(N_SHARED_GU_E3 / 8);
+  constexpr uint32_t GRUPOS_K_DN = uint32_t(K_SHARED_DN_E3 / 8);
+  constexpr uint32_t QUADS_K32_DN = GRUPOS_K_DN / 4u;
+  const size_t passo_b8_c = size_t(GRUPOS_GU) * 64u;
+  const size_t off_up = size_t(GRUPOS_K_DN) * 64u;
+  const Forma forma_dn{static_cast<int>(t.m_por_grupo), K_SHARED_DN_E3, N_SHARED_DN_E3, 64, 16, 128, 0};
+
+  alignas(64) uint8_t buf_576[576];
+  const __m512 um512 = _mm512_set1_ps(1.0f);
+  const __m512 zero512 = _mm512_setzero_ps();
+  const __m512i v255_512 = _mm512_set1_epi32(255);
+  const __m512i v7fff_512 = _mm512_set1_epi32(0x7FFF);
+  const __m512i v1_512 = _mm512_set1_epi32(1);
+  const __m256 um256 = _mm256_set1_ps(1.0f);
+  const __m256 zero256 = _mm256_setzero_ps();
+  const __m256i v255_256 = _mm256_set1_epi32(255);
+  const __m256i v7fff_256 = _mm256_set1_epi32(0x7FFF);
+  const __m256i v1_256 = _mm256_set1_epi32(1);
+  uint32_t erro_local = 0u;
+  uint32_t s_grp = 0u;
+  bool usou_nt = false;
+
+  for (uint32_t qchunk = q_ini; qchunk < q_fim; ++qchunk) {
+    while (s_grp + 1u < t.num_grupos && qchunk >= t.pref_q32[s_grp + 1u]) ++s_grp;
+    const uint32_t local_q = qchunk - t.pref_q32[s_grp];
+    const uint32_t b16 = local_q / QUADS_K32_DN;
+    const uint32_t gk0 = (local_q % QUADS_K32_DN) * 4u;
+    const uint32_t qtd = t.qtd_grp[s_grp];
+    const uint32_t base_r = b16 << 4;
+    const size_t base_b8_0 =
+        (static_cast<size_t>(s_grp) * static_cast<size_t>(t.m_por_grupo >> 3) + static_cast<size_t>(b16 << 1)) *
+            passo_b8_c +
+        static_cast<size_t>(gk0) * 64u;
+
+    for (uint32_t half = 0u; half < 2u; ++half) {
+      const uint16_t *const pg0 = t.c_gu + base_b8_0 + static_cast<size_t>(half) * passo_b8_c;
+      const uint16_t *const pu0 = pg0 + off_up;
+      for (uint32_t r8 = 0u; r8 < 8u; r8 += 2u) {
+        const uint32_t tl0 = (half << 3) + r8;
+        const uint32_t tl1 = tl0 + 1u;
+        const bool ok0 = (base_r + tl0 < qtd);
+        const bool ok1 = (base_r + tl1 < qtd);
+        if (!ok0) {
+          for (uint32_t gs = 0u; gs < 4u; ++gs) {
+            std::memset(&buf_576[(gs * 16u + tl0) * 9u], 0, 18u);
+          }
+          continue;
+        }
+        if (ok1) {
+          for (uint32_t gs = 0u; gs < 4u; ++gs) {
+            uint8_t *const sl0 = &buf_576[(gs * 16u + tl0) * 9u];
+            uint8_t *const sl1 = sl0 + 9u;
+            const __m256i g16 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(pg0 + gs * 64u + r8 * 8u));
+            const __m256i u16 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(pu0 + gs * 64u + r8 * 8u));
+            const __m512i g32 = _mm512_cvtepu16_epi32(g16);
+            const __m512i u32 = _mm512_cvtepu16_epi32(u16);
+            const __m512i eg = _mm512_and_si512(_mm512_srli_epi32(g32, 7), v255_512);
+            const __m512i eu = _mm512_and_si512(_mm512_srli_epi32(u32, 7), v255_512);
+            const __mmask16 nan_in = _mm512_cmpeq_epi32_mask(eg, v255_512) | _mm512_cmpeq_epi32_mask(eu, v255_512);
+            __m512 gv = _mm512_castsi512_ps(_mm512_slli_epi32(g32, 16));
+            __m512 uv = _mm512_castsi512_ps(_mm512_slli_epi32(u32, 16));
+            if (t.escala_gate != nullptr) {
+              const size_t col_gu = static_cast<size_t>(gk0 + gs) * 8u;
+              const __m256 eg8 = _mm256_loadu_ps(t.escala_gate + col_gu);
+              const __m256 eu8 = _mm256_loadu_ps(t.escala_up + col_gu);
+              gv = _mm512_mul_ps(gv, _mm512_insertf32x8(_mm512_castps256_ps512(eg8), eg8, 1));
+              uv = _mm512_mul_ps(uv, _mm512_insertf32x8(_mm512_castps256_ps512(eu8), eu8, 1));
+            }
+            const __m512 yv = _mm512_mul_ps(
+                _mm512_div_ps(gv, _mm512_add_ps(um512, exp512_swiglu_e3_ps(_mm512_sub_ps(zero512, gv)))), uv);
+            const __m512i yu = _mm512_castps_si512(yv);
+            const __m512i abs_yu = _mm512_and_si512(yu, _mm512_set1_epi32(0x7FFFFFFF));
+            const __mmask16 eh_nan_y = _mm512_cmpgt_epi32_mask(abs_yu, _mm512_set1_epi32(0x7F800000));
+            const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(yu, 16), v1_512);
+            const __m512i yb_rne = _mm512_srli_epi32(_mm512_add_epi32(yu, _mm512_add_epi32(v7fff_512, lsb)), 16);
+            const __m512i yb_nan = _mm512_or_si512(_mm512_srli_epi32(yu, 16), _mm512_set1_epi32(0x0040));
+            const __m512i yb = _mm512_and_si512(_mm512_mask_blend_epi32(eh_nan_y, yb_rne, yb_nan),
+                                                _mm512_set1_epi32(0xFFFF));
+            const __m512i ey = _mm512_and_si512(_mm512_srli_epi32(yb, 7), v255_512);
+            const __mmask16 nan_out = static_cast<__mmask16>(nan_in | _mm512_cmpeq_epi32_mask(ey, v255_512));
+
+            const __m256i ey0 = _mm512_castsi512_si256(ey);
+            const __m256i ey1 = _mm512_extracti32x8_epi32(ey, 1);
+            const __m128i e16_0 = _mm_packus_epi32(_mm256_castsi256_si128(ey0), _mm256_extracti128_si256(ey0, 1));
+            const __m128i e16_1 = _mm_packus_epi32(_mm256_castsi256_si128(ey1), _mm256_extracti128_si256(ey1, 1));
+            unsigned exp_max0 =
+                0xFFFFu ^ (static_cast<unsigned>(_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(e16_0, _mm_set1_epi16(-1))))) & 0xFFFFu);
+            unsigned exp_max1 =
+                0xFFFFu ^ (static_cast<unsigned>(_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(e16_1, _mm_set1_epi16(-1))))) & 0xFFFFu);
+            const __m512i v_exp01 = _mm512_inserti32x8(
+                _mm512_castsi256_si512(_mm256_set1_epi32(static_cast<int>(exp_max0))),
+                _mm256_set1_epi32(static_cast<int>(exp_max1)), 1);
+            __m512i assinado = computar_mantissa_bf16_avx512_e3(yb, v_exp01);
+            const __mmask16 ovf = _mm512_cmpgt_epi32_mask(assinado, _mm512_set1_epi32(127));
+            if (__builtin_expect(ovf != 0u, 0)) {
+              if ((ovf & 0x00FFu) != 0u && (nan_out & 0x00FFu) == 0u) ++exp_max0;
+              if ((ovf & 0xFF00u) != 0u && (nan_out & 0xFF00u) == 0u) ++exp_max1;
+              const __m512i v_exp_retry = _mm512_inserti32x8(
+                  _mm512_castsi256_si512(_mm256_set1_epi32(static_cast<int>(exp_max0))),
+                  _mm256_set1_epi32(static_cast<int>(exp_max1)), 1);
+              assinado = computar_mantissa_bf16_avx512_e3(yb, v_exp_retry);
+            }
+            const __m256i a0 = _mm512_castsi512_si256(assinado);
+            const __m256i a1 = _mm512_extracti32x8_epi32(assinado, 1);
+            if (__builtin_expect((nan_out & 0x00FFu) != 0u, 0)) {
+              erro_local |= 1u;
+              std::memset(sl0, 0, 9u);
+            } else if (__builtin_expect(exp_max0 >= 255u, 0)) {
+              erro_local |= 2u;
+              std::memset(sl0, 0, 9u);
+            } else {
+              const __m128i p16_0 = _mm_packs_epi32(_mm256_castsi256_si128(a0), _mm256_extracti128_si256(a0, 1));
+              const uint64_t p8_0 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_packs_epi16(p16_0, p16_0)));
+              sl0[0] = static_cast<uint8_t>(exp_max0);
+              std::memcpy(&sl0[1], &p8_0, 8u);
+            }
+            if (__builtin_expect((nan_out & 0xFF00u) != 0u, 0)) {
+              erro_local |= 1u;
+              std::memset(sl1, 0, 9u);
+            } else if (__builtin_expect(exp_max1 >= 255u, 0)) {
+              erro_local |= 2u;
+              std::memset(sl1, 0, 9u);
+            } else {
+              const __m128i p16_1 = _mm_packs_epi32(_mm256_castsi256_si128(a1), _mm256_extracti128_si256(a1, 1));
+              const uint64_t p8_1 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_packs_epi16(p16_1, p16_1)));
+              sl1[0] = static_cast<uint8_t>(exp_max1);
+              std::memcpy(&sl1[1], &p8_1, 8u);
+            }
+          }
+          continue;
+        }
+        // Cauda ímpar (`ok0 && !ok1`): zera `tl1` e processa `tl0` com paridade exata.
+        for (uint32_t gs = 0u; gs < 4u; ++gs) {
+          uint8_t *const sl0 = &buf_576[(gs * 16u + tl0) * 9u];
+          std::memset(sl0 + 9u, 0, 9u);
+          const __m128i g16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(pg0 + gs * 64u + r8 * 8u));
+          const __m128i u16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(pu0 + gs * 64u + r8 * 8u));
+          const __m256i g32 = _mm256_cvtepu16_epi32(g16);
+          const __m256i u32 = _mm256_cvtepu16_epi32(u16);
+          const __m256i eg = _mm256_and_si256(_mm256_srli_epi32(g32, 7), v255_256);
+          const __m256i eu = _mm256_and_si256(_mm256_srli_epi32(u32, 7), v255_256);
+          const __m256i nan_in = _mm256_or_si256(_mm256_cmpeq_epi32(eg, v255_256), _mm256_cmpeq_epi32(eu, v255_256));
+          if (__builtin_expect(_mm256_movemask_ps(_mm256_castsi256_ps(nan_in)) != 0, 0)) {
+            erro_local |= 1u;
+            std::memset(sl0, 0, 9u);
+            continue;
+          }
+          __m256 gv = _mm256_castsi256_ps(_mm256_slli_epi32(g32, 16));
+          __m256 uv = _mm256_castsi256_ps(_mm256_slli_epi32(u32, 16));
+          if (t.escala_gate != nullptr) {
+            const size_t col_gu = static_cast<size_t>(gk0 + gs) * 8u;
+            gv = _mm256_mul_ps(gv, _mm256_loadu_ps(t.escala_gate + col_gu));
+            uv = _mm256_mul_ps(uv, _mm256_loadu_ps(t.escala_up + col_gu));
+          }
+          const __m256 yv = _mm256_mul_ps(
+              _mm256_div_ps(gv, _mm256_add_ps(um256, exp256_swiglu_e3_ps(_mm256_sub_ps(zero256, gv)))), uv);
+          const __m256i yu = _mm256_castps_si256(yv);
+          const __m256i abs_yu = _mm256_and_si256(yu, _mm256_set1_epi32(0x7FFFFFFF));
+          const __m256i eh_nan_y = _mm256_cmpgt_epi32(abs_yu, _mm256_set1_epi32(0x7F800000));
+          const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(yu, 16), v1_256);
+          const __m256i yb_rne = _mm256_srli_epi32(_mm256_add_epi32(yu, _mm256_add_epi32(v7fff_256, lsb)), 16);
+          const __m256i yb_nan = _mm256_or_si256(_mm256_srli_epi32(yu, 16), _mm256_set1_epi32(0x0040));
+          const __m256i yb = _mm256_and_si256(_mm256_blendv_epi8(yb_rne, yb_nan, eh_nan_y), _mm256_set1_epi32(0xFFFF));
+          const __m256i ey = _mm256_and_si256(_mm256_srli_epi32(yb, 7), v255_256);
+          if (__builtin_expect(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(ey, v255_256))) != 0, 0)) {
+            erro_local |= 1u;
+            std::memset(sl0, 0, 9u);
+            continue;
+          }
+          const __m128i e16 = _mm_packus_epi32(_mm256_castsi256_si128(ey), _mm256_extracti128_si256(ey, 1));
+          const __m128i inv16 = _mm_xor_si128(e16, _mm_set1_epi16(-1));
+          unsigned exp_max = 0xFFFFu ^ (static_cast<unsigned>(_mm_cvtsi128_si32(_mm_minpos_epu16(inv16))) & 0xFFFFu);
+          __m256i assinado = computar_mantissa_bf16_avx2_e3(yb, _mm256_set1_epi32(static_cast<int>(exp_max)));
+          if (__builtin_expect(
+                  _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(assinado, _mm256_set1_epi32(127)))) != 0,
+                  0)) {
+            if (++exp_max == 255u) {
+              erro_local |= 2u;
+              std::memset(sl0, 0, 9u);
+              continue;
+            }
+            assinado = computar_mantissa_bf16_avx2_e3(yb, _mm256_set1_epi32(static_cast<int>(exp_max)));
+          }
+          const __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(assinado), _mm256_extracti128_si256(assinado, 1));
+          const uint64_t p8 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_packs_epi16(p16, p16)));
+          sl0[0] = static_cast<uint8_t>(exp_max);
+          std::memcpy(&sl0[1], &p8, 8u);
+        }
+      }
+    }
+
+    uint8_t *const dst_grp =
+        t.a_dn + static_cast<size_t>(s_grp) * static_cast<size_t>(t.m_por_grupo) * size_t(GRUPOS_K_DN) * 9u;
+    uint8_t *const dst_chunk = dst_grp + indice_A(static_cast<int>(base_r), static_cast<int>(gk0), forma_dn) * 9u;
+    if (__builtin_expect((reinterpret_cast<uintptr_t>(dst_chunk) & 63u) == 0u, 1)) {
+      const auto *src_z = reinterpret_cast<const __m512i *>(buf_576);
+      auto *dst_z = reinterpret_cast<__m512i *>(dst_chunk);
+      for (uint32_t v = 0u; v < 9u; ++v) {
+        _mm512_stream_si512(&dst_z[v], _mm512_load_si512(&src_z[v]));
+      }
+      usou_nt = true;
+    } else if (__builtin_expect((reinterpret_cast<uintptr_t>(dst_chunk) & 31u) == 0u, 1)) {
+      const auto *src_v = reinterpret_cast<const __m256i *>(buf_576);
+      auto *dst_v = reinterpret_cast<__m256i *>(dst_chunk);
+      for (uint32_t v = 0u; v < 18u; ++v) {
+        _mm256_stream_si256(&dst_v[v], _mm256_load_si256(&src_v[v]));
+      }
+      usou_nt = true;
+    } else {
+      std::memcpy(dst_chunk, buf_576, 576u);
+    }
+  }
+  if (usou_nt) _mm_sfence();
+  return erro_local;
+}
+#endif
 #endif
 
 /**
@@ -1108,11 +1630,15 @@ inline uint32_t executar_fatia_ponte_swiglu_avx2_e3(
  * `calcular_porta_expansao`.
  *
  * @llmdoc A thread 0 coordena o consumo FIFO de `fila_` e sincroniza as 3 threads auxiliares por geração atômica, com
- *   spin curto de `150 us` dentro de rajadas MoE e espera bloqueante `0% CPU` durante GDN/QSA e decode.
+ *   spin ativo de `1200 us` cobrindo integralmente os `450..700 us` de cada `gate_up` NPU sem cair em sleep do kernel
+ *   Windows durante a onda ativa do prefill, e adormecendo em `1,2 ms` ao término do prefill (`0% CPU` no decode). As
+ *   gravações de `576 B` (`9 × 64 B`) em `A_dn` usam escritas não-temporais `_mm256_stream_si256` seguidas de um único
+ *   `_mm_sfence()` por fatia, evitando poluição do L3 da CPU e snooping extra do DMA XDNA 2.
  */
 class PonteSwiGLUCPUAVX2E3 {
   static constexpr uint32_t NUM_FIOS = 4u;
   static constexpr uint32_t QUADS_K32_DN = uint32_t(K_SHARED_DN_E3 / 32);
+  static constexpr uint32_t DURACAO_SPIN_PONTE_US = 1200u;
 
   std::mutex mtx_;
   std::condition_variable cv_lider_;
@@ -1123,9 +1649,12 @@ class PonteSwiGLUCPUAVX2E3 {
   bool parar_ = false;
   bool cancelado_ = false;
   bool processando_ = false;
+  bool lider_dormindo_ = false;
+  uint32_t aux_dormindo_ = 0u;
 
   TarefaPonteSwiGLUCPUE3 atual_{};
   uint32_t total_q32_atual_ = 0u;
+  std::atomic<uint64_t> seq_submetida_{0ull};
   std::atomic<uint64_t> geracao_fios_{0ull};
   std::atomic<uint32_t> erro_atual_{0u};
   std::atomic<uint32_t> fios_prontos_{0u};
@@ -1133,12 +1662,22 @@ class PonteSwiGLUCPUAVX2E3 {
   std::thread fio_lider_;
   std::array<std::thread, NUM_FIOS - 1u> fios_aux_{};
 
+  /** Executa a partição `[q_ini, q_fim)` de `atual_` atribuída ao índice `idx_fio` (`0 .. NUM_FIOS - 1`).
+   * @param idx_fio índice da thread no pool (`0` = líder, `1..3` = auxiliares)
+   * @return void
+   * @llmdoc Acumula qualquer bit de erro numérico (`NaN`/`Inf` ou expoente `255`) atomicamente em `erro_atual_`. */
   void executar_fatia_indice(uint32_t idx_fio) noexcept {
     const uint32_t tot = total_q32_atual_;
     const uint32_t q_ini = static_cast<uint32_t>((uint64_t(tot) * idx_fio) / NUM_FIOS);
     const uint32_t q_fim = static_cast<uint32_t>((uint64_t(tot) * (idx_fio + 1u)) / NUM_FIOS);
 #if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
+#if !defined(_MSC_VER) || defined(__clang__)
+    static const bool usar_avx512 = host_suporta_avx512_ponte_e3();
+    const uint32_t err = usar_avx512 ? executar_fatia_ponte_swiglu_avx512_e3(atual_, q_ini, q_fim)
+                                     : executar_fatia_ponte_swiglu_avx2_e3(atual_, q_ini, q_fim);
+#else
     const uint32_t err = executar_fatia_ponte_swiglu_avx2_e3(atual_, q_ini, q_fim);
+#endif
     if (err != 0u) erro_atual_.fetch_or(err, std::memory_order_relaxed);
 #else
     (void)q_ini;
@@ -1147,6 +1686,10 @@ class PonteSwiGLUCPUAVX2E3 {
 #endif
   }
 
+  /** Laço persistente de uma thread auxiliar (`1 .. NUM_FIOS - 1`) sincronizada por `geracao_fios_`.
+   * @param idx_fio índice da thread auxiliar (`1..3`)
+   * @return void
+   * @llmdoc Permanece em spin por `DURACAO_SPIN_PONTE_US` dentro de rajadas MoE antes de dormir em `cv_fios_`. */
   void laco_auxiliar(uint32_t idx_fio) noexcept {
     uint64_t minha_ger = 0ull;
     for (;;) {
@@ -1154,7 +1697,7 @@ class PonteSwiGLUCPUAVX2E3 {
       if (ger == minha_ger && !parar_fios_.load(std::memory_order_acquire)) {
         const auto t0 = std::chrono::steady_clock::now();
         while (ger == minha_ger && !parar_fios_.load(std::memory_order_acquire) &&
-               std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(150)) {
+               std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(DURACAO_SPIN_PONTE_US)) {
 #if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
           _mm_pause();
 #endif
@@ -1162,10 +1705,15 @@ class PonteSwiGLUCPUAVX2E3 {
         }
         if (ger == minha_ger && !parar_fios_.load(std::memory_order_acquire)) {
           std::unique_lock<std::mutex> lk(mtx_);
-          cv_fios_.wait(lk, [&] {
-            return geracao_fios_.load(std::memory_order_acquire) != minha_ger ||
-                   parar_fios_.load(std::memory_order_acquire);
-          });
+          if (geracao_fios_.load(std::memory_order_acquire) == minha_ger &&
+              !parar_fios_.load(std::memory_order_acquire)) {
+            ++aux_dormindo_;
+            cv_fios_.wait(lk, [&] {
+              return geracao_fios_.load(std::memory_order_acquire) != minha_ger ||
+                     parar_fios_.load(std::memory_order_acquire);
+            });
+            --aux_dormindo_;
+          }
           ger = geracao_fios_.load(std::memory_order_acquire);
         }
       }
@@ -1177,10 +1725,32 @@ class PonteSwiGLUCPUAVX2E3 {
     }
   }
 
+  /** Laço persistente da thread líder (`0`), que retira tarefas FIFO de `fila_`, dispara as threads auxiliares,
+   * processa a fatia `0` e publica `seq_a_dn_pronto`.
+   * @return void
+   * @llmdoc Faz spin de `DURACAO_SPIN_PONTE_US` sobre `seq_submetida_` entre `GU`s consecutivos e só chama
+   *   `cv_fios_.notify_all()` quando há auxiliares bloqueadas em `cv_fios_`. */
   void laco_lider() noexcept {
     std::unique_lock<std::mutex> lk(mtx_);
     for (;;) {
-      cv_lider_.wait(lk, [&] { return !fila_.empty() || parar_; });
+      if (fila_.empty() && !parar_) {
+        const uint64_t seq_esp = seq_submetida_.load(std::memory_order_relaxed);
+        lk.unlock();
+        const auto t0 = std::chrono::steady_clock::now();
+        while (seq_submetida_.load(std::memory_order_acquire) == seq_esp &&
+               !parar_fios_.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(DURACAO_SPIN_PONTE_US)) {
+#if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
+          _mm_pause();
+#endif
+        }
+        lk.lock();
+        if (fila_.empty() && !parar_) {
+          lider_dormindo_ = true;
+          cv_lider_.wait(lk, [&] { return !fila_.empty() || parar_; });
+          lider_dormindo_ = false;
+        }
+      }
       if (parar_ && fila_.empty()) return;
       atual_ = fila_.front();
       fila_.pop_front();
@@ -1189,13 +1759,15 @@ class PonteSwiGLUCPUAVX2E3 {
       erro_atual_.store(0u, std::memory_order_relaxed);
       fios_prontos_.store(0u, std::memory_order_relaxed);
       const uint32_t tot_lote = total_q32_atual_;
+      bool acordar_aux = false;
       if (tot_lote > 0u) {
         geracao_fios_.fetch_add(1ull, std::memory_order_release);
+        acordar_aux = (aux_dormindo_ > 0u);
       }
       lk.unlock();
 
       if (tot_lote > 0u) {
-        cv_fios_.notify_all();
+        if (acordar_aux) cv_fios_.notify_all();
         executar_fatia_indice(0u);
         while (fios_prontos_.load(std::memory_order_acquire) < (NUM_FIOS - 1u)) {
 #if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
@@ -1230,13 +1802,18 @@ public:
   ~PonteSwiGLUCPUAVX2E3() { fechar(); }
 
   /** Inicia as 4 threads persistentes do pool CPU AVX2, desfazendo criações parciais se `std::thread` lançar.
-   * @return void */
+   * @return void
+   * @throws std::system_error falha de criação de thread do sistema operacional
+   * @llmdoc Idempotente quando já iniciada; em exceção faz `join` de todas as threads já criadas. */
   void iniciar() {
     std::unique_lock<std::mutex> lk(mtx_);
     if (iniciada_) return;
     parar_ = false;
     cancelado_ = false;
     processando_ = false;
+    lider_dormindo_ = false;
+    aux_dormindo_ = 0u;
+    seq_submetida_.store(0ull, std::memory_order_relaxed);
     geracao_fios_.store(0ull, std::memory_order_relaxed);
     parar_fios_.store(false, std::memory_order_relaxed);
     try {
@@ -1256,6 +1833,8 @@ public:
       }
       lk.lock();
       parar_ = false;
+      lider_dormindo_ = false;
+      aux_dormindo_ = 0u;
       parar_fios_.store(false, std::memory_order_relaxed);
       throw;
     }
@@ -1271,7 +1850,9 @@ public:
    * @param seq sequência do macro-slot
    * @param escala_gate escala host FP32 `[MOE_INTERMEDIARIO]` de `shared_gate_proj` (v2 INT8) ou `nullptr` (v1 MXFP4)
    * @param escala_up escala host FP32 `[MOE_INTERMEDIARIO]` de `shared_up_proj` (v2 INT8) ou `nullptr` (v1 MXFP4)
-   * @return void */
+   * @return void
+   * @throws std::logic_error se a ponte não estiver iniciada ou estiver em encerramento
+   * @llmdoc Só invoca `cv_lider_.notify_one()` quando `fio_lider_` está bloqueada em `cv_lider_`. */
   void submeter_shared(const uint16_t *c_gu, uint8_t *a_dn, uint32_t linhas,
                        uint32_t *ptr_erro_preparo, uint64_t *ptr_seq_a_dn_pronto, uint64_t seq,
                        const float *escala_gate = nullptr, const float *escala_up = nullptr) {
@@ -1288,13 +1869,16 @@ public:
     t.ptr_erro_preparo = ptr_erro_preparo;
     t.ptr_seq_a_dn_pronto = ptr_seq_a_dn_pronto;
     t.seq = seq;
+    bool acordar = false;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       if (!iniciada_ || parar_) throw std::logic_error("E3 CPU AVX2 SwiGLU bridge unavailable");
       cancelado_ = false;
       fila_.push_back(t);
+      seq_submetida_.fetch_add(1ull, std::memory_order_release);
+      acordar = lider_dormindo_;
     }
-    cv_lider_.notify_one();
+    if (acordar) cv_lider_.notify_one();
   }
 
   /** Submete um lote agrupado `moe_G8` (`8 × M_tile`) para conversão assíncrona `C_roti_gu -> A_roti_dn`.
@@ -1305,7 +1889,9 @@ public:
    * @param ptr_erro_preparo latch de erro na caixa coerente
    * @param ptr_seq_a_dn_pronto sequência publicada ao concluir
    * @param seq sequência do lote
-   * @return void */
+   * @return void
+   * @throws std::logic_error se a ponte não estiver iniciada ou estiver em encerramento
+   * @llmdoc Compacta em `pref_q32` apenas os blocos de `16` linhas efetivamente ocupados por especialista. */
   void submeter_roti(const uint16_t *c_gu, uint8_t *a_dn, uint32_t m_tile, const uint16_t (&qtd_slot)[8],
                      uint32_t *ptr_erro_preparo, uint64_t *ptr_seq_a_dn_pronto, uint64_t seq) {
     TarefaPonteSwiGLUCPUE3 t{};
@@ -1324,17 +1910,21 @@ public:
     t.ptr_erro_preparo = ptr_erro_preparo;
     t.ptr_seq_a_dn_pronto = ptr_seq_a_dn_pronto;
     t.seq = seq;
+    bool acordar = false;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       if (!iniciada_ || parar_) throw std::logic_error("E3 CPU AVX2 SwiGLU bridge unavailable");
       cancelado_ = false;
       fila_.push_back(t);
+      seq_submetida_.fetch_add(1ull, std::memory_order_release);
+      acordar = lider_dormindo_;
     }
-    cv_lider_.notify_one();
+    if (acordar) cv_lider_.notify_one();
   }
 
   /** Descarta tarefas pendentes em caso de aborto/erro e aguarda a conclusão de qualquer fatia AVX2 em voo.
-   * @return void */
+   * @return void
+   * @llmdoc Impede publicação tardia de `seq_a_dn_pronto` sobre caixas já desbloqueadas por aborto. */
   void drenar_e_limpar() noexcept {
     std::unique_lock<std::mutex> lk(mtx_);
     if (!iniciada_) return;
@@ -1345,7 +1935,8 @@ public:
   }
 
   /** Drena e encerra com `join` todas as 4 threads persistentes antes de liberar BOs ou caixas coerentes.
-   * @return void */
+   * @return void
+   * @llmdoc Sinaliza `parar_` e `parar_fios_` simultaneamente após o dreno para interromper spins imediatamente. */
   void fechar() noexcept {
     {
       std::unique_lock<std::mutex> lk(mtx_);
@@ -1354,14 +1945,11 @@ public:
       fila_.clear();
       cv_dreno_.wait(lk, [&] { return fila_.empty() && !processando_; });
       parar_ = true;
-    }
-    cv_lider_.notify_all();
-    if (fio_lider_.joinable()) fio_lider_.join();
-    {
-      std::lock_guard<std::mutex> lk(mtx_);
       parar_fios_.store(true, std::memory_order_release);
     }
+    cv_lider_.notify_all();
     cv_fios_.notify_all();
+    if (fio_lider_.joinable()) fio_lider_.join();
     for (auto &f : fios_aux_) {
       if (f.joinable()) f.join();
     }
@@ -1369,6 +1957,8 @@ public:
     iniciada_ = false;
     parar_ = false;
     cancelado_ = false;
+    lider_dormindo_ = false;
+    aux_dormindo_ = 0u;
   }
 };
 

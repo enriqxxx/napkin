@@ -8,8 +8,8 @@ Responsabilidades:
   é mesmo o motor em lote com a capacidade pedida (`conferir_prontidao_lote`), antes de qualquer linha: uma linha
   multiplexada enviada a um motor fora do lote (sem `serve_lote`) derruba a troca e contamina o residente. O lote de
   uma vaga (`serve_lote=1`, o perfil de uma vaga do modo `-fast`) fala o mesmo protocolo, com a vaga 0 só.
-- Ler e conferir cada resposta (`ler_argmax`, `ler_argmax_logprobs`, `ler_entrada`, `ler_aceitos_lote`, `ler_fim`), recusando com
-  `ErroProtocoloLote` tudo que sair do contrato.
+- Ler e conferir cada resposta (`ler_argmax`, `ler_argmax_logprobs`, `ler_entrada`, `ler_aceitos_lote`,
+  `ler_aceitos_e_propostos_lote`, `ler_fim`), recusando com `ErroProtocoloLote` tudo que sair do contrato.
 
 Contrato proposto à frente D15 (lote 2 justaposto, dona do protocolo do residente). `<s>` é a vaga da sequência no
 lote, de 0 a N-1; cada vaga corresponde ao prefixo `lote<s>.` dos programas justapostos:
@@ -38,10 +38,12 @@ lote, de 0 a N-1; cada vaga corresponde ao prefixo `lote<s>.` dos programas just
   ` logprobs=<id>:<lp>,<id1>:<lp1>,...`, com o token devolvido e os `<k>` mais prováveis em ordem decrescente, sem
   temperatura nem cortes (`ler_argmax_logprobs`). O `mtp_lote` não devolve logits: a sequência gera por `passo`.
 - `mtp_lote <s> <ancora> <posicao> <limite> [<s> <ancora> <posicao> <limite> ...]` ->
-  `aceitos_lote <s> <n> <id0> ... <idn-1> [<s> <n> ...]`: um passo de decode MTP para as sequências listadas (vagas
-  distintas, todas com o prompt já consumido), num lançamento só. A resposta traz as sequências na mesma ordem do
-  pedido. Cada entrada tem a semântica do `mtp <ancora> <posicao> <limite>` de lote 1 e TEM de dar os mesmos tokens
-  que ele daria: é a regra de bits iguais por sequência.
+  `aceitos_lote <s> <n> <id0> ... <idn-1> [<s> <n> ...] [propostos=<p0>,<p1>,...]`: um passo de decode MTP para as
+  sequências listadas (vagas distintas, todas com o prompt já consumido), num lançamento só. A resposta traz as
+  sequências na mesma ordem do pedido, podendo anexar opcionalmente ` propostos=<p0>,<p1>,...` com o número exato de
+  drafts propostos por vaga naquele passo (ex.: `7` em `T = 8` e `0` em cooldown `T = 1` no Glimmer). Cada entrada tem
+  a semântica do `mtp <ancora> <posicao> <limite>` de lote 1 e TEM de dar os mesmos tokens que ele daria: é a regra de
+  bits iguais por sequência.
 - `fim <s>` -> `fim <s>`: encerra a sequência, zera o estado dela e libera a vaga. Só depois do prompt inteiro
   consumido nos motores v1 sem `fim_parcial=1` (a D15 responde `recusado_seq <s> fim antes de consumir o prompt`);
   motores que publicam `fim_parcial=1` na prontidão (como o Mistral 5 Nano) aceitam `fim <s>` durante a leitura para
@@ -105,7 +107,9 @@ OPCAO_LOTE = "serve_lote"
 ROTA_LOTE_NPU = "NPU_entrada"
 """Rota da troca em lote com a NPU no prefill de todas as vagas (NPU-LOTE-B4): a sessão E3 única do HOST, com a projeção
 de entrada da GDN da camada 0 na NPU; as opções da rota NPU ficam no argv e são obrigatórias."""
-ROTAS_LOTE = (ROTA_LOTE_NPU,)
+ROTA_LOTE_GPU = "padrao"
+"""Rota da troca em lote 100% GPU (`--no-npu` ou fallback automático BIOS/FCLK): exige `prefill_NPU=nao` sem abrir XRT/amdxdna."""
+ROTAS_LOTE = (ROTA_LOTE_NPU, ROTA_LOTE_GPU)
 """Rotas aceitas na configuração do lote (`lote_rota`)."""
 OPCOES_ROTA_NPU = ("prefill_NPU", "prefill_NPU_camadas", "prefill_NPU_diretorio")
 """Opções obrigatórias da rota NPU do prefill. Os valores são conferidos pelo HOST (`prefill_NPU=entrada` e lista CSV de camadas GDN em
@@ -230,12 +234,19 @@ def argv_troca_lote(argv: list[str], capacidade: int, rota: str, pedaco: int | N
             if chave not in OPCOES_ROTA_NPU and chave not in OPCOES_ROTA_NPU_OPCIONAIS:
                 raise ValueError("NPU route option outside the known list: %s" % chave)
         opcoes[chave] = valor
-    faltantes = [chave for chave in OPCOES_ROTA_NPU if not opcoes.get(chave)]
-    if faltantes:
-        raise ValueError("route %s requires %s in the base argv" % (ROTA_LOTE_NPU, ", ".join(faltantes)))
-    if opcoes["prefill_NPU"] != "entrada":
-        raise ValueError("all models require prefill_NPU=entrada")
-    _validar_opcoes_opcionais_npu(opcoes)
+    if rota == ROTA_LOTE_GPU:
+        if opcoes.get("prefill_NPU") != "nao":
+            raise ValueError("route %s requires prefill_NPU=nao in the base argv" % ROTA_LOTE_GPU)
+        extras_npu = [k for k in opcoes if k.startswith("prefill_NPU_")]
+        if extras_npu:
+            raise ValueError("route %s forbids NPU options (%s)" % (ROTA_LOTE_GPU, ", ".join(sorted(extras_npu))))
+    else:
+        faltantes = [chave for chave in OPCOES_ROTA_NPU if not opcoes.get(chave)]
+        if faltantes:
+            raise ValueError("route %s requires %s in the base argv" % (ROTA_LOTE_NPU, ", ".join(faltantes)))
+        if opcoes["prefill_NPU"] != "entrada":
+            raise ValueError("route %s requires prefill_NPU=entrada" % ROTA_LOTE_NPU)
+        _validar_opcoes_opcionais_npu(opcoes)
     extras = []
     if pedaco is not None:
         if "prefill_pedaco_M8B" in opcoes:
@@ -759,19 +770,27 @@ def ler_argmax_logprobs(resposta: str, vaga: int, vocabulario: int | None, quant
     return token, itens
 
 
-def ler_aceitos_lote(resposta: str, entradas: list[tuple[int, int, int, int]]) -> list[list[int]]:
-    """Confere `aceitos_lote` contra as entradas pedidas e devolve os tokens de cada uma.
+def ler_aceitos_e_propostos_lote(
+    resposta: str,
+    entradas: list[tuple[int, int, int, int]],
+) -> tuple[list[list[int]], list[int] | None]:
+    """Confere `aceitos_lote` (com sufixo opcional ` propostos=<p0>,<p1>,...`) contra as entradas pedidas.
 
-    @param resposta resposta do motor.
-    @param entradas as mesmas (vaga, ancora, posicao, limite) do pedido.
-    @return list[list[int]] tokens comprometidos de cada entrada, na ordem do pedido (de 1 a `limite` cada).
-    @throws RecusaLinha `recusado <motivo>` (linha recusada inteira, nenhuma vaga executou); ErroProtocoloLote
-            resposta fora do contrato: palavra-chave, ordem das vagas, contagem fora de 1..limite, campos sobrando ou
-            `recusado_seq`.
-    @llmdoc Cada lista tem a semântica da resposta `aceitos <n> ...` do lote 1.
+    @param resposta resposta do motor, sem espaços nas pontas.
+    @param entradas as mesmas `(vaga, ancora, posicao, limite)` do pedido.
+    @return tuple[list[list[int]], list[int] | None] `(saida, propostos)` onde `saida` contém os tokens comprometidos de
+            cada entrada na ordem do pedido (`1..limite` cada) e `propostos` é a lista de inteiros `p_i` de
+            ` propostos=<p0>,<p1>,...` (ou `None` quando o motor não enviou o sufixo).
+    @throws RecusaLinha `recusado <motivo>` (linha recusada inteira, nenhuma vaga executou); ErroProtocoloLote resposta
+            fora do contrato: palavra-chave, ordem das vagas, contagem fora de `1..limite`, campos sobrando,
+            `recusado_seq`, ou sufixo `propostos=` malformado / com contagem diferente de `len(entradas)` / fora de
+            `[(len(saida[i]) - 1), max(0, limite - 1)]`.
+    @llmdoc Motores que modulam dinamicamente o comprimento de rascunho por vaga (ex.: `T = 8` vs cooldown `T = 1` no
+            Muse Glimmer 1.5) reportam `propostos=` para que a taxa `mtp_acceptance` reflita os drafts reais.
     """
     conferir_recusas(resposta, None)
-    partes = resposta.split()
+    cabeca, separador, campo_prop = resposta.partition(" propostos=")
+    partes = cabeca.split()
     if not partes or partes[0] != "aceitos_lote":
         raise ErroProtocoloLote("out-of-protocol response to mtp_lote: %r" % resposta)
     numeros = _inteiros(partes[1:], resposta)
@@ -786,7 +805,36 @@ def ler_aceitos_lote(resposta: str, entradas: list[tuple[int, int, int, int]]) -
         i += 2 + n
     if i != len(numeros):
         raise ErroProtocoloLote("aceitos_lote with leftover fields: %r" % resposta)
-    return saida
+    if not separador:
+        return saida, None
+    partes_prop = campo_prop.split(",")
+    if len(partes_prop) != len(entradas):
+        raise ErroProtocoloLote("aceitos_lote propostos count differs from request entries: %r" % resposta)
+    propostos = _inteiros(partes_prop, resposta)
+    for idx, (tokens_seq, (_vaga, _ancora, _posicao, limite), prop) in enumerate(zip(saida, entradas, propostos)):
+        min_prop = len(tokens_seq) - 1
+        max_prop = max(0, limite - 1)
+        if not (min_prop <= prop <= max_prop):
+            raise ErroProtocoloLote(
+                "aceitos_lote propostos[%d]=%d outside [%d, %d]: %r"
+                % (idx, prop, min_prop, max_prop, resposta)
+            )
+    return saida, propostos
+
+
+def ler_aceitos_lote(resposta: str, entradas: list[tuple[int, int, int, int]]) -> list[list[int]]:
+    """Confere `aceitos_lote` contra as entradas pedidas e devolve os tokens de cada uma.
+
+    @param resposta resposta do motor.
+    @param entradas as mesmas (vaga, ancora, posicao, limite) do pedido.
+    @return list[list[int]] tokens comprometidos de cada entrada, na ordem do pedido (de 1 a `limite` cada).
+    @throws RecusaLinha `recusado <motivo>` (linha recusada inteira, nenhuma vaga executou); ErroProtocoloLote
+            resposta fora do contrato: palavra-chave, ordem das vagas, contagem fora de 1..limite, campos sobrando,
+            `propostos=` inválido ou `recusado_seq`.
+    @llmdoc Cada lista tem a semântica da resposta `aceitos <n> ...` do lote 1. Delega integralmente a
+            `ler_aceitos_e_propostos_lote` para preservar compatibilidade com chamadores existentes.
+    """
+    return ler_aceitos_e_propostos_lote(resposta, entradas)[0]
 
 
 def ler_fim(resposta: str, vaga: int) -> None:

@@ -3,7 +3,8 @@
 Responsabilidades:
 - Ler e conferir o `napkin-import.json` da pasta de pesos de uma variante, que é o registro dela;
 - Listar as variantes da raiz dos pesos como entradas no formato do catálogo;
-- Dizer de qual modelo do catálogo vem o motor de uma entrada.
+- Dizer de qual modelo do catálogo vem o motor de uma entrada;
+- Gravar para o servidor as que ele pode oferecer, no arquivo que ele relê quando muda (`escrever_variantes`).
 
 @package napkin.variantes
 @llmdoc Não há lista de variantes em outro lugar: a pasta `<raiz dos pesos>/<id>` com o manifesto é a variante, e apagar a
@@ -23,6 +24,10 @@ FORMATO_MANIFESTO = "napkin-import-1"
 """Valor de `formato` do manifesto."""
 SUFIXO_EM_ANDAMENTO = ".importing"
 """Sufixo da pasta de uma importação que ainda não terminou."""
+VARIAVEL_CATALOGO = "NAPKIN_CATALOG_PATH"
+"""Variável de ambiente com o caminho das variantes oferecidas, lida pelo servidor (`catalogo_modelos`)."""
+CAMINHO_OFERECIDAS = Path(__file__).resolve().parent.parent / "dados" / "motor" / "variantes-importadas.json"
+"""Variantes que o servidor oferece, regravadas pelo `napkin serve` e pelo `napkin import`."""
 RE_ID = re.compile(r"(?!(con|prn|aux|nul|com\d|lpt\d)(\.|$))[a-z0-9]([a-z0-9._-]{0,78}[a-z0-9_-])?")
 """Id de uma variante: também é nome de pasta e parte do código de uma produção (`<id>:<modo>:<perfil>`). O Windows tira o ponto
 final do nome de uma pasta e reserva nomes como `con`."""
@@ -106,3 +111,23 @@ def id_motor(modelo: dict) -> str:
     @return str `base` da variante, ou o próprio id.
     """
     return modelo.get("base") or modelo["id"]
+
+
+def escrever_variantes() -> Path:
+    """Grava as variantes importadas que o servidor oferece, no arquivo que ele relê quando muda.
+
+    @return Path CAMINHO_OFERECIDAS.
+    @llmdoc Entra a variante com os pesos na pasta de pesos e o motor do modelo base instalado completo.
+    """
+    from . import cli, pacote
+    raiz_pesos = cli.pasta_pesos_raiz()
+    oferecidas = []
+    for modelo in cli.todos_modelos():
+        motor_id = id_motor(modelo)
+        if (not modelo.get("base") or not (raiz_pesos / modelo["id"]).is_dir() or not pacote.caminho_molde(motor_id).is_file()
+                or pacote.conferir_pacote(pacote.molde_do_modelo(modelo), cli.PASTA_KERNELS_PADRAO / motor_id)):
+            continue
+        oferecidas.append({"id": modelo["id"], "api_id": modelo["api_id"], "base": motor_id,
+                           "pasta": str(raiz_pesos / modelo["id"])})
+    pacote.gravar_json(CAMINHO_OFERECIDAS, {"variantes": oferecidas})
+    return CAMINHO_OFERECIDAS

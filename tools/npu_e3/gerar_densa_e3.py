@@ -25,7 +25,7 @@ Responsabilidades:
     128 é recusado. No modo `--universal-rtp --residente-b`, gera e verifica os
     contratos MemTile-residentes `densa_*_lr_urtp.e3` (`plano_densas_lr_urtp.json`)
     carregados por `montador_e3.hip.h` para `entrada_GDN/QSA`, `saida_metade_K`
-    (`2 × K=2048` no Qwen4 ou `3 × K=2048` no Flash-Next, `N=2048`/`1024`) e
+    (`2 × K=2048` no Qwen4 ou `2 × K=3072` no Flash-Next, `N=2048`/`3072`/`1024`) e
     `shared_gate_up` compartilhando um único `.xclbin`.
 """
 import argparse
@@ -89,7 +89,7 @@ def montar_projecoes():
     indexador, cabeca_indexador = d("INDEXADOR_CABECAS"), d("INDEXADOR_DIM_CABECA")
     inter_moe = d("MOE_INTERMEDIARIO")
     saida_k = d("SAIDA_MISTURADOR")
-    fatia_k_saida = 2048 if (saida_k % 2048 == 0) else (saida_k // 2)
+    fatia_k_saida = 3072 if (saida_k % 3072 == 0) else (2048 if (saida_k % 2048 == 0) else (saida_k // 2))
     fatias_saida = saida_k // fatia_k_saida
     canais_qsa_cauda = 2048 if oculto > 2048 else 1024
     return {

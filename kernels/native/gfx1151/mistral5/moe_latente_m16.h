@@ -123,7 +123,9 @@ __device__ __forceinline__ float dot32_mxfp4_f16_fast(const uint4& pk4, const ui
  *
  * @param w4 16 bytes `int8_t` empacotados
  * @param x2_f16 ponteiro alinhado a 16 bytes para 16 ativações FP16 (`8` pares `meio2_m5`)
- * @return float produto escalar exato em FP32
+ * @return float produto escalar exato em FP32 (`0 ULP`)
+ * @llmdoc Converte cada quarteto `int8_t` diretamente em dois pares FP16 exatos (`[-128, 127]`) sem manter arranjo
+ *   intermediário de 8 `meio2_m5` vivo em VGPRs, acumulando em duas cadeias `v_dot2_f32_f16` independentes (`a0 + a1`).
  */
 __device__ __forceinline__ float dot16_int8_f16_fast(const uint4& w4, const uint4* __restrict__ x2_f16) {
     const uint32_t ws[4] = {w4.x, w4.y, w4.z, w4.w};
@@ -290,6 +292,7 @@ __device__ __forceinline__ void projetar_w1_decode_m5(const uint16_t* __restrict
     const auto pf = ::mxfp4_delta_e8m0::preparar_onda32_lote_delta_e8m0<SB_W1, 3>(w1_delta_smem, w32_0);
     uint32_t esc_w[3];
     pf.decodificar_todos(w1_delta_smem, w32_0, lane, esc_w);
+    const uint32_t esc_pack = (esc_w[0] & 0xFFu) | ((esc_w[1] & 0xFFu) << 8) | ((esc_w[2] & 0xFFu) << 16);
 
     #pragma unroll
     for (uint32_t c = 0u; c < uint32_t(TM); ++c) {
@@ -306,10 +309,8 @@ __device__ __forceinline__ void projetar_w1_decode_m5(const uint16_t* __restrict
         const uint32_t pos_rel = linha_local * 24u + k * 8u + g_lane;
         const uint32_t idx_w = pos_rel >> 5;
         const int src_lane = int(pos_rel & 31u);
-        const uint32_t e0 = uint32_t(__shfl(int(esc_w[0]), src_lane, 32));
-        const uint32_t e1 = uint32_t(__shfl(int(esc_w[1]), src_lane, 32));
-        const uint32_t e2 = uint32_t(__shfl(int(esc_w[2]), src_lane, 32));
-        const float esc = decodificar_e8m0_f16_escala(uint8_t((idx_w == 0u) ? e0 : ((idx_w == 1u) ? e1 : e2)));
+        const uint32_t e_shfl = uint32_t(__shfl(int(esc_pack), src_lane, 32));
+        const float esc = decodificar_e8m0_f16_escala(uint8_t(e_shfl >> (idx_w * 8u)));
         #pragma unroll
         for (uint32_t c = 0u; c < uint32_t(TM); ++c) {
             if (c < cnt) {
@@ -352,12 +353,33 @@ __device__ __forceinline__ uint3 carregar_coluna_nt_m5(const void* p) {
     return make_uint3(v[0], v[1], v[2]);
 }
 
+/**
+ * Carga de 96 bits para uma fatia de 24 linhas de uma coluna de `w2`, cacheável em L2/MALL (para verify `M = 2..4`, onde
+ * tokens vizinhos compartilham `55%–70%` dos experts) ou não-temporal (`M = 1`, sem repetição intra-passo).
+ *
+ * @tparam CACHEAR_W verdadeiro para carga cacheável L2/MALL (`M >= 2`); falso para `carregar_coluna_nt_m5` (`M = 1`)
+ * @param p endereço alinhado a 4 bytes
+ * @return uint3 12 bytes carregados
+ */
+template <bool CACHEAR_W>
+__device__ __forceinline__ uint3 carregar_coluna_m5(const void* p) {
+    if constexpr (CACHEAR_W) {
+        typedef uint32_t palavra3 __attribute__((ext_vector_type(3), aligned(4)));
+        const palavra3 v = *reinterpret_cast<const palavra3*>(p);
+        return make_uint3(v[0], v[1], v[2]);
+    } else {
+        return carregar_coluna_nt_m5(p);
+    }
+}
+
 constexpr uint32_t MOE_W2_PARTES = 4u;         ///< grupos de trabalho por par (token, slot) no decode, cada um com uma faixa de colunas
 constexpr uint32_t MOE_W2_COLUNAS_ONDA = uint32_t(dimensoes_mistral5::MOE_INTERMEDIARIO) / (MOE_W2_PARTES * 8u);  ///< colunas por onda
 
 /**
  * Projeção `w2` do Latent MoE no decode, para qualquer `M`, lendo só as colunas cuja entrada não é zero.
  *
+ * @tparam CACHEAR_W verdadeiro no verify e passo conjunto `M = 2..16` para reter colunas/escalas de experts compartilhados
+ *   entre tokens na L2/MALL (`<< 32 MiB`); falso em `M = 1` (não-temporal)
  * @param h_in `[M, 10, 4096]` BF16 saída de `w1`
  * @param w2_dados `[512, 4096, 384]` U8 pesos MXFP4 por coluna
  * @param w2_escalas `[512, 128, 384]` U8 expoentes de 4 bits por coluna, seguidos de `[512, 128]` U8 bases por bloco
@@ -371,6 +393,7 @@ constexpr uint32_t MOE_W2_COLUNAS_ONDA = uint32_t(dimensoes_mistral5::MOE_INTERM
  *   e `M = 2..4` dão o mesmo resultado. O peso FP16 sai de `v_perm_b32` como `E2M1 * 2^-14` e a multiplicação pela escala
  *   `2^nibble` é exata; a base do bloco entra na ativação, também como potência de 2.
  */
+template <bool CACHEAR_W = false>
 __global__ __launch_bounds__(256, 4)
 void moe_latente_w2_esparso_m5(
     const uint16_t* __restrict__ h_in,
@@ -405,7 +428,7 @@ void moe_latente_w2_esparso_m5(
     uint3 nib[BLOCOS];
     const uint8_t* esc_lin = w2_escalas + uint64_t(exp_id) * MOE_W2_BYTES_ESC_EXPERT + lane * 12u;
     #pragma unroll
-    for (uint32_t g = 0u; g < BLOCOS; ++g) nib[g] = carregar_coluna_nt_m5(esc_lin + (col0 / 32u + g) * MOE_W2_BYTES_COLUNA);
+    for (uint32_t g = 0u; g < BLOCOS; ++g) nib[g] = carregar_coluna_m5<CACHEAR_W>(esc_lin + (col0 / 32u + g) * MOE_W2_BYTES_COLUNA);
     const uint32_t* bases = reinterpret_cast<const uint32_t*>(w2_escalas + uint64_t(EXPERTS) * MOE_W2_BYTES_ESC_EXPERT +
                                                               exp_id * uint32_t(MOE_W2_GRUPOS_K) + col0 / 32u);
     static_assert(BLOCOS % 4u == 0u, "block bases are read as whole words");
@@ -454,7 +477,7 @@ void moe_latente_w2_esparso_m5(
             for (uint32_t i = 1u; i < BLOCOS / 4u; ++i) base = (bloco_pedido / 4u == i) ? base4[i] : base;
             base = (base >> ((bloco_pedido & 3u) * 8u)) & 0xFFu;
             c[q] = {bloco_pedido, __uint_as_float((b >= 16u) ? (hv & 0xFFFF0000u) : (hv << 16)) * __uint_as_float((base + 14u) << 23)};
-            w[q] = carregar_coluna_nt_m5(w_lin + (bloco_pedido * 32u + 2u * (b & 15u) + (b >> 4)) * MOE_W2_BYTES_COLUNA);
+            w[q] = carregar_coluna_m5<CACHEAR_W>(w_lin + (bloco_pedido * 32u + 2u * (b & 15u) + (b >> 4)) * MOE_W2_BYTES_COLUNA);
         }
         resta -= n;
         return n;
@@ -540,19 +563,22 @@ void moe_latente_w2_esparso_m5(
 }
 
 /**
- * `w1` do Latent MoE no decode: um grupo por bloco de 32 linhas e par (token, slot). Com `TM = 4`, o primeiro par de cada expert atende todos os
- * tokens que o escolheram e os demais pares dele não fazem nada: cada expert é lido uma vez.
+ * `w1` do Latent MoE no decode/verify/passo conjunto (`M = 1..16`): um grupo por bloco de 32 linhas e par `(token, slot)`.
+ * Com `TM = 4`, as ocorrências de cada expert em `[0, tokens * 10)` são deduplicadas em janelas de até `4` tokens (`8 KiB`
+ * LDS, `16` ondas/SIMD): o CTA de ordem múltipla de `4` (`0, 4, 8, 12`) atende sua janela e os demais retornam de imediato.
  *
- * @tparam TM `1` = um token por expert, para qualquer `M`; `4` = deduplicado, para `M = 2..4`
+ * @tparam TM `1` = um token por expert (`M = 1`); `4` = deduplicado em janelas de 4 ocorrências (`M = 2..16`)
  * @param u_latente `[M, 768]` BF16 entrada pós-`down_proj`
  * @param w1_dados `[512, 4096, 384]` U8 MXFP4 empacotado
  * @param w1_delta_smem escalas Delta-E8M0
  * @param ids_experts `[M, 10]` int32 experts selecionados
  * @param h_out `[M, 10, 4096]` BF16 saída pós-`sqReLU` clamp
- * @param tokens quantidade M de tokens
+ * @param tokens quantidade M de tokens (`1..16`)
  * @return void
- * @llmdoc Grid: `(4096 / 32, tokens * 10)`, Block: `(256)`, `0 B/lane` spill. Os 10 experts de um token são distintos, logo um expert tem no máximo `M` pares, e eles cabem em 4 bytes. A conta de
- *   um par não depende de `TM`: `M = 1` e `M = 2..4` dão os mesmos bits.
+ * @llmdoc Grid: `(4096 / 32, tokens * 10)`, Block: `(256)`, `0 B/lane` spill. Em `512` experts (`top-10`), `87%..95%` dos
+ *   experts ativos em `M <= 16` têm `1..4` ocorrências (lidos `1,0×`), e qualquer expert quente com `5..16` ocorrências é
+ *   coberto pelas janelas seguintes sem alocar mais de `8 KiB` de LDS nem reduzir a ocupação. A conta de um par não depende
+ *   de `TM`: `M = 1` e `M = 2..16` dão os mesmos bits (`0 ULP`).
  */
 template <int TM>
 __global__ __launch_bounds__(256, 4)
@@ -570,26 +596,53 @@ void moe_latente_w1_m5(
         projetar_w1_decode_m5<1>(u_latente, w1_dados, w1_delta_smem, uint32_t(ids_experts[par]), 1u,
                                  ((par / SLOTS) << 4) | (par % SLOTS), h_out);
     } else {
-        static_assert(uint32_t(TM) * SLOTS <= 64u, "the pair mask has 64 bits");
-        const uint32_t lane = threadIdx.x & 31u;
+        static_assert(TM == 4, "moe_latente_w1_m5: deduplicated path uses 4-pair windows");
+        constexpr uint32_t MAX_TOKENS_PASSO = 16u;
+        constexpr uint32_t PALAVRAS_MASC = (MAX_TOKENS_PASSO * SLOTS + 31u) / 32u;
         const uint32_t total = tokens * SLOTS;
-        const int32_t id0 = ids_experts[(lane < total) ? lane : (total - 1u)];
-        const int32_t id1 = ids_experts[(lane + 32u < total) ? (lane + 32u) : (total - 1u)];
-        const int32_t exp_id = int32_t(__builtin_amdgcn_readlane((par < 32u) ? uint32_t(id0) : uint32_t(id1), par & 31u));
-        uint64_t iguais = uint64_t(__builtin_amdgcn_ballot_w32(id0 == exp_id)) | (uint64_t(__builtin_amdgcn_ballot_w32(id1 == exp_id)) << 32);
-        iguais &= (1ull << total) - 1ull;
-        if (uint32_t(__builtin_ctzll(iguais)) != par) return;
-        const uint32_t cnt = uint32_t(__builtin_popcountll(iguais));
+        if (par >= total) return;
+        const uint32_t lane = threadIdx.x & 31u;
+        const int32_t exp_id = ids_experts[par];
+        uint32_t masc[PALAVRAS_MASC];
+        #pragma unroll
+        for (uint32_t w = 0u; w < PALAVRAS_MASC; ++w) {
+            const uint32_t idx = w * 32u + lane;
+            masc[w] = __builtin_amdgcn_ballot_w32(idx < total && ids_experts[idx] == exp_id);
+        }
+        const uint32_t w_par = par >> 5;
+        const uint32_t b_par = par & 31u;
+        const uint32_t masc_antes = (1u << b_par) - 1u;
+        uint32_t ordem = 0u;
+        #pragma unroll
+        for (uint32_t w = 0u; w < PALAVRAS_MASC; ++w) {
+            if (w < w_par) ordem += uint32_t(__builtin_popcount(masc[w]));
+            else if (w == w_par) ordem += uint32_t(__builtin_popcount(masc[w] & masc_antes));
+        }
+        if ((ordem & 3u) != 0u) return;
+        #pragma unroll
+        for (uint32_t w = 0u; w < PALAVRAS_MASC; ++w) {
+            if (w < w_par) masc[w] = 0u;
+            else if (w == w_par) masc[w] &= ~masc_antes;
+        }
+        uint32_t cnt = 0u;
         uint32_t pares = 0u;
         #pragma unroll
-        for (uint32_t c = 0u; c < uint32_t(TM); ++c) {
-            if (iguais != 0ull) {
-                const uint32_t p = uint32_t(__builtin_ctzll(iguais));
-                iguais &= iguais - 1ull;
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            uint32_t p = total;
+            #pragma unroll
+            for (uint32_t w = 0u; w < PALAVRAS_MASC; ++w) {
+                if (p == total && masc[w] != 0u) {
+                    const uint32_t bit = uint32_t(__builtin_ctz(masc[w]));
+                    masc[w] &= masc[w] - 1u;
+                    p = w * 32u + bit;
+                }
+            }
+            if (p < total) {
                 pares |= (((p / SLOTS) << 4) | (p % SLOTS)) << (c * 8u);
+                ++cnt;
             }
         }
-        projetar_w1_decode_m5<TM>(u_latente, w1_dados, w1_delta_smem, uint32_t(exp_id), cnt, pares, h_out);
+        projetar_w1_decode_m5<4>(u_latente, w1_dados, w1_delta_smem, uint32_t(exp_id), cnt, pares, h_out);
     }
 }
 

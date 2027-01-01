@@ -124,7 +124,11 @@ inline size_t conferir_artefato_entrada_E3(const std::filesystem::path& diretori
             if (art_q3.binario != artefato.binario)
                 throw std::runtime_error("selective QSA 3rd-slice E3 artifact does not share the universal _lr_urtp xclbin");
         }
-        total += e3::bytes_BO_lookahead_denso_E3(artefato.forma, orc.slots_lookahead);
+        const size_t gdn_compartilhadas =
+            (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && e3::DESL_CANAL_NPU_E3 == 0)
+                ? std::min<size_t>(num_camadas ? num_camadas : 1u, size_t(e3::CAMADAS_GDN_MODELO))
+                : 0u;
+        total += e3::bytes_BO_lookahead_denso_E3(artefato.forma, orc.slots_lookahead, gdn_compartilhadas);
     }
     if (com_saida && e3::MODELO_SUPORTA_SAIDA_DENSA_E3) {
         const auto cam_s_met = diretorio / e3::nome_metadados_saida_metade_urtp_E3();
@@ -415,6 +419,39 @@ class CoordenadorPrefillE3 final : public PlugPrefillE3 {
      * @llmdoc Só leitura. */
     bool entre_blocos(uint64_t requisicao) const noexcept {
         return sessao_ && montada_ && !invalida_ && !retida_ && !comandosVinculados_ && requisicao == requisicaoAtual_;
+    }
+
+    /**
+     * Indica se o sub-bloco `k` (`0 .. subblocosElegiveis - 1`) encerra o laço corrente de despacho lógico GPU→NPU
+     * (`cruzamentoTresOndas`, `cruzamentoDuasOndas` ou janela `slots_lookahead_ativos()`), momento exato em que um
+     * único `enviar_fluxo_sem_espera(fluxo)` submete ao WDDM todos os kernels `preparar_*` acumulados na onda.
+     *
+     * @param k índice do sub-bloco preparado na camada (`0 .. subblocosElegiveis - 1`)
+     * @param subblocosElegiveis quantidade total de sub-blocos elegíveis na chamada M8B
+     * @return bool verdadeiro exclusivamente no último sub-bloco do despacho lógico corrente
+     * @llmdoc Evita retenção user-space do PAL Windows (`HAGS = OFF`) em todas as camadas `0 .. CAMADAS - 1` sem
+     *   emitir `hipStreamQuery` nos sub-blocos intermediários de uma mesma onda.
+     */
+    bool fim_despacho_subbloco_npu(uint32_t k, uint32_t subblocosElegiveis) const noexcept {
+        if (k + 1u >= subblocosElegiveis) return true;
+        const uint32_t ondas = ondas_maximas_cruzamento_M8B(subblocosElegiveis);
+        if (usa_lookahead_denso_NPU() && usa_saida_densa_NPU() && ondas >= 2u && subblocosElegiveis >= 2u) {
+            if (ondas >= 3u && subblocosElegiveis >= 3u) {
+                const uint32_t nOndas = std::min<uint32_t>(subblocosElegiveis, ondas);
+                const uint32_t qBase = subblocosElegiveis / nOndas;
+                const uint32_t rem = subblocosElegiveis % nOndas;
+                uint32_t cur = 0u;
+                for (uint32_t w = 0u; w < nOndas; ++w) {
+                    cur += qBase + (w < rem ? 1u : 0u);
+                    if (k + 1u == cur) return true;
+                }
+                return false;
+            }
+            const uint32_t corte = subblocosElegiveis / 2u;
+            return (k + 1u == corte);
+        }
+        const uint32_t passoJanela = std::max<uint32_t>(1u, slots_lookahead_ativos());
+        return ((k + 1u) % passoJanela) == 0u;
     }
 
 public:
@@ -913,9 +950,13 @@ public:
         if (!ponteEntrePortaEReducao) {
             sessao_->lancar_ponte_moe_camada(itemMoEAberto_, seqBaseCamadaShared_, fluxo, false);
         }
+#if defined(_WIN32)
+        prefill_denso::enviar_fluxo_sem_espera(fluxo);
+#else
         if (camada <= 2u) {
             prefill_denso::enviar_fluxo_sem_espera(fluxo);
         }
+#endif
         sessao_->submeter_item_moe_gu(itemMoEAberto_);
         guMoESubmetido_ = true;
     }
@@ -925,6 +966,9 @@ public:
         if (camadaMoEAberta_ != int32_t(camada) || !ponteMoEEntrePortaEReducao_)
             throw std::logic_error("MoE E3 inter-stage SwiGLU bridge requires open MoE wave configured for inter-stage bridge");
         sessao_->lancar_ponte_moe_camada(itemMoEAberto_, seqBaseCamadaShared_, fluxo, true);
+#if defined(_WIN32)
+        prefill_denso::enviar_fluxo_sem_espera(fluxo);
+#endif
     }
 
     /** @copydoc PlugPrefillE3::vincular_combinacao_direta_shared_onda */
@@ -1041,7 +1085,7 @@ public:
 
     /** @copydoc PlugPrefillE3::slots_lookahead_ativos */
     uint32_t slots_lookahead_ativos() const noexcept override {
-        return sessao_ ? sessao_->slots_anel_lookahead_ativos() : e3::SLOTS_ANEL_LOOKAHEAD_DENSO_E3;
+        return sessao_ ? sessao_->slots_anel_lookahead_ativos() : e3::TETO_SLOTS_ANEL_DENSO_E3;
     }
 
     /** @copydoc PlugPrefillE3::usa_lookahead_denso_NPU */
@@ -1082,9 +1126,15 @@ public:
         seqLookaheadPorCamadaSub_[camada][k] = seq;
         const auto item = sessao_->lancar_preparo_lookahead_denso_M2048(
             camada, fatias, mReal, entradaX, passoX, seq, fluxo);
+#if defined(_WIN32)
+        if (fim_despacho_subbloco_npu(k, subblocosElegiveis)) {
+            prefill_denso::enviar_fluxo_sem_espera(fluxo);
+        }
+#else
         if (camada <= 2u) {
             prefill_denso::enviar_fluxo_sem_espera(fluxo);
         }
+#endif
         sessao_->submeter_item_lookahead_denso(item);
         ++preparadosPorCamadaLookahead_[camada];
     }
@@ -1213,9 +1263,11 @@ public:
             throw std::logic_error("HC_baixo E3 preparation called outside an active bound batch");
         const uint64_t seq = ++proximoSeqHCBaixo_;
         const auto item = sessao_->lancar_preparo_hc_baixo_M2048(camada, ehMoE, mReal, normadoX, passoX, seq, fluxo);
+#if !defined(_WIN32)
         if (camada <= 2u) {
             prefill_denso::enviar_fluxo_sem_espera(fluxo);
         }
+#endif
         sessao_->submeter_item_hc_baixo(item);
         return seq;
     }
@@ -1266,6 +1318,12 @@ public:
         const uint32_t canais = canais_saida_densa_M2048(ehQSA, k, subblocosElegiveis);
         if (canais == 0u) {
             seqSaidaPorCamadaSub_[camada][k] = 0ull;
+#if defined(_WIN32)
+            if (k > 0u && fim_despacho_subbloco_npu(k, subblocosElegiveis) &&
+                seqSaidaPorCamadaSub_[camada][k - 1u] != 0ull) {
+                prefill_denso::enviar_fluxo_sem_espera(fluxo);
+            }
+#endif
             return;
         }
         const bool semBarreiraEfetiva = (wgpsDispositivo_ >= 20u) ? semBarreira : false;
@@ -1274,9 +1332,15 @@ public:
             seqSaidaPorCamadaSub_[camada][k] = seq;
             const auto item = sessao_->lancar_preparo_saida_densa_M2048(
                 camada, canais, mReal, atencaoX, passoX, seq, fluxo, 0u, 0u, 80u, 0u, semBarreiraEfetiva);
+#if defined(_WIN32)
+            if (fim_despacho_subbloco_npu(k, subblocosElegiveis)) {
+                prefill_denso::enviar_fluxo_sem_espera(fluxo);
+            }
+#else
             if (camada <= 2u) {
                 prefill_denso::enviar_fluxo_sem_espera(fluxo);
             }
+#endif
             sessao_->submeter_item_saida_densa(item);
             return;
         }
@@ -1301,9 +1365,15 @@ public:
         const auto item = sessao_->lancar_preparo_saida_densa_M2048(
             camada, canais, mReal, atencaoX, passoX, seq, fluxo,
             bMeio, bTotal, CTAS_GX_METADE1, CTAS_TOTAIS_DIV, semBarreiraEfetiva);
+#if defined(_WIN32)
+        if (fim_despacho_subbloco_npu(k, subblocosElegiveis)) {
+            prefill_denso::enviar_fluxo_sem_espera(fluxo);
+        }
+#else
         if (camada <= 2u) {
             prefill_denso::enviar_fluxo_sem_espera(fluxo);
         }
+#endif
         sessao_->submeter_item_saida_densa(item);
     }
 

@@ -1,256 +1,237 @@
 # NAPKIN benchmarks
 
-How fast NAPKIN reads a prompt and writes an answer on an AMD Ryzen AI Max+ 395, in **tokens per second**.
-This page covers **`Qwen4-35B-A3B v2` in v2.10.0** (Windows 11 `93 W` symmetric `A-B-B-A` Normal vs `--fast` and official `HumanEval`), alongside the full three-model **v2.9.0** suites on native Linux (`93 W`), Windows 11 (`93 W` Cold, Hot and Follow-up) and
-**`--eco-mode` (`< 40 W`) with live GPU/SoC temperatures and fan speed**, plus what changed from `v2.8.0`.
-The earlier versions are in the [history](benchmarks/HISTORY.md).
+How fast NAPKIN reads a prompt and writes an answer on an AMD Ryzen AI Max+ 395 (`128 GB` LPDDR5X), in **tokens per second**.
+This page covers **v3.0.0** across all **four engines** (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B v2`, `Mistral 5 Nano`, and `Muse Glimmer 1.5 30B`) in **Unified Host Memory Mode (`UMA = 2 GB` + `90%` shared pool)** — separated into dedicated **Native Linux** and **Windows 11** sections at **`93 W`** (both **`--fast`** and **`Normal`** modes) and **`--eco-mode` (`<= 40 W` / `36 W`)**, alongside the official `0`-shot `164`-problem `HumanEval` accuracy reference for `Qwen4-35B-A3B v2` (measured in `v2.10.0`).
+Earlier releases are preserved in [benchmarks/HISTORY.md](benchmarks/HISTORY.md).
 
-- [Qwen4-35B-A3B v2 (Windows 11, 93 W A-B-B-A & HumanEval): Normal vs `--fast`](#qwen4-35b-a3b-v2-windows-11-93-w-a-b-b-a--humaneval-normal-vs---fast)
-- [Speed of v2.9.0 (Native Linux, 93 W)](#speed-of-v290-native-linux-93-w)
-- [Windows 11 (93 W): Cold, Hot, Follow-up (+100 tokens) and B=4](#windows-11-93-w-cold-hot-follow-up-100-tokens-and-b4)
-- [Eco mode (`--eco-mode`, 36 W cap): Speed, Thermals & Acoustics](#eco-mode---eco-mode-36-w-cap-speed-thermals--acoustics)
-- [What changed from v2.8.0](#what-changed-from-v280)
+- [Native Linux — Speed of v3.0.0 (`93 W`, `2 GB` UMA + `90%` `amdgpu` `GTT`)](#native-linux--speed-of-v300-93-w-2-gb-uma--90-amdgpu-gtt)
+- [Native Linux — `Normal` vs `--fast` (`93 W`, All Four Engines)](#native-linux--normal-vs---fast-93-w-all-four-engines)
+- [Windows 11 — Speed of v3.0.0 (`93 W`, `2 GB` UMA + `90%` WDDM `Segment 3`)](#windows-11--speed-of-v300-93-w-2-gb-uma--90-wddm-segment-3)
+- [Windows 11 — `Normal` vs `--fast` (`93 W`, All Four Engines)](#windows-11--normal-vs---fast-93-w-all-four-engines)
+- [Official `HumanEval` Accuracy (`Qwen4-35B-A3B v2`)](#official-humaneval-accuracy-qwen4-35b-a3b-v2)
+- [Eco mode (`--eco-mode`, `<= 40 W` / `--apply-system-power`): Native Linux `36 W` Speed & Thermals](#eco-mode---eco-mode--40-w----apply-system-power-native-linux-36-w-speed--thermals)
 - [How the numbers were measured](#how-the-numbers-were-measured)
 
 ---
 
-## Qwen4-35B-A3B v2 (Windows 11, 93 W A-B-B-A & HumanEval): Normal vs `--fast`
+## Native Linux — Speed of v3.0.0 (`93 W`, `2 GB` UMA + `90%` `amdgpu` `GTT`)
 
-Measured on **Windows 11** (`93 W` SPL/sPPT/fPPT via `com_93w.sh`, Ryzen AI Max+ 395 128 GB / 64 GB UMA, ROCm 10.3, XRT `32.0.20102.4480`, **XDNA 2 NPU active on all 40 layers in both modes**) over the **`v2` checkpoint** (`shared_expert` preserved in BF16 on disk and run in per-channel `INT8` on GPU / lossless `bfp16ebs8` on NPU, direct `FP32 -> FP8` Engram LUT, `100% MXFP4 + Delta-E8M0` MTP, `Int8-6b-Patch` `0 ULP` in Normal and MSE-optimal `E8M0` in `--fast`).
-
-Each throughput cell below is the median of two symmetric **4-leg `A-B-B-A`** runs (`A1 -> B1 -> B2 -> A2`, comparing the Frentes 1–4 `v2` baseline against the complete Frente 5 `δ = 0` engine, with `NAPKIN_PREAQUECER_TABELA_ENGRAM=0` so **Cold** and **Hot** Engram states are measured independently without background prefetch):
-
-- **Prefill Cold:** Windows file cache purged before resident load (`cached_tokens = 0`, Engram read from NVMe).
-- **Prefill Hot:** Engram pages warm in Windows standby RAM, **no KV prefix reuse** (`cached_tokens = 0`).
-- **100% `δ = 0` greedy parity:** both Normal and `--fast` matched token-for-token (`SHA-256` identical) across intra-arm and inter-arm `T = 0` Prose, `T = 0` Code, and `M = 1 / logprobs` checks.
-
-### Symmetric 4-Leg `A-B-B-A` Summary (`93 W`, Windows 11, `Qwen4-35B-A3B v2`)
-
-| Metric (mean of Prose & Code unless noted) | Normal (`gdn_mxfp4=0`, 100% NPU INT8)<br>v2 Base → **v2 + Frente 5** | `--fast` (`gdn_mxfp4=3`, 100% NPU)<br>v2 Base → **v2 + Frente 5** |
-| :--- | :---: | :---: |
-| **Resident GPU weights (`VRAM`)** | 19.53 → **19.14 GiB** (`−2.00%` / `−400 MiB`) | 19.02 → **18.63 GiB** (`−2.05%` / `−400 MiB`) |
-| **Pinned XRT NPU host RAM (`BO_XRT_E3`, 128 GB)** | **12.49 GiB** (`4.77 GiB` on 64 GB · `3.72 GiB` on 48 GB) | **12.49 GiB** (`−8.44 GiB` vs v2.9.0 `20.93 GiB`) |
-| **Prefill Cold · 4,096 tokens** (`Prose / Code`) | 3,475 → **3,618 tok/s** (`+4.10%`; `3,490 / 3,745`) | 3,590 → **3,617 tok/s** (`+0.74%`; `3,530 / 3,703`) |
-| **Prefill Cold · 8,192 tokens** (`Prose / Code`) | 3,771 → **3,906 tok/s** (`+3.57%`; `3,772 / 4,040`) | 3,883 → **3,917 tok/s** (`+0.86%`; `3,786 / 4,048`) |
-| **Prefill Cold · 16,384 tokens** (`Prose / Code`) | 3,977 → **4,039 tok/s** (`+1.56%`; `4,024 / 4,054`) | 4,006 → **3,989 tok/s** (`−0.41%`; `3,962 / 4,016`) |
-| **Prefill Cold · 32,768 tokens** (`Prose / Code`) | 3,906 → **4,025 tok/s** (`+3.04%`; `4,014 / 4,036`) | 3,981 → **3,992 tok/s** (`+0.27%`; `3,966 / 4,017`) |
-| **Prefill Hot · 4,096 tokens** (`Prose / Code`) | 4,224 → **4,418 tok/s** (`+4.59%`; `4,449 / 4,386`) | 4,352 → **4,390 tok/s** (`+0.86%`; `4,424 / 4,356`) |
-| **Prefill Hot · 8,192 tokens** (`Prose / Code`) | 4,478 → **4,577 tok/s** (`+2.20%`; **`4,583`** `/ 4,571`) | 4,499 → **4,550 tok/s** (`+1.14%`; **`4,560`** `/ 4,540`) |
-| **Prefill Hot · 16,384 tokens** (`Prose / Code`) | 4,362 → **4,432 tok/s** (`+1.61%`; `4,440 / 4,425`) | 4,410 → **4,376 tok/s** (`−0.78%`; `4,346 / 4,405`) |
-| **Prefill Hot · 32,768 tokens** (`Prose / Code`) | 4,140 → **4,213 tok/s** (`+1.75%`; `4,249 / 4,176`) | 4,252 → **4,199 tok/s** (`−1.23%`; `4,228 / 4,170`) |
-| **Follow-up `+100` after `32k` (`client / engine TTFT`)** | `154.8 →` **`146.9 ms`** (`112.1 ms` engine) | **`144.2 ms`** (`111.5 ms` engine) |
-| **`M = 1 / logprobs` (`top_logprobs=5`, `Prose / Code`)** | 41.86 → **58.68 tok/s** (**`+40.18%`**; `56.03 /` **`61.31`**) | 45.13 → **61.10 tok/s** (**`+35.39%`**; `58.51 /` **`63.69`**) |
-| **`B = 1` Decode `T = 0` (`Prose / Code`)** | **119.91 / 172.79 tok/s** (`146.34` mean) | **126.44 / 173.57 tok/s** (`150.00` mean) |
-| **`B = 1` Decode `T = 0.7, top_p = 0.95` (`Prose / Code`)** | **96.66 / 140.17 tok/s** (`118.41` mean) | **111.25 / 151.01 tok/s** (`131.13` mean) |
-| **`B = 4` Concurrent (`2 Prose + 2 Code`, total)** | **205.72 tok/s** (`215.66` peak leg) | **225.80 tok/s** (`236.34` peak leg) |
-
-### Official `HumanEval` Accuracy (`164` Problems, `temperature = 0`, Clean Resident)
-
-| Configuration (`Qwen4-35B-A3B`, `max_tokens = 2048`, thinking off) | Passed / 164 | Pass@1 (`%`) | Aggregate `4`-Slot Throughput |
-| :--- | :---: | :---: | :---: |
-| `v2.9.0 --fast` (`shared_expert` MXFP4, double-rounded Engram LUT, max-abs E8M0) | `151 / 164` | `92.07%` | — |
-| **`v2 + Frente 5 --fast`** (`shared_expert` INT8 + direct `FP32->FP8` Engram + MSE `E8M0`) | **`153 / 164`** (`+2`) | **`93.29%`** | **`308.3 tok/s`** (`130.7 s`, `0` truncated) |
-| `v2.9.0 Normal` (`shared_expert` MXFP4, double-rounded Engram LUT) | `154 / 164` | `93.90%` | — |
-| **`v2 + Frente 5 Normal`** (`shared_expert` INT8 + direct `FP32->FP8` Engram + `Int8-6b-Patch` `0 ULP`) | **`156 / 164`** (`+2`) | **`95.12%`** | **`294.5 tok/s`** (`140.5 s`, `0` truncated) |
-
----
-
-## Speed of v2.9.0 (Native Linux, 93 W)
-
-The three models answer the same prompts on **native Linux** (Ubuntu 24.04.5, kernel 7.4, ROCm 10.3.0, `amdxdna` firmware `1.1.2.65`),
-with `--fast`, `temperature 0`, thinking off, NPU active on all three engines, warm Engram cache, and the power limit at 93 W,
-measured end-to-end by the client through the HTTP server.
+All four models answer the same prompts on **Native Linux** (`Ubuntu 24.04.5 LTS`, kernel `7.4`, ROCm `10.3`, `amdxdna` firmware `1.1.2.65`, Data Fabric `FCLK = 2,000 MHz`, `93 W` PPT) in **Unified Host Memory Mode** (`UMA = 2 GB` + `90%` `amdgpu` `GTT` pool), with `--fast`, `temperature 0`, thinking off (`low` on `Muse Glimmer 1.5`), XDNA 2 NPU active on all four engines, and warm Engram cache, measured end-to-end through the HTTP server (`benchmarks/results_v3.0.0_linux_93w.json`, median of 3 rounds):
 
 <p align="center">
-  <img src="assets/charts/00_tok_s.png" alt="Three panels in tokens per second: reading the prompt by its size, writing with one request, and writing with four requests at the same time, by kind of answer" width="100%">
+  <img src="assets/charts/00_tok_s.png" alt="Three panels in tokens per second on Native Linux at 93 W: reading the prompt by its size, writing with one request, and writing with four requests at the same time, by kind of answer" width="100%">
 </p>
 
-### Reading the prompt (prefill)
+### Reading the prompt on Native Linux (`--fast`, `93 W`, prefill)
 
 <!-- speed:reading -->
-| Size of the prompt | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
-| :--- | ---: | ---: | ---: |
-| 4k tokens | 2,004 | 4,505 | 3,107 |
-| 8k tokens | 2,168 | 4,596 | 3,043 |
-| 32k tokens | 2,094 | 4,333 | 2,934 |
-| 64k tokens | 2,036 | 4,125 | 2,855 |
-| 128k tokens | 1,932 | 3,821 | 2,592 |
-| 256k tokens | 1,777 | 3,392 | 2,218 |
+| Size of the prompt | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano | Muse Glimmer 1.5 |
+| :--- | ---: | ---: | ---: | ---: |
+| 4k tokens | 1,989 | 4,478 | 2,718 | 746 |
+| 8k tokens | 2,212 | 4,553 | 2,703 | 748 |
+| 32k tokens | 1,972 | 4,371 | 2,635 | 686 |
 <!-- /speed -->
 
-With a cold USB SSD file cache on the first pass, the Qwen models read Engram rows from disk (`3,142 / 3,304 / 4,024 tok/s` at `4k / 8k / 32k` on Qwen4-35B-A3B, and `1,628 / 1,793 / 2,107 tok/s` on Qwen3.8-Flash-Next); from `64k` up the numbers converge (`4,097 / 3,835 / 3,395 tok/s` on Qwen4). Mistral 5 Nano has no Engram table.
-
-### Writing the answer, one request (decode)
+### Writing the answer on Native Linux, one request (`--fast`, `93 W`, decode)
 
 <!-- speed:writing -->
-| Kind of answer, after a short prompt | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
-| :--- | ---: | ---: | ---: |
-| JSON | 111.4 | 188.7 | 137.1 |
-| Code | 77.9 | 182.7 | 106.2 |
-| Math | 76.0 | 174.0 | 107.4 |
-| Prose | 51.8 | 92.7 | 87.1 |
+| Kind of answer, after a short prompt | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano | Muse Glimmer 1.5 |
+| :--- | ---: | ---: | ---: | ---: |
+| JSON | 116.6 | 180.1 | 137.1 | 105.3 |
+| Code | 87.0 | 171.7 | 106.5 | 45.5 |
+| Math | 89.4 | 163.2 | 104.2 | 57.5 |
+| Prose | 55.2 | 103.0 | 87.1 | 22.0 |
 <!-- /speed -->
 
-The speed depends on the text. JSON and code repeat patterns, so more of the drafted tokens are right and each step writes more of them.
-
-After a long prompt, the model continues the text of the prompt, which is scientific prose:
+After a long prompt on Native Linux, the model continues the scientific prose excerpt:
 
 <!-- speed:long -->
-| Prose answer, after a prompt of | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
-| :--- | ---: | ---: | ---: |
-| 4k tokens | 53.1 | 126.1 | 101.0 |
-| 8k tokens | 53.6 | 121.6 | 88.9 |
-| 32k tokens | 47.4 | 109.2 | 89.5 |
-| 64k tokens | 47.2 | 96.0 | 96.2 |
-| 128k tokens | 46.9 | 98.1 | 82.5 |
-| 256k tokens | 45.8 | 88.6 | 78.2 |
+| Prose answer, after a prompt of | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano | Muse Glimmer 1.5 |
+| :--- | ---: | ---: | ---: | ---: |
+| 4k tokens | 59.6 | 119.5 | 106.2 | 21.8 |
+| 8k tokens | 57.6 | 105.5 | 93.4 | 22.4 |
+| 32k tokens | 57.1 | 115.4 | 83.6 | 17.1 |
 <!-- /speed -->
 
-### Writing, four requests at the same time
+### Writing on Native Linux, four requests at the same time (`--fast`, `93 W`)
 
-The tokens of the four answers added, divided by the time from the first request to the last token. Reading the four prompts is included.
-Divide by four for the speed that each request sees.
+The tokens of the four answers added, divided by the wall-clock time from the first request to the last token (`4 × 65,536` configured context):
 
 <!-- speed:four -->
-| Four requests at the same time, the four added | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
-| :--- | ---: | ---: | ---: |
-| One of each: JSON, code, math and prose (total) | 103.3 | 222.4 | 152.2 |
-| Average per request (total / 4) | 25.8 | 55.6 | 38.0 |
+| Four requests at the same time, the four added | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano | Muse Glimmer 1.5 |
+| :--- | ---: | ---: | ---: | ---: |
+| Four JSON answers | 182.6 | 359.4 | 168.2 | 92.1 |
+| Four code answers | 140.3 | 314.6 | 165.9 | 42.3 |
+| Four math answers | 145.9 | 333.1 | 165.4 | 49.0 |
+| Four prose answers | 103.3 | 216.3 | 159.1 | 20.9 |
+| One of each: JSON, code, math and prose | 106.9 | 240.6 | 151.3 | 41.6 |
 <!-- /speed -->
 
 ---
 
-## Windows 11 (93 W): Cold, Hot, Follow-up (+100 tokens) and B=4
+## Native Linux — `Normal` vs `--fast` (`93 W`, All Four Engines)
 
-Measured on **Windows 11** (`93 W` SPL/sPPT/fPPT, `--fast`, `temperature 0`, thinking off, through the HTTP server) across `4,096`, `8,192`, `16,384` and `32,768` tokens in **English prose** and **Code**:
+End-to-end HTTP comparison of **`Normal`** (`benchmarks/results_v3.0.0_linux_normal_93w.json`) vs **`--fast`** (`benchmarks/results_v3.0.0_linux_93w.json`) on **Native Linux** (`UMA = 2 GB` + `90%` `amdgpu` `GTT`, `FCLK = 2,000 MHz`, median of 3 rounds, `tok/s` unless noted, with live `2 Hz` SoC power and temperature telemetry):
 
-- **Cold:** Windows file cache purged before loading weights (`cached_tokens = 0`).
-- **Hot:** Engram pages warm in RAM, **no KV prefix reuse** (`cached_tokens = 0`).
-- **Follow-up (+100 tokens):** second turn of a real conversation adding 100 user tokens and reusing the full `4k / 8k / 16k / 32k` Radix KV prefix, reported as client **time to first token (TTFT in ms)**.
+| Workload (`Normal` / **`--fast`**) | Qwen3.8-Flash-Next<br>Normal / **`--fast`** | Qwen4-35B-A3B (`v2`)<br>Normal / **`--fast`** | Mistral 5 Nano<br>Normal / **`--fast`** | Muse Glimmer 1.5 (`QAT INT4`)<br>Normal / **`--fast`** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Prefill Hot · 4,096 tokens** | **`2,064.0`** / `1,988.9` | `4,468.0` / **`4,478.4`** | `2,675.0` / **`2,717.9`** | **`746.7`** / `746.2` |
+| **Prefill Hot · 8,192 tokens** | **`2,258.9`** / `2,212.3` | **`4,568.2`** / `4,552.7` | `2,658.1` / **`2,703.0`** | `747.7` / **`748.4`** |
+| **Prefill Hot · 32,768 tokens** | **`2,204.7`** / `1,972.3` | `4,365.1` / **`4,371.4`** | `2,614.6` / **`2,635.2`** | `685.4` / **`685.7`** |
+| **Decode after 4k / 8k / 32k** | **`60.0`** `/ 48.6 / 45.7` · `59.6 /` **`57.6 / 57.1`** | `109.9 /` **`107.4`** `/ 98.6` · **`119.5`** `/ 105.5 /` **`115.4`** | `82.4 / 62.4 / 62.7` · **`106.2 / 93.4 / 83.6`** | `21.8 / 22.4 / 17.1` · `21.8 / 22.4 / 17.1` |
+| **`B = 1` Decode · JSON (`256` tok)** | `105.9` / **`116.6`** | `169.5` / **`180.1`** | `107.8` / **`137.1`** | `105.0` / **`105.3`** |
+| **`B = 1` Decode · Code (`256` tok)** | `73.8` / **`87.0`** | `156.6` / **`171.7`** | `83.7` / **`106.5`** | `45.4` / **`45.5`** |
+| **`B = 1` Decode · Math (`256` tok)** | `68.4` / **`89.4`** | `149.5` / **`163.2`** | `84.9` / **`104.2`** | `57.4` / **`57.5`** |
+| **`B = 1` Decode · Prose (`256` tok)** | `39.8` / **`55.2`** | `94.6` / **`103.0`** | `64.3` / **`87.1`** | `21.9` / **`22.0`** |
+| **`B = 4` Concurrent · Mixed (`total`)** | `94.0` / **`106.9`** | `227.2` / **`240.6`** | `126.0` / **`151.3`** | `41.5` / **`41.6`** |
+| **`B = 4` Concurrent · 4 × JSON (`total`)** | `153.4` / **`182.6`** | `338.8` / **`359.4`** | `134.8` / **`168.2`** | `92.0` / **`92.1`** |
+| **`B = 4` Concurrent · 4 × Code (`total`)** | `123.4` / **`140.3`** | `304.1` / **`314.6`** | `129.8` / **`165.9`** | `42.3` / `42.3` |
+| **`B = 4` Concurrent · 4 × Math (`total`)** | `123.0` / **`145.9`** | `310.1` / **`333.1`** | `130.7` / **`165.4`** | `49.0` / `49.0` |
+| **`B = 4` Concurrent · 4 × Prose (`total`)** | `86.1` / **`103.3`** | `199.4` / **`216.3`** | `129.5` / **`159.1`** | `20.8` / **`20.9`** |
+| **Measured SoC power (long / `B = 4`)** | `91 W / 90 W` · `86 W / 90 W` | `91 W / 92 W` · `91 W / 92 W` | `89 W / 93 W` · `88 W / 93 W` | `92 W / 91 W` · `92 W / 92 W` |
+| **Peak SoC temperature (`°C`)** | `94 °C` / `96 °C` | `91 °C` / `90 °C` | `95 °C` / `94 °C` | `98 °C` / `98 °C` |
 
-### Prefill (Cold / Hot) & Follow-up TTFT (`+100` tokens)
-
-| Prompt size & domain | Qwen3.8-Flash-Next<br>Cold / Hot (`tok/s`) · Follow-up | Qwen4-35B-A3B<br>Cold / Hot (`tok/s`) · Follow-up | Mistral 5 Nano<br>Cold / Hot (`tok/s`) · Follow-up |
-| :--- | :---: | :---: | :---: |
-| **4,096 · English prose** | 1,877 / **2,090** · `238 ms` | 3,598 / **4,454** · `109 ms` | 2,949 / **2,900** · `196 ms` |
-| **4,096 · Code** | 1,912 / **2,007** · `267 ms` | 3,878 / **4,311** · `123 ms` | 2,827 / **2,801** · `199 ms` |
-| **8,192 · English prose** | 2,008 / **2,243** · `267 ms` | 3,896 / **4,583** · `111 ms` | 2,834 / **2,852** · `182 ms` |
-| **8,192 · Code** | 2,030 / **2,221** · `244 ms` | 4,065 / **4,540** · `137 ms` | 2,744 / **2,781** · `186 ms` |
-| **16,384 · English prose** | 2,097 / **2,187** · `270 ms` | 4,114 / **4,429** · `135 ms` | 2,847 / **2,858** · `194 ms` |
-| **16,384 · Code** | 2,093 / **2,193** · `261 ms` | 4,198 / **4,481** · `148 ms` | 2,740 / **2,755** · `200 ms` |
-| **32,768 · English prose** | 2,085 / **2,122** · `270 ms` | 4,075 / **4,282** · `118 ms` | 2,770 / **2,755** · `212 ms` |
-| **32,768 · Code** | 2,067 / **2,102** · `275 ms` | 4,166 / **4,266** · `145 ms` | 2,669 / **2,670** · `235 ms` |
-
-### Short decode (`B=1`) & Four concurrent requests (`B=4`, `4 × 65,536` default KV)
-
-| Workload (`tok/s`) | Qwen3.8-Flash-Next (`4×65k` BF16) | Qwen4-35B-A3B (`4×65k` BF16) | Mistral 5 Nano (`4×65k` FP8) |
-| :--- | ---: | ---: | ---: |
-| **B=1 · English prose** | 58.5 | **123.1** | 92.2 |
-| **B=1 · Code** | 79.1 | **176.6** | 109.8 |
-| **B=4 · Four prose answers (total / per slot)** | 106.2 (`26.6`) | **229.2** (`57.3`) | 155.7 (`38.9`) |
-| **B=4 · Four code answers (total / per slot)** | 129.0 (`32.2`) | **314.1** (`78.5`) | 156.1 (`39.0`) |
-| **B=4 · Mixed 2 prose + 2 code (total / per slot)** | 109.7 (`27.4`) | **259.0** (`64.8`) | 153.5 (`38.4`) |
+*(Note: on `Qwen3.8-Flash-Next --fast` at 93 W, the long-prompt sweep ran before manual full-speed fan override and averaged `86 W` SoC power due to thermal ramp at `96 °C`, whereas `Normal` ran with full fan speed at `91 W` sustained.)*
 
 ---
 
-## Eco mode (`--eco-mode`, 36 W cap): Speed, Thermals & Acoustics
+## Windows 11 — Speed of v3.0.0 (`93 W`, `2 GB` UMA + `90%` WDDM `Segment 3`)
 
-On Windows 11 with G-Helper, `--eco-mode` caps package power under 40 W (**36 W** SPL/sPPT/fPPT, **35.0 W** sustained median — **−62% power** vs 93 W) while shifting extra MoE and dense projections onto the **~0.5 W XDNA 2 NPU** across all three engines. On native Linux it only shifts the work, with no power cap ([requirements](docs/GUIDE.md#eco-mode---eco-mode)). Measured on Windows 11 with live ADL2 PMLog and `xrt-smi` telemetry during sustained 16k and 32k prefill:
+All four models answer the same prompts on **Windows 11** (`93 W` SPL/sPPT/fPPT via `com_93w.sh`, ROCm `10.3`, XRT `32.0.20102.4480`, `PROCTHROTTLEMIN = 5%`) in **Unified Host Memory Mode** (`UMA = 2 GB` dedicated `Segment 0` + `90%` WDDM `Segment 3` shared pool, leaving `~105–108 GiB` of host RAM free when idle), measured end-to-end through the HTTP server in a single pass per point (`benchmarks/results_v3.0.0_win_93w.json`):
 
-### Thermals, Power & Acoustics (`93 W` vs `--eco-mode 36 W`)
+### Reading the prompt on Windows 11 (`--fast`, `93 W`, prefill)
 
-| Metric (median, 16k / 32k sustained) | Qwen3.8-Flash-Next<br>93 W → **Eco 36 W** | Qwen4-35B-A3B<br>93 W → **Eco 36 W** | Mistral 5 Nano<br>93 W → **Eco 36 W** |
-| :--- | :---: | :---: | :---: |
-| **APU package power** | 92.0 W → **35.0 W** (−62%) | 92.0 W → **35.0 W** (−62%) | 92.0 W → **35.0 W** (−62%) |
-| **NPU power (active prefill)** | 1.17 W → **0.49 W** | 1.11 W → **0.62 W** | 1.11 W → **0.44 W** |
-| **GPU temperature (16k / 32k)** | 88 / 89 °C → **58 / 59 °C** (**−30 °C**) | 83 / 86 °C → **56 / 57 °C** (**−27 to −29 °C**) | 85 / 89 °C → **57 / 58 °C** (**−28 to −31 °C**) |
-| **SoC temperature (16k)** | 77 °C → **55 °C** (−22 °C) | 71 °C → **53 °C** (−18 °C) | 73 °C → **54 °C** (−19 °C) |
-| **Fan speed (16k / 32k)** | 2,975 → **2,142 / 2,045 RPM** | 2,975 → **2,163 / 2,052 RPM** | 2,975 → **2,361 / 2,227 RPM** |
+<!-- speed_win:reading -->
+| Size of the prompt | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano | Muse Glimmer 1.5 |
+| :--- | ---: | ---: | ---: | ---: |
+| 4k tokens | 1,748 | 4,022 | 2,455 | 746 |
+| 8k tokens | 1,884 | 4,296 | 2,516 | 740 |
+| 16k tokens | 1,874 | 4,247 | 2,469 | 715 |
+| 32k tokens | 1,856 | 4,099 | 2,438 | 666 |
+<!-- /speed_win -->
 
-### Throughput in `--eco-mode` (`36 W` cap, Windows 11, HTTP server)
+With a cold Windows file cache purged (`FILE_FLAG_NO_BUFFERING`) before loading weights (`cached_tokens = 0`), the two Engram-equipped Qwen models read n-gram rows from NVMe on the first pass (`3,200 / 3,694 / 3,890 / 3,902 tok/s` at `4k / 8k / 16k / 32k` on `Qwen4-35B-A3B --fast`, and `1,635 / 1,784 / 1,823 / 1,821 tok/s` on `Qwen3.8-Flash-Next --fast`). `Mistral 5 Nano` and `Muse Glimmer 1.5` have no disk Engram table.
 
-| Workload | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
-| :--- | :---: | :---: | :---: |
-| **4,096 · Hot prefill (Prose / Code)** | 1,115 / 1,065 tok/s | 2,031 / 2,013 tok/s | **1,443** / 1,388 tok/s |
-| **8,192 · Hot prefill (Prose / Code)** | 1,105 / 1,104 tok/s | **2,418 / 2,429 tok/s** | 1,413 / 1,357 tok/s |
-| **16,384 · Hot prefill (Prose / Code)** | 1,094 / 1,098 tok/s | 2,326 / 2,375 tok/s | 1,349 / 1,315 tok/s |
-| **32,768 · Hot prefill (Prose / Code)** | 1,048 / 1,060 tok/s | 2,224 / 2,234 tok/s | 1,227 / 1,271 tok/s |
-| **Follow-up `+100` TTFT (4k–32k)** | `387–453 ms` | **`176–221 ms`** | `329–364 ms` |
-| **B=1 Decode (Prose / Code)** | 41.5 / 54.8 tok/s | **87.9 / 130.2 tok/s** | 62.8 / 71.4 tok/s |
+### Writing the answer on Windows 11, one request (`--fast`, `93 W`, decode)
 
-At **38% of the power**, Qwen4-35B-A3B still sustains **2,429 tok/s** prefill (**69 tok/s per watt**), **130 tok/s** code decode, and **56–57 °C** GPU temperature.
+<!-- speed_win:writing -->
+| Kind of answer, after a short prompt | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano | Muse Glimmer 1.5 |
+| :--- | ---: | ---: | ---: | ---: |
+| JSON | 113.5 | 168.5 | 119.2 | 108.8 |
+| Pure code | 104.9 | 173.7 | 122.8 | 59.6 |
+| Math | 84.4 | 152.0 | 93.2 | 53.2 |
+| Prose | 51.5 | 88.0 | 74.7 | 21.6 |
+<!-- /speed_win -->
+
+Single-pass continuation captured right after each prefill sweep on Windows 11 (`32` output tokens after `4k / 8k / 16k`, `192` output tokens after `32k`, vs `256` output tokens and 3-round median on Native Linux; on `Muse Glimmer 1.5`, mandatory `low` reasoning occupies the `32`-token window before prose begins, so only the `192`-token `32k` point emits prose):
+
+<!-- speed_win:long -->
+| Prose answer, after a prompt of | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano | Muse Glimmer 1.5 |
+| :--- | ---: | ---: | ---: | ---: |
+| 4k tokens (32-tok sample) | 43.0 | 90.7 | 98.4 | — |
+| 8k tokens (32-tok sample) | 48.1 | 121.6 | 72.9 | — |
+| 16k tokens (32-tok sample) | 48.9 | 72.0 | 81.0 | — |
+| 32k tokens (192-tok sample) | 50.4 | 91.2 | 146.7 | 14.4 |
+<!-- /speed_win -->
+
+### Writing on Windows 11, four requests at the same time (`--fast`, `93 W`)
+
+<!-- speed_win:four -->
+| Four requests at the same time, the four added | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano | Muse Glimmer 1.5 |
+| :--- | ---: | ---: | ---: | ---: |
+| Four JSON answers | 170.1 | 329.9 | 221.5 | 176.7 |
+| Four pure code answers | 193.9 | 375.4 | 221.2 | 124.6 |
+| Four math answers | 135.3 | 302.6 | 169.8 | 109.7 |
+| Four prose answers | 97.8 | 194.6 | 151.0 | 62.0 |
+| One of each: JSON, pure code, math and prose | 110.3 | 212.4 | 139.0 | 61.8 |
+<!-- /speed_win -->
 
 ---
 
-## What changed from v2.8.0
+## Windows 11 — `Normal` vs `--fast` (`93 W`, All Four Engines)
 
-Comparison against the published **v2.8.0** HTTP `93 W` baseline ([benchmark history](benchmarks/HISTORY.md#v280-the-three-models-at-93-w)), in **tokens per second**. The two sides of the prefill rows ran like this:
+Complete end-to-end HTTP comparison of **`Normal`** vs **`--fast`** measured on **Windows 11** (`benchmarks/results_v3.0.0_win_93w.json`, `UMA = 2 GB` + `90%` WDDM `Segment 3`, `HwSchMode = 1` HAGS disabled, `93 W` SPL/sPPT/fPPT, `NAPKIN_PREAQUECER_TABELA_ENGRAM=0` for clean Cold vs Hot separation, `cached_tokens = 0` on all Cold/Hot prefill runs). Dedicated `Segment 0` consumption stays between **`196.2 MiB` and `574.3 MiB`** across every engine and batch configuration, keeping all `4 MiB/GiB` GPUVM page tables resident in `Segment 0` without eviction:
 
-| | v2.8.0 | v2.9.0 |
-| :--- | :--- | :--- |
-| **System** | Windows 11 | Windows 11 and native Linux |
-| **NPU** | Not used (`--fast --no-npu`) | Active |
-| **Engram table (Qwen models)** | Cold: out of the Windows file cache before the model loads | Cold in the `4k`, `8k` and `32k` rows; warm in the `256k` row |
-| **Runs, `4k` to `32k`** | Median of three prompts | One run on Windows, median of three on Linux |
+### Windows 11 Memory Footprint & Startup Latency (`Normal` vs `--fast`)
 
-A warm Engram cache alone makes the prefill of the Qwen models faster, so the warm numbers of the sections above have no gain against v2.8.0. On Linux the cold rows read the Engram table from a USB SSD, and a cold run depends on the disk and the system, so they have no gain either. At `256k` the state of the cache hardly matters: Qwen4-35B-A3B reads `3,392` warm and `3,395` cold. Mistral 5 Nano has no Engram table.
+| Metric | Qwen3.8-Flash-Next<br>Normal / **`--fast`** | Qwen4-35B-A3B (`v2`)<br>Normal / **`--fast`** | Mistral 5 Nano<br>Normal / **`--fast`** | Muse Glimmer 1.5 (`QAT INT4`)<br>Normal / **`--fast`** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Resident load time** | `61.3 s` / **`55.3 s`** | **`23.3 s`** / `24.8 s` | `39.7 s` / **`39.1 s`** | `17.3 s` / **`17.2 s`** |
+| **HTTP `1 × 65,536` session open** | `26.8 s` / **`18.3 s`** | `17.0 s` / **`16.9 s`** | `14.0 s` / `14.0 s` | `14.0 s` / `14.0 s` |
+| **Dedicated `Segment 0` (`residente` / `4×65k`)** | `486 / 573 MiB` · **`481 / 574 MiB`** | `243 / 341 MiB` · **`244 / 361 MiB`** | `393 / 462 MiB` · **`386 / 473 MiB`** | `196 / 295 MiB` · **`196 / 295 MiB`** |
+| **Shared `Segment 3` weights (`residente`)** | `62.99 GiB` / **`61.76 GiB`** | `19.12 GiB` / **`18.54 GiB`** | `51.21 GiB` / **`49.46 GiB`** | **`13.52 GiB`** / **`13.52 GiB`** |
+| **Free host RAM after `4 × 65,536` open** | `19.09 GiB` / **`20.53 GiB`** | `62.56 GiB` / **`64.01 GiB`** | `29.26 GiB` / **`31.64 GiB`** | `75.77 GiB` / **`75.87 GiB`** |
 
-**Qwen3.8-Flash-Next**
+### Windows 11 Throughput & Follow-up Latency (`Normal` vs `--fast`, `93 W`, `tok/s` unless noted)
 
-| Metric | v2.8.0 (Win 93 W) | v2.9.0 (Win 93 W) | v2.9.0 (Linux 93 W) | Gain vs v2.8.0 |
-| :--- | ---: | ---: | ---: | :---: |
-| Reading, 4k prompt, cold Engram | 1,682 | **1,877** | 1,628 | +12% Win |
-| Reading, 8k prompt, cold Engram | 1,726 | **2,008** | 1,793 | +16% Win |
-| Reading, 32k prompt, cold Engram | 1,749 | **2,085** | 2,107 | +19% Win |
-| Reading, 256k prompt | 1,524 | — | **1,777** | +17% Linux |
-| Decode, prose (`B=1`) | 50.9 | **58.5** | 51.8 | +15% Win / +2% Linux |
-| Decode, code (`B=1`) | 75.7 | **79.1** | **77.9** | +4% Win / +3% Linux |
-| Four requests together, mixed | 103.1 | **109.7** | 103.3 | +6% Win / same Linux |
+| Workload | Qwen3.8-Flash-Next<br>Normal / **`--fast`** | Qwen4-35B-A3B (`v2`)<br>Normal / **`--fast`** | Mistral 5 Nano<br>Normal / **`--fast`** | Muse Glimmer 1.5 (`QAT INT4`)<br>Normal / **`--fast`** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Prefill Cold · 4k / 8k** (`cached=0`) | `1,619 / 1,776` · **`1,635 / 1,784`** | **`3,300`** `/ 3,673` · `3,200 /` **`3,694`** | — *(no Engram)* | — *(no Engram)* |
+| **Prefill Cold · 16k / 32k** (`cached=0`) | `1,804 / 1,777` · **`1,823 / 1,821`** | `3,842 / 3,873` · **`3,890 / 3,902`** | — *(no Engram)* | — *(no Engram)* |
+| **Prefill Hot · 4,096 tokens** (`cached=0`) | `1,740` / **`1,748`** | `3,982` / **`4,022`** | **`2,470`** / `2,455` | `705` / **`746`** |
+| **Prefill Hot · 8,192 tokens** (`cached=0`) | **`1,892`** / `1,884` | `4,151` / **`4,296`** | `2,508` / **`2,516`** | `736` / **`740`** |
+| **Prefill Hot · 16,384 tokens** (`cached=0`) | `1,857` / **`1,874`** | `4,186` / **`4,247`** | **`2,494`** / `2,469` | `713` / **`715`** |
+| **Prefill Hot · 32,768 tokens** (`cached=0`) | `1,821` / **`1,856`** | `4,043` / **`4,099`** | **`2,468`** / `2,438` | `662` / **`666`** |
+| **Follow-up `+100` after `32k` (`client TTFT`)** | `366.4 ms` / **`354.7 ms`** | `163.2 ms` / **`162.8 ms`** | `200.5 ms` / **`195.8 ms`** | **`996.6 ms`** / `1,012.2 ms` |
+| **`B = 1` Decode · JSON (`256` tok)** | `97.0` / **`113.5`** | `165.7` / **`168.5`** | `96.6` / **`119.2`** | **`108.9`** / `108.8` |
+| **`B = 1` Decode · Pure code (`256` tok)** | `90.5` / **`104.9`** | **`179.8`** / `173.7` | `97.4` / **`122.8`** | `58.9` / **`59.6`** |
+| **`B = 1` Decode · Math (`256` tok)** | `66.4` / **`84.4`** | `143.6` / **`152.0`** | `75.6` / **`93.2`** | `53.2` / `53.2` |
+| **`B = 1` Decode · Prose (`256` tok)** | `46.6` / **`51.5`** | **`94.6`** / `88.0` | `53.9` / **`74.7`** | `21.6` / `21.6` |
+| **`B = 4` Concurrent · Mixed (`total`)** | `92.5` / **`110.3`** | **`225.6`** / `212.4` | `124.1` / **`139.0`** | **`62.1`** / `61.8` |
+| **`B = 4` Concurrent · 4 × JSON (`total`)** | `124.6` / **`170.1`** | `299.5` / **`329.9`** | `182.2` / **`221.5`** | `176.7` / `176.7` |
+| **`B = 4` Concurrent · 4 × Pure code (`total`)** | `148.5` / **`193.9`** | `330.8` / **`375.4`** | `182.1` / **`221.2`** | **`126.4`** / `124.6` |
+| **`B = 4` Concurrent · 4 × Math (`total`)** | `110.6` / **`135.3`** | `296.7` / **`302.6`** | `158.7` / **`169.8`** | **`110.5`** / `109.7` |
+| **`B = 4` Concurrent · 4 × Prose (`total`)** | `76.1` / **`97.8`** | `180.5` / **`194.6`** | `112.3` / **`151.0`** | **`62.1`** / `62.0` |
 
-**Qwen4-35B-A3B**
+*(On `Muse Glimmer 1.5`, both Normal and `--fast` load Meta's official quantization-aware-trained `INT4` `fractional_q4` weights without re-quantization, so speed and numerical outputs are identical within run-to-run thermal variance.)*
 
-| Metric | v2.8.0 (Win 93 W) | v2.9.0 (Win 93 W) | v2.9.0 (Linux 93 W) | Gain vs v2.8.0 |
-| :--- | ---: | ---: | ---: | :---: |
-| Reading, 4k prompt, cold Engram | 3,417 | **3,598** | 3,142 | +5% Win |
-| Reading, 8k prompt, cold Engram | 3,500 | **3,896** | 3,304 | +11% Win |
-| Reading, 32k prompt, cold Engram | 3,507 | **4,075** | 4,024 | +16% Win |
-| Reading, 256k prompt | 2,986 | — | **3,392** | +14% Linux |
-| Decode, prose (`B=1`) | 108.7 | **123.1** | 92.7 | +13% Win |
-| Decode, code (`B=1`) | 183.4 | 176.6 | 182.7 | −4% Win / same Linux |
-| Four requests together, mixed | 231.1 | **259.0** | 222.4 | +12% Win |
+---
 
-**Mistral 5 Nano**
+## Official `HumanEval` Accuracy (`Qwen4-35B-A3B v2`)
 
-| Metric | v2.8.0 (Win 93 W) | v2.9.0 (Win 93 W) | v2.9.0 (Linux 93 W) | Gain vs v2.8.0 |
-| :--- | ---: | ---: | ---: | :---: |
-| Reading, 4k prompt | 2,462 | **2,900** | **3,107** | +18% Win / +26% Linux |
-| Reading, 8k prompt | 2,414 | **2,852** | **3,043** | +18% Win / +26% Linux |
-| Reading, 32k prompt | 2,363 | **2,755** | **2,934** | +17% Win / +24% Linux |
-| Reading, 256k prompt | 1,907 | — | **2,218** | +16% Linux |
-| Decode, prose (`B=1`) | 87.5 | **92.2** | 87.1 | +5% Win / same Linux |
-| Decode, code (`B=1`) | 105.7 | **109.8** | 106.2 | +4% Win / same Linux |
-| Four requests together, mixed | 150.7 | **153.5** | **152.2** | +2% Win / +1% Linux |
+Official `0`-shot, `164`-problem `HumanEval` evaluation of `Qwen4-35B-A3B v2`, **measured in release `v2.10.0`** (`temperature = 0`, `max_tokens = 2048`, thinking off, clean resident; `v3.0.0` retains the identical `v2` checkpoint and weight quantization, and the aggregate `4`-slot throughput column below comes from that `v2.10.0` evaluation run):
 
-- **Where the gain comes from:**
-  - **All three models now run full-layer zero-drain XDNA 2 NPU pipelines during prefill.** In v2.8.0 the NPU only covered part of layer 0 on Qwen and was unused on Mistral, and the baseline above ran with `--no-npu`. In v2.9.0, Qwen4-35B-A3B and Qwen3.8-Flash-Next offload dense input projections, shared experts and QSA-window routed MoE batches across every layer; Mistral 5 Nano runs a Wave-576 lock-free quantizer and zero-drain NPU pipeline covering GDP, dense FFN, shared experts and 75% of DSA `wq` (100% in `--eco-mode`).
-  - **Flash-Next host memory optimization (`−7.07 GiB`):** sizing the shared/routed rings to the exact working window and allocating routed-MoE NPU pools only on QSA-active layers cut `BO_XRT_E3` from `19.12` to `12.05 GiB`, unlocking native `4 × 65,536` BF16 concurrent serving.
-  - **Low-latency HTTP serving:** `TCP_NODELAY` + SSE flush in `llm-http-server`, persistent Engram prewarm pool, and fast Tekken/vision paths trimmed client-side TTFT overhead.
-  - **Native Linux NPU support:** `amdxdna` userptr shared buffers (`xrt_linux.h`), firmware `1.1.2.65` support, and automatic VRAM→RAM overflow (`memoria_transbordo_linux.h`) bring full NPU prefill to native Linux.
-- **Output parity notes:**
-  - **Qwen4-35B-A3B** with `--fast` writes different text than v2.8.0 because additional dense projections moved from INT8 to MXFP4 ([layer layout](ARCHITECTURE.md#3-weight-precision-layout-normal-vs---fast)); Normal mode keeps those layers in INT8. Official `164`-problem HumanEval accuracy for both modes in `v2.10.0` (`v2`) is reported in the [first section above](#official-humaneval-accuracy-164-problems-temperature--0-clean-resident).
-  - Note that the Windows `v2.9.0` `B=1`/`B=4` battery uses English prose and Code prompts only, while the `v2.8.0` and Linux `v2.9.0` suites include JSON, Code, Math and Prose.
+| Configuration (`Qwen4-35B-A3B v2`, measured in `v2.10.0`) | Passed / 164 | Pass@1 (`%`) | Aggregate `4`-Slot Throughput (`v2.10.0` run) |
+| :--- | :---: | :---: | :---: |
+| **`v2` `--fast`** (`shared_expert` INT8 + direct `FP32->FP8` Engram + MSE `E8M0` MXFP4) | **`153 / 164`** | **`93.29%`** | **`308.3 tok/s`** (`130.7 s`, `0` truncated) |
+| **`v2` Normal** (`shared_expert` INT8 + direct `FP32->FP8` Engram + `Int8-6b-Patch` `0 ULP`) | **`156 / 164`** | **`95.12%`** | **`294.5 tok/s`** (`140.5 s`, `0` truncated) |
+
+---
+
+## Eco mode (`--eco-mode`, `<= 40 W` / `--apply-system-power`): Native Linux `36 W` Speed & Thermals
+
+`--eco-mode` shifts additional MoE and dense prefill projections onto the **~0.5 W XDNA 2 NPU** across all four engines (`Qwen4-35B-A3B` and `Muse Glimmer 1.5` in both Normal and `--fast`, including `100%` `o_proj` offload on Glimmer 1.5; `Qwen3.8-Flash-Next` and `Mistral 5 Nano` in `--fast`). By default, startup verifies in **read-only mode** that the host is configured at `<= 40 W` (or in an OS power-saving profile); passing **`--eco-mode --apply-system-power`** switches the host OS power profile automatically (`powrprof.dll` `Best power efficiency` / `Power saver` on any Windows 11 PC without G-Helper, or `powerprofilesctl` / `platform_profile` / `power1_cap` on Linux) and restores the previous OS profile when the resident unloads ([requirements](docs/GUIDE.md#eco-mode---eco-mode-and---apply-system-power)).
+
+### Native Linux `--eco-mode` (`36 W` cap, all four engines, `benchmarks/results_v3.0.0_linux_eco36w.json`)
+
+Measured end-to-end over HTTP on Native Linux (`2 GB` UMA + `90%` `amdgpu` `GTT`, `FCLK = 2,000 MHz`, `36 W` average SoC power across every run, **`53–56 °C` peak SoC temperature** vs `90–98 °C` at `93 W`, mean of 2 rounds, `tok/s` unless noted):
+
+| Workload | Qwen3.8-Flash-Next<br>**`--fast`** | Qwen4-35B-A3B (`v2`)<br>Normal / **`--fast`** | Mistral 5 Nano<br>**`--fast`** | Muse Glimmer 1.5 (`QAT INT4`)<br>Normal / **`--fast`** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Prefill Hot · 4,096 tokens** | `948.5` | `1,814.7` / **`1,835.8`** | **`1,373.8`** | `308.1` / **`309.4`** |
+| **Prefill Hot · 8,192 tokens** | `969.0` | `1,990.8` / **`1,999.9`** | **`1,403.2`** | `312.0` / **`315.4`** |
+| **Decode after 4k / 8k** | `47.5 / 41.5` | `77.3 / 76.8` · **`82.4 / 92.2`** | **`91.3 / 80.8`** | `19.6 / 16.1` · `19.0 / 16.2` |
+| **`B = 1` Decode · JSON (`256` tok)** | `83.0` | `134.6` / **`145.2`** | `98.3` | **`78.5`** / `75.8` |
+| **`B = 1` Decode · Code (`256` tok)** | `63.2` | `122.7` / **`137.6`** | `73.8` | `29.8` / **`30.2`** |
+| **`B = 1` Decode · Math (`256` tok)** | `62.2` | `119.0` / **`128.8`** | `74.2` | **`42.5`** / `40.2` |
+| **`B = 1` Decode · Prose (`256` tok)** | `36.7` | `75.4` / **`79.8`** | `64.1` | `15.2` / **`15.4`** |
+| **`B = 4` Concurrent · Mixed (`total`)** | `80.9` | `165.6` / **`174.6`** | `107.4` | `27.2` / `27.2` |
+| **`B = 4` Concurrent · 4 × JSON (`total`)** | `125.6` | `236.9` / **`255.2`** | `129.1` | **`49.7`** / `49.5` |
+| **`B = 4` Concurrent · 4 × Code (`total`)** | `110.4` | `214.1` / **`228.8`** | `116.1` | `26.8` / `26.8` |
+| **`B = 4` Concurrent · 4 × Math (`total`)** | `108.2` | `223.3` / **`233.4`** | `123.7` | `30.5` / **`30.7`** |
+| **`B = 4` Concurrent · 4 × Prose (`total`)** | `74.9` | `144.9` / **`149.4`** | `115.1` | `14.3` / **`14.4`** |
+| **Measured SoC power / Peak temp** | `36 W` / **`54 °C`** | `36 W` / **`53 °C`** · `36 W` / **`53 °C`** | `36 W` / **`54 °C`** | `36 W` / **`56 °C`** · `36 W` / **`55 °C`** |
+
+*(Windows 11 `v3.0.0` was benchmarked at `93 W` in `benchmarks/results_v3.0.0_win_93w.json`; earlier `v2.9.0` Windows 11 `35–36 W` thermal, acoustic, and throughput notes measured prior to `2 GB` UMA Unified Host Memory Mode are recorded in [CHANGELOG.md (`2.9.0`)](CHANGELOG.md#290-2026-12-28).)*
 
 ---
 
 ## How the numbers were measured
 
-| | Native Linux (`results_v2.9.0_linux.json`) | Windows 11 (`results_v2.9.0_93w.json`) |
+| | Native Linux (`results_v3.0.0_linux_93w.json`, `results_v3.0.0_linux_normal_93w.json`, `results_v3.0.0_linux_eco36w.json`) | Windows 11 (`results_v3.0.0_win_93w.json`) |
 | :--- | :--- | :--- |
-| **Machine** | Ryzen AI Max+ 395, 128 GB (64 GB UMA), 93 W, turbo & SMT off | Ryzen AI Max+ 395, 128 GB (64 GB UMA), 93 W & 36 W (`--eco-mode`) |
-| **OS & Stack** | Ubuntu 24.04.5, kernel 7.4, ROCm 10.3.0, `amdxdna` fw `1.1.2.65` | Windows 11, Adrenalin, ROCm 10.3, XRT `32.0.20102.4480` |
-| **Mode** | `--fast`, `temperature 0`, thinking off, NPU active | `--fast`, `temperature 0`, thinking off, NPU active (`+ --eco-mode`) |
-| **Where** | End-to-end on the HTTP client through `llm-http-server` | End-to-end on the HTTP client through `llm-http-server` |
-| **Slots** | `1 × 262,144` (`1 × 65,536` for Flash-Next 4k–32k); `4 × 65,536` for `B=4` | `1 × 262,144` (Qwen4/Mistral), `1 × 65,536` (Flash-Next); `4 × 65,536` default KV for `B=4` |
-| **Reading** | Prompt tokens / client TTFT, `cached_tokens = 0`, median of 3 (1 at 64k–256k) | Cold (cache purged), Hot (warm pages, `cached_tokens = 0`) and Follow-up (`+100` tokens with full Radix prefix reuse) |
-| **Writing** | `(output_tokens - 1) / decode_time`, up to 256 output tokens | `(output_tokens - 1) / decode_time`, up to 256 output tokens, median of 3 |
-| **Raw data** | [benchmarks/results_v2.9.0_linux.json](benchmarks/results_v2.9.0_linux.json) | [benchmarks/results_v2.9.0_93w.json](benchmarks/results_v2.9.0_93w.json) |
+| **Machine & Memory Mode** | Ryzen AI Max+ 395, 128 GB, **Unified Host Memory Mode (`UMA = 2 GB` + `90%` `amdgpu` `GTT`)**, `93 W` & `36 W` Eco, `FCLK = 2,000 MHz` | Ryzen AI Max+ 395, 128 GB, **Unified Host Memory Mode (`UMA = 2 GB` + `90%` WDDM `Segment 3`)**, `93 W` (`com_93w.sh`), `PROCTHROTTLEMIN = 5%` |
+| **OS & Stack** | Ubuntu 24.04.5 LTS, kernel 7.4, ROCm 10.3, `amdxdna` fw `1.1.2.65` | Windows 11 (`HwSchMode = 1`, HAGS disabled), ROCm 10.3, XRT `32.0.20102.4480` |
+| **Modes & NPU** | Both `Normal` and `--fast` across all four engines, XDNA 2 NPU active | Both `Normal` and `--fast` across all four engines, XDNA 2 NPU active |
+| **Short Decode Workloads (up to `256` tokens/slot)** | `JSON`, `Code` *(earlier module-with-docstrings prompt in `results_v3.0.0_linux_*.json`)*, `Math`, and `Prose` (`B = 1` single request and `B = 4` four simultaneous requests) | `JSON`, **`Pure code`** *(natural algorithmic code prompt without requesting or forbidding documentation/comments)*, `Math`, and `Prose` (`B = 1` single request and `B = 4` four simultaneous requests) |
+| **Interface & Settings** | End-to-end HTTP client (`/v1/chat/completions`, `stream: true`), `temperature 0`, thinking off (`low` on Glimmer 1.5), up to `256` output tokens/slot (`max_tokens = 256`, stopping earlier on natural EOS; e.g. Mistral 5 Nano prose) across all prefill, `B=1` and `B=4` runs (median of 3 rounds at `93 W`; mean of 2 rounds at `36 W` Eco) | End-to-end HTTP client (`/v1/chat/completions`, `stream: true`), `temperature 0`, thinking off (`low` on Glimmer 1.5), single pass per point: up to `256` output tokens/slot (`max_tokens = 256`, stopping earlier on natural EOS; e.g. Mistral 5 Nano prose) on short `B=1` & `B=4` decode, `32` output tokens on `4k/8k/16k` prefill, `192` output tokens on `32k` prefill, and `64` output tokens on `+100` follow-up |

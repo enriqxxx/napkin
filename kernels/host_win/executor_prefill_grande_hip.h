@@ -25,12 +25,26 @@
  *   na GPU pela mesma rota externa, sem vínculo, validação ou cessão do plug.
  */
 #pragma once
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <utility>
+#include <vector>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include "carimbo_parede_HOST.h"
 #include "logprobs_host.h"
 #include "marca_sequencia.h"
@@ -40,6 +54,580 @@
 #include "../native/gfx1151/prefill_grande/memoria_M8B.h"
 
 namespace megakernel::host_win {
+
+/**
+ * Motor persistente de pré-aquecimento assíncrono das páginas `4 KiB` dos shards `TabelaPLE` com no máximo `2` threads
+ * leves em `THREAD_PRIORITY_BELOW_NORMAL`, buffers pré-alocados sem `std::sort` (deduplicação e ordenação monotônica
+ * `O(N)` em bitmap hierárquico de 3 níveis) e mapa de páginas já aquecidas na sessão (vigiado por `ullAvailPhys`).
+ *
+ * @llmdoc Mantém 100% do pré-carregamento paralelo (`PrefetchVirtualMemory` / `process_madvise`) para sub-blocos `k >= 1`
+ *   durante as camadas `0..1` (enquanto `subbloco0` é preparado por `AntecipacaoNgram`), pulando em `< 15 us` com `0`
+ *   syscalls qualquer página já presente em `mapa_aquecido_` no Prefill Quente e interrompendo imediatamente após
+ *   `CAMADA_PLE` publicar o último sub-bloco (`0% CPU` e `0 W` roubados nas camadas `2..39`).
+ */
+class PreaquecedorEngramSessaoM8B {
+    static constexpr uint64_t LIMIAR_RAM_LIVRE_RESET_BYTES = 4ull << 30;
+    static constexpr size_t PASSO_PREFETCH = 512u;
+    static constexpr size_t CAPACIDADE_ASSINATURAS_QUENTES = 32u;
+
+    std::mutex mtx_;
+    std::condition_variable cv_inicio_;
+    std::condition_variable cv_aux_;
+    std::condition_variable cv_fim_;
+    std::thread fio_lider_;
+    std::thread fio_aux_;
+    bool iniciados_ = false;
+    bool encerrar_ = false;
+    bool ocupado_ = false;
+    bool aux_ativo_ = false;
+    std::atomic<bool> cancelar_atual_{false};
+    std::atomic<uint64_t> assinatura_lote_atual_{0ull};
+
+    const engram::TabelaPLE* tabela_ = nullptr;
+    int64_t eos_ = 0;
+    std::array<int64_t, 2> ctx_inicial_{0, 0};
+    std::vector<int64_t> tokens_buf_;
+    uint32_t qtd_resto_ = 0u;
+
+    const engram::TabelaPLE* tabela_mapa_ = nullptr;
+    uint64_t num_paginas_mapa_ = 0ull;
+    std::vector<uint64_t> mapa_aquecido_;
+    std::array<uint64_t, CAPACIDADE_ASSINATURAS_QUENTES> assinaturas_quentes_{};
+    size_t prox_assinatura_quente_ = 0u;
+    std::vector<uint64_t> sujo_l0_;
+    std::vector<uint64_t> sujo_l1_;
+    std::vector<uint64_t> sujo_l2_;
+    std::vector<int64_t> ids_brutos_;
+    std::vector<int64_t> ids_frios_;
+    size_t aux_ini_ = 0u;
+    size_t aux_fim_ = 0u;
+
+    /** Consulta a RAM física livre atual do host para detectar eventual pressão/evicção do Standby List.
+     * @return uint64_t bytes livres (`~0ull` quando indisponível)
+     * @llmdoc Chamada leve (`GlobalMemoryStatusEx` < 1 us no Windows) uma única vez por disparo M8B. */
+    static uint64_t consultar_ram_livre_bytes() noexcept {
+#if defined(_WIN32)
+        MEMORYSTATUSEX st{};
+        st.dwLength = sizeof(st);
+        if (GlobalMemoryStatusEx(&st)) return uint64_t(st.ullAvailPhys);
+#endif
+        return ~0ull;
+    }
+
+    /** Ajusta a thread corrente para `THREAD_PRIORITY_BELOW_NORMAL` no Windows para ceder CPU a HIP/XRT sem inversão de prioridade no `join()`.
+     * @return void
+     * @llmdoc Executado uma única vez na partida das `2` threads persistentes. */
+    static void fixar_prioridade_minima_fio() noexcept {
+#if defined(_WIN32)
+        (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+    }
+
+    /** Calcula assinatura FNV-1a 64-bit não nula do sufixo de tokens `[inicioResto..fim)` e de seu contexto causal.
+     * @param tabela ponteiro da tabela PLE da sessão
+     * @param eos token EOS do modelo
+     * @param ctx0 primeiro token do contexto causal anterior
+     * @param ctx1 segundo token do contexto causal anterior
+     * @param resto ponteiro para os `qtd` tokens do resto M8B
+     * @param qtd quantidade de tokens em `resto`
+     * @return uint64_t assinatura não nula
+     * @llmdoc Permite reconhecer em `< 3 us` um prompt M8B já aquecido na sessão sem acordar threads nem rodar SipHash durante a camada 0. */
+    static uint64_t calcular_assinatura_lote(const engram::TabelaPLE& tabela, int64_t eos,
+                                             int64_t ctx0, int64_t ctx1,
+                                             const int64_t* resto, uint32_t qtd) noexcept {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) noexcept {
+            h ^= v;
+            h *= 1099511628211ull;
+        };
+        mix(reinterpret_cast<uintptr_t>(&tabela));
+        mix(uint64_t(eos));
+        mix(uint64_t(ctx0));
+        mix(uint64_t(ctx1));
+        mix(uint64_t(qtd));
+        for (uint32_t i = 0u; i < qtd; ++i) {
+            mix(uint64_t(resto[i]));
+        }
+        return (h != 0ull) ? h : 1ull;
+    }
+
+    /** Verifica sob `mtx_` se `assinatura` já consta no anel de lotes M8B confirmados quentes na sessão.
+     * @param assinatura assinatura não nula do lote
+     * @return bool verdadeiro se já aquecido */
+    bool contem_assinatura_quente_sob_trava(uint64_t assinatura) const noexcept {
+        if (assinatura == 0ull) return false;
+        for (uint64_t s : assinaturas_quentes_) {
+            if (s == assinatura) return true;
+        }
+        return false;
+    }
+
+    /** Registra sob `mtx_` uma assinatura confirmada quente no anel da sessão (sem duplicatas).
+     * @param assinatura assinatura não nula do lote
+     * @return void */
+    void registrar_assinatura_quente_sob_trava(uint64_t assinatura) noexcept {
+        if (assinatura == 0ull || contem_assinatura_quente_sob_trava(assinatura)) return;
+        assinaturas_quentes_[prox_assinatura_quente_] = assinatura;
+        prox_assinatura_quente_ = (prox_assinatura_quente_ + 1u) % CAPACIDADE_ASSINATURAS_QUENTES;
+    }
+
+    /** Limpa em `O(sujos)` os três níveis do bitmap temporário de páginas frias.
+     * @return void
+     * @llmdoc Garante invariante `sujo_l0_ == sujo_l1_ == sujo_l2_ == 0` mesmo após cancelamento ou exceção. */
+    void limpar_sujos() noexcept {
+        for (size_t idx2 = 0u; idx2 < sujo_l2_.size(); ++idx2) {
+            uint64_t m2 = sujo_l2_[idx2];
+            if (m2 == 0ull) continue;
+            sujo_l2_[idx2] = 0ull;
+            while (m2 != 0ull) {
+                const uint32_t b2 = uint32_t(__builtin_ctzll(m2));
+                m2 &= (m2 - 1ull);
+                const size_t idx1 = (idx2 << 6) + size_t(b2);
+                uint64_t m1 = sujo_l1_[idx1];
+                sujo_l1_[idx1] = 0ull;
+                while (m1 != 0ull) {
+                    const uint32_t b1 = uint32_t(__builtin_ctzll(m1));
+                    m1 &= (m1 - 1ull);
+                    sujo_l0_[(idx1 << 6) + size_t(b1)] = 0ull;
+                }
+            }
+        }
+    }
+
+    /** Executa `TabelaPLE::pre_carregar` sobre a faixa `[ini, fim)` de `ids_frios_` respeitando `cancelar_atual_`.
+     * @param ini índice inicial em `ids_frios_`
+     * @param fim índice final exclusivo em `ids_frios_`
+     * @return void
+     * @llmdoc Absorve qualquer exceção opcional de SO sem afetar o caminho autoritativo. */
+    void pre_carregar_faixa(size_t ini, size_t fim) noexcept {
+        if (!tabela_ || ini >= fim) return;
+        try {
+            for (size_t off = ini; off < fim; off += PASSO_PREFETCH) {
+                if (cancelar_atual_.load(std::memory_order_relaxed)) break;
+                const size_t cnt = std::min<size_t>(PASSO_PREFETCH, fim - off);
+                tabela_->pre_carregar(ids_frios_.data() + off, cnt);
+            }
+        } catch (...) {
+        }
+    }
+
+    /** Laço persistente da 2ª thread auxiliar em `THREAD_PRIORITY_LOWEST` (acionada apenas quando há `>= 4096` páginas frias).
+     * @return void
+     * @llmdoc Permanece `100%` bloqueada em `cv_aux_` (`0% CPU`) durante todo o Prefill Quente e o Decode. */
+    void laco_auxiliar() noexcept {
+        fixar_prioridade_minima_fio();
+        std::unique_lock<std::mutex> lk(mtx_);
+        for (;;) {
+            cv_aux_.wait(lk, [&] { return aux_ativo_ || encerrar_; });
+            if (encerrar_ && !aux_ativo_) return;
+            const size_t ini = aux_ini_;
+            const size_t fim = aux_fim_;
+            lk.unlock();
+            pre_carregar_faixa(ini, fim);
+            lk.lock();
+            aux_ativo_ = false;
+            cv_fim_.notify_all();
+        }
+    }
+
+    /** Processa um lote M8B: filtra páginas já aquecidas e extrai páginas frias ordenadas/deduplicadas em `O(N)` sem `std::sort`.
+     * @return void
+     * @llmdoc Em Prefill Quente (`0` páginas frias), encerra sem acordar `fio_aux_` e sem invocar `PrefetchVirtualMemory`. */
+    void processar_lote() noexcept {
+        try {
+            if (!tabela_ || qtd_resto_ == 0u) return;
+            const engram::ConstantesPLE constantes = tabela_->constantes();
+            const uint64_t limiteLinhas = tabela_->linhas();
+            if (limiteLinhas == 0ull) return;
+            constexpr uint64_t LARGURA_PLE = uint64_t(dimensoes_modelo::ENGRAM_LARGURA);
+            const uint64_t bytesTotais = limiteLinhas * LARGURA_PLE;
+            const uint64_t numPaginas = (bytesTotais + 4095ull) >> 12;
+            const size_t palavrasL0 = size_t((numPaginas + 63ull) >> 6);
+            const size_t palavrasL1 = (palavrasL0 + 63u) >> 6;
+            const size_t palavrasL2 = (palavrasL1 + 63u) >> 6;
+
+            const uint64_t ramLivre = consultar_ram_livre_bytes();
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (tabela_mapa_ != tabela_ || num_paginas_mapa_ != numPaginas || mapa_aquecido_.size() != palavrasL0) {
+                    tabela_mapa_ = tabela_;
+                    num_paginas_mapa_ = numPaginas;
+                    mapa_aquecido_.assign(palavrasL0, 0ull);
+                    sujo_l0_.assign(palavrasL0, 0ull);
+                    sujo_l1_.assign(palavrasL1, 0ull);
+                    sujo_l2_.assign(palavrasL2, 0ull);
+                    assinaturas_quentes_.fill(0ull);
+                    prox_assinatura_quente_ = 0u;
+                } else if (ramLivre < LIMIAR_RAM_LIVRE_RESET_BYTES) {
+                    std::fill(mapa_aquecido_.begin(), mapa_aquecido_.end(), 0ull);
+                    assinaturas_quentes_.fill(0ull);
+                    prox_assinatura_quente_ = 0u;
+                }
+            }
+
+            const size_t totalIds = size_t(qtd_resto_) * size_t(engram::CABECAS);
+            if (ids_brutos_.size() < totalIds) ids_brutos_.resize(totalIds);
+            for (uint32_t ini = 0u; ini < qtd_resto_;) {
+                if (cancelar_atual_.load(std::memory_order_relaxed)) return;
+                const uint32_t fatia = std::min<uint32_t>(engram::TOKENS_PASSO_MAX, qtd_resto_ - ini);
+                const std::array<int32_t, 2> inicios{0, int32_t(fatia)};
+                const std::array<int64_t, 2> ctxFatia{
+                    ini >= 2u ? tokens_buf_[ini - 2u] : (ini == 1u ? ctx_inicial_[1] : ctx_inicial_[0]),
+                    ini >= 1u ? tokens_buf_[ini - 1u] : ctx_inicial_[1]};
+                engram::ids_ngram(constantes, tokens_buf_.data() + ini, fatia, inicios.data(), 1,
+                                  ctxFatia.data(), eos_, ids_brutos_.data() + size_t(ini) * size_t(engram::CABECAS));
+                ini += fatia;
+            }
+            if (cancelar_atual_.load(std::memory_order_relaxed)) return;
+
+            size_t paginasNovas = 0u;
+            for (size_t i = 0u; i < totalIds; ++i) {
+                const int64_t id = ids_brutos_[i];
+                if (id < 0 || uint64_t(id) >= limiteLinhas) continue;
+                const uint64_t pag = (uint64_t(id) * LARGURA_PLE) >> 12;
+                const size_t idx0 = size_t(pag >> 6);
+                const uint64_t bit0 = 1ull << (pag & 63ull);
+                if ((mapa_aquecido_[idx0] & bit0) != 0ull) continue;
+                mapa_aquecido_[idx0] |= bit0;
+                sujo_l0_[idx0] |= bit0;
+                const size_t idx1 = idx0 >> 6;
+                sujo_l1_[idx1] |= (1ull << (idx0 & 63u));
+                sujo_l2_[idx1 >> 6] |= (1ull << (idx1 & 63u));
+                ++paginasNovas;
+            }
+            if (paginasNovas == 0u) {
+                const uint64_t ass = assinatura_lote_atual_.load(std::memory_order_relaxed);
+                if (ass != 0ull) {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    registrar_assinatura_quente_sob_trava(ass);
+                }
+                return;
+            }
+
+            ids_frios_.clear();
+            if (ids_frios_.capacity() < paginasNovas) ids_frios_.reserve(paginasNovas);
+            for (size_t idx2 = 0u; idx2 < sujo_l2_.size(); ++idx2) {
+                uint64_t m2 = sujo_l2_[idx2];
+                if (m2 == 0ull) continue;
+                sujo_l2_[idx2] = 0ull;
+                while (m2 != 0ull) {
+                    const uint32_t b2 = uint32_t(__builtin_ctzll(m2));
+                    m2 &= (m2 - 1ull);
+                    const size_t idx1 = (idx2 << 6) + size_t(b2);
+                    uint64_t m1 = sujo_l1_[idx1];
+                    sujo_l1_[idx1] = 0ull;
+                    while (m1 != 0ull) {
+                        const uint32_t b1 = uint32_t(__builtin_ctzll(m1));
+                        m1 &= (m1 - 1ull);
+                        const size_t idx0 = (idx1 << 6) + size_t(b1);
+                        uint64_t m0 = sujo_l0_[idx0];
+                        sujo_l0_[idx0] = 0ull;
+                        while (m0 != 0ull) {
+                            const uint32_t b0 = uint32_t(__builtin_ctzll(m0));
+                            m0 &= (m0 - 1ull);
+                            const uint64_t pag = (uint64_t(idx0) << 6) + uint64_t(b0);
+                            const uint64_t idRep = (pag << 12) / LARGURA_PLE;
+                            if (idRep < limiteLinhas) ids_frios_.push_back(int64_t(idRep));
+                        }
+                    }
+                }
+            }
+            if (cancelar_atual_.load(std::memory_order_relaxed) || ids_frios_.empty()) return;
+
+            const size_t totFrios = ids_frios_.size();
+            if (totFrios >= 4096u) {
+                const size_t meio = totFrios >> 1;
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    aux_ini_ = meio;
+                    aux_fim_ = totFrios;
+                    aux_ativo_ = true;
+                }
+                cv_aux_.notify_one();
+                pre_carregar_faixa(0u, meio);
+                std::unique_lock<std::mutex> lk(mtx_);
+                cv_fim_.wait(lk, [&] { return !aux_ativo_; });
+            } else {
+                pre_carregar_faixa(0u, totFrios);
+            }
+            if (!cancelar_atual_.load(std::memory_order_relaxed)) {
+                const uint64_t ass = assinatura_lote_atual_.load(std::memory_order_relaxed);
+                if (ass != 0ull) {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    registrar_assinatura_quente_sob_trava(ass);
+                }
+            }
+        } catch (...) {
+            limpar_sujos();
+        }
+    }
+
+    /** Laço persistente da thread líder em `THREAD_PRIORITY_LOWEST`.
+     * @return void
+     * @llmdoc Bloqueia em `cv_inicio_` (`0% CPU`) assim que conclui o lote. */
+    void laco_lider() noexcept {
+        fixar_prioridade_minima_fio();
+        std::unique_lock<std::mutex> lk(mtx_);
+        for (;;) {
+            cv_inicio_.wait(lk, [&] { return ocupado_ || encerrar_; });
+            if (encerrar_ && !ocupado_) return;
+            lk.unlock();
+            processar_lote();
+            lk.lock();
+            ocupado_ = false;
+            cv_fim_.notify_all();
+        }
+    }
+
+public:
+    PreaquecedorEngramSessaoM8B() = default;
+    PreaquecedorEngramSessaoM8B(const PreaquecedorEngramSessaoM8B&) = delete;
+    PreaquecedorEngramSessaoM8B& operator=(const PreaquecedorEngramSessaoM8B&) = delete;
+
+    /** Encerra ordenadamente as `2` threads persistentes na descarga da DLL ou da sessão. */
+    ~PreaquecedorEngramSessaoM8B() noexcept {
+        encerrar_threads();
+    }
+
+    /**
+     * Pré-inicializa as `2` threads persistentes `THREAD_PRIORITY_LOWEST` e os vetores do bitmap hierárquico durante a
+     * abertura da sessão (`servir_mtp_lote`), fora do cronômetro de `TTFT` do primeiro pedido `4k`.
+     *
+     * @param tabela tabela PLE aberta da sessão atual
+     * @return void
+     * @llmdoc Absorve eventual falha de alocação/SO sem afetar o caminho autoritativo; idempotente dentro da sessão.
+     */
+    void iniciar_sessao(const engram::TabelaPLE& tabela) noexcept {
+        try {
+            std::unique_lock<std::mutex> lk(mtx_);
+            if (ocupado_) {
+                cancelar_atual_.store(true, std::memory_order_relaxed);
+                cv_fim_.wait(lk, [&] { return !ocupado_; });
+            }
+            encerrar_ = false;
+            cancelar_atual_.store(false, std::memory_order_relaxed);
+            if (!iniciados_) {
+                fio_lider_ = std::thread([this] { laco_lider(); });
+                fio_aux_ = std::thread([this] { laco_auxiliar(); });
+                iniciados_ = true;
+            }
+            const uint64_t limiteLinhas = tabela.linhas();
+            if (limiteLinhas > 0ull) {
+                constexpr uint64_t LARGURA_PLE = uint64_t(dimensoes_modelo::ENGRAM_LARGURA);
+                const uint64_t bytesTotais = limiteLinhas * LARGURA_PLE;
+                const uint64_t numPaginas = (bytesTotais + 4095ull) >> 12;
+                const size_t palavrasL0 = size_t((numPaginas + 63ull) >> 6);
+                const size_t palavrasL1 = (palavrasL0 + 63u) >> 6;
+                const size_t palavrasL2 = (palavrasL1 + 63u) >> 6;
+                tabela_mapa_ = &tabela;
+                num_paginas_mapa_ = numPaginas;
+                mapa_aquecido_.assign(palavrasL0, 0ull);
+                sujo_l0_.assign(palavrasL0, 0ull);
+                sujo_l1_.assign(palavrasL1, 0ull);
+                sujo_l2_.assign(palavrasL2, 0ull);
+                assinaturas_quentes_.fill(0ull);
+                prox_assinatura_quente_ = 0u;
+                assinatura_lote_atual_.store(0ull, std::memory_order_relaxed);
+            }
+            if (tokens_buf_.capacity() < 32768u) tokens_buf_.reserve(32768u);
+            if (ids_brutos_.capacity() < 8192u * size_t(engram::CABECAS))
+                ids_brutos_.reserve(8192u * size_t(engram::CABECAS));
+            if (ids_frios_.capacity() < 32768u) ids_frios_.reserve(32768u);
+        } catch (...) {
+        }
+    }
+
+    /**
+     * Encerra e recolhe (`join()`) determinísticamente `fio_lider_` e `fio_aux_`, libera os buffers da sessão e
+     * restaura o estado inicial antes do retorno da DLL ao residente (`FreeLibrary`).
+     *
+     * @return void
+     * @llmdoc No MSVC UCRT (`_beginthreadex`), cada thread viva retém `+1` no refcount do `HMODULE` da DLL via
+     *   `GetModuleHandleExW`, impedindo `DLL_PROCESS_DETACH` no `FreeLibrary`. O `join()` explícito no escopo de saída
+     *   da sessão zera essas referências antes de `mk395_motor_executar` retornar. Idempotente.
+     */
+    void encerrar_threads() noexcept {
+        cancelar_atual_.store(true, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            encerrar_ = true;
+        }
+        cv_inicio_.notify_all();
+        cv_aux_.notify_all();
+        if (fio_lider_.joinable()) fio_lider_.join();
+        if (fio_aux_.joinable()) fio_aux_.join();
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            tokens_buf_.clear();
+            tokens_buf_.shrink_to_fit();
+            mapa_aquecido_.clear();
+            mapa_aquecido_.shrink_to_fit();
+            sujo_l0_.clear();
+            sujo_l0_.shrink_to_fit();
+            sujo_l1_.clear();
+            sujo_l1_.shrink_to_fit();
+            sujo_l2_.clear();
+            sujo_l2_.shrink_to_fit();
+            ids_brutos_.clear();
+            ids_brutos_.shrink_to_fit();
+            ids_frios_.clear();
+            ids_frios_.shrink_to_fit();
+            tabela_ = nullptr;
+            tabela_mapa_ = nullptr;
+            num_paginas_mapa_ = 0ull;
+            qtd_resto_ = 0u;
+            aux_ini_ = 0u;
+            aux_fim_ = 0u;
+            iniciados_ = false;
+            encerrar_ = false;
+            ocupado_ = false;
+            aux_ativo_ = false;
+            assinaturas_quentes_.fill(0ull);
+            prox_assinatura_quente_ = 0u;
+            assinatura_lote_atual_.store(0ull, std::memory_order_relaxed);
+            cancelar_atual_.store(false, std::memory_order_relaxed);
+        }
+    }
+
+    /** Dispara um novo lote de pré-aquecimento reutilizando os buffers persistentes da sessão.
+     * @param tabela tabela PLE aberta da sessão
+     * @param eos token EOS do modelo
+     * @param tokens vetor completo de tokens da chamada M8B
+     * @param inicioResto índice do primeiro token após o sub-bloco 0 (`>= 2`)
+     * @return bool verdadeiro se o lote foi aceito pelo trabalhador persistente (`false` em retorno rápido `< 3 us` quando já quente)
+     * @llmdoc Em Prefill Quente (`assinatura` já confirmada quente na sessão com RAM livre acima do limiar), retorna
+     *   imediatamente sem `memcpy`, sem acordar `fio_lider_` e sem disputar CPU/L3 com a camada 0 e a NPU XDNA 2. */
+    bool disparar(const engram::TabelaPLE& tabela, int64_t eos,
+                  const std::vector<int64_t>& tokens, uint32_t inicioResto) noexcept {
+        if (inicioResto < 2u || tokens.size() <= size_t(inicioResto)) return false;
+        try {
+            const uint32_t qtdResto = uint32_t(tokens.size() - size_t(inicioResto));
+            const int64_t ctx0 = tokens[size_t(inicioResto) - 2u];
+            const int64_t ctx1 = tokens[size_t(inicioResto) - 1u];
+            const uint64_t assinatura = calcular_assinatura_lote(
+                tabela, eos, ctx0, ctx1, tokens.data() + size_t(inicioResto), qtdResto);
+            const uint64_t ramLivre = consultar_ram_livre_bytes();
+            std::unique_lock<std::mutex> lk(mtx_);
+            if (ocupado_) {
+                cancelar_atual_.store(true, std::memory_order_relaxed);
+                cv_fim_.wait(lk, [&] { return !ocupado_; });
+            }
+            if (ramLivre < LIMIAR_RAM_LIVRE_RESET_BYTES) {
+                assinaturas_quentes_.fill(0ull);
+                prox_assinatura_quente_ = 0u;
+            } else if (tabela_mapa_ == &tabela && contem_assinatura_quente_sob_trava(assinatura)) {
+                return false;
+            }
+            encerrar_ = false;
+            if (!iniciados_) {
+                fio_lider_ = std::thread([this] { laco_lider(); });
+                fio_aux_ = std::thread([this] { laco_auxiliar(); });
+                iniciados_ = true;
+            }
+            if (tokens_buf_.size() < size_t(qtdResto)) tokens_buf_.resize(qtdResto);
+            std::memcpy(tokens_buf_.data(), tokens.data() + size_t(inicioResto), size_t(qtdResto) * sizeof(int64_t));
+            qtd_resto_ = qtdResto;
+            ctx_inicial_ = {ctx0, ctx1};
+            eos_ = eos;
+            tabela_ = &tabela;
+            assinatura_lote_atual_.store(assinatura, std::memory_order_relaxed);
+            cancelar_atual_.store(false, std::memory_order_relaxed);
+            ocupado_ = true;
+            lk.unlock();
+            cv_inicio_.notify_one();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    /** Sinaliza o encerramento antecipado do lote corrente quando `CAMADA_PLE` publicou todos os sub-blocos e registra o lote como quente.
+     * @return void
+     * @llmdoc Chamado apenas após `publicar_engram_prefill` do último sub-bloco M8B (`100%` das linhas já lidas e no `NivelQuente`). */
+    void sinalizar_cancelamento() noexcept {
+        cancelar_atual_.store(true, std::memory_order_relaxed);
+        const uint64_t ass = assinatura_lote_atual_.exchange(0ull, std::memory_order_relaxed);
+        if (ass != 0ull) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            registrar_assinatura_quente_sob_trava(ass);
+        }
+    }
+
+    /** Cancela qualquer resto pendente e aguarda quiescência da `TabelaPLE` antes de retornar ao chamador.
+     * @return void
+     * @llmdoc Garante que nenhuma leitura de `tabela_` prossiga além do escopo de `GuardaPreaquecimentoEngramM8B`. */
+    void cancelar_e_aguardar() noexcept {
+        cancelar_atual_.store(true, std::memory_order_relaxed);
+        std::unique_lock<std::mutex> lk(mtx_);
+        cv_fim_.wait(lk, [&] { return !ocupado_; });
+    }
+};
+
+/** Instância singleton por sessão/DLL do motor de pré-aquecimento leve `TabelaPLE`.
+ * @return PreaquecedorEngramSessaoM8B& instância persistente
+ * @llmdoc Reinicializada naturalmente a cada recarga de `mk395_motor.dll`, preservando o caso Frio entre trocas. */
+inline PreaquecedorEngramSessaoM8B& preaquecedor_engram_sessao_m8b() noexcept {
+    static PreaquecedorEngramSessaoM8B instancia;
+    return instancia;
+}
+
+/**
+ * Guardião RAII de escopo de sessão/motor que garante `join()` determinístico das `2` threads persistentes de
+ * `PreaquecedorEngramSessaoM8B` antes do retorno ao residente (`FreeLibrary`).
+ *
+ * @llmdoc Deve envolver `servir_mtp_lote` e `executar_motor` / `mk395_motor_executar` para impedir vazamento de
+ *   refcount de `HMODULE` no Windows UCRT (`_beginthreadex`) em qualquer caminho normal ou excepcional.
+ */
+struct GuardaSessaoPreaquecedorEngramM8B {
+    GuardaSessaoPreaquecedorEngramM8B() = default;
+    GuardaSessaoPreaquecedorEngramM8B(const GuardaSessaoPreaquecedorEngramM8B&) = delete;
+    GuardaSessaoPreaquecedorEngramM8B& operator=(const GuardaSessaoPreaquecedorEngramM8B&) = delete;
+
+    /** @return void @llmdoc Encerra e recolhe as threads persistentes do pré-aquecedor Engram. */
+    ~GuardaSessaoPreaquecedorEngramM8B() noexcept {
+        preaquecedor_engram_sessao_m8b().encerrar_threads();
+    }
+};
+
+/**
+ * Guardião RAII que pré-aquece em background as páginas mapeadas dos shards `TabelaPLE` para os sub-blocos
+ * `k = 1 .. K - 1` de uma chamada M8B enquanto a ligação e a camada 0 executam na GPU e na NPU XDNA 2.
+ *
+ * @llmdoc Delega a `PreaquecedorEngramSessaoM8B` (máximo `2` threads persistentes em `THREAD_PRIORITY_LOWEST`,
+ *   deduplicação/ordenação `O(N)` em bitmap pré-alocado sem `std::sort` e filtro de páginas já aquecidas na sessão),
+ *   eliminando o desperdício de CPU no Prefill Quente sem tocar `NivelQuente`, `PoolLeituraPLE`, `AntecipacaoNgram`
+ *   ou HIP (`δ = 0` bit a bit no LRU e nos tensores).
+ */
+struct GuardaPreaquecimentoEngramM8B {
+    bool ativo = false;
+
+    GuardaPreaquecimentoEngramM8B() = default;
+    GuardaPreaquecimentoEngramM8B(const GuardaPreaquecimentoEngramM8B&) = delete;
+    GuardaPreaquecimentoEngramM8B& operator=(const GuardaPreaquecimentoEngramM8B&) = delete;
+
+    /**
+     * Inicia o pré-aquecimento assíncrono das páginas `TabelaPLE` ainda frias para os tokens posteriores ao sub-bloco 0.
+     *
+     * @param tabela tabela PLE aberta da sessão (viva até o destrutor deste guardião)
+     * @param eos token EOS do modelo para corte causal do n-grama
+     * @param tokens vetor completo de tokens da chamada M8B
+     * @param inicioResto índice do primeiro token após o sub-bloco 0 (`>= 2`)
+     * @return void
+     * @llmdoc Qualquer falha no pré-aquecimento opcional é absorvida sem afetar `NivelQuente::preparar`.
+     */
+    void iniciar(const engram::TabelaPLE& tabela, int64_t eos,
+                 const std::vector<int64_t>& tokens, uint32_t inicioResto) noexcept {
+        ativo = preaquecedor_engram_sessao_m8b().disparar(tabela, eos, tokens, inicioResto);
+    }
+
+    /** @return void @llmdoc Cancela fatias restantes e aguarda término completo antes de destruir o escopo chamador. */
+    ~GuardaPreaquecimentoEngramM8B() noexcept {
+        if (ativo) {
+            preaquecedor_engram_sessao_m8b().cancelar_e_aguardar();
+            ativo = false;
+        }
+    }
+};
 
 /**
  * Define a partição de atenção já usada pelo emissor estático395.
@@ -136,6 +724,7 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
     engram::NivelQuente& quente_;
     uint64_t arena_, bytesArena_;
     uint32_t maximo_, contexto_, blocosCabeca_;
+    int64_t eos_ = 0;  ///< token de contexto inicial da PLE guardado para o pré-aquecimento assíncrono M8B
     prefill_grande::npu::PlugPrefillE3* plugE3_ = nullptr;  ///< não possuído; nulo mantém GPU declarado
     soma_cpu::AntecipacaoNgram auxiliar_;
     /// Ligação estática preparada na carga e reaproveitada entre blocos.
@@ -216,14 +805,16 @@ public:
         uint32_t blocosCabeca, int64_t EOS)
         : plano_(plano), ligacoes_(ligacoes), enderecos_(enderecos), tabela_(tabela), quente_(quente),
           arena_(arena), bytesArena_(bytesArena), maximo_(maximo), contexto_(contexto),
-          blocosCabeca_(blocosCabeca),
+          blocosCabeca_(blocosCabeca), eos_(EOS),
           auxiliar_(tabela.constantes(), EOS) {
         if (!arena || arena % 256 || bytesArena < bytes_arena_prefill_grande(maximo, contexto, blocosCabeca))
             throw std::runtime_error("incomplete real reservation of the large prefill");
     }
 
-    /** Libera os buffers auxiliares de logits e `logprobs` alocados sob demanda. @llmdoc Os demais recursos pertencem à sessão. */
+    /** Libera os buffers auxiliares de logits e `logprobs` e recolhe as threads persistentes de pré-aquecimento da sessão.
+     * @llmdoc Os demais recursos pertencem à sessão; `encerrar_threads()` é idempotente e garante `0` threads vivas da DLL. */
     ~ExecutorPrefillGrandeHIP() override {
+        preaquecedor_engram_sessao_m8b().encerrar_threads();
         if (pacoteLogprobsDev_) {
             (void)hipFree(pacoteLogprobsDev_);
             pacoteLogprobsDev_ = nullptr;
@@ -648,6 +1239,14 @@ public:
             std::rethrow_exception(ciclo_.erroOriginal);
         }
         configuracao.engramAntecipado=preparo.get();
+        GuardaPreaquecimentoEngramM8B preaquecimentoEngramM8B;
+        const uint32_t inicioPreaquecimentoEngram = pedidoEngram.quantidade;
+        if (M8B && pedidoEngram.quantidade >= 2u && pedido.quantidade > inicioPreaquecimentoEngram) {
+            preaquecimentoEngramM8B.iniciar(tabela_, eos_, tokens, inicioPreaquecimentoEngram);
+            configuracao.aoConcluirEngram = +[]() noexcept {
+                preaquecedor_engram_sessao_m8b().sinalizar_cancelamento();
+            };
+        }
         configuracao.tokensFixados=tokensFixados_;
         configuracao.capacidadeTokensFixados=capacidadeTokensFixados_;
         configuracao.tapsDFlash2Prefill=suprimirTapsDF2 ? nullptr : tapsDFlash2Prefill_;

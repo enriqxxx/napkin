@@ -31,12 +31,26 @@
 #include <string>
 #include <vector>
 #include "modo_serve.h"
+#include "vigia_lote.h"
 #include "executor_verify_m16_hip.h"
 #include "executor_draft_m16_hip.h"
 #include "../native/gfx1151/lote_real_m16/adaptativo_b1.h"
 #include "../native/gfx1151/prefill_denso/envio_fluxo.h"
 
 namespace megakernel::host_win {
+
+/**
+ * Grava em memória HOST coerente o número de sequência do verify adaptativo `T = 8` concluído (`0` spill / `0` scratch).
+ *
+ * @param marca palavra `uint32_t` em memória HOST coerente (`hipHostMallocCoherent`)
+ * @param numero identificador monotônico do passo `T = 8`
+ * @return void
+ * @llmdoc Permite vigia user-space com `Soneca` + `PrevisaoEspera` antes de `hipEventQuery(ev_verify_)`, eliminando a
+ *   latência de despertar WDDM sob `PROCTHROTTLEMIN = 5%` em passos `DFlash2` e `Prompt Lookup` `M = 8`.
+ */
+static __global__ void __launch_bounds__(32) marcar_fim_verify_adaptativo_b1_hip(uint32_t* marca, uint32_t numero) {
+    if (threadIdx.x == 0u) __atomic_store_n(marca, numero, __ATOMIC_RELEASE);
+}
 
 /** Entradas device para o caminho adaptativo de drafts/re-drafts B1 (K ∈ 1..7, R ∈ 1..7). */
 struct EntradasDraftAdaptativoB1 {
@@ -173,8 +187,19 @@ public:
             exigir_hip_verify_m16(hipHostMalloc(reinterpret_cast<void**>(&ent_d_host_), sizeof(EntradasDraftAdaptativoB1)),
                                   "adapt ent_d_host");
             exigir_hip_verify_m16(hipHostMalloc(reinterpret_cast<void**>(&ent_r_host_),
-                                                2 * sizeof(EntradasRedraftAdaptativoB1)),
+                                                2u * sizeof(EntradasRedraftAdaptativoB1)),
                                   "adapt ent_r_host");
+            exigir_hip_verify_m16(hipHostMalloc(reinterpret_cast<void**>(&marca_v8_host_), sizeof(uint32_t),
+                                                hipHostMallocCoherent),
+                                  "adapt marca_v8_host");
+            *marca_v8_host_ = 0u;
+            {
+                const double atrasoInicial = soneca_v8_.dormir_ate(
+                    Soneca::Relogio::now() + std::chrono::microseconds(250));
+                for (size_t i = 0u; i < JanelaMedidas::TAMANHO; ++i) {
+                    previsao_v8_.anotar_atraso(atrasoInicial);
+                }
+            }
 
             {
                 tri_cotas_dev_ = arena_v_.tri_cotas_dev;
@@ -442,6 +467,19 @@ public:
         }
 
         if (tri_sujo_) garantir_triagem_limpa_();
+        const uint64_t chave_v8 =
+            0x517cc1b727220a95ull ^
+            ((uint64_t(faixa_contexto_previsao(posicao)) << 4) |
+             (uint64_t(topologia.eh_arvore != 0) << 3) |
+             (uint64_t(logits_inteiros) << 2) |
+             (uint64_t(dflash2_encadear != nullptr) << 1) |
+             uint64_t(pendente_ ? 1u : 0u));
+        const auto trecho_v8 = previsao_v8_.prever(chave_v8);
+        const auto inicio_v8 = Soneca::Relogio::now();
+        const auto decorrido_v8_us = [&inicio_v8]() noexcept -> double {
+            return std::chrono::duration<double, std::micro>(Soneca::Relogio::now() - inicio_v8).count();
+        };
+        uint32_t num_marca_v8 = 0u;
         bool encadeou_df2 = false;
         try {
             // 2) Abertura (embedding e camadas antes do PLE) já na GPU enquanto o HOST prepara o Engram dos 8 nós.
@@ -479,15 +517,73 @@ public:
             exigir_hip_verify_m16(hipMemcpyAsync(sai_v_host_, sai_v_dev_, sizeof(SaidasVerifyAdaptativoB1),
                                                  hipMemcpyDeviceToHost, nullptr),
                                   "adapt v8 sai D2H");
+            if (trecho_v8 && marca_v8_host_) {
+                num_marca_v8 = ++seq_marca_v8_;
+                hipLaunchKernelGGL(marcar_fim_verify_adaptativo_b1_hip, dim3(1u), dim3(32u), 0, nullptr,
+                                   marca_v8_host_, num_marca_v8);
+                exigir_hip_verify_m16(hipGetLastError(), "adapt v8 end mark launch");
+            }
             exigir_hip_verify_m16(hipEventRecord(ev_verify_, nullptr), "adapt v8 event record");
 
             // Encadeia na GPU a injeção SWA-2048 + próximo DFlash2 antes da espera CPU (`0,00 ms` de vão host-GPU).
             if (dflash2_encadear != nullptr) {
                 encadeou_df2 = dflash2_encadear->encadear_pos_verify_gpu(posicao, sai_v_dev_);
-                prefill_denso::enviar_fluxo_sem_espera(nullptr);
+            }
+#if defined(_WIN32)
+            prefill_denso::enviar_fluxo_sem_espera(nullptr);
+#endif
+
+            bool anotou_v8 = false;
+            if (trecho_v8 && num_marca_v8 != 0u) {
+                const auto visto = [alvo = marca_v8_host_, num_marca_v8]() noexcept -> bool {
+                    return __atomic_load_n(alvo, __ATOMIC_ACQUIRE) == num_marca_v8;
+                };
+                if (decorrido_v8_us() < trecho_v8->inicio_us) {
+                    const auto ini = std::chrono::duration<double, std::micro>(trecho_v8->inicio_us);
+                    previsao_v8_.anotar_atraso(soneca_v8_.dormir_ate(
+                        inicio_v8 + std::chrono::duration_cast<Soneca::Relogio::duration>(ini)));
+                    if (visto()) {
+                        previsao_v8_.recuar_apos_atraso(chave_v8, trecho_v8->inicio_us, decorrido_v8_us());
+                        anotou_v8 = true;
+                    }
+                }
+                if (!anotou_v8) {
+                    bool expirou = false;
+                    while (!visto()) {
+                        if (decorrido_v8_us() > trecho_v8->fim_us) {
+                            expirou = true;
+                            break;
+                        }
+#if defined(__x86_64__) || defined(_M_X64)
+                        __builtin_ia32_pause();
+#endif
+                    }
+                    if (!expirou) {
+                        previsao_v8_.anotar_duracao(chave_v8, decorrido_v8_us());
+                        anotou_v8 = true;
+                    }
+                }
             }
 
-            exigir_hip_verify_m16(hipEventSynchronize(ev_verify_), "adapt v8 event sync");
+            bool ev_pronto = false;
+            for (int tentativa = 0; tentativa < 64; ++tentativa) {
+                const hipError_t est = hipEventQuery(ev_verify_);
+                if (est == hipSuccess) {
+                    ev_pronto = true;
+                    break;
+                }
+                if (est != hipErrorNotReady) exigir_hip_verify_m16(est, "adapt v8 event query");
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#endif
+            }
+            if (!ev_pronto) {
+                exigir_hip_verify_m16(hipEventSynchronize(ev_verify_), "adapt v8 event sync");
+            }
+            if (!anotou_v8) {
+                previsao_v8_.anotar_duracao(chave_v8, decorrido_v8_us());
+            }
+            pendente_ = false;
         } catch (...) {
             tri_sujo_ = true;
             if (encadeou_df2 && dflash2_encadear) dflash2_encadear->descartar_proposta_encadeada();
@@ -519,8 +615,8 @@ public:
                                      std::to_string(limite_n) + ": " + std::to_string(n));
         }
 
-        // 4) Atualiza o KV causal do MTP (`R = n` em passos DFlash2 para continuidade B1 <-> B2..B4; `R = n - 1` nos demais)
-        //    usando `hyper_t8_dev_[0..R-1]` (já compactado ao longo de `caminho_vencedor`) e copia `hyper_t8_dev_[n-1]`.
+        // 4) Enfileira o re-draft incremental das linhas aceitas (`R = n` em passos DFlash2, `R = n - 1` nos demais)
+        //    e a cópia D2D da próxima âncora, enviando imediatamente à GPU sem bloquear o HOST.
         const int32_t n_rd = redraft_ancora_completa ? n : (n - 1);
         if (n_rd >= 1) {
             int32_t rtoks[8] = {};
@@ -788,19 +884,19 @@ private:
                                    banco2_, arena_v_.ple_emb);
                 checar("adapt_ple_reunir");
 
-                hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>),
-                                   dim3(blocos_densa(int(dimensoes_modelo::HC_LARGURA))), dim3(256), 0, fluxo,
-                                   pesos_v_.ple.key_peso, pesos_v_.ple.key_escala, arena_v_.ple_emb,
-                                   int(dimensoes_modelo::HC_LARGURA), arena_v_.ple_key);
-                checar("adapt_ple_key");
+                exigir_hip_verify_m16(
+                    lancar_densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>(
+                        OrdemM16::DEPOIS, dim3(blocos_densa(int(dimensoes_modelo::HC_LARGURA))), fluxo,
+                        pesos_v_.ple.key_p6b, pesos_v_.ple.key_peso, pesos_v_.ple.key_escala, arena_v_.ple_emb,
+                        int(dimensoes_modelo::HC_LARGURA), arena_v_.ple_key),
+                    "adapt_ple_key");
 
                 // value junto de key, e norm_query junto de norm_key: cada par só lê o que o outro não grava.
                 exigir_hip_verify_m16(
-                    lancar_kernel_m16(OrdemM16::JUNTO,
-                                      densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>,
-                                      dim3(blocos_densa(int(dimensoes_modelo::OCULTO))), dim3(256), fluxo,
-                                      pesos_v_.ple.value_peso, pesos_v_.ple.value_escala, arena_v_.ple_emb,
-                                      int(dimensoes_modelo::OCULTO), arena_v_.ple_val, 0, MAPA_SAIDA_LINEAR),
+                    lancar_densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>(
+                        OrdemM16::JUNTO, dim3(blocos_densa(int(dimensoes_modelo::OCULTO))), fluxo,
+                        pesos_v_.ple.value_p6b, pesos_v_.ple.value_peso, pesos_v_.ple.value_escala, arena_v_.ple_emb,
+                        int(dimensoes_modelo::OCULTO), arena_v_.ple_val, 0, MAPA_SAIDA_LINEAR),
                     "adapt_ple_val");
 
                 hipLaunchKernelGGL(ple_normar_lote_m16, dim3(uint32_t(4 * M)), dim3(128), 0, fluxo,
@@ -854,11 +950,12 @@ private:
                         constexpr int n_qk = propriedades_modelo::GDN_LINHAS_QK_INT8;
                         constexpr int n_vz = propriedades_modelo::GDN_LINHAS_VZ_MXFP4;
                         constexpr int n_ab = 2 * int(dimensoes_modelo::GDN_CABECAS_V);
-                        hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>),
-                                           dim3(blocos_densa(n_qk)), dim3(256), 0, fluxo,
-                                           cam.ent_int8_peso, cam.ent_int8_escala, arena_v_.hc_mix, n_qk,
-                                           arena_v_.gdn_qkvzba, GDN_LINHAS_ENTRADA, uint8_t(0));
-                        checar("adapt_gdn_in_qk");
+                        exigir_hip_verify_m16(
+                            lancar_densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>(
+                                OrdemM16::DEPOIS, dim3(blocos_densa(n_qk)), fluxo,
+                                cam.ent_int8_p6b, cam.ent_int8_peso, cam.ent_int8_escala, arena_v_.hc_mix, n_qk,
+                                arena_v_.gdn_qkvzba, GDN_LINHAS_ENTRADA, uint8_t(0)),
+                            "adapt_gdn_in_qk");
                         const uint32_t grid_mxfp4 = blocos_wmma(n_vz, 4, 2);
                         const uint32_t grid_ab = uint32_t((n_ab + 3) / 4);
                         exigir_hip_verify_m16(
@@ -894,11 +991,12 @@ private:
                         checar("adapt_gdn_in_w4a16_wmma");
                     }
                 } else {
-                    hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>),
-                                       dim3(blocos_densa(GDN_LINHAS_ENTRADA)), dim3(256), 0, fluxo,
-                                       cam.ent_peso, cam.ent_escala, arena_v_.hc_mix, GDN_LINHAS_ENTRADA,
-                                       arena_v_.gdn_qkvzba);
-                    checar("adapt_gdn_in");
+                    exigir_hip_verify_m16(
+                        lancar_densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>(
+                            OrdemM16::DEPOIS, dim3(blocos_densa(GDN_LINHAS_ENTRADA)), fluxo,
+                            cam.ent_p6b, cam.ent_peso, cam.ent_escala, arena_v_.hc_mix, GDN_LINHAS_ENTRADA,
+                            arena_v_.gdn_qkvzba),
+                        "adapt_gdn_in");
                 }
 
                 hipLaunchKernelGGL(gdn_recorrencia_adaptativo_b1, dim3(uint32_t(dimensoes_modelo::GDN_CABECAS_V)),
@@ -913,11 +1011,12 @@ private:
                                        arena_v_.gdn_norm_saida, int(dimensoes_modelo::OCULTO), arena_v_.bloco_saida);
                     checar("adapt_gdn_out_w4a16_wmma");
                 } else {
-                    hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::GDN_DIM_V, 2, 8>),
-                                       dim3(blocos_densa(int(dimensoes_modelo::OCULTO))), dim3(256), 0, fluxo,
-                                       cam.sai_peso, cam.sai_escala, arena_v_.gdn_norm_saida, int(dimensoes_modelo::OCULTO),
-                                       arena_v_.bloco_saida);
-                    checar("adapt_gdn_out");
+                    exigir_hip_verify_m16(
+                        lancar_densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::GDN_DIM_V, 2, 8>(
+                            OrdemM16::DEPOIS, dim3(blocos_densa(int(dimensoes_modelo::OCULTO))), fluxo,
+                            cam.sai_p6b, cam.sai_peso, cam.sai_escala, arena_v_.gdn_norm_saida,
+                            int(dimensoes_modelo::OCULTO), arena_v_.bloco_saida),
+                        "adapt_gdn_out");
                 }
             } else {
                 const int iq = indice_QSA_camada(c);
@@ -925,12 +1024,13 @@ private:
                     if constexpr (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO) {
                         constexpr int n_i8 = propriedades_modelo::QSA_LINHAS_INT8_SELETIVO;
                         constexpr int n_mx = propriedades_modelo::QSA_LINHAS_MXFP4_SELETIVO;
-                        hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>),
-                                           dim3(blocos_densa(n_i8)), dim3(256), 0, fluxo,
-                                           cam.ent_int8_peso, cam.ent_int8_escala, arena_v_.hc_mix, n_i8,
-                                           arena_v_.qsa_entrada, int(f3_qsahc::LINHAS_ENTRADA),
-                                           MAPA_SAIDA_QSA_INT8_SELETIVO);
-                        checar("adapt_qsa_in_int8");
+                        exigir_hip_verify_m16(
+                            lancar_densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>(
+                                OrdemM16::DEPOIS, dim3(blocos_densa(n_i8)), fluxo,
+                                cam.ent_int8_p6b, cam.ent_int8_peso, cam.ent_int8_escala, arena_v_.hc_mix, n_i8,
+                                arena_v_.qsa_entrada, int(f3_qsahc::LINHAS_ENTRADA),
+                                MAPA_SAIDA_QSA_INT8_SELETIVO),
+                            "adapt_qsa_in_int8");
                         exigir_hip_verify_m16(
                             lancar_kernel_m16(
                                 OrdemM16::JUNTO,
@@ -950,11 +1050,12 @@ private:
                                        arena_v_.hc_mix, f3_qsahc::LINHAS_ENTRADA, arena_v_.qsa_entrada);
                     checar("adapt_qsa_in_w4a16_wmma");
                 } else {
-                    hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>),
-                                       dim3(blocos_densa(f3_qsahc::LINHAS_ENTRADA)), dim3(256), 0, fluxo,
-                                       cam.ent_peso, cam.ent_escala, arena_v_.hc_mix, f3_qsahc::LINHAS_ENTRADA,
-                                       arena_v_.qsa_entrada);
-                    checar("adapt_qsa_in");
+                    exigir_hip_verify_m16(
+                        lancar_densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>(
+                            OrdemM16::DEPOIS, dim3(blocos_densa(f3_qsahc::LINHAS_ENTRADA)), fluxo,
+                            cam.ent_p6b, cam.ent_peso, cam.ent_escala, arena_v_.hc_mix, f3_qsahc::LINHAS_ENTRADA,
+                            arena_v_.qsa_entrada),
+                        "adapt_qsa_in");
                 }
 
                 constexpr uint32_t ITENS_PREP = uint32_t(f3_qsahc::CAB_Q + 2 * f3_qsahc::CAB_KV + f3_qsahc::CAB_IDX + 1);
@@ -997,11 +1098,12 @@ private:
                                        arena_v_.qsa_y, int(dimensoes_modelo::OCULTO), arena_v_.bloco_saida);
                     checar("adapt_qsa_out_w4a16_wmma");
                 } else {
-                    hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, f3_qsahc::DIM_ATENCAO, 2, 8>),
-                                       dim3(blocos_densa(int(dimensoes_modelo::OCULTO))), dim3(256), 0, fluxo,
-                                       cam.sai_peso, cam.sai_escala, arena_v_.qsa_y, int(dimensoes_modelo::OCULTO),
-                                       arena_v_.bloco_saida);
-                    checar("adapt_qsa_out");
+                    exigir_hip_verify_m16(
+                        lancar_densa_w8a16_valu_sem_lds_lote_m16<V_EQ, f3_qsahc::DIM_ATENCAO, 2, 8>(
+                            OrdemM16::DEPOIS, dim3(blocos_densa(int(dimensoes_modelo::OCULTO))), fluxo,
+                            cam.sai_p6b, cam.sai_peso, cam.sai_escala, arena_v_.qsa_y,
+                            int(dimensoes_modelo::OCULTO), arena_v_.bloco_saida),
+                        "adapt_qsa_out");
                 }
             }
 
@@ -1150,11 +1252,6 @@ private:
         b.vagas[0].redraft_hyper = hidden_gpu;
 
         constexpr int MR = R;
-        constexpr int R_DENSA = 2;
-        auto blocos_densa = [](int N) -> uint32_t {
-            constexpr int POR_BLOCO = 4 * R_DENSA;
-            return uint32_t((N + POR_BLOCO - 1) / POR_BLOCO);
-        };
         auto checar = [](const char* etapa) { exigir_hip_draft_m16(hipGetLastError(), etapa); };
 
         hipLaunchKernelGGL((draft_embedding_normar_lote_m16<1, R, -1>), dim3(uint32_t(MR)), dim3(128), 0, fluxo,
@@ -1215,13 +1312,29 @@ private:
                                    dimensoes_modelo::ATENCAO_LINHAS_ENTRADA, arena_d_.qsa_entrada);
                 checar("adapt_rd_qsa_ent_w4a16");
             }
-        } else {
+        } else if constexpr (MR <= 2) {
+            const uint32_t blks_rd = uint32_t((dimensoes_modelo::ATENCAO_LINHAS_ENTRADA + 7) / 8);
+            hipLaunchKernelGGL(
+                (draft_densa_w8a16_valu_sem_lds_m16<MR, dimensoes_modelo::OCULTO, f3_qsahc::GEMV_F32, 2>),
+                dim3(blks_rd), dim3(128), 0, fluxo,
+                pesos_d_.qsa_ent_peso, pesos_d_.qsa_ent_escala, arena_d_.hc_mix,
+                dimensoes_modelo::ATENCAO_LINHAS_ENTRADA, arena_d_.qsa_entrada, static_cast<uint16_t*>(nullptr));
+            checar("adapt_rd_qsa_ent_sem_lds");
+        } else if constexpr (MR <= 4) {
+            const uint32_t blks_rd = uint32_t((dimensoes_modelo::ATENCAO_LINHAS_ENTRADA + 7) / 8);
             hipLaunchKernelGGL((draft_densa_w8a16_valu_m16<MR, dimensoes_modelo::OCULTO, f3_qsahc::GEMV_F32>),
-                               dim3(blocos_densa(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA)), dim3(128), 0, fluxo,
+                               dim3(blks_rd), dim3(128), 0, fluxo,
                                pesos_d_.qsa_ent_peso, pesos_d_.qsa_ent_escala, arena_d_.hc_mix,
                                dimensoes_modelo::ATENCAO_LINHAS_ENTRADA, arena_d_.qsa_entrada,
                                static_cast<uint16_t*>(nullptr));
             checar("adapt_rd_qsa_ent");
+        } else {
+            exigir_hip_draft_m16(
+                lancar_densa_w8a16_valu_sem_lds_lote_m16<2, dimensoes_modelo::OCULTO, 2, 8, MR>(
+                    OrdemM16::DEPOIS, dim3(uint32_t((dimensoes_modelo::ATENCAO_LINHAS_ENTRADA + 15) / 16)), fluxo,
+                    pesos_d_.qsa_ent_p6b, pesos_d_.qsa_ent_peso, pesos_d_.qsa_ent_escala, arena_d_.hc_mix,
+                    int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA), arena_d_.qsa_entrada),
+                "adapt_rd_qsa_ent_sem_lds_m8");
         }
 
         constexpr uint32_t ITENS_QSA_PREP_AD_RD =
@@ -1542,6 +1655,7 @@ private:
         if (sai_v_host_) { (void)hipHostFree(sai_v_host_); sai_v_host_ = nullptr; }
         if (ent_d_host_) { (void)hipHostFree(ent_d_host_); ent_d_host_ = nullptr; }
         if (ent_r_host_) { (void)hipHostFree(ent_r_host_); ent_r_host_ = nullptr; }
+        if (marca_v8_host_) { (void)hipHostFree(marca_v8_host_); marca_v8_host_ = nullptr; }
         if (ent_v_dev_) { (void)hipFree(ent_v_dev_); ent_v_dev_ = nullptr; }
         if (sai_v_dev_) { (void)hipFree(sai_v_dev_); sai_v_dev_ = nullptr; }
         if (ids_engram_dev_) { (void)hipFree(ids_engram_dev_); ids_engram_dev_ = nullptr; }
@@ -1610,6 +1724,10 @@ private:
     lote_real_m16::SaidasVerifyAdaptativoB1* sai_v_host_ = nullptr;
     EntradasDraftAdaptativoB1* ent_d_host_ = nullptr;
     EntradasRedraftAdaptativoB1* ent_r_host_ = nullptr;  ///< [0] re-draft avulso, [1] re-draft interno do verify
+    uint32_t* marca_v8_host_ = nullptr;                  ///< palavra HOST coerente do fim do verify `T = 8` (`VIGIA-DO-FIM`)
+    uint32_t seq_marca_v8_ = 0u;                         ///< contador monotônico de `marca_v8_host_`
+    Soneca soneca_v8_;                                   ///< temporizador fino `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` do verify `T = 8`
+    PrevisaoEspera previsao_v8_;                         ///< previsão de duração por regime do verify `T = 8`
     bool pendente_ = false;  ///< o re-draft interno e a cópia da âncora do último verify ainda não foram esperados
 
     hipGraph_t grafo_v8_ = nullptr;

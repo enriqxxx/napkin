@@ -1,27 +1,31 @@
 /**
  * Carregador streaming multi-formato dos checkpoints oficiais do Muse Glimmer 1.5 (`30B`, Meta) e de seu proponente
- * oficial `DFlash2DraftModel` (`block_size = 16`) para a GPU HIP, com compressão sem perda `Int8-6b-Patch` (`0 ULP`)
- * e `Delta-E8M0` SMEM (`δ = 0`).
+ * oficial `DFlash2DraftModel` (`block_size = 16`) no Pool Host Unificado (`pool_host_unificado.h`), com suporte nativo
+ * zero-intermediário a QAT `FractionalQ4G256` (`gs = 256`, `N16×K32Split16`), compressão sem perda `Int8-6b-Patch`
+ * (`0 ULP`) e `Delta-E8M0` SMEM (`δ = 0`).
  *
  * Responsabilidades:
  * - classificar e validar determinística e exaustivamente todos os tensores dos checkpoints oficiais:
- *   1) `meta-models/Muse-Glimmer-1.5-30B` (`BF16`, `12` shards, `1.436` tensores: `627` texto + `809` visão);
- *   2) pasta convertida pelo NAPKIN (`conversor_glimmer15.py`: `MXFP4 W4A16` + `BF16`);
- *   3) `meta-models/Muse-Glimmer-1.5-30B-INT4` (`QAT fractional_q4`, `gs = 256`, `4` shards, `2.772` tensores);
+ *   1) `meta-models/Muse-Glimmer-1.5-30B-INT4` (`QAT fractional_q4`, `gs = 256`, `4` shards, `2.772` tensores);
+ *   2) `meta-models/Muse-Glimmer-1.5-30B` (`BF16`, `12` shards, `1.436` tensores: `627` texto + `809` visão);
+ *   3) pasta convertida pelo NAPKIN (`conversor_glimmer15.py`: `MXFP4 W4A16` + `BF16`);
  *   4) `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (`ModelOpt NVFP4`, `gs = 16`, `5` shards, `2.778` tensores);
- * - fundir em streaming na carga:
+ * - fundir verticalmente em streaming na carga (`< 32 MiB` de RAM host temporária no caminho QAT `INT4`):
  *   - `[q_proj(4096) | gate_proj(4096) | k_proj(256) | v_proj(256)]` -> `qkv_gate [8704, 6656]`;
  *   - `[gate_proj(19968) | up_proj(19968)]` -> `gate_up [39936, 6656]`;
- * - quantizar/empacotar sem duplicar o checkpoint na RAM:
- *   - `NormalINT8`: `INT8` simétrico por canal comprimido sem perda (`0 ULP`) em **`Int8-6b-Patch`** (`48 B / 64` pesos
- *     + patch `1 B`, `int8_6b_patch_lossless.h`);
- *   - `FastMXFP4` (`--fast`, `fast_mode = 6`): `MXFP4 W4A16` (`uint8_t[N, K/2]`) com escalas comprimidas sem perda
- *     (`δ = 0`) em **`Delta-E8M0` SMEM** (`mxfp4_delta_e8m0.h`) em todas as `52` camadas densas, mantendo
- *     `embed_tokens` e `lm_head` em `Int8-6b-Patch` (`0 ULP`) e as `209` normas em `BF16` exato;
- * - carregar também o drafter `DFlash2DraftModel` (`meta-models/Muse-Glimmer-1.5-30B-assistant`, `81` tensores BF16).
+ * - carregar o checkpoint oficial QAT `meta-models/Muse-Glimmer-1.5-30B-INT4` diretamente em
+ *   `FormatoMatrizGlimmer15::FractionalQ4G256` (`N16×K32Split16` + `escalas_so_f16x2`, `reservado_pad[0] = 0u`,
+ *   incluindo `embed_tokens` e `lm_head`) tanto em `ModoCargaGlimmer15::NormalINT8` quanto em `FastMXFP4`, sem criar
+ *   buffers `BF16` intermediários nem requantizar para `MXFP4`;
+ * - preservar suporte completo aos checkpoints `BF16` (`Int8-6b-Patch` `0 ULP` em `NormalINT8`, ou `MXFP4 + Delta-E8M0`
+ *   SMEM `δ = 0` em `FastMXFP4`), `NAPKIN MXFP4` e `NVFP4`, alocando 100% dos blocos via `alocar_pool_host_unificado`
+ *   sem qualquer fallback silencioso `(void)hipGetLastError()`;
+ * - carregar também o drafter `DFlash2DraftModel` (`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` de `153` tensores
+ *   direto em `FractionalQ4G256` `W4A16 BF16`, `Muse-Glimmer-1.5-30B-assistant` `BF16` de `81` tensores ou `NVFP4`).
  *
  * @package megakernel.host_win.glimmer15
- * @llmdoc Portável Windows/Linux (C++20 + HIP runtime + `json_minimo.h`). Gerenciamento 100% RAII em `PesosGlimmer15GPU`.
+ * @llmdoc Portável Windows/Linux (C++20 + HIP runtime + `pool_host_unificado.h` + `json_minimo.h`). Posse 100% RAII em
+ *   `PesosGlimmer15GPU::alocacoes_pool_` e `PesosDFlash2G15GPU::alocacoes_pool_`.
  */
 #pragma once
 
@@ -29,15 +33,20 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -48,6 +57,7 @@
 #include "../native/gfx1151/glimmer15/dflash2_t16_g15.h"
 #include "../native/gfx1151/glimmer15/gemm_denso_g15.h"
 #include "json_minimo.h"
+#include "pool_host_unificado.h"
 
 namespace megakernel::host_win::glimmer15 {
 
@@ -77,16 +87,42 @@ struct ClassificacaoTensorGlimmer15 {
     bool vai_no_residente_texto = true;
 };
 
-/** Verifica prefixo `string_view` sem alocação. */
+/**
+ * Verifica se `s` inicia com o prefixo literal `p` sem alocação dinâmica.
+ *
+ * @param s texto completo a inspecionar
+ * @param p prefixo esperado
+ * @return bool verdadeiro quando `s` começa com `p`
+ * @llmdoc Avaliação `constexpr` O(|p|) livre de exceções.
+ */
 constexpr bool comeca_com_g15(std::string_view s, std::string_view p) noexcept {
     return s.size() >= p.size() && s.substr(0u, p.size()) == p;
 }
 
 /**
+ * Verifica se o sufixo de um tensor matricial linear pertence a um dos esquemas oficiais suportados (`BF16`, `MXFP4`,
+ * `QAT INT4 fractional_q4` ou `ModelOpt NVFP4`), recusando sufixos inesperados como `.bias` ou `.weight_zero_point`.
+ *
+ * @param sufixo sufixo após `<modulo>.` (ex.: `"weight"`, `"weight_packed"`)
+ * @param permitir_input_scale verdadeiro apenas em módulos MLP que podem trazer `.input_scale` no pacote ModelOpt NVFP4
+ * @return bool verdadeiro se e somente se o sufixo for reconhecido e consumido pelo carregador
+ */
+constexpr bool sufixo_matriz_glimmer15_valido(std::string_view sufixo, bool permitir_input_scale = false) noexcept {
+    return sufixo == "weight" ||
+           sufixo == "weight_packed" ||
+           sufixo == "weight_scale" ||
+           sufixo == "weight_offset" ||
+           sufixo == "weight_scale_2" ||
+           (permitir_input_scale && sufixo == "input_scale");
+}
+
+/**
  * Classifica qualquer chave de tensor dos checkpoints oficiais `BF16`, `MXFP4`, `INT4` e `NVFP4` do Muse Glimmer 1.5.
  *
- * @param nome chave exata do tensor
+ * @param nome chave exata do tensor no cabeçalho `.safetensors`
  * @return ClassificacaoTensorGlimmer15 grupo funcional e índice de camada (`Desconhecido` causa falha explícita)
+ * @llmdoc Reconhece tanto tensores `.weight` quanto triplas QAT `.weight_packed`/`.weight_scale`/`.weight_offset` e
+ *   tensores da torre de visão `ViT-G/14` (`vai_no_residente_texto = false`), recusando qualquer sufixo não reconhecido.
  */
 inline ClassificacaoTensorGlimmer15 classificar_tensor_glimmer15(std::string_view nome) noexcept {
     ClassificacaoTensorGlimmer15 r{};
@@ -98,13 +134,17 @@ inline ClassificacaoTensorGlimmer15 classificar_tensor_glimmer15(std::string_vie
         return r;
     }
     if (comeca_com_g15(nome, "model.language_model.embed_tokens.")) {
+        const std::string_view suf = nome.substr(34u);
+        if (!sufixo_matriz_glimmer15_valido(suf, false)) return r;
         r.grupo = GrupoTensorGlimmer15::EmbedTokens;
-        r.subnome = nome.substr(34u);
+        r.subnome = suf;
         return r;
     }
     if (comeca_com_g15(nome, "lm_head.")) {
+        const std::string_view suf = nome.substr(8u);
+        if (!sufixo_matriz_glimmer15_valido(suf, false)) return r;
         r.grupo = GrupoTensorGlimmer15::LMHead;
-        r.subnome = nome.substr(8u);
+        r.subnome = suf;
         return r;
     }
     if (nome == "model.language_model.norm.weight") {
@@ -135,24 +175,29 @@ inline ClassificacaoTensorGlimmer15 classificar_tensor_glimmer15(std::string_vie
             r.subnome = resto;
             return r;
         }
-        if (comeca_com_g15(resto, "self_attn.q_proj.") ||
-            comeca_com_g15(resto, "self_attn.gate_proj.") ||
-            comeca_com_g15(resto, "self_attn.k_proj.") ||
-            comeca_com_g15(resto, "self_attn.v_proj.") ||
-            comeca_com_g15(resto, "self_attn.o_proj.") ||
-            comeca_com_g15(resto, "self_attn.qkv_gate_proj.")) {
-            r.grupo = GrupoTensorGlimmer15::AtencaoProj;
-            r.subnome = resto.substr(10u);
+        auto checar_proj = [&](std::string_view pfx_mod, GrupoTensorGlimmer15 grp, size_t corte_grupo, bool aceita_in_scale) -> bool {
+            if (!comeca_com_g15(resto, pfx_mod)) return false;
+            const std::string_view suf = resto.substr(pfx_mod.size());
+            if (!sufixo_matriz_glimmer15_valido(suf, aceita_in_scale)) return false;
+            r.grupo = grp;
+            r.subnome = resto.substr(corte_grupo);
+            return true;
+        };
+        if (checar_proj("self_attn.q_proj.", GrupoTensorGlimmer15::AtencaoProj, 10u, false) ||
+            checar_proj("self_attn.gate_proj.", GrupoTensorGlimmer15::AtencaoProj, 10u, false) ||
+            checar_proj("self_attn.k_proj.", GrupoTensorGlimmer15::AtencaoProj, 10u, false) ||
+            checar_proj("self_attn.v_proj.", GrupoTensorGlimmer15::AtencaoProj, 10u, false) ||
+            checar_proj("self_attn.o_proj.", GrupoTensorGlimmer15::AtencaoProj, 10u, false) ||
+            checar_proj("self_attn.qkv_gate_proj.", GrupoTensorGlimmer15::AtencaoProj, 10u, false)) {
             return r;
         }
-        if (comeca_com_g15(resto, "mlp.gate_proj.") ||
-            comeca_com_g15(resto, "mlp.up_proj.") ||
-            comeca_com_g15(resto, "mlp.down_proj.") ||
-            comeca_com_g15(resto, "mlp.gate_up_proj.")) {
-            r.grupo = GrupoTensorGlimmer15::MLPProj;
-            r.subnome = resto.substr(4u);
+        if (checar_proj("mlp.gate_proj.", GrupoTensorGlimmer15::MLPProj, 4u, true) ||
+            checar_proj("mlp.up_proj.", GrupoTensorGlimmer15::MLPProj, 4u, true) ||
+            checar_proj("mlp.down_proj.", GrupoTensorGlimmer15::MLPProj, 4u, true) ||
+            checar_proj("mlp.gate_up_proj.", GrupoTensorGlimmer15::MLPProj, 4u, true)) {
             return r;
         }
+        r = {};
     }
     return r;
 }
@@ -168,7 +213,12 @@ struct PesosCamadaGlimmer15GPU {
     megakernel::glimmer15::MatrizDensaGlimmer15GPU gate_up{};  ///< [39936, 6656] fundida [gate|up]
     megakernel::glimmer15::MatrizDensaGlimmer15GPU down_proj{};///< [6656, 19968]
 
-    /** @return bool verdadeiro se todas as 4 normas e 4 projeções fundidas da camada estiverem prontas. */
+    /**
+     * Verifica se todas as `4` normas e `4` projeções fundidas da camada estão alocadas e válidas.
+     *
+     * @return bool verdadeiro se a camada inteira estiver pronta para execução na GPU
+     * @llmdoc Não invoca o runtime HIP (`noexcept`).
+     */
     bool completa() const noexcept {
         return input_layernorm != nullptr &&
                post_attention_layernorm != nullptr &&
@@ -181,32 +231,49 @@ static_assert(std::is_trivially_copyable_v<PesosCamadaGlimmer15GPU>,
               "PesosCamadaGlimmer15GPU must be trivially copyable for C-POD ABI");
 
 /**
- * Contêiner RAII completo dos pesos residentes do Muse Glimmer 1.5 (`30B`) na GPU HIP.
+ * Contêiner RAII completo dos pesos residentes do Muse Glimmer 1.5 (`30B`) no Pool Host Unificado.
  *
- * @llmdoc Quando construído por `importar_abi_glimmer15` na DLL do motor, `alocacoes_` fica vazio e o destrutor não
- *   chama `hipFree` sobre os ponteiros pertencentes ao processo residente.
+ * @llmdoc Quando construído por `importar_abi_glimmer15` na biblioteca compartilhada do motor, `alocacoes_pool_` fica
+ *   vazio e o destrutor não libera os ponteiros pertencentes ao processo residente.
  */
 struct PesosGlimmer15GPU {
+    static constexpr size_t TAMANHO_SUPER_SLAB_PADRAO = size_t(512) << 20;
+    static constexpr size_t ALINHAMENTO_PAGINA_2MIB = size_t(2) << 20;
+
     ModoCargaGlimmer15 modo = ModoCargaGlimmer15::NormalINT8;
     bool delta_e8m0 = true;
     bool int8_6b_patch = true;
     uint64_t bytes_alocados_total = 0ull;
     uint64_t bytes_economizados_lossless = 0ull;
 
-    uint16_t* embed_tokens_bf16 = nullptr;                       ///< BF16 [202048, 6656] opcional (nullptr quando INT8/6b)
-    megakernel::glimmer15::MatrizDensaGlimmer15GPU embed_tokens{}; ///< INT8 / Int8-6b-Patch [202048, 6656]
+    uint16_t* embed_tokens_bf16 = nullptr;                       ///< BF16 [202048, 6656] opcional (nullptr quando quantizada)
+    megakernel::glimmer15::MatrizDensaGlimmer15GPU embed_tokens{}; ///< FractionalQ4G256 ou Int8-6b-Patch [202048, 6656]
     uint16_t* lm_head_bf16 = nullptr;                            ///< BF16 [202048, 6656] opcional
-    megakernel::glimmer15::MatrizDensaGlimmer15GPU lm_head{};    ///< INT8 / Int8-6b-Patch [202048, 6656]
+    megakernel::glimmer15::MatrizDensaGlimmer15GPU lm_head{};    ///< FractionalQ4G256 ou Int8-6b-Patch [202048, 6656]
     uint16_t* norm_final = nullptr;                              ///< BF16 [6656] (MuseGlimmerRMSNorm não-centrada!)
 
     std::array<PesosCamadaGlimmer15GPU, dimensoes_glimmer15::CAMADAS> camadas{};
-    std::vector<void*> alocacoes_;
+    std::vector<megakernel::host_win::BlocoPoolHostUnificado> alocacoes_pool_;
 
     PesosGlimmer15GPU() = default;
     PesosGlimmer15GPU(const PesosGlimmer15GPU&) = delete;
     PesosGlimmer15GPU& operator=(const PesosGlimmer15GPU&) = delete;
 
+    /**
+     * Construtor de movimento RAII transferindo a posse dos blocos do Pool Host Unificado.
+     *
+     * @param o instância de origem a esvaziar
+     * @llmdoc Não realiza novas chamadas ao runtime HIP.
+     */
     PesosGlimmer15GPU(PesosGlimmer15GPU&& o) noexcept { *this = std::move(o); }
+
+    /**
+     * Operador de atribuição por movimento liberando blocos anteriores antes de assumir a posse de `o`.
+     *
+     * @param o instância de origem a esvaziar
+     * @return PesosGlimmer15GPU& referência a `*this`
+     * @llmdoc Preserva `o` em estado vazio e seguro para destruição.
+     */
     PesosGlimmer15GPU& operator=(PesosGlimmer15GPU&& o) noexcept {
         if (this != &o) {
             liberar();
@@ -221,8 +288,12 @@ struct PesosGlimmer15GPU {
             lm_head = o.lm_head;
             norm_final = o.norm_final;
             camadas = o.camadas;
-            alocacoes_ = std::move(o.alocacoes_);
-            o.alocacoes_.clear();
+            alocacoes_pool_ = std::move(o.alocacoes_pool_);
+            slab_avulso_ = std::move(o.slab_avulso_);
+            arena_ativa_ptr_ = o.arena_ativa_ptr_;
+            arena_ativa_restante_ = o.arena_ativa_restante_;
+            forcar_folga_2mib_ = o.forcar_folga_2mib_;
+            o.alocacoes_pool_.clear();
             o.zerar_campos_();
         }
         return *this;
@@ -230,29 +301,112 @@ struct PesosGlimmer15GPU {
 
     ~PesosGlimmer15GPU() { liberar(); }
 
-    /** Libera todas as alocações HIP registradas em `alocacoes_`. */
+    /**
+     * Libera deterministicamente todos os blocos registrados em `alocacoes_pool_` e `slab_avulso_`.
+     *
+     * @return void
+     * @llmdoc Seguro para chamar múltiplas vezes (`noexcept`); visões ABI importadas mantêm `alocacoes_pool_` vazio.
+     */
     void liberar() noexcept {
-        for (void* p : alocacoes_) {
-            if (p != nullptr) (void)hipFree(p);
+        slab_avulso_.liberar();
+        for (auto it = alocacoes_pool_.rbegin(); it != alocacoes_pool_.rend(); ++it) {
+            megakernel::host_win::liberar_pool_host_unificado(*it);
         }
-        alocacoes_.clear();
+        alocacoes_pool_.clear();
         zerar_campos_();
     }
 
-    /** Aloca `bytes` na GPU HIP e registra em `alocacoes_` para rollback automático em exceção. */
-    void* alocar_gpu(size_t bytes, const char* contexto) {
-        void* p = nullptr;
-        const hipError_t err = hipMalloc(&p, std::max<size_t>(bytes, 16u));
-        if (err != hipSuccess || p == nullptr) {
-            throw std::runtime_error(std::string("PesosGlimmer15GPU::alocar_gpu (") + contexto + "): " +
-                                     hipGetErrorString(err));
+    /**
+     * Pré-aloca um super-bloco contíguo alinhado a `2 MiB` (`alocar_alinhado_pool_host_unificado`) no Pool Host
+     * Unificado para sub-alocar matrizes e normas residentes com páginas `2 MiB` da `UTCL2`.
+     *
+     * @param bytes_uteis soma exata dos tamanhos alinhados a `256 B` que serão sub-alocados neste super-bloco
+     * @param contexto rótulo descritivo incluído na exceção em caso de falha
+     * @return void
+     * @throws std::runtime_error se a alocação no Pool Host Unificado falhar ou retornar ponteiro desalinhado
+     * @llmdoc O super-bloco inteiro é registrado em `alocacoes_pool_` para rollback/liberação RAII única.
+     */
+    void reservar_superbloco(size_t bytes_uteis, const char* contexto) {
+        if (bytes_uteis == 0u) return;
+        const size_t bytes_alinh = alinhar_256_pool_(bytes_uteis);
+        uint8_t* ptr_al = nullptr;
+        size_t cap_util = 0u;
+        auto blk = megakernel::host_win::alocar_alinhado_pool_host_unificado(
+            bytes_alinh, ALINHAMENTO_PAGINA_2MIB, ptr_al, cap_util, forcar_folga_2mib_,
+            contexto ? contexto : "glimmer15.superblock");
+        if (ptr_al == nullptr || (reinterpret_cast<uintptr_t>(ptr_al) & 255u) != 0u || cap_util < bytes_alinh) {
+            megakernel::host_win::liberar_pool_host_unificado(blk);
+            throw std::runtime_error(
+                std::string("PesosGlimmer15GPU::reservar_superbloco (") + (contexto ? contexto : "superblock") +
+                "): null or unaligned pointer returned by unified host pool");
         }
-        alocacoes_.push_back(p);
-        bytes_alocados_total += bytes;
-        return p;
+        alocacoes_pool_.push_back(blk);
+        arena_ativa_ptr_ = ptr_al;
+        arena_ativa_restante_ = cap_util;
     }
 
-    /** Valida que 100% dos ponteiros obrigatórios das 52 camadas, embeddings, `norm` e `lm_head` estão prontos. */
+    /**
+     * Aloca `bytes` no Pool Host Unificado servindo a partir do super-bloco ativo alinhado a `2 MiB`, de um bloco
+     * dedicado alinhado a `2 MiB` (matrizes gigantes `>= 512 MiB` como `embed_tokens`/`lm_head`) ou de `slab_avulso_`
+     * (`SuperSlabPoolHostUnificado(512 MiB, 2 MiB)`).
+     *
+     * @param bytes quantidade de bytes solicitada
+     * @param contexto rótulo descritivo incluído na exceção em caso de falha
+     * @return void* ponteiro acessível pela GPU (`ptr_gpu`) alinhado a `256 B` (com base de super-bloco alinhada a `2 MiB`)
+     * @throws std::runtime_error se a alocação no Pool Host Unificado falhar ou retornar ponteiro desalinhado
+     * @llmdoc Coalesce tensores em super-blocos e super-slabs de `512 MiB` alinhados a páginas `2 MiB` da `UTCL2`.
+     */
+    void* alocar_gpu(size_t bytes, const char* contexto) {
+        const size_t bytes_ef = std::max<size_t>(bytes, 16u);
+        const size_t bytes_256 = alinhar_256_pool_(bytes_ef);
+        if (arena_ativa_ptr_ != nullptr && bytes_256 <= arena_ativa_restante_) {
+            void* ptr = arena_ativa_ptr_;
+            arena_ativa_ptr_ += bytes_256;
+            arena_ativa_restante_ -= bytes_256;
+            bytes_alocados_total += uint64_t(bytes);
+            return ptr;
+        }
+        if (bytes_256 >= TAMANHO_SUPER_SLAB_PADRAO) {
+            uint8_t* ptr_al = nullptr;
+            size_t cap_util = 0u;
+            auto blk = megakernel::host_win::alocar_alinhado_pool_host_unificado(
+                bytes_256, ALINHAMENTO_PAGINA_2MIB, ptr_al, cap_util, forcar_folga_2mib_,
+                contexto ? contexto : "glimmer15.large_tensor");
+            if (ptr_al == nullptr || (reinterpret_cast<uintptr_t>(ptr_al) & 255u) != 0u) {
+                megakernel::host_win::liberar_pool_host_unificado(blk);
+                throw std::runtime_error(
+                    std::string("PesosGlimmer15GPU::alocar_gpu (") + (contexto ? contexto : "tensor") +
+                    "): null or unaligned pointer returned by unified host pool");
+            }
+            alocacoes_pool_.push_back(blk);
+            bytes_alocados_total += uint64_t(bytes);
+            return ptr_al;
+        }
+        void* ptr = slab_avulso_.alocar(bytes_ef, contexto ? contexto : "glimmer15.slab_tensor", 256u);
+        bytes_alocados_total += uint64_t(bytes);
+        return ptr;
+    }
+
+    /**
+     * Alias explícito de `alocar_gpu` para alocadores genéricos do Pool Host Unificado.
+     *
+     * @param bytes quantidade de bytes solicitada
+     * @param contexto rótulo descritivo incluído na exceção em caso de falha
+     * @return void* ponteiro acessível pela GPU (`ptr_gpu`) alinhado a `>= 16 B`
+     * @throws std::runtime_error se a alocação no Pool Host Unificado falhar
+     * @llmdoc Encaminha diretamente para `alocar_gpu(bytes, contexto)`.
+     */
+    void* alocar_pool(size_t bytes, const char* contexto) {
+        return alocar_gpu(bytes, contexto);
+    }
+
+    /**
+     * Valida que 100% dos ponteiros obrigatórios das `52` camadas, `embed_tokens`, `norm_final` e `lm_head` estão prontos.
+     *
+     * @return void
+     * @throws std::runtime_error se qualquer tensor global ou camada estiver ausente ou incompleto
+     * @llmdoc Executado ao final da carga no residente e na importação da tabela ABI no motor.
+     */
     void validar_completude() const {
         const bool tem_emb = (embed_tokens_bf16 != nullptr) || embed_tokens.pronta();
         const bool tem_lm = (lm_head_bf16 != nullptr) || lm_head.pronta();
@@ -267,6 +421,21 @@ struct PesosGlimmer15GPU {
     }
 
 private:
+    static constexpr size_t alinhar_256_pool_(size_t b) noexcept {
+        return (b + 255u) & ~size_t(255u);
+    }
+
+    megakernel::host_win::SuperSlabPoolHostUnificado slab_avulso_{TAMANHO_SUPER_SLAB_PADRAO, ALINHAMENTO_PAGINA_2MIB};
+    uint8_t* arena_ativa_ptr_ = nullptr;
+    size_t arena_ativa_restante_ = 0u;
+    bool forcar_folga_2mib_ = false;
+
+    /**
+     * Zera todos os descritores e contadores escalares após liberação ou movimento.
+     *
+     * @return void
+     * @llmdoc Uso interno exclusivo de `liberar()` e `operator=`.
+     */
     void zerar_campos_() noexcept {
         bytes_alocados_total = 0ull;
         bytes_economizados_lossless = 0ull;
@@ -276,147 +445,48 @@ private:
         lm_head = {};
         norm_final = nullptr;
         camadas = {};
+        arena_ativa_ptr_ = nullptr;
+        arena_ativa_restante_ = 0u;
+        forcar_folga_2mib_ = false;
     }
 };
 
 namespace detalhe_carga_g15 {
 
-/** Converte `FP16` (`uint16_t` IEEE-754 binary16) em `FP32` na CPU (para checkpoints QAT INT4). */
-inline float fp16_para_f32_cpu(uint16_t h) noexcept {
-    const uint32_t s = uint32_t(h & 0x8000u) << 16;
-    const uint32_t e = (h >> 10) & 0x1Fu;
-    const uint32_t m = h & 0x03FFu;
-    uint32_t bits = 0u;
-    if (e == 0u) {
-        if (m == 0u) bits = s;
-        else {
-            const float v = float(m) * std::ldexp(1.0f, -24);
-            return (h & 0x8000u) ? -v : v;
-        }
-    } else if (e == 31u) {
-        bits = s | 0x7F800000u | (m << 13);
-    } else {
-        bits = s | ((e + (127u - 15u)) << 23) | (m << 13);
-    }
-    float out = 0.0f;
-    std::memcpy(&out, &bits, sizeof(float));
-    return out;
-}
-
-/** Quantiza nibble E2M1 (`0..15`, ties-to-even, `+0` canônico) na CPU. */
-inline uint8_t quantizar_nibble_e2m1_cpu(float v) noexcept {
-    const uint8_t s = (v < 0.0f) ? 8u : 0u;
-    const float a = std::fabs(v);
-    uint8_t m = 7u;
-    if (a < 0.25f || a == 0.25f) m = 0u;
-    else if (a < 0.75f) m = 1u;
-    else if (a <= 1.25f) m = 2u;
-    else if (a < 1.75f) m = 3u;
-    else if (a <= 2.5f) m = 4u;
-    else if (a < 3.5f) m = 5u;
-    else if (a <= 5.0f) m = 6u;
-    return (m == 0u) ? 0u : uint8_t(s | m);
-}
+using megakernel::glimmer15::detalhe_safetensors_g15::FatiaFonteFQ4G15;
+using megakernel::glimmer15::detalhe_safetensors_g15::MetaTensorShardG15;
+using megakernel::glimmer15::detalhe_safetensors_g15::comprimir_delta_e8m0_g15_cpu;
+using megakernel::glimmer15::detalhe_safetensors_g15::copiar_h2d_exigido_g15;
+using megakernel::glimmer15::detalhe_safetensors_g15::indexar_pasta_safetensors_g15;
+using megakernel::glimmer15::detalhe_safetensors_g15::ler_bytes_tensor_g15;
+using megakernel::glimmer15::detalhe_safetensors_g15::ler_matriz_como_bf16_g15;
+using megakernel::glimmer15::detalhe_safetensors_g15::quantizar_bf16_para_mxfp4_pool_g15;
+using megakernel::glimmer15::detalhe_safetensors_g15::shape_tensor_igual_g15;
+using megakernel::glimmer15::detalhe_safetensors_g15::subir_bf16_streaming_g15;
+using megakernel::glimmer15::detalhe_safetensors_g15::subir_fatias_fq4_streaming_g15;
 
 /**
- * Comprime em CPU de forma 100% determinística e bit-exata (`δ = 0`) um vetor de escalas `E8M0` no formato binário
- * `Delta-E8M0` v2 (`CabecalhoBancoDeltaE8M0` + `cabecalhos` + `planos_b0` + `fluxo_exc`) lido por `mxfp4_delta_e8m0.h`!
+ * Encaminha a compressão sem perda (`δ = 0`) de escalas `E8M0` em CPU para `comprimir_delta_e8m0_g15_cpu`.
+ *
+ * @param escalas vetor `uint8_t[bytes_brutos]` de expoentes `UE8M0`
+ * @param bytes_brutos quantidade total de grupos de `32` elementos
+ * @return std::vector<uint8_t> banco `CabecalhoBancoDeltaE8M0` serializado
+ * @llmdoc Mantém DRY entre o carregador do tronco `30B` e o carregador do drafter `DFlash2`.
  */
 inline std::vector<uint8_t> comprimir_delta_e8m0_cpu(const uint8_t* escalas, uint32_t bytes_brutos) {
-    using namespace mxfp4_delta_e8m0;
-    const uint32_t num_sb = contar_superblocos_delta_e8m0(bytes_brutos);
-    std::vector<uint64_t> cab_sb(num_sb, 0ull);
-    std::vector<uint32_t> planos(size_t(num_sb) * 8u, 0u);
-    std::vector<uint8_t> fluxo;
-    fluxo.reserve(bytes_brutos / 8u + 64u);
-
-    for (uint32_t sb = 0u; sb < num_sb; ++sb) {
-        uint8_t blk[256] = {};
-        const uint32_t ini = sb * 256u;
-        const uint32_t qtd = std::min<uint32_t>(256u, bytes_brutos - ini);
-        std::memcpy(blk, escalas + ini, qtd);
-
-        // Escolhe base0 (0..127) e base1 (128..255) maximizando cobertura {base, base + 1}
-        auto melhor_base = [&](const uint8_t* p128) -> uint8_t {
-            uint32_t freq[256] = {};
-            for (int i = 0; i < 128; ++i) ++freq[p128[i]];
-            uint8_t best_b = p128[0];
-            uint32_t best_c = 0u;
-            for (int b = 0; b < 255; ++b) {
-                const uint32_t c = freq[b] + freq[b + 1];
-                if (c > best_c) { best_c = c; best_b = static_cast<uint8_t>(b); }
-            }
-            return best_b;
-        };
-        const uint8_t b0 = melhor_base(blk);
-        const uint8_t b1 = melhor_base(blk + 128);
-
-        uint16_t masc16 = 0u;
-        uint16_t em16_por_g[16] = {};
-        std::vector<uint8_t> bytes_exc_sb;
-
-        for (uint32_t g = 0u; g < 16u; ++g) {
-            const uint8_t base = (g < 8u) ? b0 : b1;
-            uint16_t em16 = 0u;
-            for (uint32_t j = 0u; j < 16u; ++j) {
-                const uint32_t idx = g * 16u + j;
-                const uint8_t v = blk[idx];
-                if (v == base) {
-                    // bit 0 no plano_b0
-                } else if (v == uint8_t(base + 1u)) {
-                    planos[size_t(sb) * 8u + (idx >> 5)] |= (1u << (idx & 31u));
-                } else {
-                    em16 |= uint16_t(1u << j);
-                    bytes_exc_sb.push_back(v);
-                }
-            }
-            if (em16 != 0u) {
-                masc16 |= uint16_t(1u << g);
-                em16_por_g[g] = em16;
-            }
-        }
-
-        const uint32_t off_exc = static_cast<uint32_t>(fluxo.size());
-        if (masc16 != 0u) {
-            uint32_t kc = 0u;
-            for (uint32_t g = 0u; g < 16u; ++g) if ((masc16 >> g) & 1u) ++kc;
-            uint32_t desl_raw = kc * 4u;
-            for (uint32_t g = 0u; g < 16u; ++g) {
-                if (((masc16 >> g) & 1u) == 0u) continue;
-                const uint32_t desc = (desl_raw << 16) | uint32_t(em16_por_g[g]);
-                const uint8_t db[4] = {
-                    uint8_t(desc), uint8_t(desc >> 8), uint8_t(desc >> 16), uint8_t(desc >> 24)
-                };
-                fluxo.insert(fluxo.end(), db, db + 4);
-                desl_raw += static_cast<uint32_t>(__builtin_popcount(uint32_t(em16_por_g[g])));
-            }
-            fluxo.insert(fluxo.end(), bytes_exc_sb.begin(), bytes_exc_sb.end());
-            while ((fluxo.size() & 3u) != 0u) fluxo.push_back(0u);
-        }
-
-        cab_sb[sb] = uint64_t(off_exc) |
-                     (uint64_t(b0) << 32) |
-                     (uint64_t(b1) << 40) |
-                     (uint64_t(masc16) << 48);
-    }
-
-    const size_t total_bytes = calcular_bytes_banco_delta_e8m0(num_sb, static_cast<uint32_t>(fluxo.size()));
-    std::vector<uint8_t> banco(total_bytes, 0u);
-    CabecalhoBancoDeltaE8M0 cab{MAGICA_DELTA_E8M0, bytes_brutos, num_sb, static_cast<uint32_t>(fluxo.size())};
-    std::memcpy(banco.data(), &cab, 16u);
-    if (num_sb > 0u) {
-        std::memcpy(banco.data() + 16u, cab_sb.data(), size_t(num_sb) * 8u);
-        std::memcpy(banco.data() + 16u + size_t(num_sb) * 8u, planos.data(), size_t(num_sb) * 32u);
-        if (!fluxo.empty()) {
-            std::memcpy(banco.data() + 16u + size_t(num_sb) * 40u, fluxo.data(), fluxo.size());
-        }
-    }
-    return banco;
+    return comprimir_delta_e8m0_g15_cpu(escalas, bytes_brutos);
 }
 
 /**
  * Comprime em CPU de forma 100% sem perda (`0 ULP`) uma matriz `int8_t[N, K]` (`K % 64 == 0`) no formato binário
- * `Int8-6b-Patch` (`CabecalhoBancoInt8Fixo6bPatch` de `int8_6b_patch_lossless.h`)!
+ * `Int8-6b-Patch` (`CabecalhoBancoInt8Fixo6bPatch` de `int8_6b_patch_g15.h`).
+ *
+ * @param dados_i8 matriz `int8_t[linhas * colunas]` quantizada por canal
+ * @param linhas quantidade de linhas `N`
+ * @param colunas quantidade de colunas `K` (`% 64 == 0`)
+ * @return std::vector<uint8_t> banco `Int8-6b-Patch` pronto para cópia H2D
+ * @throws std::invalid_argument se `colunas` não for múltiplo de `64`
+ * @llmdoc Utilizado nos checkpoints `BF16` em modo `NormalINT8` (`embed_tokens`, `lm_head` e `52` camadas).
  */
 inline std::vector<uint8_t> comprimir_int8_6b_patch_cpu(const int8_t* dados_i8, uint32_t linhas, uint32_t colunas) {
     using namespace megakernel::glimmer15::p6b_g15;
@@ -509,7 +579,22 @@ inline std::vector<uint8_t> comprimir_int8_6b_patch_cpu(const int8_t* dados_i8, 
     return banco;
 }
 
-/** Sobe uma matriz `BF16 [N, K]` em CPU para `MatrizDensaGlimmer15GPU` (`Int8-6b-Patch` ou `MXFP4 + Delta-E8M0`). */
+/**
+ * Quantiza e envia uma matriz `BF16 [N, K]` em memória host para o Pool Host Unificado de `dono` (`Int8-6b-Patch` /
+ * `INT8PorCanal` ou `MXFP4 + Delta-E8M0`).
+ *
+ * @param dono contêiner RAII dono dos blocos no Pool Host Unificado
+ * @param bf16 ponteiro host `uint16_t[N * K]`
+ * @param N quantidade de linhas
+ * @param K quantidade de colunas
+ * @param usar_mxfp4 verdadeiro para quantizar em `MXFP4 W4A16` (`bloco = 32`)
+ * @param usar_delta_e8m0 verdadeiro para comprimir escalas `E8M0` em `Delta-E8M0` SMEM (`δ = 0`)
+ * @param usar_int8_6b_patch verdadeiro para comprimir pesos `INT8` em `Int8-6b-Patch` (`0 ULP`)
+ * @param rotulo nome descritivo para diagnóstico fail-loud
+ * @return megakernel::glimmer15::MatrizDensaGlimmer15GPU descritor populado no Pool Host Unificado
+ * @throws std::runtime_error se houver peso `BF16` não-finito ou falha de alocação/cópia HIP
+ * @llmdoc Todos os blocos são alocados via `dono.alocar_gpu` (`alocar_pool_host_unificado`), sem fallback silencioso.
+ */
 inline megakernel::glimmer15::MatrizDensaGlimmer15GPU subir_matriz_bf16_para_gpu(
     PesosGlimmer15GPU& dono,
     const uint16_t* bf16,
@@ -522,360 +607,76 @@ inline megakernel::glimmer15::MatrizDensaGlimmer15GPU subir_matriz_bf16_para_gpu
 ) {
     using megakernel::glimmer15::FormatoMatrizGlimmer15;
     using megakernel::glimmer15::MatrizDensaGlimmer15GPU;
+
+    auto alocar_fn = [&](size_t bytes, const char* ctx) -> void* { return dono.alocar_gpu(bytes, ctx); };
+    if (usar_mxfp4) {
+        return quantizar_bf16_para_mxfp4_pool_g15(
+            alocar_fn, bf16, N, K, usar_delta_e8m0, rotulo, &dono.bytes_economizados_lossless);
+    }
+
     MatrizDensaGlimmer15GPU m{};
     m.linhas = N;
     m.colunas = K;
+    auto subir_bloco = [&](const void* src, size_t bytes, const char* etapa) -> void* {
+        void* d_dst = dono.alocar_gpu(bytes, rotulo);
+        copiar_h2d_exigido_g15(d_dst, src, bytes, etapa);
+        return d_dst;
+    };
 
-    if (!usar_mxfp4) {
-        std::vector<int8_t> q_i8(size_t(N) * size_t(K), 0);
-        std::vector<float> esc(N, 1.0f);
-        uint64_t outliers_i8 = 0ull;
-        for (uint32_t r = 0u; r < N; ++r) {
-            const uint16_t* lin = bf16 + uint64_t(r) * K;
-            float amax = 0.0f;
-            for (uint32_t c = 0u; c < K; ++c) {
-                const float v = megakernel::glimmer15::bf16_para_f32_g15(lin[c]);
-                if (!std::isfinite(v)) throw std::runtime_error(std::string("non-finite BF16 weight in ") + rotulo);
-                const float a = std::fabs(v);
-                if (a > amax) amax = a;
-            }
-            const float s = (amax > 1.0e-30f) ? (amax / 127.0f) : 1.0f;
-            const float inv = (amax > 1.0e-30f) ? (127.0f / amax) : 0.0f;
-            esc[r] = s;
-            int8_t* dst = q_i8.data() + uint64_t(r) * K;
-            for (uint32_t c = 0u; c < K; ++c) {
-                const float qf = std::nearbyint(megakernel::glimmer15::bf16_para_f32_g15(lin[c]) * inv);
-                const int8_t qi = static_cast<int8_t>(std::clamp(qf, -127.0f, 127.0f));
-                dst[c] = qi;
-                if (qi < -32 || qi > 31) ++outliers_i8;
-            }
-        }
-        m.escalas_f32 = static_cast<float*>(dono.alocar_gpu(size_t(N) * sizeof(float), rotulo));
-        if (hipMemcpy(m.escalas_f32, esc.data(), size_t(N) * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) {
-            throw std::runtime_error(std::string("H2D INT8 scales failed: ") + rotulo);
-        }
-        const uint64_t total_pesos_i8 = uint64_t(N) * uint64_t(K);
-        if (usar_int8_6b_patch && (K % 64u) == 0u && (outliers_i8 * 64ull <= total_pesos_i8)) {
-            const auto comp = comprimir_int8_6b_patch_cpu(q_i8.data(), N, K);
-            if (comp.size() < q_i8.size()) {
-                m.formato = FormatoMatrizGlimmer15::Int8Fixo6bPatch;
-                m.dados = static_cast<uint8_t*>(dono.alocar_gpu(comp.size(), rotulo));
-                if (hipMemcpy(m.dados, comp.data(), comp.size(), hipMemcpyHostToDevice) != hipSuccess) {
-                    throw std::runtime_error(std::string("H2D Int8-6b-Patch failed: ") + rotulo);
-                }
-                dono.bytes_economizados_lossless += (q_i8.size() - comp.size());
-                return m;
-            }
-        }
-        m.formato = FormatoMatrizGlimmer15::INT8PorCanal;
-        m.dados = static_cast<uint8_t*>(dono.alocar_gpu(q_i8.size(), rotulo));
-        if (hipMemcpy(m.dados, q_i8.data(), q_i8.size(), hipMemcpyHostToDevice) != hipSuccess) {
-            throw std::runtime_error(std::string("H2D INT8 weights failed: ") + rotulo);
-        }
-        return m;
-    }
-
-    // MXFP4 W4A16 (bloco 32) + Delta-E8M0 lossless SMEM
-    if ((K % 32u) != 0u) throw std::invalid_argument("MXFP4 requires K divisible by 32");
-    const uint32_t gk = K / 32u;
-    std::vector<uint8_t> u4(size_t(N) * size_t(K / 2u), 0u);
-    std::vector<uint8_t> e8(size_t(N) * size_t(gk), 0u);
-
+    std::vector<int8_t> q_i8(size_t(N) * size_t(K), 0);
+    std::vector<float> esc(N, 1.0f);
+    uint64_t outliers_i8 = 0ull;
     for (uint32_t r = 0u; r < N; ++r) {
         const uint16_t* lin = bf16 + uint64_t(r) * K;
-        for (uint32_t g = 0u; g < gk; ++g) {
-            float vals[32];
-            float amax = 0.0f;
-            for (uint32_t j = 0u; j < 32u; ++j) {
-                const float v = megakernel::glimmer15::bf16_para_f32_g15(lin[g * 32u + j]);
-                if (!std::isfinite(v)) throw std::runtime_error(std::string("non-finite BF16 weight in ") + rotulo);
-                vals[j] = v;
-                const float a = std::fabs(v);
-                if (a > amax) amax = a;
-            }
-            uint8_t cod_e = 0u;
-            float inv_e = 0.0f;
-            if (amax > 0.0f) {
-                uint32_t bm = 0u;
-                std::memcpy(&bm, &amax, sizeof(uint32_t));
-                const int exp_m = int((bm >> 23) & 0xFFu) - 127;
-                const int exp_s = (amax > 6.0f * std::ldexp(1.0f, exp_m - 2)) ? (exp_m - 1) : (exp_m - 2);
-                const int clamped = std::clamp(exp_s + 127, 0, 240);
-                cod_e = static_cast<uint8_t>(clamped);
-                inv_e = std::ldexp(1.0f, 127 - clamped);
-            }
-            e8[uint64_t(r) * gk + g] = cod_e;
-            uint8_t* dst = u4.data() + uint64_t(r) * (K / 2u) + g * 16u;
-            for (uint32_t b = 0u; b < 16u; ++b) {
-                const uint8_t n0 = quantizar_nibble_e2m1_cpu(vals[2u * b] * inv_e);
-                const uint8_t n1 = quantizar_nibble_e2m1_cpu(vals[2u * b + 1u] * inv_e);
-                dst[b] = static_cast<uint8_t>((n0 & 0x0Fu) | ((n1 & 0x0Fu) << 4));
-            }
+        float amax = 0.0f;
+        for (uint32_t c = 0u; c < K; ++c) {
+            const float v = megakernel::glimmer15::bf16_para_f32_g15(lin[c]);
+            if (!std::isfinite(v)) throw std::runtime_error(std::string("non-finite BF16 weight in ") + rotulo);
+            const float a = std::fabs(v);
+            if (a > amax) amax = a;
+        }
+        const float s = (amax > 1.0e-30f) ? (amax / 127.0f) : 1.0f;
+        const float inv = (amax > 1.0e-30f) ? (127.0f / amax) : 0.0f;
+        esc[r] = s;
+        int8_t* dst = q_i8.data() + uint64_t(r) * K;
+        for (uint32_t c = 0u; c < K; ++c) {
+            const float qf = std::nearbyint(megakernel::glimmer15::bf16_para_f32_g15(lin[c]) * inv);
+            const int8_t qi = static_cast<int8_t>(std::clamp(qf, -127.0f, 127.0f));
+            dst[c] = qi;
+            if (qi < -32 || qi > 31) ++outliers_i8;
         }
     }
-
-    m.dados = static_cast<uint8_t*>(dono.alocar_gpu(u4.size(), rotulo));
-    if (hipMemcpy(m.dados, u4.data(), u4.size(), hipMemcpyHostToDevice) != hipSuccess) {
-        throw std::runtime_error(std::string("H2D MXFP4 data failed: ") + rotulo);
-    }
-    if (usar_delta_e8m0) {
-        const auto delta = comprimir_delta_e8m0_cpu(e8.data(), static_cast<uint32_t>(e8.size()));
-        m.formato = FormatoMatrizGlimmer15::MXFP4DeltaE8M0;
-        m.superblocos_delta = mxfp4_delta_e8m0::contar_superblocos_delta_e8m0(static_cast<uint32_t>(e8.size()));
-        m.escalas_e8m0 = static_cast<uint8_t*>(dono.alocar_gpu(delta.size(), rotulo));
-        if (hipMemcpy(m.escalas_e8m0, delta.data(), delta.size(), hipMemcpyHostToDevice) != hipSuccess) {
-            throw std::runtime_error(std::string("H2D Delta-E8M0 failed: ") + rotulo);
-        }
-        if (e8.size() > delta.size()) dono.bytes_economizados_lossless += (e8.size() - delta.size());
-    } else {
-        m.formato = FormatoMatrizGlimmer15::MXFP4Bloco32;
-        m.escalas_e8m0 = static_cast<uint8_t*>(dono.alocar_gpu(e8.size(), rotulo));
-        if (hipMemcpy(m.escalas_e8m0, e8.data(), e8.size(), hipMemcpyHostToDevice) != hipSuccess) {
-            throw std::runtime_error(std::string("H2D MXFP4 scales failed: ") + rotulo);
+    m.escalas_f32 = static_cast<float*>(subir_bloco(esc.data(), size_t(N) * sizeof(float), rotulo));
+    const uint64_t total_pesos_i8 = uint64_t(N) * uint64_t(K);
+    if (usar_int8_6b_patch && (K % 64u) == 0u && (outliers_i8 * 64ull <= total_pesos_i8)) {
+        const auto comp = comprimir_int8_6b_patch_cpu(q_i8.data(), N, K);
+        if (comp.size() < q_i8.size()) {
+            m.formato = FormatoMatrizGlimmer15::Int8Fixo6bPatch;
+            m.dados = static_cast<uint8_t*>(subir_bloco(comp.data(), comp.size(), rotulo));
+            dono.bytes_economizados_lossless += (q_i8.size() - comp.size());
+            return m;
         }
     }
+    m.formato = FormatoMatrizGlimmer15::INT8PorCanal;
+    m.dados = static_cast<uint8_t*>(subir_bloco(q_i8.data(), q_i8.size(), rotulo));
     return m;
 }
 
-/** Metadado indexado de um tensor dentro de um arquivo `.safetensors`. */
-struct MetaTensorShardG15 {
-    std::filesystem::path arquivo;
-    std::string dtype;
-    std::vector<int64_t> shape;
-    uint64_t offset_absoluto = 0ull;
-    uint64_t bytes = 0ull;
-};
-
-/** Abre o índice `model.safetensors.index.json` (ou `model.safetensors` único) de uma pasta de checkpoint. */
-inline std::unordered_map<std::string, MetaTensorShardG15> indexar_pasta_safetensors_g15(
-    const std::filesystem::path& pasta
-) {
-    std::vector<std::filesystem::path> shards;
-    const auto idx_path = pasta / "model.safetensors.index.json";
-    if (std::filesystem::is_regular_file(idx_path)) {
-        std::ifstream fi(idx_path, std::ios::binary);
-        if (!fi) throw std::runtime_error("glimmer15 loader: failed to open " + idx_path.string());
-        const std::string txt((std::istreambuf_iterator<char>(fi)), std::istreambuf_iterator<char>());
-        const auto raiz = json::analisar(txt);
-        const auto& wm = raiz["weight_map"];
-        if (wm.tipo != json::Valor::Tipo::OBJETO) {
-            throw std::runtime_error("glimmer15 loader: weight_map must be a JSON object");
-        }
-        std::unordered_map<std::string, bool> vistos;
-        for (size_t idx = 0u; idx < wm.chaves.size(); ++idx) {
-            const std::string s = wm.valores[idx].str();
-            if (!vistos[s]) {
-                vistos[s] = true;
-                shards.push_back(pasta / s);
-            }
-        }
-    } else if (std::filesystem::is_regular_file(pasta / "model.safetensors")) {
-        shards.push_back(pasta / "model.safetensors");
-    } else {
-        throw std::runtime_error("glimmer15 loader: neither model.safetensors.index.json nor model.safetensors found in " +
-                                 pasta.string());
-    }
-
-    std::unordered_map<std::string, MetaTensorShardG15> catalogo;
-    for (const auto& sh : shards) {
-        std::ifstream fs(sh, std::ios::binary | std::ios::ate);
-        if (!fs) throw std::runtime_error("glimmer15 loader: failed to open shard " + sh.string());
-        const uint64_t tam = static_cast<uint64_t>(fs.tellg());
-        if (tam < 16ull) throw std::runtime_error("glimmer15 loader: truncated shard " + sh.string());
-        fs.seekg(0);
-        uint64_t tam_cab = 0ull;
-        fs.read(reinterpret_cast<char*>(&tam_cab), 8);
-        if (tam_cab == 0ull || tam_cab > (64ull << 20) || 8ull + tam_cab > tam) {
-            throw std::runtime_error("glimmer15 loader: invalid safetensors header in " + sh.string());
-        }
-        std::string cab(static_cast<size_t>(tam_cab), '\0');
-        fs.read(cab.data(), static_cast<std::streamsize>(tam_cab));
-        const auto r = json::analisar(cab);
-        if (r.tipo != json::Valor::Tipo::OBJETO) {
-            throw std::runtime_error("glimmer15 loader: safetensors header root must be a JSON object in " + sh.string());
-        }
-        const uint64_t base = 8ull + tam_cab;
-        for (size_t idx = 0u; idx < r.chaves.size(); ++idx) {
-            const auto& nome = r.chaves[idx];
-            const auto& val = r.valores[idx];
-            if (nome == "__metadata__") continue;
-            MetaTensorShardG15 m{};
-            m.arquivo = sh;
-            m.dtype = val["dtype"].str();
-            for (const auto& d : val["shape"].lista) m.shape.push_back(d.inteiro());
-            const auto& offs = val["data_offsets"].lista;
-            if (offs.size() != 2u) {
-                throw std::runtime_error("glimmer15 loader: invalid data_offsets for " + nome);
-            }
-            const uint64_t ini = static_cast<uint64_t>(offs[0].inteiro());
-            const uint64_t fim = static_cast<uint64_t>(offs[1].inteiro());
-            if (fim < ini || base + fim > tam) {
-                throw std::runtime_error("glimmer15 loader: corrupted tensor offsets for " + nome);
-            }
-            m.offset_absoluto = base + ini;
-            m.bytes = fim - ini;
-            if (!catalogo.emplace(nome, std::move(m)).second) {
-                throw std::runtime_error("glimmer15 loader: duplicate tensor key " + nome);
-            }
-        }
-    }
-    return catalogo;
-}
-
-/** Lê os bytes exatos de um `MetaTensorShardG15` sob demanda. */
-inline std::vector<uint8_t> ler_bytes_tensor_g15(const MetaTensorShardG15& m) {
-    std::ifstream f(m.arquivo, std::ios::binary);
-    if (!f) throw std::runtime_error("glimmer15 loader: failed to reopen shard " + m.arquivo.string());
-    f.seekg(static_cast<std::streamoff>(m.offset_absoluto));
-    std::vector<uint8_t> out(static_cast<size_t>(m.bytes));
-    if (m.bytes > 0ull && !f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(m.bytes))) {
-        throw std::runtime_error("glimmer15 loader: incomplete read from " + m.arquivo.string());
-    }
-    return out;
-}
-
 /**
- * Reconstrói uma matriz `BF16 [N, K]` em memória host a partir de qualquer um dos 3 formatos oficiais no disco:
- * - `BF16` direto (`<prefixo>.weight`);
- * - `QAT INT4` (`<prefixo>.weight_packed` U8 + `.weight_scale` F16 `[N, K/256]` + `.weight_offset` F16 `[N, K/256]`);
- * - `ModelOpt NVFP4` (`<prefixo>.weight` U8 `[N, K/2]` + `.weight_scale` F8_E4M3 `[N, K/16]` + `.weight_scale_2` F32).
+ * Sobe diretamente uma matriz `MXFP4` já pré-convertida no disco (`U8 + E8M0`, `conversor_glimmer15.py`), comprimindo
+ * opcionalmente as escalas em `Delta-E8M0` SMEM (`δ = 0`).
+ *
+ * @param dono contêiner RAII dono dos blocos no Pool Host Unificado
+ * @param cat catálogo indexado de tensores `.safetensors`
+ * @param prefixo prefixo do módulo sem `.weight`
+ * @param N linhas esperadas
+ * @param K colunas esperadas (`% 32 == 0`)
+ * @param delta_e8m0 verdadeiro para comprimir escalas em `Delta-E8M0` SMEM
+ * @param out_mat recebe o descritor `MatrizDensaGlimmer15GPU` quando o módulo está pré-empacotado em `MXFP4`
+ * @return bool verdadeiro se o módulo foi encontrado e carregado como `MXFP4` pré-convertido
+ * @throws std::runtime_error se as dimensões do tensor pré-convertido divergirem ou a alocação/cópia falhar
+ * @llmdoc Retorna `false` sem alocar nada quando o checkpoint é `BF16` ou `NVFP4`.
  */
-inline std::vector<uint16_t> ler_matriz_como_bf16_g15(
-    const std::unordered_map<std::string, MetaTensorShardG15>& cat,
-    const std::string& prefixo,
-    uint32_t N,
-    uint32_t K
-) {
-    std::vector<uint16_t> out(size_t(N) * size_t(K), 0u);
-    const auto it_w = cat.find(prefixo + ".weight");
-    const auto it_p = cat.find(prefixo + ".weight_packed");
-
-    if (it_w != cat.end() && it_w->second.dtype == "BF16") {
-        if (it_w->second.bytes != uint64_t(N) * uint64_t(K) * 2ull) {
-            throw std::runtime_error("glimmer15 loader: BF16 byte size mismatch for " + prefixo);
-        }
-        const auto raw = ler_bytes_tensor_g15(it_w->second);
-        std::memcpy(out.data(), raw.data(), raw.size());
-        return out;
-    }
-
-    if (it_p != cat.end()) {
-        // QAT INT4 fractional_q4 (group_size = 256): dequant = ((q + offset) * scale).to(bf16)
-        const auto it_sc = cat.find(prefixo + ".weight_scale");
-        const auto it_of = cat.find(prefixo + ".weight_offset");
-        if (it_sc == cat.end() || it_of == cat.end()) {
-            throw std::runtime_error("glimmer15 loader: missing INT4 scale/offset for " + prefixo);
-        }
-        const uint32_t gs = 256u;
-        if ((K % gs) != 0u) {
-            throw std::runtime_error("glimmer15 loader: INT4 K must be divisible by 256 for " + prefixo);
-        }
-        const uint32_t ng = K / gs;
-        const auto pk = ler_bytes_tensor_g15(it_p->second);
-        const auto sc_b = ler_bytes_tensor_g15(it_sc->second);
-        const auto of_b = ler_bytes_tensor_g15(it_of->second);
-        const uint64_t bytes_pk_esp = uint64_t(N) * uint64_t(K / 2u);
-        const uint64_t bytes_sc_esp = uint64_t(N) * uint64_t(ng) * sizeof(uint16_t);
-        if (pk.size() != bytes_pk_esp || sc_b.size() != bytes_sc_esp || of_b.size() != bytes_sc_esp) {
-            throw std::runtime_error("glimmer15 loader: INT4 packed/scale/offset size mismatch for " + prefixo);
-        }
-        const auto* sc_f16 = reinterpret_cast<const uint16_t*>(sc_b.data());
-        const auto* of_f16 = reinterpret_cast<const uint16_t*>(of_b.data());
-        for (uint32_t r = 0u; r < N; ++r) {
-            for (uint32_t g = 0u; g < ng; ++g) {
-                const float s = fp16_para_f32_cpu(sc_f16[uint64_t(r) * ng + g]);
-                const float o = fp16_para_f32_cpu(of_f16[uint64_t(r) * ng + g]);
-                const uint8_t* p_row = pk.data() + uint64_t(r) * (K / 2u) + g * 128u;
-                uint16_t* dst = out.data() + uint64_t(r) * K + g * 256u;
-                for (uint32_t b = 0u; b < 128u; ++b) {
-                    const float q0 = float(p_row[b] & 0x0Fu);
-                    const float q1 = float((p_row[b] >> 4) & 0x0Fu);
-                    dst[2u * b]      = megakernel::glimmer15::f32_para_bf16_g15((q0 + o) * s);
-                    dst[2u * b + 1u] = megakernel::glimmer15::f32_para_bf16_g15((q1 + o) * s);
-                }
-            }
-        }
-        return out;
-    }
-
-    if (it_w != cat.end() && it_w->second.dtype == "U8") {
-        // Verifica se é MXFP4 pré-convertido pelo conversor_glimmer15.py (.weight_scale U8 E8M0, sem .weight_scale_2)
-        // ou ModelOpt NVFP4 (.weight_scale F8_E4M3 gs=16 + .weight_scale_2 F32)
-        const auto it_sc = cat.find(prefixo + ".weight_scale");
-        const auto it_sc2 = cat.find(prefixo + ".weight_scale_2");
-        if (it_sc == cat.end()) {
-            throw std::runtime_error("glimmer15 loader: missing weight_scale for U8 tensor " + prefixo);
-        }
-        static constexpr float MAG_E2M1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-        const auto pk = ler_bytes_tensor_g15(it_w->second);
-        const auto sc_b = ler_bytes_tensor_g15(it_sc->second);
-
-        const uint64_t bytes_pk_esp = uint64_t(N) * uint64_t(K / 2u);
-        if ((K % 2u) != 0u || pk.size() != bytes_pk_esp) {
-            throw std::runtime_error("glimmer15 loader: U8 packed byte size mismatch for " + prefixo);
-        }
-
-        if (it_sc2 != cat.end()) {
-            // NVFP4: group_size = 16, F8_E4M3 block scale * F32 weight_scale_2
-            if ((K % 16u) != 0u) {
-                throw std::runtime_error("glimmer15 loader: NVFP4 K must be divisible by 16 for " + prefixo);
-            }
-            const auto sc2_b = ler_bytes_tensor_g15(it_sc2->second);
-            const uint32_t ng = K / 16u;
-            if (sc_b.size() != uint64_t(N) * uint64_t(ng) || sc2_b.size() != sizeof(float)) {
-                throw std::runtime_error("glimmer15 loader: NVFP4 scale/scale_2 size mismatch for " + prefixo);
-            }
-            float s_global = 1.0f;
-            std::memcpy(&s_global, sc2_b.data(), sizeof(float));
-            for (uint32_t r = 0u; r < N; ++r) {
-                for (uint32_t g = 0u; g < ng; ++g) {
-                    const float s = megakernel::glimmer15::fp8_e4m3_para_f32_g15(sc_b[uint64_t(r) * ng + g]) * s_global;
-                    const uint8_t* p_row = pk.data() + uint64_t(r) * (K / 2u) + g * 8u;
-                    uint16_t* dst = out.data() + uint64_t(r) * K + g * 16u;
-                    for (uint32_t b = 0u; b < 8u; ++b) {
-                        const uint8_t n0 = p_row[b] & 0x0Fu;
-                        const uint8_t n1 = (p_row[b] >> 4) & 0x0Fu;
-                        const float v0 = ((n0 & 8u) ? -MAG_E2M1[n0 & 7u] : MAG_E2M1[n0 & 7u]) * s;
-                        const float v1 = ((n1 & 8u) ? -MAG_E2M1[n1 & 7u] : MAG_E2M1[n1 & 7u]) * s;
-                        dst[2u * b]      = megakernel::glimmer15::f32_para_bf16_g15(v0);
-                        dst[2u * b + 1u] = megakernel::glimmer15::f32_para_bf16_g15(v1);
-                    }
-                }
-            }
-            return out;
-        }
-
-        // MXFP4 OCP (group_size = 32, E8M0 U8)
-        if ((K % 32u) != 0u) {
-            throw std::runtime_error("glimmer15 loader: MXFP4 K must be divisible by 32 for " + prefixo);
-        }
-        const uint32_t ng = K / 32u;
-        if (sc_b.size() != uint64_t(N) * uint64_t(ng)) {
-            throw std::runtime_error("glimmer15 loader: MXFP4 weight_scale size mismatch for " + prefixo);
-        }
-        for (uint32_t r = 0u; r < N; ++r) {
-            for (uint32_t g = 0u; g < ng; ++g) {
-                const uint8_t e8 = sc_b[uint64_t(r) * ng + g];
-                const float s = (e8 == 0u) ? std::ldexp(1.0f, -127) : std::ldexp(1.0f, int(e8) - 127);
-                const uint8_t* p_row = pk.data() + uint64_t(r) * (K / 2u) + g * 16u;
-                uint16_t* dst = out.data() + uint64_t(r) * K + g * 32u;
-                for (uint32_t b = 0u; b < 16u; ++b) {
-                    const uint8_t n0 = p_row[b] & 0x0Fu;
-                    const uint8_t n1 = (p_row[b] >> 4) & 0x0Fu;
-                    const float v0 = ((n0 & 8u) ? -MAG_E2M1[n0 & 7u] : MAG_E2M1[n0 & 7u]) * s;
-                    const float v1 = ((n1 & 8u) ? -MAG_E2M1[n1 & 7u] : MAG_E2M1[n1 & 7u]) * s;
-                    dst[2u * b]      = megakernel::glimmer15::f32_para_bf16_g15(v0);
-                    dst[2u * b + 1u] = megakernel::glimmer15::f32_para_bf16_g15(v1);
-                }
-            }
-        }
-        return out;
-    }
-
-    throw std::runtime_error("glimmer15 loader: required matrix not found: " + prefixo);
-}
-
-/** Sobe diretamente uma matriz `MXFP4` já empacotada no disco (`U8 + E8M0`) comprimindo escalas em `Delta-E8M0` SMEM. */
 inline bool tentar_subir_mxfp4_direto_g15(
     PesosGlimmer15GPU& dono,
     const std::unordered_map<std::string, MetaTensorShardG15>& cat,
@@ -894,64 +695,455 @@ inline bool tentar_subir_mxfp4_direto_g15(
     }
     const auto u4 = ler_bytes_tensor_g15(it_w->second);
     const auto e8 = ler_bytes_tensor_g15(it_s->second);
-    if (u4.size() != size_t(N) * size_t(K / 2u) || e8.size() != size_t(N) * size_t(K / 32u)) {
+    if (u4.size() != size_t(N) * size_t(K / 2u) || e8.size() != size_t(N) * size_t(K / 32u) ||
+        !shape_tensor_igual_g15(it_w->second.shape, {static_cast<int64_t>(N), static_cast<int64_t>(K / 2u)}) ||
+        !shape_tensor_igual_g15(it_s->second.shape, {static_cast<int64_t>(N), static_cast<int64_t>(K / 32u)})) {
         throw std::runtime_error("glimmer15 loader: pre-packed MXFP4 shape mismatch for " + prefixo);
     }
     out_mat = {};
     out_mat.linhas = N;
     out_mat.colunas = K;
     out_mat.dados = static_cast<uint8_t*>(dono.alocar_gpu(u4.size(), prefixo.c_str()));
-    if (hipMemcpy(out_mat.dados, u4.data(), u4.size(), hipMemcpyHostToDevice) != hipSuccess) {
-        throw std::runtime_error("glimmer15 loader: H2D pre-packed MXFP4 data failed");
-    }
+    copiar_h2d_exigido_g15(out_mat.dados, u4.data(), u4.size(), prefixo.c_str());
     if (delta_e8m0) {
         const auto delta = comprimir_delta_e8m0_cpu(e8.data(), static_cast<uint32_t>(e8.size()));
         out_mat.formato = megakernel::glimmer15::FormatoMatrizGlimmer15::MXFP4DeltaE8M0;
         out_mat.superblocos_delta = mxfp4_delta_e8m0::contar_superblocos_delta_e8m0(static_cast<uint32_t>(e8.size()));
         out_mat.escalas_e8m0 = static_cast<uint8_t*>(dono.alocar_gpu(delta.size(), prefixo.c_str()));
-        if (hipMemcpy(out_mat.escalas_e8m0, delta.data(), delta.size(), hipMemcpyHostToDevice) != hipSuccess) {
-            throw std::runtime_error("glimmer15 loader: H2D pre-packed Delta-E8M0 failed");
-        }
+        copiar_h2d_exigido_g15(out_mat.escalas_e8m0, delta.data(), delta.size(), prefixo.c_str());
         if (e8.size() > delta.size()) dono.bytes_economizados_lossless += (e8.size() - delta.size());
     } else {
         out_mat.formato = megakernel::glimmer15::FormatoMatrizGlimmer15::MXFP4Bloco32;
         out_mat.escalas_e8m0 = static_cast<uint8_t*>(dono.alocar_gpu(e8.size(), prefixo.c_str()));
-        if (hipMemcpy(out_mat.escalas_e8m0, e8.data(), e8.size(), hipMemcpyHostToDevice) != hipSuccess) {
-            throw std::runtime_error("glimmer15 loader: H2D pre-packed MXFP4 scales failed");
-        }
+        copiar_h2d_exigido_g15(out_mat.escalas_e8m0, e8.data(), e8.size(), prefixo.c_str());
     }
     return true;
 }
 
-/** Sobe um vetor `BF16 [D]` exigindo tamanho exato. */
+/**
+ * Sobe um vetor `BF16 [D]` em streaming validando tamanho exato e finitude de todos os elementos.
+ *
+ * @param dono contêiner RAII dono dos blocos no Pool Host Unificado
+ * @param cat catálogo indexado de tensores `.safetensors`
+ * @param chave chave exata do tensor `BF16`
+ * @param D quantidade esperada de elementos `uint16_t`
+ * @return uint16_t* ponteiro device no Pool Host Unificado
+ * @throws std::runtime_error se o tensor estiver ausente, com tamanho inválido, valor não-finito ou falha HIP/I/O
+ * @llmdoc Reutiliza `subir_bf16_streaming_g15` (`<= 8 MiB` de buffer temporário no host).
+ */
 inline uint16_t* subir_vetor_bf16_g15(
     PesosGlimmer15GPU& dono,
     const std::unordered_map<std::string, MetaTensorShardG15>& cat,
     const std::string& chave,
     uint32_t D
 ) {
+    return subir_bf16_streaming_g15(
+        [&](size_t bytes, const char* ctx) -> void* { return dono.alocar_gpu(bytes, ctx); },
+        cat,
+        chave,
+        uint64_t(D));
+}
+
+/**
+ * Descritor pré-reservado de uma transferência de shard `.safetensors` para buffers device disjuntos no caminho QAT `INT4`.
+ *
+ * @llmdoc Todos os ponteiros device são pré-alocados sequencialmente na thread principal antes da fase paralela; as
+ *   threads de shard leem apenas `cat` imutável e gravam em regiões `100%` disjuntas da GPU.
+ */
+struct TarefaUploadShardQATG15 {
+    bool eh_vetor_bf16 = false;
+    std::string rotulo;
+    const MetaTensorShardG15* meta_principal = nullptr;  ///< BF16 `.weight` ou FQ4 `.weight_packed`
+    const MetaTensorShardG15* meta_escala = nullptr;     ///< FQ4 `.weight_scale`
+    const MetaTensorShardG15* meta_offset = nullptr;     ///< FQ4 `.weight_offset`
+    uint16_t* dst_bf16 = nullptr;
+    uint64_t num_elem_bf16 = 0ull;
+    uint8_t* dst_fq4_dados = nullptr;
+    uint32_t* dst_fq4_so = nullptr;
+    uint32_t linhas_fatia = 0u;
+    uint32_t colunas_k = 0u;
+};
+
+/**
+ * Guarda RAII determinística que executa `join()` em todas as `std::thread` de leitura de shards mesmo sob exceção.
+ *
+ * @llmdoc Impede `std::terminate` caso a criação de uma thread subsequente ou o relançamento de erro ocorra.
+ */
+struct GuardaJoinThreadsShardG15 {
+    std::vector<std::thread>& threads;
+
+    ~GuardaJoinThreadsShardG15() noexcept {
+        for (auto& t : threads) {
+            if (t.joinable()) t.join();
+        }
+    }
+};
+
+/**
+ * Valida o cabeçalho de um vetor `BF16 [D]`, pré-reserva seu ponteiro GPU em `dono` e registra a tarefa de leitura no shard.
+ *
+ * @param dono contêiner RAII dono dos superblocos no Pool Host Unificado
+ * @param cat catálogo indexado de tensores `.safetensors`
+ * @param chave chave exata do vetor `BF16`
+ * @param D dimensão esperada `[D]`
+ * @param tarefas lista sequencial de tarefas de upload por shard
+ * @return uint16_t* ponteiro device pré-reservado
+ * @throws std::runtime_error se o tensor estiver ausente ou com `dtype`/`shape`/`bytes` inválidos
+ * @llmdoc Não realiza leitura de payload de disco na fase sequencial.
+ */
+inline uint16_t* preparar_upload_vetor_bf16_g15(
+    PesosGlimmer15GPU& dono,
+    const std::unordered_map<std::string, MetaTensorShardG15>& cat,
+    const std::string& chave,
+    uint32_t D,
+    std::vector<TarefaUploadShardQATG15>& tarefas
+) {
     const auto it = cat.find(chave);
-    if (it == cat.end() || it->second.dtype != "BF16" || it->second.bytes != uint64_t(D) * 2ull) {
-        throw std::runtime_error("glimmer15 loader: missing or invalid BF16 vector " + chave);
+    const uint64_t bytes_esp = uint64_t(D) * sizeof(uint16_t);
+    if (it == cat.end() || it->second.dtype != "BF16" || it->second.bytes != bytes_esp ||
+        !shape_tensor_igual_g15(it->second.shape, {static_cast<int64_t>(D)})) {
+        throw std::runtime_error("glimmer15 loader: missing or invalid BF16 tensor (dtype/shape/bytes) " + chave);
     }
-    const auto raw = ler_bytes_tensor_g15(it->second);
-    auto* ptr = static_cast<uint16_t*>(dono.alocar_gpu(raw.size(), chave.c_str()));
-    if (hipMemcpy(ptr, raw.data(), raw.size(), hipMemcpyHostToDevice) != hipSuccess) {
-        throw std::runtime_error("glimmer15 loader: H2D BF16 vector failed: " + chave);
+    auto* dst_gpu = static_cast<uint16_t*>(dono.alocar_gpu(static_cast<size_t>(bytes_esp), chave.c_str()));
+    TarefaUploadShardQATG15 t{};
+    t.eh_vetor_bf16 = true;
+    t.rotulo = chave;
+    t.meta_principal = &it->second;
+    t.dst_bf16 = dst_gpu;
+    t.num_elem_bf16 = uint64_t(D);
+    tarefas.push_back(std::move(t));
+    return dst_gpu;
+}
+
+/**
+ * Valida cabeçalhos de `1..4` fatias QAT `FractionalQ4G256`, pré-reserva `dados` e `escalas_so_f16x2` em `dono` e gera
+ * uma tarefa independente por fatia apontando para sua sub-região disjunta na GPU.
+ *
+ * @param dono contêiner RAII dono dos superblocos no Pool Host Unificado
+ * @param cat catálogo indexado de tensores `.safetensors`
+ * @param fatias fatias verticais a fundir (`linhas % 16 == 0`)
+ * @param K dimensão de redução (`K % 256 == 0`)
+ * @param flags_reservado0 flags de `MatrizDensaGlimmer15GPU::reservado_pad[0]`
+ * @param rotulo rótulo diagnóstico do módulo
+ * @param tarefas lista sequencial de tarefas de upload por shard
+ * @return megakernel::glimmer15::MatrizDensaGlimmer15GPU descritor com ponteiros GPU já pré-reservados
+ * @throws std::invalid_argument se `K` for inválido
+ * @throws std::runtime_error se qualquer fatia estiver ausente ou com `dtype`/`shape`/`bytes` incompatíveis
+ * @llmdoc Preserva exatamente a mesma ordem determinística de endereços GPU da carga sequencial.
+ */
+inline megakernel::glimmer15::MatrizDensaGlimmer15GPU preparar_upload_fatias_fq4_g15(
+    PesosGlimmer15GPU& dono,
+    const std::unordered_map<std::string, MetaTensorShardG15>& cat,
+    std::span<const FatiaFonteFQ4G15> fatias,
+    uint32_t K,
+    uint8_t flags_reservado0,
+    const char* rotulo,
+    std::vector<TarefaUploadShardQATG15>& tarefas
+) {
+    if (fatias.empty() || K == 0u || (K % 256u) != 0u) {
+        throw std::invalid_argument(std::string("FractionalQ4G256 streaming requires K % 256 == 0 for ") +
+                                    (rotulo ? rotulo : "matrix"));
     }
-    return ptr;
+    const uint32_t ng = K / 256u;
+    uint32_t n_total = 0u;
+    for (const auto& f : fatias) {
+        if (f.linhas == 0u || (f.linhas % 16u) != 0u) {
+            throw std::runtime_error("FractionalQ4G256 slice rows must be a non-zero multiple of 16 for " + f.prefixo);
+        }
+        const auto it_pk = cat.find(f.prefixo + ".weight_packed");
+        const auto it_sc = cat.find(f.prefixo + ".weight_scale");
+        const auto it_of = cat.find(f.prefixo + ".weight_offset");
+        if (it_pk == cat.end() || it_sc == cat.end() || it_of == cat.end()) {
+            throw std::runtime_error(
+                "glimmer15 loader: missing FractionalQ4G256 tensors (.weight_packed/.weight_scale/.weight_offset) for " +
+                f.prefixo);
+        }
+        const uint64_t bytes_pk_esp = uint64_t(f.linhas) * uint64_t(K / 2u);
+        const uint64_t bytes_sc_esp = uint64_t(f.linhas) * uint64_t(ng) * sizeof(uint16_t);
+        if (it_pk->second.dtype != "U8" || it_pk->second.bytes != bytes_pk_esp ||
+            !shape_tensor_igual_g15(it_pk->second.shape, {static_cast<int64_t>(f.linhas), static_cast<int64_t>(K / 2u)}) ||
+            it_sc->second.dtype != "F16" || it_sc->second.bytes != bytes_sc_esp ||
+            !shape_tensor_igual_g15(it_sc->second.shape, {static_cast<int64_t>(f.linhas), static_cast<int64_t>(ng)}) ||
+            it_of->second.dtype != "F16" || it_of->second.bytes != bytes_sc_esp ||
+            !shape_tensor_igual_g15(it_of->second.shape, {static_cast<int64_t>(f.linhas), static_cast<int64_t>(ng)})) {
+            throw std::runtime_error("glimmer15 loader: FractionalQ4G256 dtype/shape/size mismatch for " + f.prefixo);
+        }
+        n_total += f.linhas;
+    }
+
+    megakernel::glimmer15::MatrizDensaGlimmer15GPU m{};
+    m.formato = megakernel::glimmer15::FormatoMatrizGlimmer15::FractionalQ4G256;
+    m.reservado_pad[0] = flags_reservado0;
+    m.linhas = n_total;
+    m.colunas = K;
+
+    const size_t stride_pk_linha = size_t(K / 2u);
+    const size_t bytes_dados_tot = size_t(n_total) * stride_pk_linha;
+    const size_t bytes_so_tot = size_t(n_total) * size_t(ng) * sizeof(uint32_t);
+    m.dados = static_cast<uint8_t*>(dono.alocar_gpu(bytes_dados_tot, rotulo));
+    m.escalas_so_f16x2 = static_cast<uint32_t*>(dono.alocar_gpu(bytes_so_tot, rotulo));
+
+    uint32_t desl_n = 0u;
+    for (const auto& f : fatias) {
+        TarefaUploadShardQATG15 t{};
+        t.eh_vetor_bf16 = false;
+        t.rotulo = f.prefixo;
+        t.meta_principal = &cat.at(f.prefixo + ".weight_packed");
+        t.meta_escala = &cat.at(f.prefixo + ".weight_scale");
+        t.meta_offset = &cat.at(f.prefixo + ".weight_offset");
+        t.dst_fq4_dados = m.dados + uint64_t(desl_n) * stride_pk_linha;
+        t.dst_fq4_so = m.escalas_so_f16x2 + uint64_t(desl_n) * uint64_t(ng);
+        t.linhas_fatia = f.linhas;
+        t.colunas_k = K;
+        tarefas.push_back(std::move(t));
+        desl_n += f.linhas;
+    }
+    return m;
+}
+
+/**
+ * Executa uma `TarefaUploadShardQATG15` individual reutilizando os buffers de trabalho da thread do shard.
+ *
+ * @param t descritor imutável da fatia/vetor a ler e enviar para a GPU
+ * @param stream_shard `std::ifstream` aberto sobre o shard principal da thread
+ * @param caminho_shard caminho do shard associado a `stream_shard`
+ * @param buf_bf16 buffer reutilizável para vetores `BF16`
+ * @param buf_raw_pk buffer reutilizável para `.weight_packed` bruto
+ * @param buf_tile_pk buffer reutilizável para ladrilhos `N16×K32Split16`
+ * @param buf_sc buffer reutilizável para `.weight_scale` FP16
+ * @param buf_of buffer reutilizável para `.weight_offset` FP16
+ * @param buf_so buffer reutilizável para pares empacotados `scale|offset` `uint32_t`
+ * @return void
+ * @throws std::runtime_error em erro de leitura, valor não-finito ou falha `hipMemcpy`
+ * @llmdoc Mantém `< 12 MiB` de memória temporária por thread (`< 48 MiB` totais nas `4` threads).
+ */
+inline void executar_tarefa_upload_qat_g15(
+    const TarefaUploadShardQATG15& t,
+    std::ifstream& stream_shard,
+    const std::filesystem::path& caminho_shard,
+    std::vector<uint16_t>& buf_bf16,
+    std::vector<uint8_t>& buf_raw_pk,
+    std::vector<uint8_t>& buf_tile_pk,
+    std::vector<uint16_t>& buf_sc,
+    std::vector<uint16_t>& buf_of,
+    std::vector<uint32_t>& buf_so
+) {
+    auto ler_intervalo = [&](const MetaTensorShardG15& meta, uint64_t desl_bytes, void* dst, size_t n_bytes) {
+        if (meta.arquivo == caminho_shard) {
+            stream_shard.seekg(static_cast<std::streamoff>(meta.offset_absoluto + desl_bytes));
+            if (!stream_shard.read(static_cast<char*>(dst), static_cast<std::streamsize>(n_bytes))) {
+                throw std::runtime_error("glimmer15 loader: short read in shard " + caminho_shard.string() +
+                                         " for " + t.rotulo);
+            }
+        } else {
+            std::ifstream f_aux(meta.arquivo, std::ios::binary);
+            if (!f_aux) {
+                throw std::runtime_error("glimmer15 loader: failed to open auxiliary shard " + meta.arquivo.string());
+            }
+            f_aux.seekg(static_cast<std::streamoff>(meta.offset_absoluto + desl_bytes));
+            if (!f_aux.read(static_cast<char*>(dst), static_cast<std::streamsize>(n_bytes))) {
+                throw std::runtime_error("glimmer15 loader: short read in auxiliary shard " + meta.arquivo.string() +
+                                         " for " + t.rotulo);
+            }
+        }
+    };
+
+    if (t.eh_vetor_bf16) {
+        constexpr uint64_t ELEM_JANELA = 4ull << 20;
+        const size_t cap_nec = static_cast<size_t>(std::min<uint64_t>(t.num_elem_bf16, ELEM_JANELA));
+        if (buf_bf16.size() < cap_nec) buf_bf16.resize(cap_nec);
+        uint64_t lidos = 0ull;
+        while (lidos < t.num_elem_bf16) {
+            const uint64_t n = std::min<uint64_t>(ELEM_JANELA, t.num_elem_bf16 - lidos);
+            ler_intervalo(*t.meta_principal, lidos * sizeof(uint16_t), buf_bf16.data(),
+                          static_cast<size_t>(n * sizeof(uint16_t)));
+            for (uint64_t i = 0ull; i < n; ++i) {
+                if ((buf_bf16[static_cast<size_t>(i)] & 0x7F80u) == 0x7F80u) {
+                    throw std::runtime_error("glimmer15 loader: non-finite BF16 value in " + t.rotulo);
+                }
+            }
+            copiar_h2d_exigido_g15(
+                t.dst_bf16 + lidos, buf_bf16.data(), static_cast<size_t>(n * sizeof(uint16_t)), t.rotulo.c_str());
+            lidos += n;
+        }
+        return;
+    }
+
+    constexpr uint32_t LINHAS_LOTE = 1024u;
+    const uint32_t K = t.colunas_k;
+    const uint32_t ng = K / 256u;
+    const size_t stride_pk_linha = size_t(K / 2u);
+    const uint32_t blocos_k32 = K >> 5;
+    const uint32_t cap_lote = std::min<uint32_t>(LINHAS_LOTE, t.linhas_fatia);
+
+    const size_t cap_pk = size_t(cap_lote) * stride_pk_linha;
+    const size_t cap_so = size_t(cap_lote) * size_t(ng);
+    if (buf_raw_pk.size() < cap_pk) buf_raw_pk.resize(cap_pk);
+    if (buf_tile_pk.size() < cap_pk) buf_tile_pk.resize(cap_pk);
+    if (buf_sc.size() < cap_so) buf_sc.resize(cap_so);
+    if (buf_of.size() < cap_so) buf_of.resize(cap_so);
+    if (buf_so.size() < cap_so) buf_so.resize(cap_so);
+
+    for (uint32_t r0 = 0u; r0 < t.linhas_fatia; r0 += LINHAS_LOTE) {
+        const uint32_t n_lote = std::min<uint32_t>(LINHAS_LOTE, t.linhas_fatia - r0);
+        const size_t bytes_pk_lote = size_t(n_lote) * stride_pk_linha;
+        const size_t elem_so_lote = size_t(n_lote) * size_t(ng);
+        const size_t bytes_f16_lote = elem_so_lote * sizeof(uint16_t);
+
+        ler_intervalo(*t.meta_principal, uint64_t(r0) * stride_pk_linha, buf_raw_pk.data(), bytes_pk_lote);
+        ler_intervalo(*t.meta_escala, uint64_t(r0) * uint64_t(ng) * sizeof(uint16_t), buf_sc.data(), bytes_f16_lote);
+        ler_intervalo(*t.meta_offset, uint64_t(r0) * uint64_t(ng) * sizeof(uint16_t), buf_of.data(), bytes_f16_lote);
+
+        for (size_t i = 0u; i < elem_so_lote; ++i) {
+            const uint16_t h_sc = buf_sc[i];
+            const uint16_t h_of = buf_of[i];
+            if ((h_sc & 0x7C00u) == 0x7C00u || (h_of & 0x7C00u) == 0x7C00u) {
+                throw std::runtime_error("glimmer15 loader: non-finite FP16 scale/offset in " + t.rotulo);
+            }
+            buf_so[i] = uint32_t(h_sc) | (uint32_t(h_of) << 16);
+        }
+
+        const uint32_t blocos_n16 = n_lote >> 4;
+        for (uint32_t bn = 0u; bn < blocos_n16; ++bn) {
+            for (uint32_t l16 = 0u; l16 < 16u; ++l16) {
+                const uint8_t* src_row = buf_raw_pk.data() + size_t(bn * 16u + l16) * stride_pk_linha;
+                for (uint32_t bk32 = 0u; bk32 < blocos_k32; ++bk32) {
+                    const uint8_t* src16 = src_row + size_t(bk32) * 16u;
+                    uint8_t* dst16 = buf_tile_pk.data() +
+                                     ((size_t(bn) * size_t(blocos_k32) + size_t(bk32)) * 16u + size_t(l16)) * 16u;
+                    for (uint32_t b = 0u; b < 8u; ++b) {
+                        const uint8_t s_lo = src16[b];
+                        const uint8_t s_hi = src16[8u + b];
+                        dst16[2u * b + 0u] = static_cast<uint8_t>((s_lo & 0x0Fu) | ((s_hi & 0x0Fu) << 4));
+                        dst16[2u * b + 1u] = static_cast<uint8_t>((s_lo >> 4) | (s_hi & 0xF0u));
+                    }
+                }
+            }
+        }
+
+        copiar_h2d_exigido_g15(
+            t.dst_fq4_dados + uint64_t(r0) * stride_pk_linha, buf_tile_pk.data(), bytes_pk_lote, t.rotulo.c_str());
+        copiar_h2d_exigido_g15(
+            t.dst_fq4_so + uint64_t(r0) * uint64_t(ng), buf_so.data(), elem_so_lote * sizeof(uint32_t), t.rotulo.c_str());
+    }
+}
+
+/**
+ * Agrupa as tarefas pré-reservadas por shard `.safetensors`, ordena cada shard por `offset_absoluto` crescente e
+ * executa a leitura + empacotamento `N16×K32Split16` + upload H2D em paralelo com até `4` threads (`1` por shard).
+ *
+ * @param tarefas lista completa de tarefas pré-reservadas
+ * @return void
+ * @throws std::runtime_error se qualquer thread encontrar shard ilegível, tensor não-finito ou falha HIP
+ * @llmdoc Usa `GuardaJoinThreadsShardG15` RAII para garantir `join()` determinístico antes de propagar exceções.
+ */
+inline void executar_uploads_shards_qat_paralelo_g15(const std::vector<TarefaUploadShardQATG15>& tarefas) {
+    if (tarefas.empty()) return;
+
+    struct GrupoShard {
+        std::filesystem::path arquivo;
+        std::vector<const TarefaUploadShardQATG15*> itens;
+    };
+    std::vector<GrupoShard> grupos;
+    std::unordered_map<std::string, size_t> indice_por_shard;
+    for (const auto& t : tarefas) {
+        const std::string chave_arq = t.meta_principal->arquivo.string();
+        auto it = indice_por_shard.find(chave_arq);
+        if (it == indice_por_shard.end()) {
+            const size_t idx = grupos.size();
+            indice_por_shard.emplace(chave_arq, idx);
+            grupos.push_back(GrupoShard{t.meta_principal->arquivo, {&t}});
+        } else {
+            grupos[it->second].itens.push_back(&t);
+        }
+    }
+    for (auto& g : grupos) {
+        std::sort(g.itens.begin(), g.itens.end(),
+                  [](const TarefaUploadShardQATG15* a, const TarefaUploadShardQATG15* b) noexcept {
+                      return a->meta_principal->offset_absoluto < b->meta_principal->offset_absoluto;
+                  });
+    }
+
+    int dev_hip = 0;
+    const hipError_t err_dev = hipGetDevice(&dev_hip);
+    if (err_dev != hipSuccess) {
+        throw std::runtime_error(std::string("glimmer15 loader: hipGetDevice failed: ") + hipGetErrorString(err_dev));
+    }
+
+    auto rodar_grupo = [](const GrupoShard& g, int device_id, const std::atomic<bool>* flag_abortar) {
+        const hipError_t e_set = hipSetDevice(device_id);
+        if (e_set != hipSuccess) {
+            throw std::runtime_error(std::string("glimmer15 loader: hipSetDevice failed in shard worker: ") +
+                                     hipGetErrorString(e_set));
+        }
+        std::ifstream f_sh(g.arquivo, std::ios::binary);
+        if (!f_sh) {
+            throw std::runtime_error("glimmer15 loader: failed to open shard stream " + g.arquivo.string());
+        }
+        std::vector<uint16_t> buf_bf16;
+        std::vector<uint8_t> buf_raw_pk;
+        std::vector<uint8_t> buf_tile_pk;
+        std::vector<uint16_t> buf_sc;
+        std::vector<uint16_t> buf_of;
+        std::vector<uint32_t> buf_so;
+        for (const TarefaUploadShardQATG15* item : g.itens) {
+            if (flag_abortar != nullptr && flag_abortar->load(std::memory_order_relaxed)) return;
+            executar_tarefa_upload_qat_g15(
+                *item, f_sh, g.arquivo, buf_bf16, buf_raw_pk, buf_tile_pk, buf_sc, buf_of, buf_so);
+        }
+    };
+
+    if (grupos.size() == 1u) {
+        rodar_grupo(grupos[0], dev_hip, nullptr);
+        return;
+    }
+
+    const size_t num_threads = std::min<size_t>(4u, grupos.size());
+    std::atomic<size_t> proximo_grupo{0u};
+    std::atomic<bool> abortar{false};
+    std::mutex mtx_erro;
+    std::exception_ptr primeiro_erro = nullptr;
+
+    std::vector<std::thread> workers;
+    workers.reserve(num_threads);
+    {
+        GuardaJoinThreadsShardG15 guarda_join{workers};
+        for (size_t w = 0u; w < num_threads; ++w) {
+            workers.emplace_back([&]() {
+                try {
+                    while (!abortar.load(std::memory_order_relaxed)) {
+                        const size_t idx = proximo_grupo.fetch_add(1u, std::memory_order_relaxed);
+                        if (idx >= grupos.size()) break;
+                        rodar_grupo(grupos[idx], dev_hip, &abortar);
+                    }
+                } catch (...) {
+                    abortar.store(true, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lk(mtx_erro);
+                    if (!primeiro_erro) primeiro_erro = std::current_exception();
+                }
+            });
+        }
+    }
+    if (primeiro_erro) {
+        std::rethrow_exception(primeiro_erro);
+    }
 }
 
 }  // namespace detalhe_carga_g15
 
 /**
- * Carrega em streaming todos os pesos residentes de texto do Muse Glimmer 1.5 (`30B`) para a GPU HIP.
+ * Carrega em streaming todos os pesos residentes de texto do Muse Glimmer 1.5 (`30B`) no Pool Host Unificado.
  *
- * @param pasta_pesos diretório com `config.json` e os shards `.safetensors` (`BF16`, `NAPKIN MXFP4`, `INT4` ou `NVFP4`)
- * @param modo `ModoCargaGlimmer15::NormalINT8` (`Int8-6b-Patch` `0 ULP`) ou `FastMXFP4` (`MXFP4 + Delta-E8M0` `δ = 0`)
+ * @param pasta_pesos diretório com `config.json` e os shards `.safetensors` (`INT4`, `BF16`, `NAPKIN MXFP4` ou `NVFP4`)
+ * @param modo `ModoCargaGlimmer15::NormalINT8` ou `ModoCargaGlimmer15::FastMXFP4`
  * @param delta_e8m0 habilita compressão `Delta-E8M0` SMEM lossless nos bancos MXFP4 (`true` por padrão)
- * @param int8_6b_patch habilita compressão `Int8-6b-Patch` lossless nos bancos INT8 (`true` por padrão)
+ * @param int8_6b_patch habilita compressão `Int8-6b-Patch` lossless nos bancos INT8 derivados de BF16 (`true` por padrão)
  * @return PesosGlimmer15GPU contêiner RAII completo e validado
+ * @throws std::runtime_error se houver tensor desconhecido, formato incompatível, shard truncado ou falha HIP
+ * @llmdoc Quando `pasta_pesos` contém o checkpoint oficial QAT `meta-models/Muse-Glimmer-1.5-30B-INT4` (`*.weight_packed`
+ *   U8 + `*.weight_scale` F16 + `*.weight_offset` F16, `gs = 256`), carrega diretamente em
+ *   `FormatoMatrizGlimmer15::FractionalQ4G256` (`N16×K32Split16`, `reservado_pad[0] = 0u`, incluindo `embed_tokens` e
+ *   `lm_head`) tanto em `NormalINT8` quanto em `FastMXFP4`, em streaming `< 32 MiB` de RAM host sem intermediário BF16.
  */
 inline PesosGlimmer15GPU carregar_pesos_glimmer15_gpu(
     const std::filesystem::path& pasta_pesos,
@@ -962,7 +1154,7 @@ inline PesosGlimmer15GPU carregar_pesos_glimmer15_gpu(
     using namespace detalhe_carga_g15;
     const auto cat = indexar_pasta_safetensors_g15(pasta_pesos);
 
-    // Recusa qualquer tensor de texto desconhecido antes de alocar VRAM (fail-loud!)
+    // Recusa qualquer tensor desconhecido antes de alocar memória (fail-loud!)
     for (const auto& [nome, _] : cat) {
         const auto cl = classificar_tensor_glimmer15(nome);
         if (cl.grupo == GrupoTensorGlimmer15::Desconhecido) {
@@ -978,33 +1170,191 @@ inline PesosGlimmer15GPU carregar_pesos_glimmer15_gpu(
     constexpr uint32_t H = uint32_t(dimensoes_glimmer15::OCULTO);
     constexpr uint32_t I = uint32_t(dimensoes_glimmer15::INTERMEDIARIO);
     constexpr uint32_t V = uint32_t(dimensoes_glimmer15::VOCABULARIO);
+    auto alinhar_256 = [](size_t b) constexpr noexcept -> size_t { return (b + 255u) & ~size_t(255u); };
+
+    const bool eh_qat_fq4 =
+        cat.count("model.language_model.layers.0.self_attn.q_proj.weight_packed") > 0u ||
+        cat.count("model.language_model.layers.0.self_attn.qkv_gate_proj.weight_packed") > 0u ||
+        cat.count("model.language_model.embed_tokens.weight_packed") > 0u;
+
+    if (eh_qat_fq4) {
+        // Caminho nativo QAT INT4 (`meta-models/Muse-Glimmer-1.5-30B-INT4`, 4 shards):
+        // 1) Pré-aloca `globals_meta_superblock` alinhado a páginas 2 MiB;
+        // 2) Pré-reserva sequencialmente todos os ponteiros GPU em superblocos alinhados a 2 MiB;
+        // 3) Faz leitura + empacotamento N16×K32Split16 + upload H2D em paralelo com até 4 threads (1 por shard).
+        auto bytes_fq4_256 = [&](uint32_t N_mat, uint32_t K_mat) constexpr noexcept -> size_t {
+            return alinhar_256((size_t(N_mat) * size_t(K_mat)) / 2u) +
+                   alinhar_256(size_t(N_mat) * size_t(K_mat / 256u) * sizeof(uint32_t));
+        };
+        const size_t bytes_norm_h = alinhar_256(size_t(H) * sizeof(uint16_t));
+        const size_t bytes_meta_globais =
+            (1u + 4u * size_t(dimensoes_glimmer15::CAMADAS)) * bytes_norm_h +
+            2u * alinhar_256(size_t(V) * size_t(H / 256u) * sizeof(uint32_t));
+        p.reservar_superbloco(bytes_meta_globais, "glimmer15.globals_meta_superblock");
+
+        std::vector<TarefaUploadShardQATG15> tarefas;
+        tarefas.reserve(512u);
+
+        p.norm_final = preparar_upload_vetor_bf16_g15(p, cat, "model.language_model.norm.weight", H, tarefas);
+        {
+            const FatiaFonteFQ4G15 f_emb{"model.language_model.embed_tokens", V};
+            p.embed_tokens = preparar_upload_fatias_fq4_g15(
+                p, cat, std::span<const FatiaFonteFQ4G15>(&f_emb, 1u), H, /*flags_reservado0=*/0u, "embed_tokens", tarefas);
+        }
+        {
+            const FatiaFonteFQ4G15 f_lm{"lm_head", V};
+            p.lm_head = preparar_upload_fatias_fq4_g15(
+                p, cat, std::span<const FatiaFonteFQ4G15>(&f_lm, 1u), H, /*flags_reservado0=*/0u, "lm_head", tarefas);
+        }
+        for (int c = 0; c < dimensoes_glimmer15::CAMADAS; ++c) {
+            const std::string pfx = "model.language_model.layers." + std::to_string(c) + ".";
+            auto& L = p.camadas[size_t(c)];
+            L.input_layernorm            = preparar_upload_vetor_bf16_g15(p, cat, pfx + "input_layernorm.weight", H, tarefas);
+            L.post_attention_layernorm   = preparar_upload_vetor_bf16_g15(p, cat, pfx + "post_attention_layernorm.weight", H, tarefas);
+            L.pre_feedforward_layernorm  = preparar_upload_vetor_bf16_g15(p, cat, pfx + "pre_feedforward_layernorm.weight", H, tarefas);
+            L.post_feedforward_layernorm = preparar_upload_vetor_bf16_g15(p, cat, pfx + "post_feedforward_layernorm.weight", H, tarefas);
+        }
+
+        // Pré-reserva ANTES dos super-blocos de `Segment 3` (`layers_pair_superblock`) `6` super-blocos quentes `<= 43 MiB`
+        // (`<= 45 MiB` brutos <= `48 MiB`) no `localHeap` do `Segment 0`: `qkv_gate [8704, 6656] + o_proj [6656, 4096]`
+        // das camadas `0..3` (`4 × 41,89 MiB = 167,56 MiB`) e `o_proj [6656, 4096]` das camadas `4..9` em dois blocos de
+        // `3` camadas (`2 × 40,22 MiB = 80,44 MiB`), elevando `GPU Dedicated` de `248,8 MiB` para `~415..440 MiB` sem
+        // adicionar `1` byte extra de RAM e mantendo o restante das camadas `0..51` contíguo no `Segment 3`.
+        constexpr int CAMADAS_QKVG_SEG0 = 4;
+        constexpr int CAMADAS_OPROJ_SEG0 = 10;
+        const size_t bytes_qkv_fq4 = bytes_fq4_256(uint32_t(dimensoes_glimmer15::DIM_QKV_GATE), H);
+        const size_t bytes_oproj_fq4 = bytes_fq4_256(H, 4096u);
+        const size_t bytes_ffn_fq4 = bytes_fq4_256(2u * I, H) + bytes_fq4_256(H, I);
+
+        auto preparar_qkv_gate_camada = [&](int idx_c) {
+            const std::string pfx_c = "model.language_model.layers." + std::to_string(idx_c) + ".";
+            const std::string rot_qkvg = pfx_c + "self_attn.qkv_gate_proj";
+            if (cat.count(rot_qkvg + ".weight_packed") > 0u) {
+                const FatiaFonteFQ4G15 f_qkvg{rot_qkvg, uint32_t(dimensoes_glimmer15::DIM_QKV_GATE)};
+                p.camadas[size_t(idx_c)].qkv_gate = preparar_upload_fatias_fq4_g15(
+                    p, cat, std::span<const FatiaFonteFQ4G15>(&f_qkvg, 1u), H, 0u, rot_qkvg.c_str(), tarefas);
+            } else {
+                const std::array<FatiaFonteFQ4G15, 4> fatias_qkvg = {{
+                    {pfx_c + "self_attn.q_proj", 4096u},
+                    {pfx_c + "self_attn.gate_proj", 4096u},
+                    {pfx_c + "self_attn.k_proj", 256u},
+                    {pfx_c + "self_attn.v_proj", 256u},
+                }};
+                p.camadas[size_t(idx_c)].qkv_gate =
+                    preparar_upload_fatias_fq4_g15(p, cat, fatias_qkvg, H, 0u, rot_qkvg.c_str(), tarefas);
+            }
+        };
+
+        auto preparar_oproj_camada = [&](int idx_c) {
+            const std::string rot_o =
+                "model.language_model.layers." + std::to_string(idx_c) + ".self_attn.o_proj";
+            const FatiaFonteFQ4G15 f_o{rot_o, H};
+            p.camadas[size_t(idx_c)].o_proj = preparar_upload_fatias_fq4_g15(
+                p, cat, std::span<const FatiaFonteFQ4G15>(&f_o, 1u), 4096u, 0u, rot_o.c_str(), tarefas);
+        };
+
+        for (int c = 0; c < CAMADAS_QKVG_SEG0; ++c) {
+            p.reservar_superbloco(bytes_qkv_fq4 + bytes_oproj_fq4, "glimmer15.qkvg_oproj_seg0_46m_superblock");
+            preparar_qkv_gate_camada(c);
+            preparar_oproj_camada(c);
+        }
+
+        for (int c = CAMADAS_QKVG_SEG0; c < CAMADAS_OPROJ_SEG0; c += 3) {
+            const int qtd_o = std::min(3, CAMADAS_OPROJ_SEG0 - c);
+            p.reservar_superbloco(
+                size_t(qtd_o) * bytes_oproj_fq4,
+                "glimmer15.oproj_trio_seg0_46m_superblock");
+            for (int k = 0; k < qtd_o; ++k) {
+                preparar_oproj_camada(c + k);
+            }
+        }
+
+        auto bytes_camada_seg3 = [&](int idx_c) constexpr noexcept -> size_t {
+            return bytes_ffn_fq4 +
+                   ((idx_c < CAMADAS_QKVG_SEG0) ? 0u : bytes_qkv_fq4) +
+                   ((idx_c < CAMADAS_OPROJ_SEG0) ? 0u : bytes_oproj_fq4);
+        };
+
+        for (int c = 0; c < dimensoes_glimmer15::CAMADAS; ++c) {
+            if ((c & 1) == 0) {
+                size_t bytes_par = bytes_camada_seg3(c);
+                if (c + 1 < dimensoes_glimmer15::CAMADAS) {
+                    bytes_par += bytes_camada_seg3(c + 1);
+                }
+                p.reservar_superbloco(bytes_par, "glimmer15.layers_pair_superblock");
+            }
+            const std::string pfx = "model.language_model.layers." + std::to_string(c) + ".";
+            auto& L = p.camadas[size_t(c)];
+
+            // qkv_gate [8704, 6656] (camada 0 já alocada em super-bloco <= 46 MiB no Segment 0)
+            if (c >= CAMADAS_QKVG_SEG0) {
+                preparar_qkv_gate_camada(c);
+            }
+
+            // o_proj [6656, 4096] (camadas 0..3 já alocadas em 2 super-blocos <= 46 MiB no Segment 0)
+            if (c >= CAMADAS_OPROJ_SEG0) {
+                preparar_oproj_camada(c);
+            }
+
+            // gate_up [39936, 6656] = [gate_proj(19968) | up_proj(19968)]
+            const std::string rot_gu = pfx + "mlp.gate_up_proj";
+            if (cat.count(rot_gu + ".weight_packed") > 0u) {
+                const FatiaFonteFQ4G15 f_gu{rot_gu, 2u * I};
+                L.gate_up = preparar_upload_fatias_fq4_g15(
+                    p, cat, std::span<const FatiaFonteFQ4G15>(&f_gu, 1u), H, 0u, rot_gu.c_str(), tarefas);
+            } else {
+                const std::array<FatiaFonteFQ4G15, 2> fatias_gu = {{
+                    {pfx + "mlp.gate_proj", I},
+                    {pfx + "mlp.up_proj", I},
+                }};
+                L.gate_up = preparar_upload_fatias_fq4_g15(p, cat, fatias_gu, H, 0u, rot_gu.c_str(), tarefas);
+            }
+
+            // down_proj [6656, 19968]
+            {
+                const std::string rot_dn = pfx + "mlp.down_proj";
+                const FatiaFonteFQ4G15 f_dn{rot_dn, H};
+                L.down_proj = preparar_upload_fatias_fq4_g15(
+                    p, cat, std::span<const FatiaFonteFQ4G15>(&f_dn, 1u), I, 0u, rot_dn.c_str(), tarefas);
+            }
+        }
+
+        executar_uploads_shards_qat_paralelo_g15(tarefas);
+        p.validar_completude();
+        return p;
+    }
+
     const bool mxfp4_camadas = (modo == ModoCargaGlimmer15::FastMXFP4);
     if (!mxfp4_camadas) {
-        // Recusa fail-loud modo Normal INT8 quando o checkpoint em disco já está pré-reduzido a 4 bits (MXFP4/INT4/NVFP4):
-        // re-quantizar MXFP4 -> BF16 -> INT8 consumiria ~25 GiB de VRAM em vez de ~15,8 GiB sem recuperar precisão.
-        const bool camada0_ja_4bits =
+        // Recusa fail-loud modo Normal INT8 quando o checkpoint em disco já está pré-reduzido a 4 bits FP4 (MXFP4/NVFP4):
+        // re-quantizar MXFP4/NVFP4 -> BF16 -> INT8 consumiria ~25 GiB sem recuperar precisão.
+        const bool camada0_ja_fp4 =
             cat.count("model.language_model.layers.0.self_attn.qkv_gate_proj.weight_scale") > 0u ||
             cat.count("model.language_model.layers.0.self_attn.q_proj.weight_scale") > 0u ||
             cat.count("model.language_model.layers.0.self_attn.o_proj.weight_scale") > 0u;
-        if (camada0_ja_4bits) {
+        if (camada0_ja_fp4) {
             throw std::runtime_error(
-                "muse-glimmer-1.5: Normal INT8 mode requires BF16 layer weights on disk, but this checkpoint was "
-                "converted in 4-bit MXFP4 (--fast) format; start the resident with --fast or convert weights in bf16 mode");
+                "muse-glimmer-1.5: Normal INT8 mode requires BF16 or official QAT INT4 weights on disk, but this "
+                "checkpoint was converted in 4-bit MXFP4/NVFP4 (--fast) format; start the resident with --fast or "
+                "use BF16 / QAT INT4 weights");
         }
     }
 
-    // 1) Globais: norm, embed_tokens (sempre Int8-6b-Patch 0 ULP), lm_head (sempre Int8-6b-Patch 0 ULP)
+    // 1) Pré-reserva `globals_meta_superblock` (`<= 43 MiB <= 128 MiB`, residente no `Segment 0`) com todas as `209` normas
+    p.reservar_superbloco(
+        (1u + 4u * size_t(dimensoes_glimmer15::CAMADAS)) * alinhar_256(size_t(H) * sizeof(uint16_t)) +
+            2u * alinhar_256(size_t(V) * sizeof(float)),
+        "glimmer15.globals_meta_superblock");
     p.norm_final = subir_vetor_bf16_g15(p, cat, "model.language_model.norm.weight", H);
     {
         const auto emb = ler_matriz_como_bf16_g15(cat, "model.language_model.embed_tokens", V, H);
-        p.embed_tokens = subir_matriz_bf16_para_gpu(p, emb.data(), V, H, false, delta_e8m0, int8_6b_patch, "embed_tokens");
+        p.embed_tokens = subir_matriz_bf16_para_gpu(
+            p, emb.data(), V, H, false, delta_e8m0, int8_6b_patch, "embed_tokens");
     }
     {
         const auto lm = ler_matriz_como_bf16_g15(cat, "lm_head", V, H);
         p.lm_head = subir_matriz_bf16_para_gpu(p, lm.data(), V, H, false, delta_e8m0, int8_6b_patch, "lm_head");
     }
-
-    // 2) 52 camadas híbridas [Local SWA-2048 x 3, Global NoPE x 1]
     for (int c = 0; c < dimensoes_glimmer15::CAMADAS; ++c) {
         const std::string pfx = "model.language_model.layers." + std::to_string(c) + ".";
         auto& L = p.camadas[size_t(c)];
@@ -1012,6 +1362,12 @@ inline PesosGlimmer15GPU carregar_pesos_glimmer15_gpu(
         L.post_attention_layernorm   = subir_vetor_bf16_g15(p, cat, pfx + "post_attention_layernorm.weight", H);
         L.pre_feedforward_layernorm  = subir_vetor_bf16_g15(p, cat, pfx + "pre_feedforward_layernorm.weight", H);
         L.post_feedforward_layernorm = subir_vetor_bf16_g15(p, cat, pfx + "post_feedforward_layernorm.weight", H);
+    }
+
+    // 2) 52 camadas híbridas [Local SWA-2048 x 3, Global NoPE x 1]
+    for (int c = 0; c < dimensoes_glimmer15::CAMADAS; ++c) {
+        const std::string pfx = "model.language_model.layers." + std::to_string(c) + ".";
+        auto& L = p.camadas[size_t(c)];
 
         // qkv_gate [8704, 6656] = [q(4096) | gate(4096) | k(256) | v(256)]
         if (!(mxfp4_camadas && tentar_subir_mxfp4_direto_g15(
@@ -1070,66 +1426,38 @@ inline PesosGlimmer15GPU carregar_pesos_glimmer15_gpu(
     return p;
 }
 
+using megakernel::glimmer15::carregar_pesos_dflash2_g15;
+
 /**
- * Contêiner RAII dos pesos residentes do proponente oficial `DFlash2DraftModel` (`Muse-Glimmer-1.5-30B-assistant`).
+ * Contêiner RAII dos pesos residentes do proponente oficial `DFlash2DraftModel`
+ * (`Muse-Glimmer-1.5-30B-INT4-assistant` / `Muse-Glimmer-1.5-30B-assistant`).
+ *
+ * @llmdoc Delega a carga para `megakernel::glimmer15::carregar_pesos_dflash2_g15`, que mantém todos os blocos
+ *   `BlocoPoolHostUnificado` em `pesos.alocacoes_pool_` e libera-os no destrutor de `PesosDFlash2G15GPU`. O campo
+ *   `arena_raii.bytes_alocados_total` espelha `pesos.bytes_alocados_total` (com `arena_raii.alocacoes_pool_` vazio)
+ *   para manter a contabilidade `ExecutorGlimmer15HIP::bytes_alocados_gpu()` exata.
  */
 struct DonoPesosDFlash2G15GPU {
     megakernel::glimmer15::PesosDFlash2G15GPU pesos{};
     PesosGlimmer15GPU arena_raii{};
 
-    /** Carrega e valida `config.json` + `model.safetensors` (`BF16` 81 tensores, `INT4` ou `NVFP4` 153 tensores). */
-    void carregar(const std::filesystem::path& pasta_df2) {
-        using namespace detalhe_carga_g15;
-        const auto cfg_path = pasta_df2 / "config.json";
-        std::ifstream fc(cfg_path, std::ios::binary);
-        if (!fc) throw std::runtime_error("DFlash2 Glimmer 1.5: missing config.json in " + pasta_df2.string());
-        const std::string txt((std::istreambuf_iterator<char>(fc)), std::istreambuf_iterator<char>());
-        const auto cfg = json::analisar(txt);
-
-        if (cfg["hidden_size"].inteiro() != dimensoes_glimmer15::OCULTO ||
-            cfg["intermediate_size"].inteiro() != dimensoes_glimmer15::INTERMEDIARIO ||
-            cfg["num_hidden_layers"].inteiro() != dimensoes_glimmer15::DF2_CAMADAS ||
-            cfg["dflash_config"]["block_size"].inteiro() != dimensoes_glimmer15::DF2_BLOCO_T ||
-            cfg["dflash_config"]["mask_token_id"].inteiro() != dimensoes_glimmer15::DF2_MASK_TOKEN_ID) {
-            throw std::runtime_error("DFlash2 Glimmer 1.5: config.json geometry mismatch against compiled T=16 contract");
-        }
-
-        const auto cat = indexar_pasta_safetensors_g15(pasta_df2);
-        constexpr uint32_t H = uint32_t(dimensoes_glimmer15::OCULTO);
-        constexpr uint32_t I = uint32_t(dimensoes_glimmer15::INTERMEDIARIO);
-        constexpr uint32_t V = uint32_t(dimensoes_glimmer15::VOCABULARIO);
-
-        auto mat_mx = [&](const std::string& pfx, uint32_t N, uint32_t K) {
-            const auto bf = ler_matriz_como_bf16_g15(cat, pfx, N, K);
-            return subir_matriz_bf16_para_gpu(arena_raii, bf.data(), N, K, true, true, false, pfx.c_str());
-        };
-
-        pesos.fc             = mat_mx("fc", H, dimensoes_glimmer15::DF2_DIM_CONTEXTO);
-        pesos.hidden_norm    = subir_vetor_bf16_g15(arena_raii, cat, "hidden_norm.weight", H);
-        pesos.norm_final     = subir_vetor_bf16_g15(arena_raii, cat, "norm.weight", H);
-        pesos.seletor_h_proj = mat_mx("candidate_selector.hidden_projection", 256u, H);
-        pesos.pred_codebook  = subir_vetor_bf16_g15(arena_raii, cat, "candidate_selector.predecessor_codebook", V * 256u);
-        pesos.succ_codebook  = subir_vetor_bf16_g15(arena_raii, cat, "candidate_selector.successor_codebook", V * 256u);
-
-        for (int c = 0; c < dimensoes_glimmer15::DF2_CAMADAS; ++c) {
-            const std::string pfx = "layers." + std::to_string(c) + ".";
-            auto& L = pesos.camadas[c];
-            L.input_layernorm     = subir_vetor_bf16_g15(arena_raii, cat, pfx + "input_layernorm.weight", H);
-            L.post_attn_layernorm = subir_vetor_bf16_g15(arena_raii, cat, pfx + "post_attention_layernorm.weight", H);
-            L.attn_conv_base      = subir_vetor_bf16_g15(arena_raii, cat, pfx + "attention_conv.base_kernel", 4u * H);
-            L.attn_conv_proj      = mat_mx(pfx + "attention_conv.kernel_projection", 1664u, H);
-            L.mlp_conv_base       = subir_vetor_bf16_g15(arena_raii, cat, pfx + "mlp_conv.base_kernel", 4u * H);
-            L.mlp_conv_proj       = mat_mx(pfx + "mlp_conv.kernel_projection", 1664u, H);
-            L.q_proj              = mat_mx(pfx + "self_attn.q_proj", 4096u, H);
-            L.k_proj              = mat_mx(pfx + "self_attn.k_proj", 1024u, H);
-            L.v_proj              = mat_mx(pfx + "self_attn.v_proj", 1024u, H);
-            L.o_proj              = mat_mx(pfx + "self_attn.o_proj", H, 4096u);
-            L.q_norm              = subir_vetor_bf16_g15(arena_raii, cat, pfx + "self_attn.q_norm.weight", 128u);
-            L.k_norm              = subir_vetor_bf16_g15(arena_raii, cat, pfx + "self_attn.k_norm.weight", 128u);
-            L.gate_proj           = mat_mx(pfx + "mlp.gate_proj", I, H);
-            L.up_proj             = mat_mx(pfx + "mlp.up_proj", I, H);
-            L.down_proj           = mat_mx(pfx + "mlp.down_proj", H, I);
-        }
+    /**
+     * Carrega e valida `config.json` + `model.safetensors` (`153` tensores QAT `INT4-assistant` direto em
+     * `FractionalQ4G256` `W4A16 BF16` sem requantizar para `MXFP4`, `81` tensores `BF16` ou `153` tensores `NVFP4`).
+     *
+     * @param pasta_df2 caminho do diretório contendo `config.json` e `model.safetensors` do drafter
+     * @param aloc_seg0 sub-alocador opcional sobre os blocos pré-reservados de `128 MiB` do `Segment 0`
+     * @return void
+     * @throws std::runtime_error se `config.json` divergir do contrato `T = 16`, houver tensor desconhecido ou falha HIP/I/O
+     * @llmdoc Sincroniza `arena_raii.bytes_alocados_total` com `pesos.bytes_alocados_total` sem duplicar posse RAII.
+     */
+    void carregar(
+        const std::filesystem::path& pasta_df2,
+        std::shared_ptr<megakernel::glimmer15::SubAlocadorSeg0Glimmer15> aloc_seg0 = nullptr
+    ) {
+        arena_raii.liberar();
+        pesos = megakernel::glimmer15::carregar_pesos_dflash2_g15(pasta_df2, std::move(aloc_seg0));
+        arena_raii.bytes_alocados_total = pesos.bytes_alocados_total;
     }
 };
 

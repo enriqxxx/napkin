@@ -1,0 +1,28 @@
+Windows Registry Editor Version 5.00
+
+; NAPKIN Unified Host Memory Mode & HAGS Configuration for Windows 11 (AMD Ryzen AI RDNA 3.5 + XDNA 2 APUs)
+;
+; 1) Disables Windows Hardware-Accelerated GPU Scheduling / HAGS ("HwSchMode"=1 under GraphicsDrivers).
+;    Required on Windows 11 for concurrent RDNA 3.5 GPU + XDNA 2 NPU command submission stability.
+; 2) Configures WDDM (dxgmms2.sys) to allow up to 90% of OS-visible system RAM (leaving an 8 GiB CPU-only reserve)
+;    to be committed to unified GPU + XDNA 2 NPU host allocations (xrt::bo CoarseGrained / hipHostMallocNonCoherent).
+;    Pair this with a 2 GB UMA carveout (2 GB <= UMA <= 4 GB, configured automatically from Windows by
+;    installer\install.ps1 via AMD's native ADL2 driver API, or BIOS UMA Frame Buffer Size = 2 GB) so hardware GPUVM
+;    page tables (~4 MiB per mapped GiB) always fit in dedicated Segment 0 while reserving only ~1.6% of RAM for
+;    static UMA (~105-108 GiB of host RAM free on 128 GB Windows 11 when idle).
+;
+; Note: PinnedBackingStoreLimit is removed ("-") on purpose because dxgmms2.sys shifts that 32-bit DWORD left by
+; 20 bits (shll 0x14), which overflows 32 bits at >= 4096 MiB.
+;
+; Recommended one-step setup on Windows 11 (applies this .reg + switches AMD UMA to 2 GB):
+;   .\installer\install.ps1 -ConfigureMemoryOnly
+; (Or manually as Administrator: reg import installer\windows-unified-memory.reg + set UMA = 2 GB, then reboot.)
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\GraphicsDrivers]
+"HwSchMode"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager]
+"SystemPartitionCommitLimitPercentage"=dword:0000005a
+"SystemPartitionCommitLimitPercentageMax"=dword:0000005a
+"SystemPartitionCpuOnlyMemory"=dword:00002000
+"PinnedBackingStoreLimit"=-

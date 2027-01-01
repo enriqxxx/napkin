@@ -83,6 +83,23 @@ struct ParcialCabecaM5 {
     int32_t nfin;
 };
 
+/** Mapa opcional de posições de destino para gravar cada token escolhido diretamente no buffer de entrada consolidado. */
+struct MapaDestinoTokenM5 {
+    uint8_t pos[16];
+    uint32_t ativo;
+};
+
+/** Carrega 16 BF16 consecutivos (`linha * passo + coluna`) como operando `v16i16_m5` para WMMA `16×16×16`. */
+__device__ __forceinline__ v16i16_m5 carregar_frag_cabeca_m5(
+    const uint16_t* base, uint32_t linha, uint32_t coluna, uint32_t passo
+) {
+    const uint4* p = reinterpret_cast<const uint4*>(base + uint64_t(linha) * passo + coluna);
+    const uint4 a = p[0];
+    const uint4 b = p[1];
+    const uint32_t d[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(v16i16_m5, d);
+}
+
 /**
  * Converte um `float` IEEE-754 em chave `int32_t` estritamente crescente (`-0.0 == +0.0`).
  *
@@ -483,13 +500,320 @@ void mistral5_cabeca_triagem_m16(
 }
 
 /**
- * Refino exato das linhas sobreviventes da triagem + redução final de argmax.
+ * Prólogo da triagem WMMA para `5 <= tokens <= 16`: prepara uma única vez `x_mascarado[16, 3072]` BF16 (zerado nas 64
+ * colunas exatas e nos tokens `>= tokens`), `x_exato[16, 64]` BF16, `soma_x[16]`, `norma_x[16]`, `nfin_flag[16]` e
+ * `x_f16_out[tokens, 1536]` para o refino INT8.
  *
- * @tparam TM número máximo de tokens simultâneos (`1` ou `4`)
+ * @param x `[tokens, 3072]` BF16 estados ocultos pós-norm
+ * @param colunas índices e mapa das 64 colunas exatas
+ * @param tokens quantidade efetiva de tokens (`1..16`)
+ * @param gravar_xf16 verdadeiro quando a `lm_head` está em INT8 (`--fast`)
+ * @param x_mascarado_out `[16, 3072]` BF16 saída mascarada para WMMA
+ * @param x_exato_out `[16, 64]` BF16 ativações das 64 colunas exatas
+ * @param soma_x_out `[16]` FP32 soma de `x` fora das colunas exatas
+ * @param norma_x_out `[16]` FP32 norma L2 de `x` fora das colunas exatas
+ * @param nfin_flag `[16]` int32 detector de não-finito
+ * @param x_f16_out `[16, 1536]` U32 pares FP16 para o refino INT8
+ * @return void
+ * @llmdoc Grid: `(16)`, Block: `(256)`, `0 B/lane` spill. Executa uma única vez em `< 1,5 us`, poupando 80 repetições nos CTAs da triagem.
+ */
+__global__ __launch_bounds__(256, 8)
+void mistral5_cabeca_prologo_wmma_m16(
+    const uint16_t* __restrict__ x,
+    const ColunasCabecaM5* __restrict__ colunas,
+    uint32_t tokens,
+    uint32_t gravar_xf16,
+    uint16_t* __restrict__ x_mascarado_out,
+    uint16_t* __restrict__ x_exato_out,
+    float* __restrict__ soma_x_out,
+    float* __restrict__ norma_x_out,
+    int32_t* __restrict__ nfin_flag,
+    uint32_t* __restrict__ x_f16_out
+) {
+    constexpr uint32_t K = uint32_t(dimensoes_mistral5::OCULTO);
+    const uint32_t m = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t onda_local = tid >> 5;
+    uint32_t* const dst_masc = reinterpret_cast<uint32_t*>(x_mascarado_out + uint64_t(m) * K);
+    if (m >= tokens) {
+        #pragma unroll
+        for (uint32_t p = 0u; p < 6u; ++p) dst_masc[tid + p * 256u] = 0u;
+        if (tid < M5_CABECA_EXATAS) x_exato_out[m * M5_CABECA_EXATAS + tid] = 0u;
+        if (tid == 0u) {
+            soma_x_out[m] = 0.0f;
+            norma_x_out[m] = 0.0f;
+        }
+        return;
+    }
+
+    const uint32_t* const xm = reinterpret_cast<const uint32_t*>(x + uint64_t(m) * K);
+    float sm = 0.0f, qm = 0.0f;
+    bool finito = true;
+    #pragma unroll
+    for (uint32_t p = 0u; p < 6u; ++p) {
+        const uint32_t par_x = tid + p * 256u;
+        const uint32_t bits = colunas->mapa[par_x >> 4] >> ((par_x & 15u) * 2u);
+        const uint32_t fora = ((bits & 1u) ? 0u : 0x0000FFFFu) | ((bits & 2u) ? 0u : 0xFFFF0000u);
+        const uint32_t w = xm[par_x];
+        finito = finito && isfinite(__uint_as_float(w << 16)) && isfinite(__uint_as_float(w & 0xFFFF0000u));
+        const uint32_t wm = w & fora;
+        const float a = __uint_as_float(wm << 16);
+        const float b = __uint_as_float(wm & 0xFFFF0000u);
+        sm += a + b;
+        qm = fmaf(a, a, fmaf(b, b, qm));
+        dst_masc[par_x] = wm;
+        if (gravar_xf16 != 0u) {
+            x_f16_out[uint64_t(m) * (K / 2u) + par_x] = par_bf16_para_par_f16(w);
+        }
+    }
+    if (tid < M5_CABECA_EXATAS) {
+        x_exato_out[m * M5_CABECA_EXATAS + tid] = x[uint64_t(m) * K + colunas->lista[tid]];
+    }
+    __shared__ float lds_red[2][8];
+    sm = somar_onda_m5(sm);
+    qm = somar_onda_m5(qm);
+    if (lane == 0u) {
+        lds_red[0][onda_local] = sm;
+        lds_red[1][onda_local] = qm;
+    }
+    if (!finito) atomicOr(&nfin_flag[m], 1);
+    barreira_lds_m5();
+    if (tid == 0u) {
+        float ts = 0.0f, tq = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            ts += lds_red[0][w];
+            tq += lds_red[1][w];
+        }
+        soma_x_out[m] = ts;
+        norma_x_out[m] = sqrtf(tq);
+    }
+}
+
+/**
+ * Triagem da `lm_head` em WMMA `16×16×16` BF16 para `TM = 8` (`5..8` tokens) e `TM = 16` (`9..16` tokens), lendo os
+ * `112 MiB` do plano de 1 bit + 64 colunas exatas estritamente `1,0×`.
+ *
+ * @tparam TM capacidade do ladrilho (`8` ou `16`)
+ * @param plano sinais e pesos exatos (`mistral5_empacotar_planos_cabeca_m16`)
+ * @param par parâmetros estatísticos `ParLinhaM5[262144]`
+ * @param escalas `[262144]` FP32 escala INT8 por linha
+ * @param x_mascarado `[16, 3072]` BF16 preparado por `mistral5_cabeca_prologo_wmma_m16`
+ * @param x_exato `[16, 64]` BF16 preparado por `mistral5_cabeca_prologo_wmma_m16`
+ * @param soma_x_in `[16]` FP32 soma de `x` por token
+ * @param norma_x_in `[16]` FP32 norma de `x` por token
+ * @param tokens quantidade efetiva de tokens (`5..TM`)
+ * @param z largura estatística em desvios padrão (`M5_CABECA_Z_PADRAO`)
+ * @param linhas donos dos tokens para Gumbel-Max
+ * @param sup saída `[TM, 262144]` cota superior por linha
+ * @param melhor saída `[TM]` linha de maior estimativa por token
+ * @return void
+ * @llmdoc Grid: `(80)`, Block: `(256)` (`8` waves32 = `640` waves persistentes). Cada onda processa pares de blocos do
+ *   plano (`16` linhas do vocabulário × `16` tokens num único acumulador WMMA `16×16×16`) com transposição intra-onda
+ *   em fatia privada de LDS (`stride = 33`, zero conflito de bancos e zero `__syncthreads` no laço principal), `~20 KiB`
+ *   de LDS total e `0 B/lane` de spill.
+ */
+template <int TM>
+__global__ __launch_bounds__(256, 2)
+void mistral5_cabeca_triagem_wmma_m16(
+    const uint32_t* __restrict__ plano,
+    const ParLinhaM5* __restrict__ par,
+    const float* __restrict__ escalas,
+    const uint16_t* __restrict__ x_mascarado,
+    const uint16_t* __restrict__ x_exato,
+    const float* __restrict__ soma_x_in,
+    const float* __restrict__ norma_x_in,
+    uint32_t tokens,
+    float z,
+    amostragem::LinhasSorteio linhas,
+    float* __restrict__ sup,
+    unsigned long long* __restrict__ melhor
+) {
+    static_assert(TM == 8 || TM == 16, "mistral5_cabeca_triagem_wmma_m16: TM must be 8 or 16");
+    constexpr uint32_t K = uint32_t(dimensoes_mistral5::OCULTO);
+    constexpr uint32_t PARES_PLANO = M5_CABECA_BLOCOS_PLANO / 2u;
+    constexpr uint32_t PASSO_EX = 72u;
+    constexpr uint32_t N_V = uint32_t(TM) / 2u;
+
+    alignas(16) __shared__ uint32_t lds_sinais[8][16][33];
+    alignas(16) __shared__ uint16_t lds_exato[16][PASSO_EX];
+    __shared__ float lds_soma_x[16];
+    __shared__ float lds_norma_x[16];
+    __shared__ amostragem::SorteioDaLinha lds_sorteios[16];
+    __shared__ int32_t lds_chave[16][8];
+    __shared__ uint32_t lds_linha[16][8];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t l16 = lane & 15u;
+    const uint32_t metade = lane >> 4;
+    const uint32_t onda_local = tid >> 5;
+    const uint32_t onda = blockIdx.x * 8u + onda_local;
+    const uint32_t ondas = gridDim.x * 8u;
+
+    for (uint32_t idx = tid; idx < 16u * M5_CABECA_EXATAS; idx += 256u) {
+        lds_exato[idx >> 6][idx & 63u] = x_exato[idx];
+    }
+    if (tid < 16u) {
+        lds_soma_x[tid] = soma_x_in[tid];
+        lds_norma_x[tid] = norma_x_in[tid];
+        lds_sorteios[tid] = linhas.sorteio((tid < tokens) ? tid : 0u);
+    }
+    barreira_lds_m5();
+
+    float melhor_est[N_V];
+    uint32_t melhor_lin[N_V];
+    #pragma unroll
+    for (uint32_t v = 0u; v < N_V; ++v) {
+        melhor_est[v] = -INFINITY;
+        melhor_lin[v] = 0u;
+    }
+
+    for (uint32_t par_b = onda; par_b < PARES_PLANO; par_b += ondas) {
+        const uint32_t b0 = 2u * par_b;
+        const uint32_t b1 = b0 + 1u;
+        const uint32_t b0_cl = (b0 < M5_CABECA_BLOCOS_PLANO) ? b0 : (M5_CABECA_BLOCOS_PLANO - 1u);
+        const uint32_t b1_cl = (b1 < M5_CABECA_BLOCOS_PLANO) ? b1 : (M5_CABECA_BLOCOS_PLANO - 1u);
+        const uint4* src0 = reinterpret_cast<const uint4*>(plano) + uint64_t(b0_cl) * ((M5_CABECA_LEITURAS + 1u) * 32u) + lane;
+        const uint4* src1 = reinterpret_cast<const uint4*>(plano) + uint64_t(b1_cl) * ((M5_CABECA_LEITURAS + 1u) * 32u) + lane;
+        uint4 w0[M5_CABECA_LEITURAS];
+        uint4 w1[M5_CABECA_LEITURAS];
+        #pragma unroll
+        for (uint32_t i = 0u; i < M5_CABECA_LEITURAS; ++i) {
+            w0[i] = carregar_peso_nt(src0 + i * 32u);
+            w1[i] = carregar_peso_nt(src1 + i * 32u);
+        }
+
+        v8f32_m5 acc = v8f32_m5{0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll 1
+        for (uint32_t p = 0u; p < 3u; ++p) {
+            #pragma unroll
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                const uint32_t idx = r * 3u + p;
+                const uint4& q0 = w0[idx >> 2];
+                const uint4& q1 = w1[idx >> 2];
+                const uint32_t s0[4] = {q0.x, q0.y, q0.z, q0.w};
+                const uint32_t s1[4] = {q1.x, q1.y, q1.z, q1.w};
+                lds_sinais[onda_local][r][lane] = s0[idx & 3u];
+                lds_sinais[onda_local][8u + r][lane] = s1[idx & 3u];
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+            #pragma unroll 2
+            for (uint32_t g_loc = 0u; g_loc < 32u; ++g_loc) {
+                const uint32_t w32 = lds_sinais[onda_local][l16][g_loc];
+                uint32_t d_lo[8], d_hi[8];
+                #pragma unroll
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    d_lo[k] = ((w32 << (15u - k)) & 0x80008000u) | 0x3F803F80u;
+                    d_hi[k] = ((w32 << (7u - k)) & 0x80008000u) | 0x3F803F80u;
+                }
+                const uint32_t col0 = (p * 32u + g_loc) * 32u;
+                const v16i16_m5 fa_lo = carregar_frag_cabeca_m5(x_mascarado, l16, col0, K);
+                const v16i16_m5 fa_hi = carregar_frag_cabeca_m5(x_mascarado, l16, col0 + 16u, K);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa_lo, __builtin_bit_cast(v16i16_m5, d_lo), acc);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa_hi, __builtin_bit_cast(v16i16_m5, d_hi), acc);
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        }
+
+        const uint4 ex0 = carregar_peso_nt(src0 + M5_CABECA_LEITURAS * 32u);
+        const uint4 ex1 = carregar_peso_nt(src1 + M5_CABECA_LEITURAS * 32u);
+        const uint32_t r_ex = lane >> 2;
+        const uint32_t cq_ex = (lane & 3u) * 4u;
+        lds_sinais[onda_local][r_ex][cq_ex + 0u] = ex0.x;
+        lds_sinais[onda_local][r_ex][cq_ex + 1u] = ex0.y;
+        lds_sinais[onda_local][r_ex][cq_ex + 2u] = ex0.z;
+        lds_sinais[onda_local][r_ex][cq_ex + 3u] = ex0.w;
+        lds_sinais[onda_local][8u + r_ex][cq_ex + 0u] = ex1.x;
+        lds_sinais[onda_local][8u + r_ex][cq_ex + 1u] = ex1.y;
+        lds_sinais[onda_local][8u + r_ex][cq_ex + 2u] = ex1.z;
+        lds_sinais[onda_local][8u + r_ex][cq_ex + 3u] = ex1.w;
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+        const uint32_t linha = b0 * M5_CABECA_LINHAS_BLOCO + l16;
+        const ParLinhaM5 pl = par[linha];
+        const float esc_lin = escalas[linha];
+
+        v8f32_m5 acc_ex = v8f32_m5{0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (uint32_t cq = 0u; cq < 4u; ++cq) {
+            uint32_t pares_bf16[8];
+            #pragma unroll
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                const uint32_t dw = lds_sinais[onda_local][l16][cq * 4u + s];
+                const uint32_t f0 = __float_as_uint(float(int32_t(dw << 24) >> 24));
+                const uint32_t f1 = __float_as_uint(float(int32_t(dw << 16) >> 24));
+                const uint32_t f2 = __float_as_uint(float(int32_t(dw << 8) >> 24));
+                const uint32_t f3 = __float_as_uint(float(int32_t(dw) >> 24));
+                pares_bf16[2u * s + 0u] = __builtin_amdgcn_perm(f1, f0, 0x07060302u);
+                pares_bf16[2u * s + 1u] = __builtin_amdgcn_perm(f3, f2, 0x07060302u);
+            }
+            const v16i16_m5 fa_ex = carregar_frag_cabeca_m5(&lds_exato[0][0], l16, cq * 16u, PASSO_EX);
+            acc_ex = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                fa_ex, __builtin_bit_cast(v16i16_m5, pares_bf16), acc_ex);
+        }
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+        #pragma unroll
+        for (uint32_t v = 0u; v < N_V; ++v) {
+            const uint32_t m = 2u * v + metade;
+            if (m < tokens) {
+                const amostragem::SorteioDaLinha srt = lds_sorteios[m];
+                const float bruto = fmaf(pl.s_h, acc[v], pl.s_mu * lds_soma_x[m]);
+                const float logit = fmaf(esc_lin, acc_ex[v], fmaf(pl.kappa, fmaxf(bruto, 0.0f), bruto));
+                const float ruido = amostragem::ruido_sorteio(srt, linha);
+                const float est = amostragem::pontos_sorteio(srt, logit, ruido);
+                sup[uint64_t(m) * uint32_t(dimensoes_mistral5::VOCABULARIO) + linha] =
+                    amostragem::pontos_sorteio(srt, fmaf(z * pl.s_rho, lds_norma_x[m], logit), ruido);
+                const bool troca = est > melhor_est[v];
+                melhor_est[v] = troca ? est : melhor_est[v];
+                melhor_lin[v] = troca ? linha : melhor_lin[v];
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t v = 0u; v < N_V; ++v) {
+        const uint32_t m = 2u * v + metade;
+        int32_t ch = (m < tokens) ? chave_ord_f32_m5(melhor_est[v]) : INT32_MIN;
+        uint32_t li = melhor_lin[v];
+        #pragma unroll
+        for (uint32_t off = 8u; off >= 1u; off >>= 1) {
+            const int32_t c2 = __shfl_xor(ch, int(off), 32);
+            const uint32_t l2 = uint32_t(__shfl_xor(int(li), int(off), 32));
+            const bool troca = c2 > ch || (c2 == ch && l2 < li);
+            ch = troca ? c2 : ch;
+            li = troca ? l2 : li;
+        }
+        if (l16 == 0u) {
+            lds_chave[m][onda_local] = ch;
+            lds_linha[m][onda_local] = li;
+        }
+    }
+    barreira_lds_m5();
+    if (tid < tokens) {
+        unsigned long long v = 0ull;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            const unsigned long long c =
+                ((unsigned long long)(uint32_t(lds_chave[tid][w]) ^ 0x80000000u) << 32) |
+                (unsigned long long)(~lds_linha[tid][w]);
+            v = (c > v) ? c : v;
+        }
+        atomicMax(&melhor[tid], v);
+    }
+}
+
+/**
+ * Refino exato das linhas sobreviventes da triagem + redução final de argmax para `TM ∈ {1, 4, 8, 16}`.
+ *
+ * @tparam TM número máximo de tokens simultâneos (`1`, `4`, `8` ou `16`)
  * @tparam BF16 pesos em BF16; falso para INT8
  * @param lm matriz `[262144, 3072]` da `lm_head`
  * @param lm_esc escalas `float[262144]` (só com INT8)
- * @param x_dados ativação `[TM, 3072]`: em FP16, gravada por `mistral5_cabeca_triagem_m16`, com INT8; a original em BF16 com BF16
+ * @param x_dados ativação `[TM, 3072]`: em FP16, gravada pela triagem, com INT8; a original em BF16 com BF16
  * @param tokens quantidade efetiva de tokens (`1..TM`)
  * @param linhas donos dos tokens, os mesmos da triagem
  * @param sup cotas superiores por linha `[TM, 262144]`
@@ -497,15 +821,15 @@ void mistral5_cabeca_triagem_m16(
  * @param nfin_flag detector de não-finito da entrada `[TM]` (reiniciado em `0` pelo último bloco)
  * @param parcial scratch `[M5_CABECA_BLOCOS * TM]`
  * @param ticket contador atômico `[1]` (reiniciado em `0` pelo último bloco)
- * @param token_out saída final `[TM]` int32 (`-1` em qualquer valor não-finito)
+ * @param token_out saída final int32 (`-1` em qualquer valor não-finito)
+ * @param destino_mapa mapa opcional de índices de escrita em `token_out` (`ativo == 0` grava em `0..tokens-1`)
  * @return void
  * @llmdoc Grid: `(80)`, Block: `(256)` (`8` waves32). Todo grupo refaz a linha de maior estimativa de cada token: o logit exato
- *   dela é um limite inferior verdadeiro do máximo e serve de corte. As linhas são repartidas intercaladas entre as ondas,
- *   porque os tokens frequentes são vizinhos. Mesma conta e mesma redução de `mistral5_gemv_lm_head_int8_m16` ou
- *   `mistral5_gemv_bf16_m16` (`δ = 0` bit-exato nas linhas refinadas), `0 B/lane` spill.
+ *   dela é um limite inferior verdadeiro do máximo e serve de corte. Mesma conta e mesma redução de
+ *   `mistral5_gemv_lm_head_int8_m16` ou `mistral5_gemv_bf16_m16` (`δ = 0` bit-exato nas linhas refinadas), `0 B/lane` spill.
  */
 template <int TM, bool BF16>
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(256, (TM > 4) ? 2 : 4)
 void mistral5_cabeca_refino_m16(
     const void* __restrict__ lm,
     const float* __restrict__ lm_esc,
@@ -517,15 +841,17 @@ void mistral5_cabeca_refino_m16(
     int32_t* __restrict__ nfin_flag,
     ParcialCabecaM5* __restrict__ parcial,
     unsigned int* __restrict__ ticket,
-    int32_t* __restrict__ token_out
+    int32_t* __restrict__ token_out,
+    MapaDestinoTokenM5 destino_mapa = {}
 ) {
-    static_assert(TM == 1 || TM == 4, "mistral5_cabeca_refino_m16: TM must be 1 or 4");
+    static_assert(TM == 1 || TM == 4 || TM == 8 || TM == 16, "mistral5_cabeca_refino_m16: TM must be 1, 4, 8 or 16");
     constexpr uint32_t K = uint32_t(dimensoes_mistral5::OCULTO);
     constexpr uint32_t V = uint32_t(dimensoes_mistral5::VOCABULARIO);
     constexpr uint32_t PASSOS = (K >> 4) / 32u;            // 6 blocos de 16 colunas por via (12 de 8 com BF16)
     constexpr uint32_t PASSOS_BF16 = 2u * PASSOS;
-    constexpr uint32_t LINHAS_VIA = V / 32u;               // cada via olha uma faixa contígua do vocabulário
+    constexpr uint32_t LINHAS_VIA = V / 32u;
     constexpr uint32_t VOLTAS = (LINHAS_VIA + M5_CABECA_BLOCOS * 8u - 1u) / (M5_CABECA_BLOCOS * 8u);
+    constexpr int TM_LDS = (TM > 8) ? 8 : TM;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
@@ -535,61 +861,96 @@ void mistral5_cabeca_refino_m16(
     __shared__ float lds_corte[TM];
     __shared__ float lds_val[8 * TM];
     __shared__ int32_t lds_id[8 * TM];
-    __shared__ int32_t lds_nfin[8 * TM];
+    __shared__ uint32_t lds_nfin[8];
     __shared__ bool s_ultimo;
 
-    int32_t nfin_m[TM];
-    float best_val[TM];
-    int32_t best_id[TM];
+    uint32_t nfin_mask = 0u;
     #pragma unroll
     for (int m = 0; m < TM; ++m) {
-        nfin_m[m] = (uint32_t(m) < tokens)
-            ? __hip_atomic_load(&nfin_flag[m], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)
-            : 0;
-        best_val[m] = -INFINITY;
-        best_id[m] = 0;
+        if (uint32_t(m) < tokens &&
+            __hip_atomic_load(&nfin_flag[m], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0) {
+            nfin_mask |= (1u << uint32_t(m));
+        }
     }
+    uint32_t nfin_via = (lane < tokens && ((nfin_mask & (1u << lane)) != 0u)) ? 1u : 0u;
+    float best_val_via = -INFINITY;
+    int32_t best_id_via = 0;
 
-    // Com 1 token, x fica em registrador; com 4 não caberia e fica na LDS.
-    alignas(16) __shared__ uint4 lds_x[(TM > 1) ? TM * int(K / 8u) : 1];
-    uint4 xs[PASSOS][2];                                   // com BF16, `xs[p / 6][...]` guarda os blocos de 8 em sequência
+    // Com 1 token, x fica em registrador; até 8 tokens ficam na LDS (48 KiB) e tokens 8..15 leem da L1/L2 (<= 48 KiB).
+    alignas(16) __shared__ uint4 lds_x[(TM > 1) ? TM_LDS * int(K / 8u) : 1];
+    const uint4* const xm_global = static_cast<const uint4*>(x_dados);
+    uint4 xs[PASSOS][2];
     if constexpr (TM == 1) {
-        const uint4* xm = static_cast<const uint4*>(x_dados) + (BF16 ? lane : lane * 2u);
+        const uint4* xm = xm_global + (BF16 ? lane : lane * 2u);
         #pragma unroll
         for (uint32_t p = 0u; p < PASSOS; ++p) {
             xs[p][0] = xm[p * 64u];
             xs[p][1] = xm[p * 64u + (BF16 ? 32u : 1u)];
         }
     } else {
-        const uint4* xm = static_cast<const uint4*>(x_dados);
-        for (uint32_t i = tid; i < tokens * (K / 8u); i += 256u) lds_x[i] = xm[i];
+        const uint32_t n_lds = ((tokens < uint32_t(TM_LDS)) ? tokens : uint32_t(TM_LDS)) * (K / 8u);
+        for (uint32_t i = tid; i < n_lds; i += 256u) lds_x[i] = xm_global[i];
         __syncthreads();
     }
-    // Logits exatos de uma linha, um por token (0 além de `tokens`).
-    auto logits_exatos = [&](uint32_t linha) __attribute__((always_inline)) {
-        float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    auto logits_exatos = [&](uint32_t linha, float (&a)[TM]) __attribute__((always_inline)) {
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) a[m] = 0.0f;
         if constexpr (BF16) {
             const uint4* wl = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(lm) + uint64_t(linha) * K) + lane;
-            uint4 w[PASSOS_BF16];
-            #pragma unroll
-            for (uint32_t p = 0u; p < PASSOS_BF16; ++p) w[p] = carregar_peso_nt(wl + p * 32u);
-            #pragma unroll
-            for (int m = 0; m < TM; ++m) {
-                if (uint32_t(m) < tokens) {
-                    #pragma unroll
-                    for (uint32_t p = 0u; p < PASSOS_BF16; ++p) {
-                        const uint4 xv = (TM == 1) ? xs[p >> 1][p & 1u] : lds_x[(TM > 1) ? uint32_t(m) * (K / 8u) + p * 32u + lane : 0u];
-                        const uint32_t ww[4] = {w[p].x, w[p].y, w[p].z, w[p].w}, xw[4] = {xv.x, xv.y, xv.z, xv.w};
+            if constexpr (TM <= 4) {
+                uint4 w[PASSOS_BF16];
+                #pragma unroll
+                for (uint32_t p = 0u; p < PASSOS_BF16; ++p) w[p] = carregar_peso_nt(wl + p * 32u);
+                #pragma unroll
+                for (int m = 0; m < TM; ++m) {
+                    if (uint32_t(m) < tokens) {
+                        const uint4* base_x = (TM > 1 && m < TM_LDS)
+                            ? (lds_x + uint32_t(m) * (K / 8u))
+                            : (xm_global + uint32_t(m) * (K / 8u));
                         #pragma unroll
-                        for (int q = 0; q < 4; ++q) {
-                            a[m] = fmaf(__uint_as_float(ww[q] << 16), __uint_as_float(xw[q] << 16), a[m]);
-                            a[m] = fmaf(__uint_as_float(ww[q] & 0xFFFF0000u), __uint_as_float(xw[q] & 0xFFFF0000u), a[m]);
+                        for (uint32_t p = 0u; p < PASSOS_BF16; ++p) {
+                            const uint4 xv = (TM == 1) ? xs[p >> 1][p & 1u] : base_x[p * 32u + lane];
+                            const uint32_t ww[4] = {w[p].x, w[p].y, w[p].z, w[p].w};
+                            const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+                            #pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                a[m] = fmaf(__uint_as_float(ww[q] << 16), __uint_as_float(xw[q] << 16), a[m]);
+                                a[m] = fmaf(__uint_as_float(ww[q] & 0xFFFF0000u), __uint_as_float(xw[q] & 0xFFFF0000u), a[m]);
+                            }
+                        }
+                        a[m] = somar_onda_m5(a[m]);
+                    }
+                }
+            } else {
+                #pragma unroll 2
+                for (uint32_t p = 0u; p < PASSOS_BF16; ++p) {
+                    const uint4 wp = carregar_peso_nt(wl + p * 32u);
+                    const uint32_t ww[4] = {wp.x, wp.y, wp.z, wp.w};
+                    #pragma unroll
+                    for (int m = 0; m < TM; ++m) {
+                        if (uint32_t(m) < tokens) {
+                            const uint4* base_x = (m < TM_LDS)
+                                ? (lds_x + uint32_t(m) * (K / 8u))
+                                : (xm_global + uint32_t(m) * (K / 8u));
+                            const uint4 xv = base_x[p * 32u + lane];
+                            const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+                            float s = a[m];
+                            #pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                s = fmaf(__uint_as_float(ww[q] << 16), __uint_as_float(xw[q] << 16), s);
+                                s = fmaf(__uint_as_float(ww[q] & 0xFFFF0000u), __uint_as_float(xw[q] & 0xFFFF0000u), s);
+                            }
+                            a[m] = fixar_vgpr_m5(s);
                         }
                     }
-                    a[m] = somar_onda_m5(a[m]);
+                }
+                #pragma unroll
+                for (int m = 0; m < TM; ++m) {
+                    if (uint32_t(m) < tokens) a[m] = somar_onda_m5(a[m]);
                 }
             }
-            return make_float4(a[0], a[1], a[2], a[3]);
+            return;
         }
         const int8_t* wl = static_cast<const int8_t*>(lm) + uint64_t(linha) * K + lane * 16u;
         uint4 w[PASSOS];
@@ -599,100 +960,117 @@ void mistral5_cabeca_refino_m16(
         #pragma unroll
         for (int m = 0; m < TM; ++m) {
             if (uint32_t(m) < tokens) {
+                const uint4* base_x = (TM > 1 && m < TM_LDS)
+                    ? (lds_x + uint32_t(m) * (K / 8u))
+                    : (xm_global + uint32_t(m) * (K / 8u));
                 #pragma unroll
                 for (uint32_t p = 0u; p < PASSOS; ++p) {
                     if constexpr (TM == 1) a[m] += dot16_int8_f16_fast(w[p], xs[p]);
-                    else a[m] += dot16_int8_f16_fast(w[p], lds_x + uint32_t(m) * (K / 8u) + p * 64u + lane * 2u);
+                    else a[m] += dot16_int8_f16_fast(w[p], base_x + p * 64u + lane * 2u);
                 }
                 a[m] = somar_onda_m5(a[m]) * es;
             }
         }
-        return make_float4(a[0], a[1], a[2], a[3]);
-    };
-    // Pontuação do sorteio de uma linha, um valor por token: cada via faz a do seu token e a onda junta as quatro.
-    const uint32_t m_via = lane & 3u;
-    const amostragem::SorteioDaLinha sorteio = linhas.sorteio((m_via < tokens) ? m_via : 0u);
-    auto refinar = [&](uint32_t linha) __attribute__((always_inline)) {
-        const float4 e = logits_exatos(linha);
-        if (linhas.pedidos == 0u) return e;
-        const float exatos[4] = {e.x, e.y, e.z, e.w};
-        const float p = amostragem::pontos_sorteio(sorteio, exatos[m_via], amostragem::ruido_sorteio(sorteio, linha));
-        auto da_via = [&](uint32_t v) __attribute__((always_inline)) {
-            return __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(p), v));
-        };
-        return make_float4(da_via(0u), da_via(1u), da_via(2u), da_via(3u));
     };
 
-    // Corte de cada token: pontuação exata da linha de maior estimativa, refeito por uma onda de cada grupo.
-    if (onda_local < uint32_t(TM)) {
-        const unsigned long long v = __hip_atomic_load(&melhor[(onda_local < tokens) ? onda_local : 0u], __ATOMIC_RELAXED,
-                                                       __HIP_MEMORY_SCOPE_AGENT);
-        const uint32_t linha = ~uint32_t(v) & (V - 1u);
-        const float4 e = refinar(linha);
-        const float exatos[4] = {e.x, e.y, e.z, e.w};
+    const uint32_t m_via = (lane < uint32_t(TM)) ? lane : 0u;
+    const amostragem::SorteioDaLinha sorteio = linhas.sorteio((m_via < tokens) ? m_via : 0u);
+    auto refinar_via = [&](uint32_t linha) __attribute__((always_inline)) -> float {
+        float exatos[TM];
+        logits_exatos(linha, exatos);
+        float val_via = 0.0f;
         #pragma unroll
         for (int m = 0; m < TM; ++m) {
-            if (uint32_t(m) == onda_local && uint32_t(m) < tokens) {
-                const bool finito = isfinite(exatos[m]) && nfin_m[m] == 0;
-                nfin_m[m] = finito ? 0 : 1;
-                best_val[m] = finito ? exatos[m] : -INFINITY;
-                best_id[m] = int32_t(linha);
-                if (lane == 0u) lds_corte[m] = finito ? exatos[m] : INFINITY;
-            }
+            if (lane == uint32_t(m)) val_via = exatos[m];
         }
+        if (linhas.pedidos != 0u && lane < tokens) {
+            val_via = amostragem::pontos_sorteio(sorteio, val_via, amostragem::ruido_sorteio(sorteio, linha));
+        }
+        return val_via;
+    };
+
+    // Corte de cada token: pontuação exata da linha de maior estimativa.
+    for (uint32_t mc = onda_local; mc < tokens; mc += 8u) {
+        const unsigned long long v = __hip_atomic_load(&melhor[mc], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t linha = ~uint32_t(v) & (V - 1u);
+        const float ex_via = refinar_via(linha);
+        const bool finito_mc = isfinite(ex_via) && ((nfin_mask & (1u << mc)) == 0u);
+        if (__ballot(lane == mc && !finito_mc) != 0ull) {
+            nfin_mask |= (1u << mc);
+        }
+        if (lane == mc) {
+            if (!finito_mc) nfin_via = 1u;
+            best_val_via = finito_mc ? ex_via : -INFINITY;
+            best_id_via = int32_t(linha);
+            lds_corte[mc] = finito_mc ? ex_via : INFINITY;
+        }
+    }
+    __shared__ int32_t lds_limiar[TM];
+    __shared__ uint32_t lds_mascaras[8][VOLTAS];
+    __syncthreads();
+    if (tid < uint32_t(TM)) {
+        lds_limiar[tid] = (tid < tokens) ? chave_ord_f32_m5(lds_corte[tid]) : INT32_MAX;
     }
     __syncthreads();
-    int32_t limiar[TM];
-    #pragma unroll
-    for (int m = 0; m < TM; ++m) limiar[m] = (uint32_t(m) < tokens) ? chave_ord_f32_m5(lds_corte[m]) : INT32_MAX;
 
-    uint32_t mascaras[VOLTAS];
-    {
-        float cotas[VOLTAS][TM];
+    #pragma unroll 1
+    for (uint32_t base_i = 0u; base_i < VOLTAS; base_i += 2u) {
+        const uint32_t desl0 = onda + base_i * (M5_CABECA_BLOCOS * 8u);
+        const uint32_t linha0 = lane * LINHAS_VIA + ((desl0 < LINHAS_VIA) ? desl0 : 0u);
+        bool vivo0 = false;
         #pragma unroll
-        for (uint32_t i = 0u; i < VOLTAS; ++i) {
-            const uint32_t desl = onda + i * (M5_CABECA_BLOCOS * 8u);
-            const uint32_t linha = lane * LINHAS_VIA + ((desl < LINHAS_VIA) ? desl : 0u);
-            #pragma unroll
-            for (int m = 0; m < TM; ++m) cotas[i][m] = sup[uint64_t((uint32_t(m) < tokens) ? m : 0) * V + linha];
+        for (int m = 0; m < TM; ++m) {
+            if (uint32_t(m) < tokens && ((nfin_mask & (1u << uint32_t(m))) == 0u)) {
+                const float cm = sup[uint64_t(m) * V + linha0];
+                vivo0 |= chave_ord_f32_m5(cm) >= lds_limiar[m];
+            }
         }
-        #pragma unroll
-        for (uint32_t i = 0u; i < VOLTAS; ++i) {
-            bool vivo = false;
+        const uint32_t m0 = uint32_t(__ballot(vivo0 && desl0 < LINHAS_VIA));
+        if (lane == 0u) lds_mascaras[onda_local][base_i] = m0;
+        if (base_i + 1u < VOLTAS) {
+            const uint32_t desl1 = onda + (base_i + 1u) * (M5_CABECA_BLOCOS * 8u);
+            const uint32_t linha1 = lane * LINHAS_VIA + ((desl1 < LINHAS_VIA) ? desl1 : 0u);
+            bool vivo1 = false;
             #pragma unroll
             for (int m = 0; m < TM; ++m) {
-                vivo |= uint32_t(m) < tokens && nfin_m[m] == 0 && chave_ord_f32_m5(cotas[i][m]) >= limiar[m];
+                if (uint32_t(m) < tokens && ((nfin_mask & (1u << uint32_t(m))) == 0u)) {
+                    const float cm = sup[uint64_t(m) * V + linha1];
+                    vivo1 |= chave_ord_f32_m5(cm) >= lds_limiar[m];
+                }
             }
-            mascaras[i] = uint32_t(__ballot(vivo && onda + i * (M5_CABECA_BLOCOS * 8u) < LINHAS_VIA));
+            const uint32_t m1 = uint32_t(__ballot(vivo1 && desl1 < LINHAS_VIA));
+            if (lane == 0u) lds_mascaras[onda_local][base_i + 1u] = m1;
         }
     }
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
     #pragma unroll 1
     for (uint32_t i = 0u; i < VOLTAS; ++i) {
-        uint32_t mascara = mascaras[i];
+        uint32_t mascara = lds_mascaras[onda_local][i];
         while (mascara) {
             const uint32_t bit = uint32_t(__builtin_ctz(mascara));
             mascara &= (mascara - 1u);
             const uint32_t linha = bit * LINHAS_VIA + onda + i * (M5_CABECA_BLOCOS * 8u);
-            const float4 e = refinar(linha);
-            const float exatos[4] = {e.x, e.y, e.z, e.w};
-            #pragma unroll
-            for (int m = 0; m < TM; ++m) {
-                const bool maior = exatos[m] > best_val[m] || (exatos[m] == best_val[m] && int32_t(linha) < best_id[m]);
-                const bool finito = isfinite(exatos[m]);
-                nfin_m[m] = (finito || uint32_t(m) >= tokens) ? nfin_m[m] : 1;
-                best_id[m] = (finito && maior) ? int32_t(linha) : best_id[m];
-                best_val[m] = (finito && maior) ? exatos[m] : best_val[m];
+            const float ex_via = refinar_via(linha);
+            if (lane < tokens) {
+                const bool finito = isfinite(ex_via);
+                if (!finito) nfin_via = 1u;
+                const bool maior = ex_via > best_val_via || (ex_via == best_val_via && int32_t(linha) < best_id_via);
+                if (finito && maior) {
+                    best_id_via = int32_t(linha);
+                    best_val_via = ex_via;
+                }
             }
         }
     }
 
+    const uint32_t onda_nfin = uint32_t(__ballot(lane < tokens && nfin_via != 0u));
+    if (lane < uint32_t(TM)) {
+        lds_val[onda_local * TM + lane] = best_val_via;
+        lds_id[onda_local * TM + lane] = best_id_via;
+    }
     if (lane == 0u) {
-        #pragma unroll
-        for (int m = 0; m < TM; ++m) {
-            lds_val[onda_local * TM + m] = best_val[m];
-            lds_id[onda_local * TM + m] = best_id[m];
-            lds_nfin[onda_local * TM + m] = nfin_m[m];
-        }
+        lds_nfin[onda_local] = nfin_mask | onda_nfin;
     }
     __syncthreads();
 
@@ -702,7 +1080,7 @@ void mistral5_cabeca_refino_m16(
         int32_t fn = 0;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
-            fn |= lds_nfin[w * TM + tid];
+            fn |= int32_t((lds_nfin[w] >> tid) & 1u);
             const float vw = lds_val[w * TM + tid];
             const int32_t iw = lds_id[w * TM + tid];
             if (vw > fv || (vw == fv && iw < fi)) {
@@ -738,7 +1116,8 @@ void mistral5_cabeca_refino_m16(
                 fi = ib;
             }
         }
-        token_out[tid] = (fn != 0 || !isfinite(fv)) ? -1 : fi;
+        const uint32_t dst_idx = (destino_mapa.ativo != 0u) ? uint32_t(destino_mapa.pos[tid]) : tid;
+        token_out[dst_idx] = (fn != 0 || !isfinite(fv)) ? -1 : fi;
     }
     if (tid < uint32_t(TM)) {
         melhor[tid] = 0ull;

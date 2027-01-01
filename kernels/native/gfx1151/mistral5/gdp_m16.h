@@ -186,12 +186,24 @@ __device__ __forceinline__ void corpo_gdp_recorrencia_m5(
     constexpr uint32_t LOTE_BD = 32u;
     uint32_t bd_bruto[1u + HH];
     float g_lote, beta_lote[HH];
+    const uint32_t idx_dec_bd = OFF_DECAY + cabeca;
+    const uint32_t idx_b_bd = cabeca * HH;
     auto pedir_bd = [&](uint32_t tb) __attribute__((always_inline)) {
         const uint32_t t = (tb + lane < tokens) ? tb + lane : tokens - 1u;
-        const uint16_t* bd_t = beta_decay_bruto + uint64_t(t) * STRIDE_BD;
-        bd_bruto[0] = bd_t[OFF_DECAY + cabeca];
-        #pragma unroll
-        for (uint32_t j = 0; j < HH; ++j) bd_bruto[1u + j] = bd_t[cabeca * HH + j];
+        const uint32_t* bd_t32 = reinterpret_cast<const uint32_t*>(beta_decay_bruto + uint64_t(t) * STRIDE_BD);
+        const uint32_t w_dec = bd_t32[idx_dec_bd >> 1];
+        const uint32_t w_b0 = bd_t32[idx_b_bd >> 1];
+        const uint32_t w_b1 = bd_t32[(idx_b_bd >> 1) + 1u];
+        bd_bruto[0] = (idx_dec_bd & 1u) ? (w_dec >> 16) : (w_dec & 0xFFFFu);
+        if ((idx_b_bd & 1u) == 0u) {
+            bd_bruto[1] = w_b0 & 0xFFFFu;
+            bd_bruto[2] = w_b0 >> 16;
+            bd_bruto[3] = w_b1 & 0xFFFFu;
+        } else {
+            bd_bruto[1] = w_b0 >> 16;
+            bd_bruto[2] = w_b1 & 0xFFFFu;
+            bd_bruto[3] = w_b1 >> 16;
+        }
     };
     auto converter_bd = [&]() __attribute__((always_inline)) {
         // Decaimento softplus: g = exp(-exp(A_log) * softplus(a + dt_bias))
@@ -311,9 +323,12 @@ __device__ __forceinline__ void corpo_gdp_recorrencia_m5(
             #pragma unroll
             for (int off = 16; off >= 1; off >>= 1) e2 += __shfl_xor(e2, off, 32);
             const float inv_rms = rsqrtf(e2 / float(DV) + eps_norm);
-            uint16_t* o_t = saida_o + (uint64_t(t) * NH + cabeca) * DV + lane;
-            o_t[0] = f32_para_bf16(v0 * inv_rms * w_onorm0);
-            o_t[32] = f32_para_bf16(v1 * inv_rms * w_onorm1);
+            const uint32_t b0 = uint32_t(f32_para_bf16(v0 * inv_rms * w_onorm0));
+            const uint32_t b1 = uint32_t(f32_para_bf16(v1 * inv_rms * w_onorm1));
+            const uint32_t viz = uint32_t(__shfl_xor(int((lane & 1u) ? b0 : b1), 1, 32));
+            const uint32_t par32 = (lane & 1u) ? (viz | (b1 << 16)) : (b0 | (viz << 16));
+            uint32_t* o_t32 = reinterpret_cast<uint32_t*>(saida_o + (uint64_t(t) * NH + cabeca) * DV);
+            o_t32[((lane & 1u) << 4) + (lane >> 1)] = par32;
         }
     };
 

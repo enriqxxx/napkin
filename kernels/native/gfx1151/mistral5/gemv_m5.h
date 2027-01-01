@@ -1,16 +1,20 @@
 /**
- * Projeções densas do decode do Mistral 5 Nano (`M = 1..4`): GEMV `MXFP4` e `INT8` com fusão opcional de prólogo
- * (`wide_pre + RMSNorm`) e epílogo (`wide_pos` ou `sqReLU`).
+ * Projeções densas do decode, verify e passo conjunto do Mistral 5 Nano (`M = 1..16`):
+ * - GEMV `MXFP4` e `INT8` (`TM = 1` e `TM = 4`) com fusão opcional de prólogo (`wide_pre + RMSNorm`) e epílogo
+ *   (`wide_pos` ou `sqReLU`), `w2` esparso pós-`sqReLU` (`mistral5_gemv_w2_esparso_m5`) e agrupamento de projeções
+ *   `K = 3072`;
+ * - escalonamento coerente com a L2 (`mapear_grade_gemv_m5` + `CACHEAR_W = true` quando `M > 4`), mantendo todos os
+ *   ladrilhos de tokens do mesmo bloco de linhas simultâneos na L2 (`4 MiB`) com `~1,0×` leitura de DRAM e igualdade
+ *   numérica bit a bit (`0 ULP`) com `B = 1` (`0 B/lane` scratch, `0` spill).
  *
  * Responsabilidades:
- * - manter pesos em voo o tempo todo: cada onda pede as linhas seguintes antes de calcular a atual, e as primeiras antes
- *   mesmo do prólogo;
- * - guardar as ativações FP16 na LDS num leiaute sem conflito de bancos;
- * - gravar todas as saídas da onda numa única ida à memória.
+ * - manter pesos em voo o tempo todo: cada onda pede as linhas/colunas seguintes antes de calcular a atual;
+ * - guardar as ativações na LDS num leiaute sem conflito de bancos;
+ * - gravar todas as saídas com epílogo fundido numa única ida à memória.
  *
  * @package megakernel.native.gfx1151.mistral5
- * @llmdoc A ordem das somas de cada linha não depende de `TM` nem de `PASSOS`: a via `l` soma os grupos `l, l + 32, ...` e a
- *   onda reduz em árvore, logo `M = 1` e `M = 2..4` dão os mesmos bits.
+ * @llmdoc A ordem das somas de cada linha em GEMV não depende de `TM`, de `PASSOS` nem de `CACHEAR_W` (`0 ULP` entre
+ *   `B = 1` e `B = 2..4` em todos os 44 blocos).
  */
 #pragma once
 #include <hip/hip_runtime.h>
@@ -45,12 +49,13 @@ constexpr uint32_t passos_gemv_m5(uint32_t k) {
  *   vez e não escreve no residual do tronco.
  */
 constexpr bool forma_gemv_int8_m5(int tm, int rep, uint32_t passos, int entrada, int saida) {
+    (void)tm;
     if (rep == 1) return passos == 3u && entrada == 1 && saida == 0;
     if (entrada == 1) return passos == 3u && saida != 1;                  // `w_in` do GDP sem MoE; `w1`
     if (passos == 1u) return saida == 0;                                  // `up_proj`
     if (passos == 2u) return saida == 1;                                  // `wo` do GDP
-    if (passos == 3u) return saida == 0 || (saida == 2 && tm == 1);       // `wq`, `w_in`, `mtp_linear`; `w1` do MTP
-    return saida == 1 || (saida == 0 && tm == 1);                         // `wo` da DSA e `w2`; os do MTP
+    if (passos == 3u) return saida == 0 || saida == 2;                    // `wq`, `w_in`, `mtp_linear`; `w1` do MTP (`M = 1..4`)
+    return saida == 1 || saida == 0;                                      // `wo` da DSA e `w2`; os do MTP (`M = 1..4`)
 }
 
 /**
@@ -71,6 +76,57 @@ constexpr bool forma_gemv_mxfp4_m5(int rep, uint32_t passos, int entrada, int sa
 
 /** @param tm tokens por ladrilho @param passos passos de 1.024 colunas @return uint32_t bytes de LDS de um corpo de GEMV */
 constexpr uint32_t bytes_lds_gemv_m5(int tm, uint32_t passos) { return uint32_t(tm) * (passos * 2048u + 32u); }
+
+/**
+ * Carrega 16 bytes de pesos para GEMV: cacheável na L2 quando múltiplos ladrilhos de tokens (`M > 4`) compartilham o
+ * mesmo bloco de linhas, ou não-temporal (`slc dlc`) em varredura única (`M <= 4`).
+ *
+ * @tparam CACHEAR_W verdadeiro para reter a linha na L2 entre ladrilhos `t_tile` adjacentes (`M > 4`)
+ * @param p endereço alinhado a 16 bytes
+ * @return uint4 16 bytes carregados (`δ = 0`)
+ * @llmdoc `if constexpr` elimina qualquer desvio de execução dentro dos laços desenrolados de prefetch.
+ */
+template <bool CACHEAR_W>
+__device__ __forceinline__ uint4 carregar_peso_gemv_m5(const void* p) {
+    if constexpr (CACHEAR_W) {
+        return *reinterpret_cast<const uint4*>(p);
+    } else {
+        return carregar_peso_nt(p);
+    }
+}
+
+/**
+ * Remapeia `(blockIdx.x, blockIdx.y)` para que todos os `gridDim.y` (`1..4`) ladrilhos de tokens do mesmo bloco de
+ * linhas `bloco` sejam despachados consecutivamente nos CUs vizinhos, compartilhando os pesos na L2 (`4 MiB`).
+ *
+ * @param bloco recebe o índice do ladrilho de linhas (`0 .. gridDim.x - 1`)
+ * @param t_tile recebe o índice do ladrilho de tokens (`0 .. gridDim.y - 1`)
+ * @return void
+ * @llmdoc Para `gridDim.y == 1` (`M <= 4`), preserva `bloco = blockIdx.x` e `t_tile = 0`; para `gridDim.y ∈ {2, 3, 4}`
+ *   (`5 <= M <= 16`), usa deslocamentos ou multiplicação mágica escalar por constante sem instrução de divisão.
+ */
+__device__ __forceinline__ void mapear_grade_gemv_m5(uint32_t& bloco, uint32_t& t_tile) {
+    const uint32_t gy = gridDim.y;
+    if (gy <= 1u) {
+        bloco = blockIdx.x;
+        t_tile = blockIdx.y;
+    } else {
+        const uint32_t cid = blockIdx.y * gridDim.x + blockIdx.x;
+        if (gy == 2u) {
+            bloco = cid >> 1;
+            t_tile = cid & 1u;
+        } else if (gy == 4u) {
+            bloco = cid >> 2;
+            t_tile = cid & 3u;
+        } else if (gy == 3u) {
+            bloco = cid / 3u;
+            t_tile = cid - bloco * 3u;
+        } else {
+            bloco = cid / gy;
+            t_tile = cid - bloco * gy;
+        }
+    }
+}
 
 /**
  * Preenche a LDS com uma fatia de `x` em FP16, direto de `x` ou por `wide_residual_ler + RMSNorm`.
@@ -259,12 +315,14 @@ __device__ __forceinline__ void gravar_saida_gemv_m5(float (&acc)[REP][TM], cons
  * Corpo do GEMV INT8: `v_perm_b32` (`0x6400`) + `v_dot2_f32_f16`. Parâmetros como em `mistral5_gemv_int8_m16`.
  *
  * @param bloco índice do ladrilho de linhas dentro da matriz
+ * @param t_tile índice do ladrilho de `TM` tokens (`0 .. ceil(tokens / TM) - 1`)
  * @param lds `bytes_lds_gemv_m5(TM, PASSOS)` bytes de LDS, alinhados a 16
  * @return void
  */
-template <int TM, int REP, uint32_t PASSOS, int FUSAO_ENTRADA, int FUSAO_SAIDA>
+template <int TM, int REP, uint32_t PASSOS, int FUSAO_ENTRADA, int FUSAO_SAIDA, bool CACHEAR_W = false>
 __device__ __forceinline__ void corpo_gemv_int8_m5(
     uint32_t bloco,
+    uint32_t t_tile,
     void* lds,
     const uint16_t* __restrict__ x,
     const int8_t* __restrict__ w_i8,
@@ -283,7 +341,7 @@ __device__ __forceinline__ void corpo_gemv_int8_m5(
 ) {
     constexpr uint32_t FILAS = (REP > 1) ? 2u : 1u;
     constexpr uint32_t BLOCOS = PASSOS * 2u;               // blocos de 16 pesos por via e linha
-    const uint32_t t_base = blockIdx.y * uint32_t(TM);
+    const uint32_t t_base = t_tile * uint32_t(TM);
     if (t_base >= tokens) return;
     const uint32_t tm = (tokens - t_base < uint32_t(TM)) ? (tokens - t_base) : uint32_t(TM);
     const uint32_t tid = threadIdx.x;
@@ -303,7 +361,8 @@ __device__ __forceinline__ void corpo_gemv_int8_m5(
         #pragma unroll
         for (uint32_t p = 0; p < BLOCOS; ++p) {
             const uint32_t b = girar_passo_m5<BLOCOS>(p, giro) * 32u + lane;
-            pend[r][p] = carregar_peso_nt(w_i8 + uint64_t(linha) * k + ((b < blocos_tot) ? b : (blocos_tot - 1u)) * 16u);
+            pend[r][p] = carregar_peso_gemv_m5<CACHEAR_W>(
+                w_i8 + uint64_t(linha) * k + ((b < blocos_tot) ? b : (blocos_tot - 1u)) * 16u);
         }
     }
     float acc[REP][TM];
@@ -361,7 +420,8 @@ __device__ __forceinline__ void corpo_gemv_int8_m5(
                 #pragma unroll
                 for (uint32_t p = 0; p < BLOCOS; ++p) {
                     const uint32_t b = (fp * BLOCOS + girar_passo_m5<BLOCOS>(p, giro)) * 32u + lane;
-                    w[p] = carregar_peso_nt(w_i8 + uint64_t(linha) * k + ((b < blocos_tot) ? b : (blocos_tot - 1u)) * 16u);
+                    w[p] = carregar_peso_gemv_m5<CACHEAR_W>(
+                        w_i8 + uint64_t(linha) * k + ((b < blocos_tot) ? b : (blocos_tot - 1u)) * 16u);
                 }
             }
         }
@@ -396,7 +456,7 @@ __device__ __forceinline__ void corpo_gemv_int8_m5(
  * @llmdoc Grid: `((N + 8*REP - 1) / (8*REP), (tokens + TM - 1) / TM)`, Block: `(256)` (`8` waves32), `0 B/lane` spill.
  *   Duas linhas de pesos em voo por onda; grupos além de `K` leem o último válido e não somam.
  */
-template <int TM, int REP, uint32_t PASSOS, int FUSAO_ENTRADA = 0, int FUSAO_SAIDA = 0>
+template <int TM, int REP, uint32_t PASSOS, int FUSAO_ENTRADA = 0, int FUSAO_SAIDA = 0, bool CACHEAR_W = false>
 __global__ __launch_bounds__(256, 2)
 void mistral5_gemv_int8_m16(
     const uint16_t* __restrict__ x,
@@ -415,8 +475,11 @@ void mistral5_gemv_int8_m16(
     const uint16_t* __restrict__ wide_out_ret = nullptr
 ) {
     __shared__ uint4 lds[bytes_lds_gemv_m5(TM, PASSOS) / 16u];
-    corpo_gemv_int8_m5<TM, REP, PASSOS, FUSAO_ENTRADA, FUSAO_SAIDA>(blockIdx.x, lds, x, w_i8, esc, y_bf16, y_f32, tokens, n, k, somar,
-                                                                    wide_in_read_logit, wide_in_norm, wide_out_buf, wide_out_write, wide_out_ret);
+    uint32_t bloco, t_tile;
+    mapear_grade_gemv_m5(bloco, t_tile);
+    corpo_gemv_int8_m5<TM, REP, PASSOS, FUSAO_ENTRADA, FUSAO_SAIDA, CACHEAR_W>(
+        bloco, t_tile, lds, x, w_i8, esc, y_bf16, y_f32, tokens, n, k, somar,
+        wide_in_read_logit, wide_in_norm, wide_out_buf, wide_out_write, wide_out_ret);
 }
 
 /**
@@ -440,7 +503,7 @@ void mistral5_gemv_int8_m16(
  *   as 16 seguintes pedidas. Somar uma coluna em que o token vale zero não muda a soma dele, então `M = 1` e `M = 2..4` dão os
  *   mesmos bits. O código cabe no cache de instruções; token ausente entra como zero, sem desvio.
  */
-template <int TM>
+template <int TM, bool CACHEAR_W = false>
 __global__ __launch_bounds__(512, 1)
 void mistral5_gemv_w2_esparso_m5(
     const uint16_t* __restrict__ x,
@@ -461,14 +524,16 @@ void mistral5_gemv_w2_esparso_m5(
     constexpr uint32_t COLS = 16u;                         // colunas por bloco
     constexpr uint32_t BLOCOS = COLS_ONDA / COLS;       // blocos por onda e fatia
     alignas(16) __shared__ uint32_t lds[(TM > 1) ? TM : 2][FATIA / 2u];  // entrada da fatia; no fim, parcelas das ondas
-    const uint32_t t_base = blockIdx.y * uint32_t(TM);
+    uint32_t bloco_n, t_tile;
+    mapear_grade_gemv_m5(bloco_n, t_tile);
+    const uint32_t t_base = t_tile * uint32_t(TM);
     if (t_base >= tokens) return;
     const uint32_t tm = (tokens - t_base < uint32_t(TM)) ? (tokens - t_base) : uint32_t(TM);
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t onda = tid >> 5;
     const uint32_t passo_col = n / 2u;
-    const uint32_t desloca = blockIdx.x * 128u + lane * 4u;  // 8 linhas da via dentro da coluna
+    const uint32_t desloca = bloco_n * 128u + lane * 4u;   // 8 linhas da via dentro da coluna
     const uint8_t* bases = esc_col + uint64_t(k / 32u) * passo_col;
 
     struct Bloco {
@@ -500,7 +565,12 @@ void mistral5_gemv_w2_esparso_m5(
         #pragma unroll
         for (uint32_t q = 0u; q < COLS; ++q) {
             if (resta != 0u) {
-                f.w[q] = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(w0 + uint32_t(__builtin_ctz(resta)) * passo_col));
+                const uint32_t* ptr_col = reinterpret_cast<const uint32_t*>(w0 + uint32_t(__builtin_ctz(resta)) * passo_col);
+                if constexpr (CACHEAR_W) {
+                    f.w[q] = *ptr_col;
+                } else {
+                    f.w[q] = __builtin_nontemporal_load(ptr_col);
+                }
                 resta &= resta - 1u;
             }
         }
@@ -568,7 +638,7 @@ void mistral5_gemv_w2_esparso_m5(
     // Soma das 16 ondas em ordem fixa, um token por vez; cada uma das 256 primeiras threads fecha uma linha.
     float (&parcela)[ONDAS][256] = *reinterpret_cast<float (*)[ONDAS][256]>(&lds[0][0]);
     static_assert(sizeof(parcela) <= sizeof(lds), "the partial sums reuse the LDS of the input slice");
-    const uint32_t linha = blockIdx.x * 256u + (tid & 255u);
+    const uint32_t linha = bloco_n * 256u + (tid & 255u);
     #pragma unroll
     for (uint32_t m = 0u; m < uint32_t(TM); ++m) {
         barreira_lds_m5();
@@ -616,50 +686,59 @@ struct GrupoGemvInt8M5 {
  * Atende o ladrilho `b` de um grupo de projeções INT8 pequenas de `3072` colunas.
  *
  * @tparam TM número máximo de tokens por ladrilho (`1` ou `4`)
+ * @tparam CACHEAR_W verdadeiro para reter linhas de pesos na L2 entre ladrilhos de tokens (`M > 4`)
  * @param b ladrilho dentro da grade do grupo
+ * @param t_tile índice do ladrilho de tokens
  * @param lds `bytes_lds_gemv_m5(TM, 3)` bytes de LDS, alinhados a 16
  * @param grupo projeções, em ordem crescente de `bloco0`
  * @param tokens quantidade M
  * @return void
  */
-template <int TM>
-__device__ __forceinline__ void corpo_gemv_int8_grupo_m5(uint32_t b, void* lds, const GrupoGemvInt8M5& grupo, uint32_t tokens) {
+template <int TM, bool CACHEAR_W = false>
+__device__ __forceinline__ void corpo_gemv_int8_grupo_m5(uint32_t b, uint32_t t_tile, void* lds, const GrupoGemvInt8M5& grupo,
+                                                         uint32_t tokens) {
     AlvoGemvInt8M5 a = grupo.alvo[0];
     #pragma unroll
     for (uint32_t i = 1u; i < GEMV_INT8_CONJUNTAS; ++i) {
         if (i < grupo.quantidade && b >= grupo.alvo[i].bloco0) a = grupo.alvo[i];
     }
-    corpo_gemv_int8_m5<TM, 1, 3u, 0, 0>(b - a.bloco0, lds, a.x, a.dados, a.escalas, a.y_bf16, a.y_f32, tokens, a.n,
-                                        uint32_t(dimensoes_mistral5::OCULTO), 0u, nullptr, nullptr, nullptr, nullptr, nullptr);
+    corpo_gemv_int8_m5<TM, 1, 3u, 0, 0, CACHEAR_W>(b - a.bloco0, t_tile, lds, a.x, a.dados, a.escalas, a.y_bf16, a.y_f32, tokens,
+                                                   a.n, uint32_t(dimensoes_mistral5::OCULTO), 0u,
+                                                   nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 
 /**
  * Várias projeções INT8 pequenas de `3072` colunas num lançamento: cada grupo de trabalho atende um ladrilho de uma delas.
  *
  * @tparam TM número máximo de tokens por ladrilho (`1` ou `4`)
+ * @tparam CACHEAR_W verdadeiro para reter pesos na L2 entre ladrilhos de tokens (`M > 4`)
  * @param grupo projeções; nenhuma pode ler a saída de outra
  * @param tokens quantidade M
  * @return void
  * @llmdoc Grid: `(sum_i ceil(n_i / 8), ceil(tokens / TM))`, Block: `(256)`, `0 B/lane` spill. Mesmas contas de
- *   `mistral5_gemv_int8_m16<TM, 1, 3>`; poupa um lançamento por projeção, que custa tanto quanto a menor delas.
+ *   `mistral5_gemv_int8_m16<TM, 1, 3>` (`0 ULP`); poupa um lançamento por projeção.
  */
-template <int TM>
+template <int TM, bool CACHEAR_W = false>
 __global__ __launch_bounds__(256, 2)
 void mistral5_gemv_int8_grupo_m5(GrupoGemvInt8M5 grupo, uint32_t tokens) {
     __shared__ uint4 lds[bytes_lds_gemv_m5(TM, 3u) / 16u];
-    corpo_gemv_int8_grupo_m5<TM>(blockIdx.x, lds, grupo, tokens);
+    uint32_t b, t_tile;
+    mapear_grade_gemv_m5(b, t_tile);
+    corpo_gemv_int8_grupo_m5<TM, CACHEAR_W>(b, t_tile, lds, grupo, tokens);
 }
 
 /**
  * Corpo do GEMV MXFP4: `v_perm_b32` + `v_dot2_f32_f16`. Parâmetros como em `mistral5_gemv_mxfp4_m16`.
  *
  * @param bloco índice do ladrilho de linhas dentro da matriz
+ * @param t_tile índice do ladrilho de `TM` tokens (`0 .. ceil(tokens / TM) - 1`)
  * @param lds `bytes_lds_gemv_m5(TM, PASSOS)` bytes de LDS, alinhados a 16
  * @return void
  */
-template <int TM, int REP, uint32_t PASSOS, int FUSAO_ENTRADA, int FUSAO_SAIDA>
+template <int TM, int REP, uint32_t PASSOS, int FUSAO_ENTRADA, int FUSAO_SAIDA, bool CACHEAR_W = false>
 __device__ __forceinline__ void corpo_gemv_mxfp4_m5(
     uint32_t bloco,
+    uint32_t t_tile,
     void* lds,
     const uint16_t* __restrict__ x,
     const uint8_t* __restrict__ w_pk,
@@ -676,7 +755,7 @@ __device__ __forceinline__ void corpo_gemv_mxfp4_m5(
     const uint16_t* __restrict__ wide_out_ret
 ) {
     constexpr uint32_t FILAS = (REP > 1) ? 2u : 1u;
-    const uint32_t t_base = blockIdx.y * uint32_t(TM);
+    const uint32_t t_base = t_tile * uint32_t(TM);
     if (t_base >= tokens) return;
     const uint32_t tm = (tokens - t_base < uint32_t(TM)) ? (tokens - t_base) : uint32_t(TM);
     const uint32_t tid = threadIdx.x;
@@ -699,7 +778,7 @@ __device__ __forceinline__ void corpo_gemv_mxfp4_m5(
             const uint32_t gl = girar_passo_m5<PASSOS>(p, giro) * 32u + lane;
             const uint32_t g = (gl < grupos_tot) ? gl : (grupos_tot - 1u);
             const uint64_t ie = uint64_t(linha) * grupos_tot + g;
-            pend_w[r][p] = carregar_peso_nt(w_pk + uint64_t(linha) * (k >> 1) + g * 16u);
+            pend_w[r][p] = carregar_peso_gemv_m5<CACHEAR_W>(w_pk + uint64_t(linha) * (k >> 1) + g * 16u);
             pend_e[r][p] = reinterpret_cast<const uint32_t*>(w_esc)[ie >> 2];
         }
     }
@@ -766,7 +845,7 @@ __device__ __forceinline__ void corpo_gemv_mxfp4_m5(
                     const uint32_t gl = (fp * PASSOS + girar_passo_m5<PASSOS>(p, giro)) * 32u + lane;
                     const uint32_t g = (gl < grupos_tot) ? gl : (grupos_tot - 1u);
                     const uint64_t ie = uint64_t(linha) * grupos_tot + g;
-                    pend_w[r % FILAS][p] = carregar_peso_nt(w_pk + uint64_t(linha) * (k >> 1) + g * 16u);
+                    pend_w[r % FILAS][p] = carregar_peso_gemv_m5<CACHEAR_W>(w_pk + uint64_t(linha) * (k >> 1) + g * 16u);
                     pend_e[r % FILAS][p] = reinterpret_cast<const uint32_t*>(w_esc)[ie >> 2];
                 }
             }
@@ -784,6 +863,7 @@ __device__ __forceinline__ void corpo_gemv_mxfp4_m5(
  * @tparam PASSOS passos de 1.024 colunas por fatia de LDS (`passos_gemv_m5`)
  * @tparam FUSAO_ENTRADA `0` = lê `x` BF16 direto; `1` = calcula `wide_residual_ler + RMSNorm` sobre `x` (`wide_buf`)
  * @tparam FUSAO_SAIDA `0` = grava/soma `y_bf16`; `1` = atualiza `wide_out_buf` in-place; `2` = `sqReLU` clamp
+ * @tparam CACHEAR_W verdadeiro para reter pesos na L2 entre ladrilhos de tokens (`M > 4`)
  * @param x entrada `[M, K]` BF16 (ou `wide_buf[M, 3, 3072]` se `FUSAO_ENTRADA == 1`)
  * @param w_pk `[N, K/2]` U8 pesos E2M1 empacotados
  * @param w_esc `[N, K/32]` U8 escalas UE8M0
@@ -802,7 +882,7 @@ __device__ __forceinline__ void corpo_gemv_mxfp4_m5(
  *   Duas linhas de pesos e escalas em voo por onda; a escala é lida como palavra de 32 bits, porque a leitura de 8 bits é
  *   esperada logo após o pedido. Grupos além de `K` leem o último válido e não somam.
  */
-template <int TM, int REP, uint32_t PASSOS, int FUSAO_ENTRADA = 0, int FUSAO_SAIDA = 0>
+template <int TM, int REP, uint32_t PASSOS, int FUSAO_ENTRADA = 0, int FUSAO_SAIDA = 0, bool CACHEAR_W = false>
 __global__ __launch_bounds__(256, 2)
 void mistral5_gemv_mxfp4_m16(
     const uint16_t* __restrict__ x,
@@ -820,8 +900,11 @@ void mistral5_gemv_mxfp4_m16(
     const uint16_t* __restrict__ wide_out_ret = nullptr
 ) {
     __shared__ uint4 lds[bytes_lds_gemv_m5(TM, PASSOS) / 16u];
-    corpo_gemv_mxfp4_m5<TM, REP, PASSOS, FUSAO_ENTRADA, FUSAO_SAIDA>(blockIdx.x, lds, x, w_pk, w_esc, y_bf16, tokens, n, k, somar,
-                                                                     wide_in_read_logit, wide_in_norm, wide_out_buf, wide_out_write, wide_out_ret);
+    uint32_t bloco, t_tile;
+    mapear_grade_gemv_m5(bloco, t_tile);
+    corpo_gemv_mxfp4_m5<TM, REP, PASSOS, FUSAO_ENTRADA, FUSAO_SAIDA, CACHEAR_W>(
+        bloco, t_tile, lds, x, w_pk, w_esc, y_bf16, tokens, n, k, somar,
+        wide_in_read_logit, wide_in_norm, wide_out_buf, wide_out_write, wide_out_ret);
 }
 
 /** Uma projeção densa com mais de 1.024 linhas dentro de um lançamento conjunto. */
@@ -847,17 +930,19 @@ struct GrupoEntradaM5 {
  * Projeções MXFP4 e INT8 independentes de um bloco físico, todas de `3072` colunas, num lançamento só.
  *
  * @tparam TM número máximo de tokens por ladrilho (`1` ou `4`)
+ * @tparam CACHEAR_W verdadeiro para reter pesos na L2 entre ladrilhos de tokens (`M > 4`)
  * @param grupo projeções; nenhuma pode ler a saída de outra
- * @param tokens quantidade M
+ * @param tokens quantidade M (`1..16`)
  * @return void
  * @llmdoc Grid: `(blocos_mxfp4 + ladrilhos INT8, ceil(tokens / TM))`, Block: `(256)`, `0 B/lane` spill. Mesmas contas dos
- *   lançamentos separados.
+ *   lançamentos separados (`0 ULP`).
  */
-template <int TM>
+template <int TM, bool CACHEAR_W = false>
 __global__ __launch_bounds__(256, 2)
 void mistral5_gemv_entrada_bloco_m5(GrupoEntradaM5 grupo, uint32_t tokens) {
     __shared__ uint4 lds[bytes_lds_gemv_m5(TM, 3u) / 16u];
-    const uint32_t b = blockIdx.x;
+    uint32_t b, t_tile;
+    mapear_grade_gemv_m5(b, t_tile);
     if (b < grupo.blocos_mxfp4) {
         ProjecaoGemvM5 p = grupo.mxfp4[0];
         uint32_t bloco0 = 0u;
@@ -868,10 +953,12 @@ void mistral5_gemv_entrada_bloco_m5(GrupoEntradaM5 grupo, uint32_t tokens) {
                 bloco0 = grupo.bloco0[i];
             }
         }
-        corpo_gemv_mxfp4_m5<TM, 4, 3u, 0, 0>(b - bloco0, lds, p.x, p.dados, static_cast<const uint8_t*>(p.escalas), p.y, tokens,
-                                             p.n, uint32_t(dimensoes_mistral5::OCULTO), 0u, nullptr, nullptr, nullptr, nullptr, nullptr);
+        corpo_gemv_mxfp4_m5<TM, 4, 3u, 0, 0, CACHEAR_W>(b - bloco0, t_tile, lds, p.x, p.dados,
+                                                        static_cast<const uint8_t*>(p.escalas), p.y, tokens,
+                                                        p.n, uint32_t(dimensoes_mistral5::OCULTO), 0u,
+                                                        nullptr, nullptr, nullptr, nullptr, nullptr);
     } else {
-        corpo_gemv_int8_grupo_m5<TM>(b - grupo.blocos_mxfp4, lds, grupo.int8, tokens);
+        corpo_gemv_int8_grupo_m5<TM, CACHEAR_W>(b - grupo.blocos_mxfp4, t_tile, lds, grupo.int8, tokens);
     }
 }
 
@@ -879,58 +966,71 @@ void mistral5_gemv_entrada_bloco_m5(GrupoEntradaM5 grupo, uint32_t tokens) {
  * `w_in` (MXFP4) e `w_beta_decay` (INT8) de um bloco GDP sem MoE, ambas lendo o residual por `wide_residual_ler + RMSNorm`.
  *
  * @tparam TM número máximo de tokens por ladrilho (`1` ou `4`)
+ * @tparam CACHEAR_W verdadeiro para reter pesos na L2 entre ladrilhos de tokens (`M > 4`)
  * @param w_in projeção MXFP4 com `x = wide_buf`
  * @param beta_decay projeção INT8 pequena com `x = wide_buf`
  * @param read_logit `[3]` BF16 logits de leitura
  * @param norma `[3072]` BF16 RMSNorm
- * @param tokens quantidade M
+ * @param tokens quantidade M (`1..16`)
  * @return void
  * @llmdoc Grid: `(ceil(w_in.n / 32) + ceil(beta_decay.n / 8), ceil(tokens / TM))`, Block: `(256)`, `0 B/lane` spill. Mesmas
- *   contas dos lançamentos separados.
+ *   contas dos lançamentos separados (`0 ULP`).
  */
-template <int TM>
+template <int TM, bool CACHEAR_W = false>
 __global__ __launch_bounds__(256, 2)
 void mistral5_gemv_entrada_gdp_m5(ProjecaoGemvM5 w_in, AlvoGemvInt8M5 beta_decay, const uint16_t* __restrict__ read_logit,
                                   const uint16_t* __restrict__ norma, uint32_t tokens) {
     __shared__ uint4 lds[bytes_lds_gemv_m5(TM, 3u) / 16u];
     constexpr uint32_t K = uint32_t(dimensoes_mistral5::OCULTO);
+    uint32_t b, t_tile;
+    mapear_grade_gemv_m5(b, t_tile);
     const uint32_t blocos_in = (w_in.n + 31u) / 32u;
-    if (blockIdx.x < blocos_in) {
-        corpo_gemv_mxfp4_m5<TM, 4, 3u, 1, 0>(blockIdx.x, lds, w_in.x, w_in.dados, static_cast<const uint8_t*>(w_in.escalas), w_in.y,
-                                             tokens, w_in.n, K, 0u, read_logit, norma, nullptr, nullptr, nullptr);
+    if (b < blocos_in) {
+        corpo_gemv_mxfp4_m5<TM, 4, 3u, 1, 0, CACHEAR_W>(b, t_tile, lds, w_in.x, w_in.dados,
+                                                        static_cast<const uint8_t*>(w_in.escalas), w_in.y,
+                                                        tokens, w_in.n, K, 0u, read_logit, norma,
+                                                        nullptr, nullptr, nullptr);
     } else {
-        corpo_gemv_int8_m5<TM, 1, 3u, 1, 0>(blockIdx.x - blocos_in, lds, beta_decay.x, beta_decay.dados, beta_decay.escalas,
-                                            beta_decay.y_bf16, nullptr, tokens, beta_decay.n, K, 0u, read_logit, norma,
-                                            nullptr, nullptr, nullptr);
+        corpo_gemv_int8_m5<TM, 1, 3u, 1, 0, CACHEAR_W>(b - blocos_in, t_tile, lds, beta_decay.x, beta_decay.dados,
+                                                       beta_decay.escalas, beta_decay.y_bf16, nullptr, tokens,
+                                                       beta_decay.n, K, 0u, read_logit, norma,
+                                                       nullptr, nullptr, nullptr);
     }
 }
 
 /**
- * `w1` do ramo compartilhado do MoE (lê o residual, aplica `sqReLU`) junto com `up_proj` do ramo roteado.
+ * `w1` (`MXFP4`) do ramo compartilhado do MoE (lê o residual, aplica `sqReLU`) junto com `up_proj` (`INT8`) do ramo roteado.
  *
  * @tparam TM número máximo de tokens por ladrilho (`1` ou `4`)
+ * @tparam CACHEAR_W verdadeiro para reter pesos na L2 entre ladrilhos de tokens (`M > 4`)
  * @param w1 projeção MXFP4 com `x = wide_buf`
  * @param read_logit `[3]` BF16 logits de leitura de `w1`
  * @param norma `[3072]` BF16 RMSNorm de `w1`
  * @param up projeção INT8 de até `1024` colunas, independente de `w1`
- * @param tokens quantidade M
+ * @param tokens quantidade M (`1..16`)
  * @return void
  * @llmdoc Grid: `(ceil(w1.n / 32) + ceil(up.n / 32), ceil(tokens / TM))`, Block: `(256)`, `0 B/lane` spill. Mesmas contas
- *   dos lançamentos separados.
+ *   dos lançamentos separados (`0 ULP`).
  */
-template <int TM>
+template <int TM, bool CACHEAR_W = false>
 __global__ __launch_bounds__(256, 2)
 void mistral5_gemv_w1_e_up_m5(ProjecaoGemvM5 w1, const uint16_t* __restrict__ read_logit, const uint16_t* __restrict__ norma,
                               ProjecaoGemvM5 up, uint32_t tokens) {
     __shared__ uint4 lds[bytes_lds_gemv_m5(TM, 3u) / 16u];
+    uint32_t b, t_tile;
+    mapear_grade_gemv_m5(b, t_tile);
     const uint32_t blocos_w1 = (w1.n + 31u) / 32u;
-    if (blockIdx.x < blocos_w1) {
-        corpo_gemv_mxfp4_m5<TM, 4, 3u, 1, 2>(blockIdx.x, lds, w1.x, w1.dados, static_cast<const uint8_t*>(w1.escalas), w1.y,
-                                             tokens, w1.n, w1.k, 0u, read_logit, norma, nullptr, nullptr, nullptr);
+    if (b < blocos_w1) {
+        corpo_gemv_mxfp4_m5<TM, 4, 3u, 1, 2, CACHEAR_W>(b, t_tile, lds, w1.x, w1.dados,
+                                                        static_cast<const uint8_t*>(w1.escalas), w1.y,
+                                                        tokens, w1.n, w1.k, 0u, read_logit, norma,
+                                                        nullptr, nullptr, nullptr);
     } else {
-        corpo_gemv_int8_m5<TM, 4, 1u, 0, 0>(blockIdx.x - blocos_w1, lds, up.x, reinterpret_cast<const int8_t*>(up.dados),
-                                            static_cast<const float*>(up.escalas), up.y, nullptr, tokens, up.n, up.k, 0u,
-                                            nullptr, nullptr, nullptr, nullptr, nullptr);
+        corpo_gemv_int8_m5<TM, 4, 1u, 0, 0, CACHEAR_W>(b - blocos_w1, t_tile, lds, up.x,
+                                                       reinterpret_cast<const int8_t*>(up.dados),
+                                                       static_cast<const float*>(up.escalas), up.y, nullptr,
+                                                       tokens, up.n, up.k, 0u,
+                                                       nullptr, nullptr, nullptr, nullptr, nullptr);
     }
 }
 

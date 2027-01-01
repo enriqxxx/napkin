@@ -67,6 +67,13 @@ PREFIXOS_VISUAIS_PIXTRAL = (
     "vision_language_adapter.",
 )
 TENSORES_TORRE_VISAO_PIXTRAL = 276
+PREFIXOS_VISUAIS_VITG14 = (
+    "model.vision_tower.",
+    "model.vision_adapter.",
+    "model.vision_projection.",
+)
+TENSORES_TORRE_VISAO_VITG14_ACEITOS = (809, 1309)
+BYTES_POR_ELEMENTO_SAFETENSORS = {"BF16": 2, "F16": 2, "I8": 1, "U8": 1}
 PEDACO_COPIA = 16 << 20
 OCIOSO_PADRAO_S = 900.0
 INTERVALO_CESSAO_PADRAO_S = 5.0
@@ -93,18 +100,17 @@ def _caminho_relativo(base: Path, relativo: str) -> Path:
 
 
 def validar_shard_visao(caminho: Path, *, formato: str = "qwen") -> tuple[bool, str]:
-    """Valida o cabeçalho e o tamanho exato de `torre_visao.safetensors` em modo somente-leitura.
+    """Valida o cabeçalho e o tamanho exato de um shard da torre de visão em modo somente-leitura.
 
-    @param caminho Caminho do arquivo `torre_visao.safetensors`.
-    @param formato `"qwen"` (333 tensores `model.visual.*` BF16) ou `"pixtral"` (276 tensores Pixtral BF16).
+    @param caminho Caminho do arquivo `.safetensors` da torre de visão.
+    @param formato `"qwen"` (`333` tensores `model.visual.*` BF16), `"pixtral"` (`276` tensores Pixtral BF16) ou
+           `"vit_g14"` (`1.309` tensores visuais do shard `model-00004-of-00004.safetensors` do checkpoint oficial
+           `Muse-Glimmer-1.5-30B-INT4` ou `809` tensores BF16 de `torre_visao.safetensors`).
     @return tuple[bool, str] `(True, "")` quando válido; `(False, motivo)` quando ausente, truncado ou inválido.
     @llmdoc Lê apenas o prefixo de cabeçalho safetensors (< 1 ms, sem NumPy/PyTorch), exigindo os tensores
-            esperados em BF16 empacotados de forma contígua e batendo com o tamanho real do arquivo.
+            esperados empacotados de forma contígua e batendo com o tamanho real do arquivo.
     """
-    if formato == "vit_g14":
-        from .converters import conversor_glimmer15
-        return conversor_glimmer15.validar_torre_visao_glimmer15(caminho)
-    if formato not in ("qwen", "pixtral"):
+    if formato not in ("qwen", "pixtral", "vit_g14"):
         return False, f"unknown vision tower format {formato!r}"
     if not caminho.is_file():
         return False, "file not found"
@@ -122,18 +128,34 @@ def validar_shard_visao(caminho: Path, *, formato: str = "qwen") -> tuple[bool, 
     if not isinstance(cabecalho, dict):
         return False, "safetensors header is not a JSON object"
     tensores = [(nome, entrada) for nome, entrada in cabecalho.items() if nome != "__metadata__"]
-    esperados = TENSORES_TORRE_VISAO_PIXTRAL if formato == "pixtral" else TENSORES_TORRE_VISAO_ESPERADOS
-    if len(tensores) != esperados:
-        return False, f"expected {esperados} vision tensors, found {len(tensores)}"
+    if formato == "vit_g14":
+        if len(tensores) not in TENSORES_TORRE_VISAO_VITG14_ACEITOS:
+            return False, f"expected 1309 (or 809) ViT-G/14 vision tensors, found {len(tensores)}"
+    else:
+        esperados = TENSORES_TORRE_VISAO_PIXTRAL if formato == "pixtral" else TENSORES_TORRE_VISAO_ESPERADOS
+        if len(tensores) != esperados:
+            return False, f"expected {esperados} vision tensors, found {len(tensores)}"
     intervalos: list[tuple[int, int]] = []
     for nome, entrada in tensores:
-        prefixo_ok = (isinstance(nome, str) and (
-            nome.startswith(PREFIXOS_VISUAIS_PIXTRAL) if formato == "pixtral" else nome.startswith(PREFIXO_VISUAL)
-        ))
+        if formato == "vit_g14":
+            prefixo_ok = isinstance(nome, str) and nome.startswith(PREFIXOS_VISUAIS_VITG14)
+        elif formato == "pixtral":
+            prefixo_ok = isinstance(nome, str) and nome.startswith(PREFIXOS_VISUAIS_PIXTRAL)
+        else:
+            prefixo_ok = isinstance(nome, str) and nome.startswith(PREFIXO_VISUAL)
         if not prefixo_ok:
             return False, f"unexpected non-visual tensor {nome!r}"
-        if not isinstance(entrada, dict) or entrada.get("dtype") != "BF16":
-            return False, f"{nome}: expected BF16 dtype"
+        if not isinstance(entrada, dict):
+            return False, f"{nome}: invalid tensor descriptor"
+        dtype = entrada.get("dtype")
+        if formato == "vit_g14":
+            if dtype not in BYTES_POR_ELEMENTO_SAFETENSORS:
+                return False, f"{nome}: unsupported ViT-G/14 dtype {dtype!r}"
+            bytes_elem = BYTES_POR_ELEMENTO_SAFETENSORS[dtype]
+        else:
+            if dtype != "BF16":
+                return False, f"{nome}: expected BF16 dtype"
+            bytes_elem = 2
         forma = entrada.get("shape")
         if not isinstance(forma, list) or not forma or any(
             not isinstance(d, int) or isinstance(d, bool) or d <= 0 for d in forma
@@ -145,9 +167,9 @@ def validar_shard_visao(caminho: Path, *, formato: str = "qwen") -> tuple[bool, 
         ):
             return False, f"{nome}: invalid data_offsets {offsets!r}"
         ini, fim = offsets
-        esperado = 2 * math.prod(forma)
+        esperado = bytes_elem * math.prod(forma)
         if fim - ini != esperado:
-            return False, f"{nome}: byte span {fim - ini} does not match BF16 shape {forma} ({esperado})"
+            return False, f"{nome}: byte span {fim - ini} does not match {dtype} shape {forma} ({esperado})"
         intervalos.append((ini, fim))
     intervalos.sort()
     cursor = 0
@@ -229,11 +251,29 @@ def _garantir_torre_visao(modelo_id: str, visao: Path, pasta_pesos: Path, modelo
         formato_visao = "pixtral"
     elif isinstance(modelo, dict) and modelo.get("model_type") == "muse_glimmer":
         formato_visao = "vit_g14"
+    visao_invalida = False
     if visao.is_file():
         ok, _ = validar_shard_visao(visao, formato=formato_visao)
         if ok:
             return
+        visao_invalida = True
     if formato_visao == "vit_g14":
+        shard_ckpt = _shard_visao_vitg14_no_checkpoint(pasta_pesos)
+        if shard_ckpt is not None:
+            ok, motivo = validar_shard_visao(shard_ckpt, formato="vit_g14")
+            if not ok:
+                raise SystemExit(
+                    f"ViT-G/14 vision shard {shard_ckpt} is invalid ({motivo}); "
+                    f"run 'napkin pull {modelo_id}' again to repair the checkpoint"
+                )
+            if visao_invalida:
+                try:
+                    visao.unlink()
+                except OSError as erro:
+                    raise SystemExit(
+                        f"failed to remove invalid packaged ViT-G/14 vision tower {visao}: {erro}"
+                    ) from None
+            return
         origem_local = pasta_pesos / SUBPASTA_VISAO_PESOS / NOME_SHARD_VISAO
         if origem_local.is_file():
             ok, motivo = validar_shard_visao(origem_local, formato="vit_g14")
@@ -248,22 +288,10 @@ def _garantir_torre_visao(modelo_id: str, visao: Path, pasta_pesos: Path, modelo
             except OSError as erro:
                 raise SystemExit(f"vision tower copy failed from {origem_local} to {visao}: {erro}") from None
             return
-        repositorio = modelo.get("huggingface") if isinstance(modelo, dict) else None
-        revisao = modelo.get("revision") if isinstance(modelo, dict) else None
-        if not isinstance(repositorio, str) or not repositorio or not isinstance(revisao, str) or not revisao:
-            raise SystemExit(f"{modelo_id}: catalog entry is missing huggingface/revision for ViT-G/14 extraction")
-        from .converters import conversor_glimmer15
-        print(f"Downloading ViT-G/14 vision tower for {modelo_id} from {repositorio} (~3.5 GiB) ...", flush=True)
-        try:
-            conversor_glimmer15.extrair_torre_visao_glimmer15(
-                visao.parent, repositorio=repositorio, revisao=revisao
-            )
-        except Exception as erro:
-            raise SystemExit(f"ViT-G/14 vision tower extraction failed for {modelo_id}: {erro}") from None
-        ok, motivo = validar_shard_visao(visao, formato="vit_g14")
-        if not ok:
-            raise SystemExit(f"extracted ViT-G/14 vision tower {visao} failed validation: {motivo}")
-        return
+        raise SystemExit(
+            f"ViT-G/14 vision shard not found in {pasta_pesos}: download the checkpoint first with "
+            f"'napkin pull {modelo_id}' (or install engine-only artifacts without vision)"
+        )
     if formato_visao == "pixtral":
         origem_local = pasta_pesos / SUBPASTA_VISAO_PESOS / NOME_SHARD_VISAO
         if origem_local.is_file():
@@ -746,7 +774,7 @@ def kv_caches_possiveis(molde: dict, kv_cache: str | None) -> tuple[str, ...]:
     @param molde Molde do modelo.
     @param kv_cache Formato explícito (`"bf16"` ou `"fp8"`), ou None para o padrão do molde.
     @return tuple[str, ...] Um formato só, ou o padrão seguido de `"fp8"` quando a falta de memória permite recuar.
-    @llmdoc Regra única do recuo de `escolher_combinacao_com_kv` e do rótulo dos perfis no catálogo da troca.
+    @llmdoc Regra do recuo de `escolher_combinacao_com_kv`.
     """
     if kv_cache is not None:
         return (kv_cache,)
@@ -790,6 +818,38 @@ def escolher_combinacao_com_kv(molde: dict, vagas_pedidas: int | None, contexto_
             kv_cache="fp8", kv_pool_tokens=kv_pool_tokens, incluir_yarn=incluir_yarn,
         )
         return vagas, contexto, "fp8"
+
+
+def escolher_perfil(molde: dict, vagas_pedidas: int | None, contexto_pedido: int | None, livre_gpu: int,
+                    livre_host: int, *, kv_cache: str | None = None, kv_pool_tokens: int | None = None,
+                    incluir_yarn: bool = False, conferir_memoria: bool = True) -> tuple[int, int, str]:
+    """Escolhe `(vagas, contexto, kv_cache)` do modelo que tem a máquina só para ele.
+
+    @param molde Molde do modelo.
+    @param vagas_pedidas Vagas pedidas, ou None para as que cabem a partir do padrão do molde.
+    @param contexto_pedido Contexto pedido, ou None para o maior que cabe.
+    @param livre_gpu Memória livre da GPU com os pesos carregados, em bytes (sem uso com `conferir_memoria` falso).
+    @param livre_host RAM física disponível, em bytes (idem).
+    @param kv_cache Formato explícito, ou None para o padrão do molde, com o recuo a `"fp8"` quando falta memória.
+    @param kv_pool_tokens Capacidade do pool KV em tokens (`--kv-pool`), ou None.
+    @param incluir_yarn Verdadeiro com `--yarn`.
+    @param conferir_memoria Falso com `--no-memory-check` (quem mede uma combinação nova).
+    @return tuple[int, int, str] `(vagas, contexto, kv_efetivo)`.
+    @throws SystemExit As de `escolher_combinacao_com_kv`; sem a conferência, combinação que o molde não tem.
+    """
+    if conferir_memoria:
+        return escolher_combinacao_com_kv(molde, vagas_pedidas, contexto_pedido, livre_gpu, livre_host, kv_cache=kv_cache,
+                                          kv_pool_tokens=kv_pool_tokens, incluir_yarn=incluir_yarn)
+    kv_efetivo = kv_cache if kv_cache is not None else kv_cache_padrao(molde)
+    vagas = vagas_pedidas if vagas_pedidas is not None else molde["vagas_padrao"]
+    # Uma combinação não medida só sobe quando o contexto dela é pedido.
+    existentes = (combinacoes_medidas(molde, kv_cache=kv_efetivo, kv_pool_tokens=kv_pool_tokens, incluir_yarn=incluir_yarn)
+                  if contexto_pedido is None else combinacoes(molde, incluir_yarn=incluir_yarn))
+    contextos = [c for v, c in existentes if v == vagas and (contexto_pedido is None or c == contexto_pedido)]
+    if not contextos:
+        raise SystemExit(f"{molde['modelo']} has no engine profile for {vagas} slot(s)"
+                         f"{f' of {contexto_pedido} tokens' if contexto_pedido else ''}")
+    return vagas, contextos[0], kv_efetivo
 
 
 def sha256_arquivo(caminho: Path) -> str:
@@ -948,15 +1008,23 @@ def instalar_pacote(modelo_id: str, origem: Path, pasta_pacote: Path, pasta_peso
     reescrever = {e.replace("\\", "/") for e in molde.get("npu_e3", [])}
     total = sum(a["bytes"] for a in artefatos)
     feito = 0
-    for artefato in artefatos:
-        destino = pasta_pacote / artefato["caminho"]
-        pronto = (artefato["caminho"] not in reescrever and destino.is_file()
-                  and destino.stat().st_size == artefato["bytes"] and sha256_arquivo(destino) == artefato["sha256"])
-        if not pronto:
-            copiar_conferindo(origem / artefato["caminho"], destino, artefato["sha256"])
-        feito += artefato["bytes"]
-        print(f"\r  {feito / 1e9:6.2f} / {total / 1e9:.2f} GB  {artefato['caminho'][:60]:<60}", end="", flush=True)
-    print(flush=True)
+    imprimiu_progresso = False
+    try:
+        for artefato in artefatos:
+            destino = pasta_pacote / artefato["caminho"]
+            pronto = (artefato["caminho"] not in reescrever and destino.is_file()
+                      and destino.stat().st_size == artefato["bytes"] and sha256_arquivo(destino) == artefato["sha256"])
+            if not pronto:
+                copiar_conferindo(origem / artefato["caminho"], destino, artefato["sha256"])
+            feito += artefato["bytes"]
+            print(f"\r  {feito / 1e9:6.2f} / {total / 1e9:.2f} GB  {artefato['caminho'][:60]:<60}", end="", flush=True)
+            imprimiu_progresso = True
+    except BaseException:
+        if imprimiu_progresso:
+            print(flush=True)
+        raise
+    if imprimiu_progresso:
+        print(flush=True)
     for e3 in sorted(reescrever):
         reescrever_e3(pasta_pacote / e3)
     if molde.get("visao") and com_visao:
@@ -983,6 +1051,31 @@ def instalar_visao(molde: dict, pasta_pacote: Path, pasta_pesos: Path, modelo: d
                           formato_visao=molde.get("formato_visao", "qwen"))
 
 
+def _shard_visao_vitg14_no_checkpoint(base_pesos: Path) -> Path | None:
+    """Localiza o shard dedicado da torre `ViT-G/14` (`model-00004-of-00004.safetensors`) via `model.safetensors.index.json`.
+
+    @param base_pesos Pasta de pesos do modelo (`weights/<id>`).
+    @return Path | None Caminho do shard visual listado no índice quando existente no disco, ou `None`.
+    """
+    arq_idx = base_pesos / "model.safetensors.index.json"
+    if not arq_idx.is_file():
+        return None
+    try:
+        wm = (json.loads(arq_idx.read_text(encoding="utf-8")) or {}).get("weight_map")
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(wm, dict):
+        return None
+    nome_shard = wm.get("model.vision_projection.weight")
+    if not isinstance(nome_shard, str) or not nome_shard:
+        return None
+    try:
+        cand = _caminho_relativo(base_pesos, nome_shard)
+    except SystemExit:
+        return None
+    return cand if cand.is_file() else None
+
+
 def resolver_shard_visao(molde: dict, pasta_pacote: Path,
                          pasta_pesos: Path | None = None) -> tuple[Path, bool, str]:
     """Resolve e valida de forma única o caminho de `torre_visao.safetensors` para `conferir_pacote` e `argv_combinacao`.
@@ -993,9 +1086,10 @@ def resolver_shard_visao(molde: dict, pasta_pacote: Path,
     @return tuple[Path, bool, str] `(caminho, valido, motivo)`.
     @llmdoc Fonte única de resolução: se o shard existir em `pasta_pacote`, ele vence e DEVE ser válido (um shard
             truncado em `kernels/<id>` nunca é ignorado em favor de outro caminho). Somente quando `pasta_pacote` não
-            possui o arquivo e o modelo é nativo sem artefatos (`motor_nativo == "mistral5"`), recorre à subpasta de
-            visão dentro de `pasta_pesos`. A variante importada tem a própria torre em `pasta_pesos`, e só ela vale: a de
-            `kernels/<id>` é a do modelo do catálogo.
+            possui o arquivo e o modelo é nativo (`glimmer15` ou `mistral5` sem artefatos), recorre à subpasta de visão
+            dentro de `pasta_pesos` (ou, no `glimmer15`, ao shard `model-00004-of-00004.safetensors` do checkpoint
+            oficial `Muse-Glimmer-1.5-30B-INT4`). A variante importada tem a própria torre em `pasta_pesos`, e só ela
+            vale: a de `kernels/<id>` é a do modelo do catálogo.
     """
     formato_visao = molde.get("formato_visao", "qwen")
     candidato_pacote = _caminho_relativo(pasta_pacote, molde["visao"])
@@ -1012,8 +1106,14 @@ def resolver_shard_visao(molde: dict, pasta_pacote: Path,
         else:
             base_pesos = pasta_pesos
         candidato_pesos = _caminho_relativo(base_pesos, molde["visao"])
-        ok, motivo = validar_shard_visao(candidato_pesos, formato=formato_visao)
-        return candidato_pesos, ok, motivo
+        if candidato_pesos.is_file() or molde.get("motor_nativo") != "glimmer15":
+            ok, motivo = validar_shard_visao(candidato_pesos, formato=formato_visao)
+            return candidato_pesos, ok, motivo
+        shard_ckpt = _shard_visao_vitg14_no_checkpoint(base_pesos)
+        if shard_ckpt is not None:
+            ok, motivo = validar_shard_visao(shard_ckpt, formato=formato_visao)
+            return shard_ckpt, ok, motivo
+        return candidato_pesos, False, "file not found"
     return candidato_pacote, False, "file not found"
 
 
@@ -1025,8 +1125,8 @@ def resolver_pasta_dflash2(molde: dict, pasta_pacote: Path,
     @param pasta_pacote Pasta `kernels/<id>`.
     @param pasta_pesos Pasta efetiva dos pesos (opcional; padrão `pasta_pesos_raiz() / molde["modelo"]`).
     @return tuple[Path, bool, str] `(caminho_resolvido, valido, motivo)`.
-    @llmdoc Nos Qwen o drafter vem empacotado em `kernels/<id>/dflash2`; no Muse Glimmer 1.5 o conversor streaming
-            extrai o drafter oficial para `weights/<id>/dflash2`. Consulta primeiro `pasta_pacote` e depois
+    @llmdoc Nos Qwen o drafter vem empacotado em `kernels/<id>/dflash2`; no Muse Glimmer 1.5 o `napkin pull` baixa
+            direto o drafter oficial QAT INT4 em `weights/<id>/dflash2`. Consulta primeiro `pasta_pacote` e depois
             `pasta_pesos`, acusando falta explícita em `conferir_pacote` se nenhum dos dois tiver `config.json` e pesos.
             Na variante importada, a pasta dela vem primeiro; sem drafter próprio, vale o do modelo base, porque o alvo
             confere cada token proposto.
@@ -1038,11 +1138,17 @@ def resolver_pasta_dflash2(molde: dict, pasta_pacote: Path,
     def _pasta_df2_valida(p: Path) -> bool:
         if not p.is_dir() or not (p / "config.json").is_file():
             return False
-        return (
-            (p / "model.safetensors").is_file()
-            or (p / "model.safetensors.index.json").is_file()
-            or any(p.glob("*.safetensors"))
-        )
+        arq_idx = p / "model.safetensors.index.json"
+        if arq_idx.is_file():
+            try:
+                wm = (json.loads(arq_idx.read_text(encoding="utf-8")) or {}).get("weight_map")
+            except (OSError, json.JSONDecodeError):
+                return False
+            if not isinstance(wm, dict) or not wm:
+                return False
+            shards = {str(s) for s in wm.values() if isinstance(s, str) and s}
+            return bool(shards) and all((p / sh).is_file() for sh in shards)
+        return (p / "model.safetensors").is_file()
 
     if pasta_pesos is None:
         from .cli import pasta_pesos_raiz
@@ -1075,8 +1181,9 @@ def conferir_pacote(molde: dict, pasta_pacote: Path, pasta_pesos: Path | None = 
     faltas = [n for n in obrigatorios if not (pasta_pacote / n).is_file()]
     reescrever = {e.replace("\\", "/") for e in molde.get("npu_e3", [])}
     for artefato in molde["artefatos"]:
-        destino = pasta_pacote / artefato["caminho"]
-        if not destino.is_file() or (artefato["caminho"] not in reescrever
+        caminho_rel = artefato["caminho"].replace("\\", "/")
+        destino = pasta_pacote / caminho_rel
+        if not destino.is_file() or (caminho_rel not in reescrever
                                      and destino.stat().st_size != artefato["bytes"]):
             faltas.append(artefato["caminho"])
     if molde.get("visao"):
@@ -1155,7 +1262,7 @@ def kv_caches_suportados(molde: dict) -> tuple[str, ...]:
 
     @param molde Molde carregado por `carregar_molde`.
     @return tuple[str, ...] `("fp8",)` para motores nativos FP8-only (`mistral5`), ou `("bf16", "fp8")`.
-    @llmdoc Fonte única de verdade compartilhada por `kv_cache_padrao`, `montar_configuracao`, `cli` e `troca`.
+    @llmdoc Fonte única de verdade compartilhada por `kv_cache_padrao`, `montar_configuracao`, `cli` e o coordenador.
     """
     if molde.get("motor_nativo") == "mistral5":
         return ("fp8",)
@@ -1168,7 +1275,7 @@ def kv_cache_padrao(molde: dict) -> str:
     @param molde Molde carregado por `carregar_molde`.
     @return str Formato padrão válido (`"bf16"` ou `"fp8"`).
     @throws SystemExit Se o molde declarar `kv_cache_padrao` fora de `kv_caches_suportados(molde)`.
-    @llmdoc Garante regra única entre `cli.configuracao_do_modelo`, `cli.perguntar_kv_cache` e `troca._carregar`.
+    @llmdoc Regra única de `cli.configuracao_do_modelo`, `cli.perguntar_kv_cache` e do coordenador.
     """
     suportados = kv_caches_suportados(molde)
     padrao = molde.get("kv_cache_padrao")
@@ -1186,7 +1293,8 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
                         pasta_pacote: Path, pasta_motor: Path, gdn_mxfp4: int, modo: str,
                         kv_cache: str = "bf16",
                         kv_pool_tokens: int | None = None, usar_yarn: bool = False,
-                        modo_eco: bool = False) -> Path:
+                        modo_eco: bool = False, sem_npu: bool = False,
+                        identificador_posse: str | None = None) -> Path:
     """Monta o manifesto da combinação e a configuração do motor real para o residente vivo.
 
     @param molde Molde do modelo.
@@ -1203,14 +1311,24 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
     @param usar_yarn Verdadeiro com `--yarn` para habilitar contextos com `yarn_fator > 1`.
     @param modo_eco Verdadeiro com `--eco-mode` (`< 40 W`, injeta `prefill_NPU_moe_lotes=eco` nos motores Qwen ou
            `prefill_NPU_lookahead=maximo` no `Mistral 5 Nano`).
+    @param identificador_posse Nome da trava da GPU por modelo, no serviço que pode ter vários; None usa a trava única.
     @return Path A configuração (`<id>-<modo>-<N>x<T>.json`), conferida por `conferir_perfis_vagas`.
     @throws SystemExit Combinação inexistente ou marcador desconhecido; ValueError perfil recusado pelo servidor.
     """
-    from .server.motor.protocolo_lote import ROTA_LOTE_NPU
+    from .server.motor.protocolo_lote import ROTA_LOTE_GPU, ROTA_LOTE_NPU
     from .server.motor.real import conferir_perfis_vagas
 
     if (molde.get("lote") or {}).get("lote_rota") != ROTA_LOTE_NPU:
-        raise SystemExit(f"{molde['modelo']}: NPU_entrada is required for inference")
+        raise SystemExit(f"{molde['modelo']}: NPU_entrada is required in the engine template")
+    estado_reg = dados_registro.get("estado") or {}
+    sem_npu_efetivo = bool(
+        sem_npu
+        or dados_registro.get("sem_npu")
+        or estado_reg.get("sem_npu")
+        or (estado_reg.get("npu_xrt_disponivel") is False)
+    )
+    if sem_npu_efetivo and modo_eco:
+        raise SystemExit(f"{molde['modelo']}: --eco-mode cannot be combined with --no-npu (GPU-only mode)")
 
     suportados = kv_caches_suportados(molde)
     if kv_cache not in ("bf16", "fp8"):
@@ -1219,7 +1337,10 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
     argv = argv_combinacao(molde, vagas, contexto, pasta_pacote, dados_registro["contrato_carga"], motor_dll,
                            gdn_mxfp4, incluir_yarn=usar_yarn)
     motor_nativo = molde.get("motor_nativo")
-    if modo_eco:
+    if sem_npu_efetivo:
+        argv = [a for a in argv if not (a.startswith("prefill_NPU=") or a.startswith("prefill_NPU_"))]
+        argv.append("prefill_NPU=nao")
+    elif modo_eco:
         modelo_base_eco = molde.get("modelo_base", molde["modelo"])
         if modelo_base_eco not in ("qwen4-35b-a3b", "qwen3.8-flash-next", "mistral-5-nano", "muse-glimmer-1.5") or (
             gdn_mxfp4 == 0 and modelo_base_eco not in ("qwen4-35b-a3b", "muse-glimmer-1.5")
@@ -1278,14 +1399,17 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
     if yarn_fator is not None and not usar_yarn:
         raise SystemExit(f"{molde['modelo']}: context {contexto} requires --yarn")
     sufixo_eco = "-eco" if modo_eco else ""
+    sufixo_nonpu = "-nonpu" if sem_npu_efetivo else ""
     sufixo_kv = "-kvfp8" if kv_cache == "fp8" else ""
     sufixo_pool = f"-pool{lote_kv_paginas * 16 // 1024}k" if lote_kv_paginas is not None else ""
     sufixo_yarn = "-yarn" if yarn_fator is not None else ""
-    base = f"{molde['modelo']}-{modo}{sufixo_eco}-{chave_combinacao(vagas, contexto)}{sufixo_kv}{sufixo_pool}{sufixo_yarn}"
+    base = f"{molde['modelo']}-{modo}{sufixo_eco}{sufixo_nonpu}-{chave_combinacao(vagas, contexto)}{sufixo_kv}{sufixo_pool}{sufixo_yarn}"
     manifesto = pasta_motor / f"{base}-manifest.json"
     gravar_json(manifesto, {"versao": "manifesto-napkin-v1", "modelo": molde["modelo"], "vagas": vagas,
                             "contexto": contexto, "argumentos_HOST": argv})
     entrada = {"motor_dll": motor_dll, "manifesto_referencia": str(manifesto), **molde["lote"]}
+    if sem_npu_efetivo:
+        entrada["lote_rota"] = ROTA_LOTE_GPU
     if motor_nativo:
         entrada["motor_nativo"] = motor_nativo
     # Sem a opção, o motor do Glimmer sobe em FP8 e os do Qwen em BF16.
@@ -1314,6 +1438,7 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
         "intervalo_cessao_s": INTERVALO_CESSAO_PADRAO_S,
         "vagas": vagas,
         "perfis_vagas": perfis,
+        **({"identificador_posse": identificador_posse} if identificador_posse is not None else {}),
     })
     (pasta_motor / "trocas").mkdir(parents=True, exist_ok=True)
     return configuracao

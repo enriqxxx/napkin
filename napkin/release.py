@@ -561,7 +561,10 @@ def situacao_do_motor(modelo_id: str) -> str:
     @param modelo_id Id do catálogo.
     @return str Em inglês: o tamanho, ou por que os binários publicados não servem e o que fazer.
     """
-    release = (pacote.carregar_molde(modelo_id).get("release") or {}).get(sistema_atual())
+    releases = pacote.carregar_molde(modelo_id).get("release") or {}
+    if not releases:
+        return f"not installed (no prebuilt release published yet; build it with 'napkin build {modelo_id}')"
+    release = releases.get(sistema_atual())
     recusa = _recusa_binarios(release, modelo_id=modelo_id)
     if recusa:
         return f"not installed. The prebuilt one cannot be used ({recusa}): build it with 'napkin build {modelo_id}'"
@@ -587,12 +590,14 @@ def garantir_pacote(modelo_id: str, pasta_pacote: Path, pasta_pesos: Path, pasta
             uma tentativa anterior já estiver íntegro com todos os SHA-256 conferidos, reutiliza-o sem baixar de novo.
             Usa a seção de release deste sistema. Sem ela, ou com binários que não rodam aqui (glibc, libstdc++ ou HIP
             do ROCm, ou falha ao carregar a biblioteca já baixada), instala só os artefatos e indica o `napkin build`.
-            Molde sem a seção `release` (pacote ainda não publicado) não é erro do `pull`, que já baixou os pesos:
-            imprime como montar o pacote localmente e volta. O disco exigido é o das partes mais o do pacote
+            Molde sem a seção `release` (pacote ainda não publicado) exige que os binários e artefatos locais já estejam
+            instalados em `kernels/<id>`, falhando explicitamente com `SystemExit` (indicando `napkin build`) caso faltem.
+            O disco exigido é o das partes mais o do pacote
             instalado, com folga de 10%: as partes lidas são apagadas durante a extração, e o extraído é apagado
             depois da instalação concluída.
     """
     from .build import exigir_sem_residente_em_uso
+    from .cli import NOME_EXECUTAVEL_RESIDENTE
 
     molde = pacote.carregar_molde(modelo_id)
     faltas = pacote.conferir_pacote(molde if com_visao else {**molde, "visao": None}, pasta_pacote, pasta_pesos=pasta_pesos)
@@ -602,12 +607,16 @@ def garantir_pacote(modelo_id: str, pasta_pacote: Path, pasta_pesos: Path, pasta
         faltas = []
     releases = molde.get("release")
     if not releases:
-        if not faltas:
+        faltas_locais = list(faltas)
+        if not (pasta_pacote / NOME_EXECUTAVEL_RESIDENTE).is_file():
+            faltas_locais.append(NOME_EXECUTAVEL_RESIDENTE)
+        if not faltas_locais:
             print(f"Engine package of {modelo_id} already installed in {pasta_pacote}")
             return
-        print(f"The engine package of {modelo_id} is not published yet: build it with 'napkin build {modelo_id}' "
-              f"and install it with 'napkin package {modelo_id} --source <folder>'", flush=True)
-        return
+        raise SystemExit(
+            f"the engine package of {modelo_id} is not published yet and local build files are missing in {pasta_pacote} "
+            f"({', '.join(faltas_locais)}): build it locally with 'napkin build {modelo_id}'"
+        )
     release = releases.get(sistema_atual())
     recusa = _recusa_binarios(release, modelo_id=modelo_id)
     if recusa:

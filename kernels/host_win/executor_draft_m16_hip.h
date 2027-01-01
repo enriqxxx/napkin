@@ -34,6 +34,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include "modo_serve.h"
@@ -158,6 +159,7 @@ struct PesosModeloDraftM16 {
     const int8_t* qsa_ent_peso = nullptr;
     const float* qsa_ent_escala = nullptr;
     const uint8_t* qsa_ent_escala_e8m0 = nullptr;
+    bool qsa_ent_p6b = false;
     const int8_t* qsa_sai_peso = nullptr;
     const float* qsa_sai_escala = nullptr;
     const uint8_t* qsa_sai_escala_e8m0 = nullptr;
@@ -334,6 +336,7 @@ inline PesosModeloDraftM16 resolver_pesos_draft_m16(const std::vector<Ligacao>& 
             ptr("mtp.qsa.entrada.peso", 3u, uint64_t(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) * dimensoes_modelo::OCULTO));
         p.qsa_ent_escala = reinterpret_cast<const float*>(
             ptr("mtp.qsa.entrada.escala", 1u, dimensoes_modelo::ATENCAO_LINHAS_ENTRADA));
+        p.qsa_ent_p6b = int8_6b_patch_lossless::eh_ponteiro_device_int8_6b_patch_host(p.qsa_ent_peso);
         p.qsa_sai_peso = reinterpret_cast<const int8_t*>(
             ptr("mtp.qsa.o_proj.peso", 3u, uint64_t(dimensoes_modelo::OCULTO) * dimensoes_modelo::ATENCAO_DIM));
         p.qsa_sai_escala = reinterpret_cast<const float*>(ptr("mtp.qsa.o_proj.escala", 1u, dimensoes_modelo::OCULTO));
@@ -652,7 +655,8 @@ public:
 
     /**
      * @copydoc ExecutorServe::enfileirar_escrita
-     * @llmdoc Mesmo contrato do ExecutorHIP (exigir_escrita_enfileirada, modo_serve.h).
+     * @llmdoc Mesmo contrato do ExecutorHIP (`exigir_escrita_enfileirada`, `modo_serve.h`). Enfileira diretamente no
+     *   stream nulo para que programas conjuntos `J2..J4` em `CoordenadorLote` observem as entradas gravadas em `alias_`.
      */
     void enfileirar_escrita(uint32_t buffer, const void* dados, uint64_t bytes) override {
         exigir_escrita_enfileirada(ls_.at(buffer), dados, bytes, "draft M16: ");
@@ -685,14 +689,7 @@ public:
 
     /** @copydoc ExecutorServe::enfileirar_execucao */
     void enfileirar_execucao() override {
-        if (!grafo_exec_) capturar();
-        if (sujo_) limpar_estados_();
-        try {
-            exigir_hip_draft_m16(hipGraphLaunch(grafo_exec_, nullptr), "queued hipGraphLaunch");
-        } catch (...) {
-            sujo_ = true;
-            throw;
-        }
+        enfileirar_execucao_com_entradas_n(nullptr, 0u, nullptr, 0u);
     }
 
     /** @copydoc ExecutorServe::enfileirar_execucao_com_entradas */
@@ -1079,15 +1076,22 @@ private:
                             arena_.hc_mix, dimensoes_modelo::ATENCAO_LINHAS_ENTRADA, arena_.qsa_entrada);
                         checar("redraft_qsa_entrada_w4a16");
                     }
-                } else {
-                    constexpr int R_RD_SL = (MR <= 2) ? 2 : 1;
-                    const uint32_t blks_rd = uint32_t((dimensoes_modelo::ATENCAO_LINHAS_ENTRADA + 4 * R_RD_SL - 1) / (4 * R_RD_SL));
+                } else if constexpr (MR <= 2) {
+                    const uint32_t blks_rd = uint32_t((dimensoes_modelo::ATENCAO_LINHAS_ENTRADA + 7) / 8);
                     hipLaunchKernelGGL(
-                        (draft_densa_w8a16_valu_sem_lds_m16<MR, dimensoes_modelo::OCULTO, f3_qsahc::GEMV_F32, R_RD_SL>),
+                        (draft_densa_w8a16_valu_sem_lds_m16<MR, dimensoes_modelo::OCULTO, f3_qsahc::GEMV_F32, 2>),
                         dim3(blks_rd), dim3(128), 0, fluxo,
                         pesos_.qsa_ent_peso, pesos_.qsa_ent_escala, arena_.hc_mix,
                         dimensoes_modelo::ATENCAO_LINHAS_ENTRADA, arena_.qsa_entrada, static_cast<uint16_t*>(nullptr));
                     checar("redraft_qsa_entrada");
+                } else {
+                    const uint32_t blks_rd = uint32_t((dimensoes_modelo::ATENCAO_LINHAS_ENTRADA + 7) / 8);
+                    hipLaunchKernelGGL(
+                        (draft_densa_w8a16_valu_m16<MR, dimensoes_modelo::OCULTO, f3_qsahc::GEMV_F32>),
+                        dim3(blks_rd), dim3(128), 0, fluxo,
+                        pesos_.qsa_ent_peso, pesos_.qsa_ent_escala, arena_.hc_mix,
+                        dimensoes_modelo::ATENCAO_LINHAS_ENTRADA, arena_.qsa_entrada, static_cast<uint16_t*>(nullptr));
+                    checar("redraft_qsa_entrada_lds");
                 }
 
                 constexpr uint32_t ITENS_QSA_PREP_RD =

@@ -578,7 +578,7 @@ public:
         ancora_encadeada_ = -1;
         pos_encadeada_ = -1;
         if (durante_gpu) durante_gpu();
-        exigir_hip_dflash2(hipEventSynchronize(ev_encadeado_), "collect chained tree sync");
+        aguardar_evento_dflash2_("collect chained tree");
         std::memcpy(propostas_out, arvore_host_->propostas, size_t(dflash2::GAMMA_DF2) * sizeof(int32_t));
         copiar_topologia_para_serve_(arvore_host_->topologia, topologia_out);
         return true;
@@ -598,8 +598,7 @@ public:
         for (int32_t d : topologia.profundidade) {
             if (d > max_prof) max_prof = d;
         }
-        const auto cfg = config_histerese_dflash2_modelo();
-        return cfg.baixos_saida <= 1 && (max_prof + 1) <= cfg.piso_passo_baixo;
+        return histerese_.garante_saida_por_teto(max_prof + 1, topologia.eh_arvore != 0);
     }
 
     /**
@@ -665,16 +664,17 @@ public:
         exigir_hip_dflash2(hipMemcpyAsync(arvore_host_, arvore_dev_, sizeof(dflash2::SaidaArvoreDFlash2Dev),
                                           hipMemcpyDeviceToHost, fluxo),
                            "propose tree D2H");
+        exigir_hip_dflash2(hipEventRecord(ev_encadeado_, fluxo), "propose event record");
+        prefill_denso::enviar_fluxo_sem_espera(fluxo);
         if (durante_gpu) {
             try {
-                prefill_denso::enviar_fluxo_sem_espera(fluxo);
                 durante_gpu();
             } catch (...) {
                 (void)hipStreamSynchronize(fluxo);
                 throw;
             }
         }
-        exigir_hip_dflash2(hipStreamSynchronize(fluxo), "propose sync");
+        aguardar_evento_dflash2_("propose tree");
         std::memcpy(propostas_out, arvore_host_->propostas, size_t(dflash2::GAMMA_DF2) * sizeof(int32_t));
         copiar_topologia_para_serve_(arvore_host_->topologia, topologia_out);
     }
@@ -688,6 +688,18 @@ public:
     size_t bytes_pesos_gpu() const noexcept { return rec_ ? rec_->banco_pesos.bytes_gpu() : 0u; }
 
 private:
+    /**
+     * Aguarda a conclusão de `ev_encadeado_` via `hipEventSynchronize` limpo, sem busy-spin em user-space nem
+     * contenção de `hipEventQuery` no mutex interno de `amdhip64.dll` com a thread de submissão/progresso do ROCr.
+     *
+     * @param etapa rótulo em inglês (`en-US`) para diagnóstico de erro HIP
+     * @return void
+     * @throws std::runtime_error erro retornado por `hipEventSynchronize`
+     * @llmdoc Preserva `0` alterações nos grafos GPU (`δ = 0`) e cobre tanto propostas encadeadas quanto entradas frias.
+     */
+    void aguardar_evento_dflash2_(const char* etapa) {
+        exigir_hip_dflash2(hipEventSynchronize(ev_encadeado_), etapa);
+    }
     /**
      * Copia `TopologiaArvoreM8` do espelho fixado para o descritor C++ puro `TopologiaArvoreM8Serve`.
      *

@@ -16,7 +16,7 @@ The engine that `napkin pull` installs is all you need to run NAPKIN. This page 
 | Part of the engine | Where it comes from |
 | :--- | :--- |
 | `napkin-engine.dll` and `napkin-resident.exe` on Windows, `libnapkin-engine.so` and `napkin-resident` on Linux | `napkin build` |
-| NPU kernels, draft vocabulary and the DFlash2 drafter of the Qwen models | Only the package of `napkin pull`. [tools/](../tools/README.md) shows how the first two are made |
+| XDNA 2 NPU kernels, pruned MTP draft vocabulary and the Qwen `DFlash2` drafters | Installed by `napkin pull` across all four engines (`Muse Glimmer 1.5` downloads its official `DFlash2` assistant directly into `weights\muse-glimmer-1.5\dflash2\`). [tools/](../tools/README.md) shows how the NPU kernels and draft vocabulary are built |
 
 A later `napkin pull` keeps your build and says so. To go back to the published engine, delete `kernels\<model id>\build-receipt.tsv` and run
 `napkin pull` again.
@@ -32,7 +32,7 @@ A later `napkin pull` keeps your build and says so. To go back to the published 
 | MSVC Build Tools and the Windows SDK | `winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"` |
 | XRT SDK, for the NPU | The XRT SDK for Windows in `C:\Xilinx\XRT`, or in the folder of `XILINX_XRT` |
 
-`napkin doctor` shows what is missing. Building does not require a live NPU. Running any model does, on both operating systems.
+`napkin doctor` shows what is missing. Building does not require a live NPU. By default, running a model uses the XDNA 2 NPU on both operating systems (pass `--no-npu` for 100% GPU mode).
 
 ## Compare your build with the release
 
@@ -54,9 +54,10 @@ PYTHONPATH=. pytest -q tests/
 | :--- | :--- |
 | `napkin/` | The `napkin` command: download, build, resident, server, and the weight converters |
 | `napkin/server/` | The adapter between the engine and the HTTP server: batching, prefix cache, tokenizers, images |
-| `kernels/native/gfx1151/` | GPU kernels |
-| `kernels/host_win/` | Engine and resident code that runs on the CPU, for Windows and Linux |
+| `kernels/native/gfx1151/` | RDNA 3.5 GPU kernels (`gfx1150`, `gfx1151`, `gfx1152`) and XDNA 2 NPU E3 bridges |
+| `kernels/host_win/` | Engine, Unified Host Memory pool and resident code that runs on the CPU, for Windows and Linux |
 | `models/` | Model catalog and, for each model, the engine package with its files and SHA-256 |
+| `integrations/` | Lemonade Server C++ `NapkinServer` connector and hybrid catalog manifests |
 | `installer/` | Installers for Windows and Linux |
 | `benchmarks/` | Recorded results, prompts, and the scripts that render the report and the charts |
 | `tests/` | Tests that need no GPU |

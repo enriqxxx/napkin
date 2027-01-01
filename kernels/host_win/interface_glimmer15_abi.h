@@ -27,8 +27,8 @@ namespace megakernel::host_win::glimmer15 {
 
 /** Assinatura mágica ("G15NAPKN") para conferência da ABI entre residente e biblioteca do motor. */
 inline constexpr uint64_t MAGICA_ABI_GLIMMER15 = 0x4731354E41504B4EULL;
-/** Versão vigente da estrutura `TabelaPesosGlimmer15ABI`. */
-inline constexpr uint32_t VERSAO_ABI_GLIMMER15 = 1u;
+/** Versão vigente da estrutura `TabelaPesosGlimmer15ABI` (`v4`: super-slabs `512 MiB` alinhados a páginas `2 MiB` sem reserva ociosa). */
+inline constexpr uint32_t VERSAO_ABI_GLIMMER15 = 4u;
 
 /**
  * Estrutura C-POD com todos os ponteiros device dos pesos residentes do Muse Glimmer 1.5 (`30B`).
@@ -88,11 +88,12 @@ inline TabelaPesosGlimmer15ABI exportar_abi_glimmer15(const PesosGlimmer15GPU& p
 }
 
 /**
- * Importa `TabelaPesosGlimmer15ABI` em um `PesosGlimmer15GPU` somente-leitura (sem posse das alocações HIP).
+ * Importa `TabelaPesosGlimmer15ABI` em um `PesosGlimmer15GPU` somente-leitura (sem posse das alocações do pool unificado).
  *
  * @param abi tabela entregue pelo residente em `InterfaceMotor.bancos[0]`
- * @return PesosGlimmer15GPU visão validada com `alocacoes_` vazio (o destrutor não libera a VRAM do residente)
+ * @return PesosGlimmer15GPU visão validada com `alocacoes_pool_` vazio (o destrutor não libera a memória do residente)
  * @throws std::runtime_error se `magica`, `versao`, `tamanho_bytes`, `modo` ou `validar_completude()` falharem
+ * @llmdoc Preserva isolamento estrito de CRT/alocador entre o processo residente e a biblioteca compartilhada do motor.
  */
 inline PesosGlimmer15GPU importar_abi_glimmer15(const TabelaPesosGlimmer15ABI& abi) {
     if (abi.magica != MAGICA_ABI_GLIMMER15) {

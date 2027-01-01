@@ -1,0 +1,1717 @@
+{
+  "version": "v3.0.0",
+  "timestamp": "2026-12-31T15:20:15-0300",
+  "os": "Windows 11",
+  "potencia_w": 93,
+  "modo_memoria": "Unified Host Memory Mode (UMA = 2 GB + 90% WDDM Seg 3)",
+  "http_server": true,
+  "execucoes": [
+    {
+      "modelo": "qwen4-35b-a3b",
+      "nome_publico": "Qwen4-35B-A3B",
+      "modo": "normal",
+      "fast": false,
+      "cpu_antes_pct": 5.0,
+      "ram_livre_antes_gib": 105.061,
+      "arquivos_purgados": 42,
+      "tempo_residente_s": 23.34,
+      "mem_residente_pronto": {
+        "vivo": true,
+        "pid": 26192,
+        "working_set_gib": 17.517,
+        "private_gib": 17.581,
+        "gpu_dedicated_mib": 242.8,
+        "gpu_shared_gib": 19.121,
+        "gpu_total_committed_gib": 19.358,
+        "ram_livre_gib": 85.588
+      },
+      "kv_cache_b1": "bf16",
+      "api_id": "Qwen4-35B-A3B",
+      "tempo_subida_http_1x_s": 16.98,
+      "mem_sessao_1x": {
+        "vivo": true,
+        "pid": 26192,
+        "working_set_gib": 35.224,
+        "private_gib": 35.387,
+        "gpu_dedicated_mib": 321.8,
+        "gpu_shared_gib": 37.99,
+        "gpu_total_committed_gib": 38.304,
+        "ram_livre_gib": 67.524
+      },
+      "warmup_1x": {
+        "prompt_tokens": 30,
+        "cached_tokens": 0,
+        "output_tokens": 10,
+        "ttft_s": 0.2065,
+        "ttft_ms": 206.52,
+        "prefill_tok_s": 145.3,
+        "decode_tok_s": 105.31,
+        "preview": "Hello there! How can I help you today?"
+      },
+      "prefill_cold": {
+        "4096": {
+          "prompt_tokens": 4068,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 1.2328,
+          "ttft_ms": 1232.79,
+          "prefill_tok_s": 3299.8,
+          "decode_tok_s": 112.1,
+          "preview": "If, for instance, our embankment were the system K₀ then our railway carriage would be a system \"in motion,\" and the laws of nature as"
+        },
+        "8192": {
+          "prompt_tokens": 8164,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 2.2228,
+          "ttft_ms": 2222.78,
+          "prefill_tok_s": 3672.9,
+          "decode_tok_s": 83.7,
+          "preview": "concept of time, as we have seen, is not an absolute but a relative one, and that the same must therefore hold with regard to the conception of distance"
+        },
+        "16384": {
+          "prompt_tokens": 16357,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 4.2579,
+          "ttft_ms": 4257.92,
+          "prefill_tok_s": 3841.5,
+          "decode_tok_s": 65.3,
+          "preview": "They cannot. If these flat beings attempt to construct their lattice of squares upon the spherical surface, they will find, as the construction extends over gre"
+        },
+        "32768": {
+          "prompt_tokens": 32741,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 8.4535,
+          "ttft_ms": 8453.53,
+          "prefill_tok_s": 3873.1,
+          "decode_tok_s": 89.88,
+          "preview": "I have found, in the course of these experiments, that the behaviour of the residual gas in the bulb exercises a most important influence upon the character of "
+        }
+      },
+      "aquecimento_engram": {
+        "arquivos": 12,
+        "gib_lidos": 20.72,
+        "segundos": 7.52,
+        "checksum": 241
+      },
+      "prefill_hot": {
+        "4096": {
+          "prompt_tokens": 4068,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 1.0217,
+          "ttft_ms": 1021.74,
+          "prefill_tok_s": 3981.5,
+          "decode_tok_s": 100.22,
+          "preview": "Then, if the principle of relativity were not valid, we would have a means of distinguishing, by means of physical laws, between the state of rest of"
+        },
+        "8192": {
+          "prompt_tokens": 8164,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 1.9668,
+          "ttft_ms": 1966.82,
+          "prefill_tok_s": 4150.9,
+          "decode_tok_s": 88.43,
+          "preview": "velocity of light c plays the part of a limiting velocity, as we have already recognised from other considerations. The Faraday-Maxwell conception, however, had"
+        },
+        "16384": {
+          "prompt_tokens": 16357,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 3.9074,
+          "ttft_ms": 3907.45,
+          "prefill_tok_s": 4186.1,
+          "decode_tok_s": 91.9,
+          "preview": "They would not be able to carry out the lattice construction of Euclidean geometry with their rods. If they attempted to lay out a square with equal diagonals,"
+        },
+        "32768": {
+          "prompt_tokens": 32741,
+          "cached_tokens": 0,
+          "output_tokens": 192,
+          "ttft_s": 8.0981,
+          "ttft_ms": 8098.12,
+          "prefill_tok_s": 4043.0,
+          "decode_tok_s": 95.68,
+          "preview": "I have found, in the course of these experiments, that the behaviour of the residual gas in the bulb exercises a most important influence upon the incandescence"
+        }
+      },
+      "followup_100_apos_32k": {
+        "prompt_tokens": 32851,
+        "cached_tokens": 32672,
+        "output_tokens": 64,
+        "ttft_s": 0.1632,
+        "ttft_ms": 163.18,
+        "prefill_tok_s": 1096.9,
+        "decode_tok_s": 104.94,
+        "preview": "Based on the principles established in the provided text—specifically regarding the constancy of the velocity of light, the relativity of simultaneity, and the "
+      },
+      "short_decode_b1": {
+        "json": {
+          "prompt_tokens": 51,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.0863,
+          "ttft_ms": 86.34,
+          "prefill_tok_s": 590.7,
+          "decode_tok_s": 165.66,
+          "preview": "```json\n[\n  {\n    \"id\": 1,\n    \"name\": \"Elena Marchetti\",\n    \"department\": \"Engineering\",\n    \"email\": \"elena.marchetti@nexacore.io\",\n    \"salary\": 128000,\n   "
+        },
+        "code": {
+          "prompt_tokens": 44,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.0646,
+          "ttft_ms": 64.63,
+          "prefill_tok_s": 680.8,
+          "decode_tok_s": 179.83,
+          "start": 19707.8199356,
+          "end": 19709.3222352,
+          "preview": "```java\npublic class SortingAlgorithms {\n\n    // ========================\n    //       QUICK SORT\n    // ========================\n\n    public static void quickS"
+        },
+        "math": {
+          "prompt_tokens": 81,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.0943,
+          "ttft_ms": 94.28,
+          "prefill_tok_s": 859.2,
+          "decode_tok_s": 143.56,
+          "preview": "# Train Meeting Problem\n\n## Setting Up the Problem\n\nLet me define the key variables:\n- **Train 1**: Leaves city A at 80 km/h\n- **Train 2**: Leaves city B (540 k"
+        },
+        "prose": {
+          "prompt_tokens": 40,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.0741,
+          "ttft_ms": 74.14,
+          "prefill_tok_s": 539.5,
+          "decode_tok_s": 94.63,
+          "preview": "# The Bottle at Low Tide\n\nMaren found it wedged between two rocks on the seaward side, where the reef exposed itself only at the lowest tides. The glass was the"
+        }
+      },
+      "b4_concorrente": {
+        "kv_cache": "bf16",
+        "tempo_subida_http_4x_s": 20.36,
+        "mem_sessao_4x": {
+          "vivo": true,
+          "pid": 26192,
+          "working_set_gib": 40.202,
+          "private_gib": 40.374,
+          "gpu_dedicated_mib": 341.4,
+          "gpu_shared_gib": 42.898,
+          "gpu_total_committed_gib": 43.231,
+          "ram_livre_gib": 62.56
+        },
+        "mixed": {
+          "output_tokens": 1024,
+          "seconds": 4.5397,
+          "total_tok_s": 225.56,
+          "per_slot_tok_s": 56.39
+        },
+        "by_domain": {
+          "prose": {
+            "output_tokens": 1024,
+            "seconds": 5.6745,
+            "total_tok_s": 180.46,
+            "per_slot_tok_s": 45.11
+          },
+          "code": {
+            "output_tokens": 1024,
+            "seconds": 3.0958,
+            "total_tok_s": 330.77,
+            "per_slot_tok_s": 82.69
+          },
+          "json": {
+            "output_tokens": 1024,
+            "seconds": 3.4189,
+            "total_tok_s": 299.51,
+            "per_slot_tok_s": 74.88
+          },
+          "math": {
+            "output_tokens": 1024,
+            "seconds": 3.4517,
+            "total_tok_s": 296.66,
+            "per_slot_tok_s": 74.17
+          }
+        }
+      },
+      "cpu_depois_pct": 8.8
+    },
+    {
+      "modelo": "qwen4-35b-a3b",
+      "nome_publico": "Qwen4-35B-A3B",
+      "modo": "fast",
+      "fast": true,
+      "cpu_antes_pct": 10.6,
+      "ram_livre_antes_gib": 105.074,
+      "arquivos_purgados": 42,
+      "tempo_residente_s": 24.82,
+      "mem_residente_pronto": {
+        "vivo": true,
+        "pid": 28776,
+        "working_set_gib": 16.725,
+        "private_gib": 16.787,
+        "gpu_dedicated_mib": 243.9,
+        "gpu_shared_gib": 18.538,
+        "gpu_total_committed_gib": 18.776,
+        "ram_livre_gib": 86.686
+      },
+      "kv_cache_b1": "bf16",
+      "api_id": "Qwen4-35B-A3B-fast",
+      "tempo_subida_http_1x_s": 16.94,
+      "mem_sessao_1x": {
+        "vivo": true,
+        "pid": 28776,
+        "working_set_gib": 34.426,
+        "private_gib": 34.587,
+        "gpu_dedicated_mib": 341.5,
+        "gpu_shared_gib": 37.388,
+        "gpu_total_committed_gib": 37.721,
+        "ram_livre_gib": 68.407
+      },
+      "warmup_1x": {
+        "prompt_tokens": 30,
+        "cached_tokens": 0,
+        "output_tokens": 8,
+        "ttft_s": 0.1979,
+        "ttft_ms": 197.86,
+        "prefill_tok_s": 151.6,
+        "decode_tok_s": 110.58,
+        "preview": "Hello! How's your day going?"
+      },
+      "prefill_cold": {
+        "4096": {
+          "prompt_tokens": 4068,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 1.2711,
+          "ttft_ms": 1271.05,
+          "prefill_tok_s": 3200.5,
+          "decode_tok_s": 92.95,
+          "preview": "Then, if the principle of relativity does not hold, we should be compelled to admit that the laws of nature could only be discovered by observations made upon o"
+        },
+        "8192": {
+          "prompt_tokens": 8164,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 2.2102,
+          "ttft_ms": 2210.19,
+          "prefill_tok_s": 3693.8,
+          "decode_tok_s": 87.71,
+          "preview": "velocity of light plays the same fundamental role as a limiting velocity as it does in the propagation of electromagnetic waves, and this circumstance constitut"
+        },
+        "16384": {
+          "prompt_tokens": 16357,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 4.2049,
+          "ttft_ms": 4204.92,
+          "prefill_tok_s": 3890.0,
+          "decode_tok_s": 86.08,
+          "preview": "The answer, as is well known, is in the negative. On the spherical surface, the behaviour of the flat beings' measuring-rods differs from what it"
+        },
+        "32768": {
+          "prompt_tokens": 32741,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 8.3905,
+          "ttft_ms": 8390.52,
+          "prefill_tok_s": 3902.1,
+          "decode_tok_s": 71.47,
+          "preview": "The question naturally arises whether these phenomena of molecular bombardment and the peculiar behaviour of rarefied gases under high-frequency alternating pot"
+        }
+      },
+      "aquecimento_engram": {
+        "arquivos": 12,
+        "gib_lidos": 20.72,
+        "segundos": 7.17,
+        "checksum": 241
+      },
+      "prefill_hot": {
+        "4096": {
+          "prompt_tokens": 4068,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 1.0115,
+          "ttft_ms": 1011.52,
+          "prefill_tok_s": 4021.7,
+          "decode_tok_s": 90.69,
+          "preview": "then a system \"in motion.\" We could not, in principle, decide which of the two states of motion was the \"real\" one and which was the"
+        },
+        "8192": {
+          "prompt_tokens": 8164,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 1.9001,
+          "ttft_ms": 1900.15,
+          "prefill_tok_s": 4296.5,
+          "decode_tok_s": 121.57,
+          "preview": "of action at a distance with an infinite velocity of transmission is incompatible with the fundamental law of the constancy of the velocity of light in vacuo. T"
+        },
+        "16384": {
+          "prompt_tokens": 16357,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 3.8512,
+          "ttft_ms": 3851.19,
+          "prefill_tok_s": 4247.3,
+          "decode_tok_s": 72.03,
+          "preview": "The answer, as every mathematician knows, is in the negative. On the spherical surface, the two-dimensional beings cannot construct a Euclidean continuum with t"
+        },
+        "32768": {
+          "prompt_tokens": 32741,
+          "cached_tokens": 0,
+          "output_tokens": 192,
+          "ttft_s": 7.9867,
+          "ttft_ms": 7986.74,
+          "prefill_tok_s": 4099.4,
+          "decode_tok_s": 91.21,
+          "preview": "The question of the best form of electrode for these experiments with very high frequency alternating currents naturally leads to a consideration of the materia"
+        }
+      },
+      "followup_100_apos_32k": {
+        "prompt_tokens": 32844,
+        "cached_tokens": 32672,
+        "output_tokens": 64,
+        "ttft_s": 0.1628,
+        "ttft_ms": 162.77,
+        "prefill_tok_s": 1056.7,
+        "decode_tok_s": 118.31,
+        "preview": "Based on the principles established in the provided text—specifically regarding the Lorentz transformation, the geometry of curved space, and the behavior of li"
+      },
+      "short_decode_b1": {
+        "json": {
+          "prompt_tokens": 51,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.0795,
+          "ttft_ms": 79.54,
+          "prefill_tok_s": 641.2,
+          "decode_tok_s": 168.51,
+          "preview": "```json\n[\n  {\n    \"id\": 1,\n    \"name\": \"Elara Voss\",\n    \"department\": \"Engineering\",\n    \"email\": \"elara.voss@nexatech.io\",\n    \"salary\": 128000,\n    \"start_da"
+        },
+        "code": {
+          "prompt_tokens": 44,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.0809,
+          "ttft_ms": 80.91,
+          "prefill_tok_s": 543.8,
+          "decode_tok_s": 173.74,
+          "start": 19801.7860257,
+          "end": 19803.3457645,
+          "preview": "```java\npublic class SortingAlgorithms {\n\n    // ==================== QUICKSORT ====================\n\n    public static void quickSort(int[] arr, int low, int h"
+        },
+        "math": {
+          "prompt_tokens": 81,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.0861,
+          "ttft_ms": 86.12,
+          "prefill_tok_s": 940.6,
+          "decode_tok_s": 152.02,
+          "preview": "# Train Meeting Problem\n\n## Setting Up the Problem\n\nLet me define the scenario clearly:\n- **Train 1**: Leaves city A at 80 km/h\n- **Train 2**: Leaves city B (54"
+        },
+        "prose": {
+          "prompt_tokens": 40,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.0746,
+          "ttft_ms": 74.63,
+          "prefill_tok_s": 536.0,
+          "decode_tok_s": 88.01,
+          "preview": "# The Letter in the Bottle\n\nMaren found it on a Tuesday, though Tuesdays on Skerry Vorph all looked alike—slate sky, slate sea, the occasional concession of sun"
+        }
+      },
+      "b4_concorrente": {
+        "kv_cache": "bf16",
+        "tempo_subida_http_4x_s": 20.39,
+        "mem_sessao_4x": {
+          "vivo": true,
+          "pid": 28776,
+          "working_set_gib": 39.406,
+          "private_gib": 39.576,
+          "gpu_dedicated_mib": 361.1,
+          "gpu_shared_gib": 42.296,
+          "gpu_total_committed_gib": 42.649,
+          "ram_livre_gib": 64.011
+        },
+        "mixed": {
+          "output_tokens": 1024,
+          "seconds": 4.8216,
+          "total_tok_s": 212.38,
+          "per_slot_tok_s": 53.09
+        },
+        "by_domain": {
+          "prose": {
+            "output_tokens": 1024,
+            "seconds": 5.2628,
+            "total_tok_s": 194.57,
+            "per_slot_tok_s": 48.64
+          },
+          "code": {
+            "output_tokens": 1024,
+            "seconds": 2.7276,
+            "total_tok_s": 375.43,
+            "per_slot_tok_s": 93.86
+          },
+          "json": {
+            "output_tokens": 1024,
+            "seconds": 3.1041,
+            "total_tok_s": 329.89,
+            "per_slot_tok_s": 82.47
+          },
+          "math": {
+            "output_tokens": 1024,
+            "seconds": 3.3841,
+            "total_tok_s": 302.59,
+            "per_slot_tok_s": 75.65
+          }
+        }
+      },
+      "cpu_depois_pct": 9.5
+    },
+    {
+      "modelo": "mistral-5-nano",
+      "nome_publico": "Mistral 5 Nano",
+      "modo": "normal",
+      "fast": false,
+      "cpu_antes_pct": 4.2,
+      "ram_livre_antes_gib": 105.867,
+      "arquivos_purgados": 0,
+      "tempo_residente_s": 39.66,
+      "mem_residente_pronto": {
+        "vivo": true,
+        "pid": 26528,
+        "working_set_gib": 49.633,
+        "private_gib": 49.757,
+        "gpu_dedicated_mib": 393.3,
+        "gpu_shared_gib": 51.205,
+        "gpu_total_committed_gib": 51.589,
+        "ram_livre_gib": 40.2
+      },
+      "kv_cache_b1": "fp8",
+      "api_id": "Mistral-5-Nano",
+      "tempo_subida_http_1x_s": 14.04,
+      "mem_sessao_1x": {
+        "vivo": true,
+        "pid": 26528,
+        "working_set_gib": 58.629,
+        "private_gib": 58.777,
+        "gpu_dedicated_mib": 442.6,
+        "gpu_shared_gib": 60.934,
+        "gpu_total_committed_gib": 61.367,
+        "ram_livre_gib": 30.959
+      },
+      "warmup_1x": {
+        "prompt_tokens": 12,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_s": 0.0934,
+        "ttft_ms": 93.35,
+        "prefill_tok_s": 128.5,
+        "decode_tok_s": 29.24,
+        "preview": "Hello!"
+      },
+      "prefill_hot": {
+        "4096": {
+          "prompt_tokens": 4047,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 1.6387,
+          "ttft_ms": 1638.68,
+          "prefill_tok_s": 2469.7,
+          "decode_tok_s": 99.63,
+          "preview": "The purpose of mechanics is to describe how bodies change their position in space with “time.” I should load my conscience with grave sins against the sacred sp"
+        },
+        "8192": {
+          "prompt_tokens": 8143,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 3.2474,
+          "ttft_ms": 3247.45,
+          "prefill_tok_s": 2507.5,
+          "decode_tok_s": 61.71,
+          "preview": "The special theory of relativity has also led to a remarkable simplification in the field of optics. The phenomena of interference, diffraction, and the polariz"
+        },
+        "16384": {
+          "prompt_tokens": 16335,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 6.5509,
+          "ttft_ms": 6550.89,
+          "prefill_tok_s": 2493.6,
+          "decode_tok_s": 94.99,
+          "preview": "The spherical-surface beings do not need to go on a world-tour in order to perceive that they are not living in a Euclidean universe. They can convince"
+        },
+        "32768": {
+          "prompt_tokens": 32719,
+          "cached_tokens": 0,
+          "output_tokens": 192,
+          "ttft_s": 13.256,
+          "ttft_ms": 13256.04,
+          "prefill_tok_s": 2468.2,
+          "decode_tok_s": 99.36,
+          "preview": "The question presents itself here, can a conductor phosphoresce? What is there in such a body as a metal, for instance, that would deprive it of the quality of "
+        }
+      },
+      "followup_100_apos_32k": {
+        "prompt_tokens": 32825,
+        "cached_tokens": 32703,
+        "output_tokens": 64,
+        "ttft_s": 0.2005,
+        "ttft_ms": 200.51,
+        "prefill_tok_s": 608.5,
+        "decode_tok_s": 57.74,
+        "preview": "1. **Clock Synchronization and the Relativity of Simultaneity**: The excerpt's discussion of Lorentz transformations (equations 5-9) and the \"snapshot\" method f"
+      },
+      "short_decode_b1": {
+        "json": {
+          "prompt_tokens": 32,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.1267,
+          "ttft_ms": 126.73,
+          "prefill_tok_s": 252.5,
+          "decode_tok_s": 96.59,
+          "start": 14387.1446628,
+          "end": 14389.91302,
+          "preview": "[\n  {\n    \"id\": 1,\n    \"name\": \"Alice Johnson\",\n    \"department\": \"Engineering\",\n    \"email\": \"alice.johnson@example.com\",\n    \"salary\": 95000,\n    \"start_date\""
+        },
+        "code": {
+          "prompt_tokens": 28,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.13,
+          "ttft_ms": 129.97,
+          "prefill_tok_s": 215.4,
+          "decode_tok_s": 97.4,
+          "start": 19496.7545488,
+          "end": 19499.5037299,
+          "preview": "```java\npublic class SortingAlgorithms {\n    public static void quickSort(int[] arr, int low, int high) {\n        if (low < high) {\n            int pi = partiti"
+        },
+        "math": {
+          "prompt_tokens": 57,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.1339,
+          "ttft_ms": 133.95,
+          "prefill_tok_s": 425.5,
+          "decode_tok_s": 75.59,
+          "start": 14392.6498742,
+          "end": 14396.1585243,
+          "preview": "# Train Meeting Problem — Step-by-Step Solution\n\n## Setting Up the Problem\n\n**Given information:**\n- Train 1 leaves city A at 80 km/h\n- Train 2 leaves city B (5"
+        },
+        "prose": {
+          "prompt_tokens": 22,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.102,
+          "ttft_ms": 101.96,
+          "prefill_tok_s": 215.8,
+          "decode_tok_s": 53.86,
+          "start": 14396.1592106,
+          "end": 14400.9964336,
+          "preview": "# The Lighthouse Keeper's Letter\n\nOld Elias had kept the lighthouse at Grey Point for forty-three years. He knew its rhythms better than his own heartbeat—the f"
+        }
+      },
+      "b4_concorrente": {
+        "kv_cache": "fp8",
+        "tempo_subida_http_4x_s": 14.01,
+        "mem_sessao_4x": {
+          "vivo": true,
+          "pid": 26528,
+          "working_set_gib": 60.345,
+          "private_gib": 60.502,
+          "gpu_dedicated_mib": 461.5,
+          "gpu_shared_gib": 62.642,
+          "gpu_total_committed_gib": 63.093,
+          "ram_livre_gib": 29.259
+        },
+        "mixed": {
+          "output_tokens": 980,
+          "seconds": 7.8957,
+          "total_tok_s": 124.12,
+          "per_slot_tok_s": 31.03
+        },
+        "by_domain": {
+          "prose": {
+            "output_tokens": 885,
+            "seconds": 7.8801,
+            "total_tok_s": 112.31,
+            "per_slot_tok_s": 28.08
+          },
+          "code": {
+            "output_tokens": 1024,
+            "seconds": 5.6223,
+            "total_tok_s": 182.13,
+            "per_slot_tok_s": 45.53
+          },
+          "json": {
+            "output_tokens": 1024,
+            "seconds": 5.619,
+            "total_tok_s": 182.24,
+            "per_slot_tok_s": 45.56
+          },
+          "math": {
+            "output_tokens": 1024,
+            "seconds": 6.454,
+            "total_tok_s": 158.66,
+            "per_slot_tok_s": 39.67
+          }
+        }
+      },
+      "cpu_depois_pct": 13.1
+    },
+    {
+      "modelo": "mistral-5-nano",
+      "nome_publico": "Mistral 5 Nano",
+      "modo": "fast",
+      "fast": true,
+      "cpu_antes_pct": 7.3,
+      "ram_livre_antes_gib": 105.436,
+      "arquivos_purgados": 0,
+      "tempo_residente_s": 39.06,
+      "mem_residente_pronto": {
+        "vivo": true,
+        "pid": 10360,
+        "working_set_gib": 47.643,
+        "private_gib": 47.762,
+        "gpu_dedicated_mib": 386.3,
+        "gpu_shared_gib": 49.457,
+        "gpu_total_committed_gib": 49.834,
+        "ram_livre_gib": 41.836
+      },
+      "kv_cache_b1": "fp8",
+      "api_id": "Mistral-5-Nano-fast",
+      "tempo_subida_http_1x_s": 14.03,
+      "mem_sessao_1x": {
+        "vivo": true,
+        "pid": 10360,
+        "working_set_gib": 56.614,
+        "private_gib": 56.782,
+        "gpu_dedicated_mib": 465.6,
+        "gpu_shared_gib": 59.156,
+        "gpu_total_committed_gib": 59.611,
+        "ram_livre_gib": 32.638
+      },
+      "warmup_1x": {
+        "prompt_tokens": 12,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_s": 0.0743,
+        "ttft_ms": 74.28,
+        "prefill_tok_s": 161.6,
+        "decode_tok_s": 36.58,
+        "preview": "Hello!"
+      },
+      "prefill_hot": {
+        "4096": {
+          "prompt_tokens": 4047,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 1.6482,
+          "ttft_ms": 1648.21,
+          "prefill_tok_s": 2455.4,
+          "decode_tok_s": 98.39,
+          "preview": "The author has chosen this as being more familiar to the English reader than the “Potzdammer Platz, Berlin,” which is referred to in the original."
+        },
+        "8192": {
+          "prompt_tokens": 8143,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 3.2363,
+          "ttft_ms": 3236.34,
+          "prefill_tok_s": 2516.1,
+          "decode_tok_s": 72.87,
+          "preview": "The special theory of relativity has also been confirmed by the experiments of Kaufmann and others on the deflection of beta-rays in electric and magnetic field"
+        },
+        "16384": {
+          "prompt_tokens": 16335,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 6.6154,
+          "ttft_ms": 6615.38,
+          "prefill_tok_s": 2469.2,
+          "decode_tok_s": 81.04,
+          "preview": "For a plane surface, the ratio of the circumference of a circle to its diameter is always π = 3.14159...; but on the spherical surface"
+        },
+        "32768": {
+          "prompt_tokens": 32719,
+          "cached_tokens": 0,
+          "output_tokens": 192,
+          "ttft_s": 13.4204,
+          "ttft_ms": 13420.39,
+          "prefill_tok_s": 2438.0,
+          "decode_tok_s": 146.7,
+          "preview": "I have been interested to find whether there is a rotation of the stream itself, or whether there is simply a stress traveling around in the bulb. For this purp"
+        }
+      },
+      "followup_100_apos_32k": {
+        "prompt_tokens": 32822,
+        "cached_tokens": 32703,
+        "output_tokens": 64,
+        "ttft_s": 0.1958,
+        "ttft_ms": 195.82,
+        "prefill_tok_s": 607.7,
+        "decode_tok_s": 81.03,
+        "preview": "1. **Clock Synchronization and the Relativity of Simultaneity**: In the framework of special relativity, the synchronization of clocks across moving inertial fr"
+      },
+      "short_decode_b1": {
+        "json": {
+          "prompt_tokens": 32,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.1121,
+          "ttft_ms": 112.1,
+          "prefill_tok_s": 285.5,
+          "decode_tok_s": 119.18,
+          "start": 14542.1671187,
+          "end": 14544.4201729,
+          "preview": "[\n  {\n    \"id\": 1,\n    \"name\": \"Alice Johnson\",\n    \"department\": \"Engineering\",\n    \"email\": \"alice.johnson@example.com\",\n    \"salary\": 95000,\n    \"start_date\""
+        },
+        "code": {
+          "prompt_tokens": 28,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.0974,
+          "ttft_ms": 97.39,
+          "prefill_tok_s": 287.5,
+          "decode_tok_s": 122.78,
+          "start": 19614.4846324,
+          "end": 19616.6603638,
+          "preview": "```java\npublic class SortingAlgorithms {\n    public static void quickSort(int[] arr, int low, int high) {\n        if (low < high) {\n            int pi = partiti"
+        },
+        "math": {
+          "prompt_tokens": 57,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.1403,
+          "ttft_ms": 140.29,
+          "prefill_tok_s": 406.3,
+          "decode_tok_s": 93.21,
+          "start": 14546.9432712,
+          "end": 14549.8206407,
+          "preview": "# Train Meeting Problem — Step-by-Step Solution\n\n## Setting Up the Problem\n\n**Given information:**\n- Train A leaves city A at **80 km/h**\n- Train B leaves city "
+        },
+        "prose": {
+          "prompt_tokens": 22,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.089,
+          "ttft_ms": 88.96,
+          "prefill_tok_s": 247.3,
+          "decode_tok_s": 74.65,
+          "start": 14549.821325,
+          "end": 14553.3277626,
+          "preview": "Once upon a time, in a small coastal village, there lived a lighthouse keeper named Elias. He was a quiet man who spent his days tending to the lighthouse, watc"
+        }
+      },
+      "b4_concorrente": {
+        "kv_cache": "fp8",
+        "tempo_subida_http_4x_s": 13.52,
+        "mem_sessao_4x": {
+          "vivo": true,
+          "pid": 10360,
+          "working_set_gib": 58.333,
+          "private_gib": 58.505,
+          "gpu_dedicated_mib": 472.5,
+          "gpu_shared_gib": 60.874,
+          "gpu_total_committed_gib": 61.335,
+          "ram_livre_gib": 31.643
+        },
+        "mixed": {
+          "output_tokens": 1022,
+          "seconds": 7.3539,
+          "total_tok_s": 138.97,
+          "per_slot_tok_s": 34.74
+        },
+        "by_domain": {
+          "prose": {
+            "output_tokens": 981,
+            "seconds": 6.4951,
+            "total_tok_s": 151.04,
+            "per_slot_tok_s": 37.76
+          },
+          "code": {
+            "output_tokens": 1024,
+            "seconds": 4.6288,
+            "total_tok_s": 221.22,
+            "per_slot_tok_s": 55.31
+          },
+          "json": {
+            "output_tokens": 1024,
+            "seconds": 4.6228,
+            "total_tok_s": 221.51,
+            "per_slot_tok_s": 55.38
+          },
+          "math": {
+            "output_tokens": 1024,
+            "seconds": 6.0318,
+            "total_tok_s": 169.77,
+            "per_slot_tok_s": 42.44
+          }
+        }
+      },
+      "cpu_depois_pct": 4.6
+    },
+    {
+      "modelo": "qwen3.8-flash-next",
+      "nome_publico": "Qwen3.8-Flash-Next",
+      "modo": "normal",
+      "fast": false,
+      "cpu_antes_pct": 5.0,
+      "ram_livre_antes_gib": 105.862,
+      "arquivos_purgados": 135,
+      "tempo_residente_s": 61.26,
+      "mem_residente_pronto": {
+        "vivo": true,
+        "pid": 18852,
+        "working_set_gib": 61.452,
+        "private_gib": 61.607,
+        "gpu_dedicated_mib": 486.1,
+        "gpu_shared_gib": 62.987,
+        "gpu_total_committed_gib": 63.462,
+        "ram_livre_gib": 42.387
+      },
+      "kv_cache_b1": "fp8",
+      "api_id": "Qwen3.8-Flash-Next",
+      "tempo_subida_http_1x_s": 26.81,
+      "mem_sessao_1x": {
+        "vivo": true,
+        "pid": 18852,
+        "working_set_gib": 81.398,
+        "private_gib": 81.717,
+        "gpu_dedicated_mib": 551.5,
+        "gpu_shared_gib": 82.832,
+        "gpu_total_committed_gib": 83.37,
+        "ram_livre_gib": 22.324
+      },
+      "warmup_1x": {
+        "prompt_tokens": 19,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_s": 0.3081,
+        "ttft_ms": 308.06,
+        "prefill_tok_s": 61.7,
+        "decode_tok_s": 19.94,
+        "preview": "Hello!"
+      },
+      "prefill_cold": {
+        "4096": {
+          "prompt_tokens": 4057,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 2.5063,
+          "ttft_ms": 2506.3,
+          "prefill_tok_s": 1618.7,
+          "decode_tok_s": 51.2,
+          "preview": "If, for instance, our embankment were the system K0 then our railway carriage would be a system K, relative to which the laws of nature would"
+        },
+        "8192": {
+          "prompt_tokens": 8153,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 4.591,
+          "ttft_ms": 4591.03,
+          "prefill_tok_s": 1775.9,
+          "decode_tok_s": 71.14,
+          "preview": "It is clear from our previous considerations that the (special) theory of relativity has grown out of electrodynamics and optics. In these fields it has not"
+        },
+        "16384": {
+          "prompt_tokens": 16346,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 9.0604,
+          "ttft_ms": 9060.35,
+          "prefill_tok_s": 1804.1,
+          "decode_tok_s": 39.96,
+          "preview": "They cannot do so. For if they attempt to construct a lattice of squares with their rods, they will find that the sum of the angles of a triangle exceeds"
+        },
+        "32768": {
+          "prompt_tokens": 32730,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 18.4214,
+          "ttft_ms": 18421.43,
+          "prefill_tok_s": 1776.7,
+          "decode_tok_s": 31.98,
+          "preview": "It is a curious fact that the properties of carborundum, which render it so valuable for the production of light, also suggest its utility in other directions"
+        }
+      },
+      "aquecimento_engram": {
+        "status": "pages_warmed_by_cold_pass",
+        "arquivos": 33,
+        "tabela_gib": 48.3,
+        "ram_livre_gib": 19.64
+      },
+      "prefill_hot": {
+        "4096": {
+          "prompt_tokens": 4057,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 2.3322,
+          "ttft_ms": 2332.24,
+          "prefill_tok_s": 1739.5,
+          "decode_tok_s": 48.85,
+          "preview": "If, for instance, our embankment were the system K0 then our railway carriage would be a system K, and relative to K0 the laws of"
+        },
+        "8192": {
+          "prompt_tokens": 8153,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 4.3089,
+          "ttft_ms": 4308.87,
+          "prefill_tok_s": 1892.1,
+          "decode_tok_s": 69.05,
+          "preview": "It is clear from our previous considerations that the (special) theory of relativity has grown out of electrodynamics and optics. In these fields it has not"
+        },
+        "16384": {
+          "prompt_tokens": 16346,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 8.8022,
+          "ttft_ms": 8802.23,
+          "prefill_tok_s": 1857.0,
+          "decode_tok_s": 38.49,
+          "preview": "They cannot do so, for if they attempt to construct a square lattice with their rods, they will find that the sum of the angles of a triangle exceeds two"
+        },
+        "32768": {
+          "prompt_tokens": 32730,
+          "cached_tokens": 0,
+          "output_tokens": 192,
+          "ttft_s": 17.9774,
+          "ttft_ms": 17977.36,
+          "prefill_tok_s": 1820.6,
+          "decode_tok_s": 44.99,
+          "preview": "The application of carborundum in the construction of these illuminating devices opens up a field of investigation which is both fascinating and fraught with pr"
+        }
+      },
+      "followup_100_apos_32k": {
+        "prompt_tokens": 32839,
+        "cached_tokens": 32656,
+        "output_tokens": 64,
+        "ttft_s": 0.3664,
+        "ttft_ms": 366.36,
+        "prefill_tok_s": 499.5,
+        "decode_tok_s": 50.2,
+        "preview": "Based on the principles of Special Relativity derived from the Lorentz transformation and the constancy of the speed of light, here are three detailed points ex"
+      },
+      "short_decode_b1": {
+        "json": {
+          "prompt_tokens": 40,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.1446,
+          "ttft_ms": 144.63,
+          "prefill_tok_s": 276.6,
+          "decode_tok_s": 97.01,
+          "preview": "[\n  {\n    \"id\": 1,\n    \"name\": \"Alice Johnson\",\n    \"department\": \"Engineering\",\n    \"email\": \"alice.johnson@example.com\",\n    \"salary\": 95000,\n    \"start_date\""
+        },
+        "code": {
+          "prompt_tokens": 33,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.1317,
+          "ttft_ms": 131.73,
+          "prefill_tok_s": 250.5,
+          "decode_tok_s": 90.47,
+          "start": 19946.0618159,
+          "end": 19949.0267074,
+          "preview": "```java\npublic class SortingAlgorithms {\n\n    public static void quicksort(int[] arr) {\n        if (arr == null || arr.length <= 1) {\n            return;\n      "
+        },
+        "math": {
+          "prompt_tokens": 70,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.1805,
+          "ttft_ms": 180.53,
+          "prefill_tok_s": 387.8,
+          "decode_tok_s": 66.36,
+          "preview": "Here is the step-by-step solution to the problem.\n\n### Step 1: Analyze the Initial Conditions\n\n*   **Distance between City A and City B ($D$):** $540$ km.\n*   *"
+        },
+        "prose": {
+          "prompt_tokens": 29,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.1312,
+          "ttft_ms": 131.22,
+          "prefill_tok_s": 221.0,
+          "decode_tok_s": 46.55,
+          "preview": "The fog in Blackwood Point didn’t just roll in; it swallowed the world whole. For Elias, a man whose skin had weathered to the texture of driftwood and whose si"
+        }
+      },
+      "b4_concorrente": {
+        "kv_cache": "fp8",
+        "tempo_subida_http_4x_s": 22.2,
+        "mem_sessao_4x": {
+          "vivo": true,
+          "pid": 18852,
+          "working_set_gib": 85.413,
+          "private_gib": 85.733,
+          "gpu_dedicated_mib": 573.2,
+          "gpu_shared_gib": 86.758,
+          "gpu_total_committed_gib": 87.318,
+          "ram_livre_gib": 19.093
+        },
+        "mixed": {
+          "output_tokens": 1024,
+          "seconds": 11.0674,
+          "total_tok_s": 92.52,
+          "per_slot_tok_s": 23.13
+        },
+        "by_domain": {
+          "prose": {
+            "output_tokens": 1024,
+            "seconds": 13.4538,
+            "total_tok_s": 76.11,
+            "per_slot_tok_s": 19.03
+          },
+          "code": {
+            "output_tokens": 1024,
+            "seconds": 6.8974,
+            "total_tok_s": 148.46,
+            "per_slot_tok_s": 37.12
+          },
+          "json": {
+            "output_tokens": 1024,
+            "seconds": 8.2155,
+            "total_tok_s": 124.64,
+            "per_slot_tok_s": 31.16
+          },
+          "math": {
+            "output_tokens": 1024,
+            "seconds": 9.2571,
+            "total_tok_s": 110.62,
+            "per_slot_tok_s": 27.65
+          }
+        }
+      },
+      "cpu_depois_pct": 5.7
+    },
+    {
+      "modelo": "qwen3.8-flash-next",
+      "nome_publico": "Qwen3.8-Flash-Next",
+      "modo": "fast",
+      "fast": true,
+      "cpu_antes_pct": 10.9,
+      "ram_livre_antes_gib": 107.959,
+      "arquivos_purgados": 135,
+      "tempo_residente_s": 55.26,
+      "mem_residente_pronto": {
+        "vivo": true,
+        "pid": 9828,
+        "working_set_gib": 60.234,
+        "private_gib": 60.388,
+        "gpu_dedicated_mib": 481.2,
+        "gpu_shared_gib": 61.76,
+        "gpu_total_committed_gib": 62.23,
+        "ram_livre_gib": 45.567
+      },
+      "kv_cache_b1": "fp8",
+      "api_id": "Qwen3.8-Flash-Next-fast",
+      "tempo_subida_http_1x_s": 18.25,
+      "mem_sessao_1x": {
+        "vivo": true,
+        "pid": 9828,
+        "working_set_gib": 80.161,
+        "private_gib": 80.466,
+        "gpu_dedicated_mib": 546.5,
+        "gpu_shared_gib": 81.603,
+        "gpu_total_committed_gib": 82.137,
+        "ram_livre_gib": 25.207
+      },
+      "warmup_1x": {
+        "prompt_tokens": 19,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_s": 0.3124,
+        "ttft_ms": 312.38,
+        "prefill_tok_s": 60.8,
+        "decode_tok_s": 23.39,
+        "preview": "Hello!"
+      },
+      "prefill_cold": {
+        "4096": {
+          "prompt_tokens": 4057,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 2.4816,
+          "ttft_ms": 2481.63,
+          "prefill_tok_s": 1634.8,
+          "decode_tok_s": 70.27,
+          "preview": "If, for instance, our embankment were the system K0 then our railway carriage would be a system K in motion. In this case, the laws"
+        },
+        "8192": {
+          "prompt_tokens": 8153,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 4.5704,
+          "ttft_ms": 4570.43,
+          "prefill_tok_s": 1783.9,
+          "decode_tok_s": 45.86,
+          "preview": "This limitation of the velocity of propagation to the finite value $c$ is of profound significance for the theory of gravitation. In classical mechanics, the gr"
+        },
+        "16384": {
+          "prompt_tokens": 16346,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 8.9669,
+          "ttft_ms": 8966.85,
+          "prefill_tok_s": 1822.9,
+          "decode_tok_s": 44.08,
+          "preview": "No, they cannot do so, for if they attempt to construct a square with equal diagonals, they will find that the sum of the angles of a triangle"
+        },
+        "32768": {
+          "prompt_tokens": 32730,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 17.9706,
+          "ttft_ms": 17970.65,
+          "prefill_tok_s": 1821.3,
+          "decode_tok_s": 40.7,
+          "preview": "The application of these principles to the practical production of light reveals a field of inquiry that is both scientifically profound and commercially promis"
+        }
+      },
+      "aquecimento_engram": {
+        "status": "pages_warmed_by_cold_pass",
+        "arquivos": 33,
+        "tabela_gib": 48.3,
+        "ram_livre_gib": 21.58
+      },
+      "prefill_hot": {
+        "4096": {
+          "prompt_tokens": 4057,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 2.3216,
+          "ttft_ms": 2321.63,
+          "prefill_tok_s": 1747.5,
+          "decode_tok_s": 42.95,
+          "preview": "In this hypothetical scenario, the laws of nature would possess a peculiar asymmetry, dependent entirely upon the absolute velocity of the reference frame. We w"
+        },
+        "8192": {
+          "prompt_tokens": 8153,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 4.3273,
+          "ttft_ms": 4327.28,
+          "prefill_tok_s": 1884.1,
+          "decode_tok_s": 48.14,
+          "preview": "This limitation of the velocity of propagation to the finite value $c$ implies that the concept of \"simultaneity\" loses its absolute character, as we"
+        },
+        "16384": {
+          "prompt_tokens": 16346,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 8.7205,
+          "ttft_ms": 8720.48,
+          "prefill_tok_s": 1874.4,
+          "decode_tok_s": 48.93,
+          "preview": "They cannot do so, for if they attempt to construct a square with equal sides and equal diagonals, they will find that the sum of the angles of a"
+        },
+        "32768": {
+          "prompt_tokens": 32730,
+          "cached_tokens": 0,
+          "output_tokens": 192,
+          "ttft_s": 17.6296,
+          "ttft_ms": 17629.63,
+          "prefill_tok_s": 1856.5,
+          "decode_tok_s": 50.43,
+          "preview": "The practical application of these findings to the illumination of our dwellings and workshops presents a problem of considerable complexity, yet one that is no"
+        }
+      },
+      "followup_100_apos_32k": {
+        "prompt_tokens": 32837,
+        "cached_tokens": 32656,
+        "output_tokens": 64,
+        "ttft_s": 0.3547,
+        "ttft_ms": 354.7,
+        "prefill_tok_s": 510.3,
+        "decode_tok_s": 59.17,
+        "preview": "Based on the principles of Special Relativity as derived from the Lorentz transformations and the postulate of the constancy of the speed of light, here are thr"
+      },
+      "short_decode_b1": {
+        "json": {
+          "prompt_tokens": 40,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.1524,
+          "ttft_ms": 152.42,
+          "prefill_tok_s": 262.4,
+          "decode_tok_s": 113.49,
+          "preview": "[\n  {\n    \"id\": 1,\n    \"name\": \"Alice Johnson\",\n    \"department\": \"Engineering\",\n    \"email\": \"alice.johnson@example.com\",\n    \"salary\": 95000,\n    \"start_date\""
+        },
+        "code": {
+          "prompt_tokens": 33,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.1288,
+          "ttft_ms": 128.77,
+          "prefill_tok_s": 256.3,
+          "decode_tok_s": 104.92,
+          "start": 20089.8531767,
+          "end": 20092.4267681,
+          "preview": "```java\npublic class SortingAlgorithms {\n\n    public static void quicksort(int[] arr) {\n        if (arr == null || arr.length <= 1) {\n            return;\n      "
+        },
+        "math": {
+          "prompt_tokens": 70,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.1697,
+          "ttft_ms": 169.69,
+          "prefill_tok_s": 412.5,
+          "decode_tok_s": 84.44,
+          "preview": "Here is the step-by-step solution to the problem.\n\n### Step 1: Analyze the Initial Conditions\n\n*   **Distance between City A and City B:** $540$ km.\n*   **Train"
+        },
+        "prose": {
+          "prompt_tokens": 29,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.1213,
+          "ttft_ms": 121.32,
+          "prefill_tok_s": 239.0,
+          "decode_tok_s": 51.48,
+          "preview": "The salt spray had long since crusted over Elias’s skin, turning his beard into a stiff, white lattice that matched the foam crashing against the rocks below. F"
+        }
+      },
+      "b4_concorrente": {
+        "kv_cache": "fp8",
+        "tempo_subida_http_4x_s": 20.85,
+        "mem_sessao_4x": {
+          "vivo": true,
+          "pid": 9828,
+          "working_set_gib": 84.164,
+          "private_gib": 84.488,
+          "gpu_dedicated_mib": 574.3,
+          "gpu_shared_gib": 85.526,
+          "gpu_total_committed_gib": 86.087,
+          "ram_livre_gib": 20.534
+        },
+        "mixed": {
+          "output_tokens": 1024,
+          "seconds": 9.2826,
+          "total_tok_s": 110.31,
+          "per_slot_tok_s": 27.58
+        },
+        "by_domain": {
+          "prose": {
+            "output_tokens": 1024,
+            "seconds": 10.4666,
+            "total_tok_s": 97.84,
+            "per_slot_tok_s": 24.46
+          },
+          "code": {
+            "output_tokens": 1024,
+            "seconds": 5.2809,
+            "total_tok_s": 193.91,
+            "per_slot_tok_s": 48.48
+          },
+          "json": {
+            "output_tokens": 1024,
+            "seconds": 6.0205,
+            "total_tok_s": 170.09,
+            "per_slot_tok_s": 42.52
+          },
+          "math": {
+            "output_tokens": 1024,
+            "seconds": 7.5686,
+            "total_tok_s": 135.3,
+            "per_slot_tok_s": 33.82
+          }
+        }
+      },
+      "cpu_depois_pct": 12.7
+    },
+    {
+      "modelo": "muse-glimmer-1.5",
+      "nome_publico": "Muse Glimmer 1.5",
+      "modo": "normal",
+      "fast": false,
+      "cpu_antes_pct": 11.4,
+      "ram_livre_antes_gib": 107.596,
+      "arquivos_purgados": 0,
+      "tempo_residente_s": 17.32,
+      "mem_residente_pronto": {
+        "vivo": true,
+        "pid": 26424,
+        "working_set_gib": 11.548,
+        "private_gib": 11.597,
+        "gpu_dedicated_mib": 196.2,
+        "gpu_shared_gib": 13.517,
+        "gpu_total_committed_gib": 13.709,
+        "ram_livre_gib": 92.312
+      },
+      "kv_cache_b1": "fp8",
+      "api_id": "Muse-Glimmer-1.5-30B",
+      "tempo_subida_http_1x_s": 14.04,
+      "mem_sessao_1x": {
+        "vivo": true,
+        "pid": 26424,
+        "working_set_gib": 25.54,
+        "private_gib": 25.63,
+        "gpu_dedicated_mib": 231.7,
+        "gpu_shared_gib": 28.594,
+        "gpu_total_committed_gib": 28.82,
+        "ram_livre_gib": 77.977
+      },
+      "warmup_1x": {
+        "prompt_tokens": 148,
+        "cached_tokens": 0,
+        "output_tokens": 16,
+        "ttft_s": 0.4165,
+        "ttft_ms": 416.53,
+        "prefill_tok_s": 355.3,
+        "decode_tok_s": 48.98,
+        "preview": ""
+      },
+      "prefill_hot": {
+        "4096": {
+          "prompt_tokens": 4183,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 5.9318,
+          "ttft_ms": 5931.78,
+          "prefill_tok_s": 705.2,
+          "decode_tok_s": 46.06,
+          "preview": ""
+        },
+        "8192": {
+          "prompt_tokens": 8279,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 11.2416,
+          "ttft_ms": 11241.55,
+          "prefill_tok_s": 736.5,
+          "decode_tok_s": 43.3,
+          "preview": ""
+        },
+        "16384": {
+          "prompt_tokens": 16471,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 23.0888,
+          "ttft_ms": 23088.84,
+          "prefill_tok_s": 713.4,
+          "decode_tok_s": 29.72,
+          "preview": ""
+        },
+        "32768": {
+          "prompt_tokens": 32855,
+          "cached_tokens": 0,
+          "output_tokens": 192,
+          "ttft_s": 49.6174,
+          "ttft_ms": 49617.39,
+          "prefill_tok_s": 662.2,
+          "decode_tok_s": 14.77,
+          "preview": "The production of a small electrode capable of withstanding enormous temperatures I regard as of the greatest importance in the development of a practical illum"
+        }
+      },
+      "followup_100_apos_32k": {
+        "prompt_tokens": 33117,
+        "cached_tokens": 32839,
+        "output_tokens": 64,
+        "ttft_s": 0.9966,
+        "ttft_ms": 996.62,
+        "prefill_tok_s": 278.9,
+        "decode_tok_s": 61.95,
+        "preview": ""
+      },
+      "short_decode_b1": {
+        "json": {
+          "prompt_tokens": 168,
+          "cached_tokens": 132,
+          "output_tokens": 256,
+          "ttft_s": 0.2601,
+          "ttft_ms": 260.08,
+          "prefill_tok_s": 138.4,
+          "decode_tok_s": 108.86,
+          "start": 15705.2590644,
+          "end": 15707.8639874,
+          "preview": "[{\"id\": 1, \"name\": \"Alice Johnson\", \"department\": \"Engineering\", \"email\": \"alice.johnson@example.com\", \"salary\": 95000, \"start_date\": \"2021-03-15\"}, {\"id\": 2, \""
+        },
+        "code": {
+          "prompt_tokens": 162,
+          "cached_tokens": 132,
+          "output_tokens": 256,
+          "ttft_s": 0.2236,
+          "ttft_ms": 223.63,
+          "prefill_tok_s": 134.1,
+          "decode_tok_s": 58.86,
+          "start": 19270.640223,
+          "end": 19275.1987177,
+          "preview": "public class SortAlgorithms {\n    public static void quickSort(int[] arr) {\n        if (arr == null || arr.length <= 1) return;\n        quickSort(arr, 0, arr.le"
+        },
+        "math": {
+          "prompt_tokens": 193,
+          "cached_tokens": 138,
+          "output_tokens": 256,
+          "ttft_s": 0.2751,
+          "ttft_ms": 275.1,
+          "prefill_tok_s": 199.9,
+          "decode_tok_s": 53.17,
+          "start": 15715.3470804,
+          "end": 15720.4203493,
+          "preview": "Let the train from **A** be Train 1 and the train from **B** be Train 2.\n\n* Distance between A and B: $540 \\text{ km}$\n"
+        },
+        "prose": {
+          "prompt_tokens": 157,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.4063,
+          "ttft_ms": 406.31,
+          "prefill_tok_s": 386.4,
+          "decode_tok_s": 21.6,
+          "start": 15720.4211136,
+          "end": 15732.6359013,
+          "preview": "The light at Gull Rock had been keeping itself for thirty years, and Elias Thorne had been keeping the light for twenty-two of them.\n\nHe was not a man who belie"
+        }
+      },
+      "b4_concorrente": {
+        "kv_cache": "fp8",
+        "tempo_subida_http_4x_s": 14.14,
+        "mem_sessao_4x": {
+          "vivo": true,
+          "pid": 26424,
+          "working_set_gib": 27.684,
+          "private_gib": 27.832,
+          "gpu_dedicated_mib": 294.5,
+          "gpu_shared_gib": 30.747,
+          "gpu_total_committed_gib": 31.035,
+          "ram_livre_gib": 75.771
+        },
+        "mixed": {
+          "output_tokens": 1024,
+          "seconds": 16.495,
+          "total_tok_s": 62.08,
+          "per_slot_tok_s": 15.52
+        },
+        "by_domain": {
+          "prose": {
+            "output_tokens": 1024,
+            "seconds": 16.4964,
+            "total_tok_s": 62.07,
+            "per_slot_tok_s": 15.52
+          },
+          "code": {
+            "output_tokens": 1024,
+            "seconds": 8.1014,
+            "total_tok_s": 126.4,
+            "per_slot_tok_s": 31.6
+          },
+          "json": {
+            "output_tokens": 1024,
+            "seconds": 5.7968,
+            "total_tok_s": 176.65,
+            "per_slot_tok_s": 44.16
+          },
+          "math": {
+            "output_tokens": 1024,
+            "seconds": 9.2632,
+            "total_tok_s": 110.54,
+            "per_slot_tok_s": 27.64
+          }
+        }
+      },
+      "cpu_depois_pct": 3.9
+    },
+    {
+      "modelo": "muse-glimmer-1.5",
+      "nome_publico": "Muse Glimmer 1.5",
+      "modo": "fast",
+      "fast": true,
+      "cpu_antes_pct": 4.4,
+      "ram_livre_antes_gib": 107.734,
+      "arquivos_purgados": 0,
+      "tempo_residente_s": 17.19,
+      "mem_residente_pronto": {
+        "vivo": true,
+        "pid": 24544,
+        "working_set_gib": 11.548,
+        "private_gib": 11.597,
+        "gpu_dedicated_mib": 196.2,
+        "gpu_shared_gib": 13.517,
+        "gpu_total_committed_gib": 13.709,
+        "ram_livre_gib": 92.394
+      },
+      "kv_cache_b1": "fp8",
+      "api_id": "Muse-Glimmer-1.5-30B-fast",
+      "tempo_subida_http_1x_s": 14.02,
+      "mem_sessao_1x": {
+        "vivo": true,
+        "pid": 24544,
+        "working_set_gib": 25.54,
+        "private_gib": 25.63,
+        "gpu_dedicated_mib": 231.7,
+        "gpu_shared_gib": 28.594,
+        "gpu_total_committed_gib": 28.82,
+        "ram_livre_gib": 78.055
+      },
+      "warmup_1x": {
+        "prompt_tokens": 148,
+        "cached_tokens": 0,
+        "output_tokens": 16,
+        "ttft_s": 0.4228,
+        "ttft_ms": 422.81,
+        "prefill_tok_s": 350.0,
+        "decode_tok_s": 48.83,
+        "preview": ""
+      },
+      "prefill_hot": {
+        "4096": {
+          "prompt_tokens": 4183,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 5.6085,
+          "ttft_ms": 5608.5,
+          "prefill_tok_s": 745.8,
+          "decode_tok_s": 45.74,
+          "preview": ""
+        },
+        "8192": {
+          "prompt_tokens": 8279,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 11.1825,
+          "ttft_ms": 11182.49,
+          "prefill_tok_s": 740.4,
+          "decode_tok_s": 43.2,
+          "preview": ""
+        },
+        "16384": {
+          "prompt_tokens": 16471,
+          "cached_tokens": 0,
+          "output_tokens": 32,
+          "ttft_s": 23.0439,
+          "ttft_ms": 23043.86,
+          "prefill_tok_s": 714.8,
+          "decode_tok_s": 29.77,
+          "preview": ""
+        },
+        "32768": {
+          "prompt_tokens": 32855,
+          "cached_tokens": 0,
+          "output_tokens": 192,
+          "ttft_s": 49.3373,
+          "ttft_ms": 49337.29,
+          "prefill_tok_s": 665.9,
+          "decode_tok_s": 14.44,
+          "preview": "The production of a small electrode capable of withstanding enormous temperatures I regard as of the greatest importance in the development of a practical illum"
+        }
+      },
+      "followup_100_apos_32k": {
+        "prompt_tokens": 33117,
+        "cached_tokens": 32839,
+        "output_tokens": 64,
+        "ttft_s": 1.0122,
+        "ttft_ms": 1012.2,
+        "prefill_tok_s": 274.7,
+        "decode_tok_s": 61.31,
+        "preview": ""
+      },
+      "short_decode_b1": {
+        "json": {
+          "prompt_tokens": 168,
+          "cached_tokens": 132,
+          "output_tokens": 256,
+          "ttft_s": 0.2511,
+          "ttft_ms": 251.11,
+          "prefill_tok_s": 143.4,
+          "decode_tok_s": 108.76,
+          "start": 15867.7518649,
+          "end": 15870.3500406,
+          "preview": "[{\"id\": 1, \"name\": \"Alice Johnson\", \"department\": \"Engineering\", \"email\": \"alice.johnson@example.com\", \"salary\": 95000, \"start_date\": \"2021-03-15\"}, {\"id\": 2, \""
+        },
+        "code": {
+          "prompt_tokens": 162,
+          "cached_tokens": 132,
+          "output_tokens": 256,
+          "ttft_s": 0.206,
+          "ttft_ms": 205.97,
+          "prefill_tok_s": 145.6,
+          "decode_tok_s": 59.56,
+          "start": 19372.231037,
+          "end": 19376.7207336,
+          "preview": "public class SortAlgorithms {\n    public static void quickSort(int[] arr) {\n        if (arr == null || arr.length <= 1) return;\n        quickSort(arr, 0, arr.le"
+        },
+        "math": {
+          "prompt_tokens": 193,
+          "cached_tokens": 138,
+          "output_tokens": 256,
+          "ttft_s": 0.2691,
+          "ttft_ms": 269.1,
+          "prefill_tok_s": 204.4,
+          "decode_tok_s": 53.2,
+          "start": 15877.8429638,
+          "end": 15882.9072366,
+          "preview": "Let the train from **A** be Train 1 and the train from **B** be Train 2.\n\n* Distance between A and B: $540 \\text{ km}$\n"
+        },
+        "prose": {
+          "prompt_tokens": 157,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_s": 0.4095,
+          "ttft_ms": 409.5,
+          "prefill_tok_s": 383.4,
+          "decode_tok_s": 21.64,
+          "start": 15882.9081526,
+          "end": 15895.1052076,
+          "preview": "The light at Gull Rock had been keeping itself for thirty years, and Elias Thorne had been keeping the light for twenty-two of them.\n\nHe was not a man who belie"
+        }
+      },
+      "b4_concorrente": {
+        "kv_cache": "fp8",
+        "tempo_subida_http_4x_s": 14.94,
+        "mem_sessao_4x": {
+          "vivo": true,
+          "pid": 24544,
+          "working_set_gib": 27.696,
+          "private_gib": 27.844,
+          "gpu_dedicated_mib": 294.5,
+          "gpu_shared_gib": 30.747,
+          "gpu_total_committed_gib": 31.035,
+          "ram_livre_gib": 75.869
+        },
+        "mixed": {
+          "output_tokens": 1024,
+          "seconds": 16.567,
+          "total_tok_s": 61.81,
+          "per_slot_tok_s": 15.45
+        },
+        "by_domain": {
+          "prose": {
+            "output_tokens": 1024,
+            "seconds": 16.5212,
+            "total_tok_s": 61.98,
+            "per_slot_tok_s": 15.5
+          },
+          "code": {
+            "output_tokens": 1024,
+            "seconds": 8.2158,
+            "total_tok_s": 124.64,
+            "per_slot_tok_s": 31.16
+          },
+          "json": {
+            "output_tokens": 1024,
+            "seconds": 5.7965,
+            "total_tok_s": 176.66,
+            "per_slot_tok_s": 44.16
+          },
+          "math": {
+            "output_tokens": 1024,
+            "seconds": 9.3339,
+            "total_tok_s": 109.71,
+            "per_slot_tok_s": 27.43
+          }
+        }
+      },
+      "cpu_depois_pct": 5.3
+    }
+  ],
+  "ultima_atualizacao": "2027-01-01T01:46:28-0300",
+  "code_workload": "pure_code",
+  "code_prompt": "Return only a Java class file implementing quicksort and mergesort for an integer array, and nothing else."
+}

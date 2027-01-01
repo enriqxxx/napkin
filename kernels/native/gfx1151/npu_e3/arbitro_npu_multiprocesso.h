@@ -243,7 +243,20 @@ inline double orcamento_ram_gb_ativo_E3() noexcept {
 }
 
 /**
- * Guarda RAII que propaga `orcamento_ram_gb` da `SessaoTroca` para todas as chamadas `calcular_orcamento_bo_E3()`.
+ * Armazenamento atômico em milésimos de GiB da amostra única de RAM livre pós-pesos ancorada na abertura da `SessaoTroca`.
+ *
+ * @return std::atomic<uint64_t>& valor em `round(livre_gb * 1024.0)` (`0` = ainda não amostrado nesta sessão)
+ * @llmdoc Garante que todas as chamadas de `calcular_orcamento_bo_E3()` na mesma sessão (`ler_opcoes`, reserva,
+ *   coordenador e montagem) enxerguem exatamente a mesma decisão determinística, sendo zerado ao sair de `EscopoOrcamentoRamE3`.
+ */
+inline std::atomic<uint64_t> &ram_livre_ancorada_mili_gib_escopo_E3() noexcept {
+  static std::atomic<uint64_t> valor{0ull};
+  return valor;
+}
+
+/**
+ * Guarda RAII que propaga `orcamento_ram_gb` da `SessaoTroca` para todas as chamadas `calcular_orcamento_bo_E3()`
+ * e limpa a âncora de RAM livre ao encerrar a sessão.
  */
 class EscopoOrcamentoRamE3 final {
   uint64_t anterior_ = 0ull;
@@ -266,9 +279,10 @@ public:
   EscopoOrcamentoRamE3(const EscopoOrcamentoRamE3 &) = delete;
   EscopoOrcamentoRamE3 &operator=(const EscopoOrcamentoRamE3 &) = delete;
 
-  /** Restaura o valor anterior ao encerrar a troca. */
+  /** Restaura o valor anterior e libera a âncora de RAM livre ao encerrar a troca. */
   ~EscopoOrcamentoRamE3() {
     if (ativo_) orcamento_ram_mili_gib_escopo_E3().store(anterior_, std::memory_order_release);
+    ram_livre_ancorada_mili_gib_escopo_E3().store(0ull, std::memory_order_release);
   }
 };
 

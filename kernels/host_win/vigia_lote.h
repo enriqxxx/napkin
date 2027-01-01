@@ -22,12 +22,44 @@
 
 namespace megakernel::host_win {
 
+/**
+ * Classifica a posição causal de decode em faixas de custo homogêneo da atenção esparsa QSA para `PrevisaoEspera`.
+ *
+ * @param posicao posição causal máxima das vagas ativas no lote (`>= 0`)
+ * @return uint32_t índice de regime (`0..6`)
+ * @llmdoc Abaixo de `2048` tokens (`<= 512` grupos) o indexador QSA (`qsa_pontuar` + seleção radix top-512) retorna
+ *   imediatamente e a atenção escala em subfaixas curtas (`< 512`, `512..1023`, `1024..2047`); acima de `2048`, separa
+ *   os patamares de pontuação `4k`, `8k`, `32k` e `64k+` para que passos pós-prefill longo nunca contaminem decode curto.
+ */
+constexpr uint32_t faixa_contexto_previsao(int32_t posicao) noexcept {
+    if(posicao<512) return 0u;
+    if(posicao<1024) return 1u;
+    if(posicao<2048) return 2u;
+    if(posicao<6144) return 3u;
+    if(posicao<16384) return 4u;
+    if(posicao<36864) return 5u;
+    return 6u;
+}
+
 /** Últimas medidas de uma grandeza, em microssegundos. */
 class JanelaMedidas {
 public:
     static constexpr size_t TAMANHO=8;
     /** @param us medida nova @return void @llmdoc Com a janela cheia, substitui a mais antiga. */
     void anotar(double us) noexcept { valores_[proxima_]=us;proxima_=(proxima_+1)%TAMANHO;if(total_<TAMANHO) ++total_; }
+    /**
+     * Rebaixa amostras antigas acima do teto observado quando o lote já havia terminado no despertar e insere um novo piso.
+     * @param novo_piso_us novo começo alvo para o próximo passo
+     * @param teto_observado_us instante em que a conclusão já estava visível ao acordar
+     * @return void
+     * @llmdoc Converge em 1 passo após redução de carga na GPU sem arrastar por `TAMANHO` passos amostras mais longas.
+     */
+    void recuar_teto(double novo_piso_us,double teto_observado_us) noexcept {
+        for(size_t i=0;i<total_;++i) {
+            if(valores_[i]>teto_observado_us) valores_[i]=teto_observado_us;
+        }
+        anotar(novo_piso_us);
+    }
     /** @return bool a janela já tem todas as medidas */
     bool cheia() const noexcept { return total_==TAMANHO; }
     /** @return double menor medida; só com a janela cheia */
@@ -42,27 +74,48 @@ private:
 
 /**
  * Previsão da espera por um lote, por tipo de trabalho.
- * @llmdoc O tipo é a assinatura do que foi lançado: o verify de uma vaga e o de quatro têm previsões separadas. O tempo é
- *   contado da abertura do lote.
+ * @llmdoc O tipo é a assinatura do que foi lançado combinada à faixa de contexto QSA: o verify de uma vaga, o de quatro
+ *   e os regimes curtos/longos têm previsões separadas. O tempo é contado da abertura do lote.
  */
 class PrevisaoEspera {
 public:
+    /** Folga mínima de despertar antecipado (em microssegundos) para absorver variação normal entre passos sem ociosidade de GPU. */
+    static constexpr double PISO_MARGEM_DESPERTAR_US=120.0;
+    /** Folga mínima acima do maior tempo recente antes de ceder a vigia user-space para a cerca do driver. */
+    static constexpr double PISO_FOLGA_FIM_US=350.0;
     /** Trecho em que o HOST vigia a marca, contado da abertura do lote. */
     struct Trecho { double inicio_us=0,fim_us=0; };
     /**
      * Calcula o trecho da vigia para um trabalho.
      * @param trabalho assinatura do trabalho
      * @return std::optional<Trecho> trecho, ou vazio enquanto não há medidas bastantes do trabalho e do atraso
-     * @llmdoc Começa no menor tempo recente menos o maior atraso recente do despertar, e termina no maior tempo recente
-     *   mais esse atraso: um lote fora do comum volta à cerca, em vez de gastar CPU.
+     * @llmdoc Começa no menor tempo recente menos a margem de despertar (`max(atrasos_.maior(), 120 us)`), e termina no
+     *   maior tempo recente mais a folga superior: um lote fora do comum volta à cerca, em vez de gastar CPU.
      */
     std::optional<Trecho> prever(uint64_t trabalho) const {
         const auto it=duracoes_.find(trabalho);
         if(it==duracoes_.end() || !it->second.cheia() || !atrasos_.cheia()) return std::nullopt;
-        return Trecho{it->second.menor()-atrasos_.maior(),it->second.maior()+atrasos_.maior()};
+        const double margem=std::max(atrasos_.maior(),PISO_MARGEM_DESPERTAR_US);
+        const double folgaFim=std::max(margem,PISO_FOLGA_FIM_US);
+        return Trecho{std::max(0.0,it->second.menor()-margem),it->second.maior()+folgaFim};
     }
     /** @param trabalho assinatura @param us duração vista @return void */
     void anotar_duracao(uint64_t trabalho,double us) { duracoes_[trabalho].anotar(us); }
+    /**
+     * Recua imediatamente a janela de durações quando a marca da GPU já estava pronta no instante do despertar.
+     * @param trabalho assinatura do trabalho
+     * @param inicio_us instante planejado para o início da vigia
+     * @param acordou_us instante real observado logo após o despertar
+     * @return void
+     * @llmdoc Desce pelo menos `max(3 * margem, 5% de inicio_us)` e limita amostras antigas ao teto observado,
+     *   eliminando o decaimento lento de `~40 us/passo` quando a duração real do lote diminui.
+     */
+    void recuar_apos_atraso(uint64_t trabalho,double inicio_us,double acordou_us) {
+        const double margem=atrasos_.cheia() ? std::max(atrasos_.maior(),PISO_MARGEM_DESPERTAR_US) : PISO_MARGEM_DESPERTAR_US;
+        const double passo=std::max(3.0*margem,inicio_us*0.05);
+        const double novoPiso=std::max(0.0,inicio_us-passo);
+        duracoes_[trabalho].recuar_teto(novoPiso,std::max(novoPiso,acordou_us));
+    }
     /** @param us atraso do despertar em relação à hora pedida @return void */
     void anotar_atraso(double us) noexcept { atrasos_.anotar(us); }
 

@@ -34,6 +34,7 @@ class MontadorTexto:
         self._pendentes: list[int] = []
         self.texto = ""
         self.emitido = 0
+        self.parou = False
 
     def adicionar(self, token: int) -> tuple[str, bool]:
         """Acrescenta um ID gerado em custo O(1) amortizado.
@@ -47,7 +48,9 @@ class MontadorTexto:
         self.ids.append(token)
         self._pendentes.append(token)
         trecho = self.tokenizador.decodificar(self._pendentes)
-        if "\ufffd" in trecho:
+        # Só o último caractere pode depender de bytes da próxima posição. Um delimitador
+        # depois de U+FFFD já torna definitiva a substituição do caractere incompleto.
+        if trecho.endswith("\ufffd"):
             if len(self._pendentes) < 6:
                 return "", False
             novo = self.tokenizador.decodificar(self.ids)
@@ -58,13 +61,18 @@ class MontadorTexto:
         else:
             self.texto += trecho
             self._pendentes.clear()
+        return self._liberar(final=False)
+
+    def _liberar(self, *, final: bool) -> tuple[str, bool]:
+        """Corta na primeira parada, inclusive quando a última posição completa o texto pendente."""
         novo = self.texto
         achados = [i for i in (novo.find(p, self.emitido) for p in self.paradas) if i >= 0]
-        if achados:
-            corte = min(achados)
+        if achados or final:
+            corte = min(achados, default=len(novo))
             delta = novo[self.emitido:corte]
             self.emitido = corte
-            return delta, True
+            self.parou = bool(achados)
+            return delta, self.parou
         retido = 0
         for parada in self.paradas:
             for tamanho in range(min(len(parada) - 1, len(novo) - self.emitido), 0, -1):
@@ -86,6 +94,4 @@ class MontadorTexto:
         if self._pendentes:
             self.texto = self.tokenizador.decodificar(self.ids)
             self._pendentes.clear()
-        delta = self.texto[self.emitido:]
-        self.emitido = len(self.texto)
-        return delta
+        return self._liberar(final=True)[0]

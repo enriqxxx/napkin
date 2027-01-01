@@ -117,7 +117,12 @@ def _classes_unicode_stdlib_re() -> dict[str, str]:
 
 
 def _compilar_split_bpe(padrao_split: str) -> Any:
-    """Compila o pré-tokenizador `Split` usando `regex` (se presente) ou tradução Unicode exata em `re` padrão."""
+    """Compila o pré-tokenizador `Split` usando `regex` (se presente) ou tradução Unicode exata em `re` padrão.
+
+    @param padrao_split Expressão regular `Split` lida de `tokenizer.json`.
+    @return Any Objeto de expressão regular compilado com `.finditer(texto)`.
+    @llmdoc Usa `regex` nativo quando disponível; caso contrário, traduz as classes `\\p{...}` via `_classes_unicode_stdlib_re`.
+    """
     if _mod_regex is not None:
         return _mod_regex.compile(padrao_split)
     cls = _classes_unicode_stdlib_re()
@@ -183,6 +188,7 @@ def _escapar_cabecalho_g15(valor: Any) -> str:
 
     @param valor Valor do cabeçalho (`recipient`, `tool name`, `timestamp`).
     @return str Cabeçalho em linha única sem `<|`.
+    @llmdoc Substitui `\\r` e `\\n` por espaço após `neutralizar_texto_glimmer15`, impedindo injeção de linha em cabeçalhos.
     """
     return neutralizar_texto_glimmer15(valor).replace("\r", " ").replace("\n", " ")
 
@@ -192,6 +198,7 @@ def _escapar_atributo_g15(valor: Any) -> str:
 
     @param valor Nome de função, parâmetro ou ferramenta.
     @return str Texto com `&`, `"`, `'`, `<` e `>` escapados.
+    @llmdoc Aplica `_escapar_cabecalho_g15` antes das entidades XML na mesma ordem do macro `esc_attr`.
     """
     return (
         _escapar_cabecalho_g15(valor)
@@ -211,6 +218,7 @@ def _campo_msg(msg: dict[str, Any], chave_pt: str, chave_en: str, padrao: Any = 
     @param chave_en Nome do campo em inglês.
     @param padrao Valor retornado quando ambos estiverem ausentes.
     @return Any Valor encontrado ou `padrao`.
+    @llmdoc Prioriza `chave_pt` quando presente e não nulo, caindo para `chave_en` ou `padrao`.
     """
     if chave_pt in msg and msg[chave_pt] is not None:
         return msg[chave_pt]
@@ -223,6 +231,7 @@ def _json_jinja(valor: Any) -> str:
 
     @param valor Objeto serializável em JSON.
     @return str Representação JSON com separadores `(", ", ": ")` e Unicode preservado.
+    @llmdoc Mantém `ensure_ascii=False` para paridade caractere por caractere com `jinja2` do checkpoint oficial.
     """
     return json.dumps(valor, ensure_ascii=False)
 
@@ -242,6 +251,7 @@ class TokenizadorGlimmer15:
         @return None
         @throws FileNotFoundError Se `tokenizer.json` não existir.
         @throws ValueError Se o arquivo violar o contrato `202.048` do Muse Glimmer 1.5.
+        @llmdoc Valida os IDs especiais canônicos da ABI do Muse Glimmer 1.5 na abertura e prepara o autômato de especiais.
         """
         caminho = Path(caminho_tokenizador)
         if caminho.is_dir():
@@ -338,14 +348,17 @@ class TokenizadorGlimmer15:
         """Retorna o tamanho total do vocabulário (`202.048`).
 
         @return int `202048`.
+        @llmdoc Soma exata dos `200.000` tokens BPE (`0..199999`) com os `2.048` tokens especiais (`200000..202047`).
         """
         return VOCABULARIO_TOTAL_ESPERADO
 
     @property
     def tokens_parada(self) -> frozenset[int]:
-        """Retorna o conjunto de IDs de parada de geração (`<|end_of_text|>`, `<|eom|>`, `<|eot|>`).
+        """Retorna o conjunto de IDs de parada de turno (`<|end_of_text|>` e `<|eot|>`).
 
-        @return frozenset[int] `{200001, 200007, 200008}`.
+        @return frozenset[int] `{200001, 200008}`.
+        @llmdoc `<|eom|>` (`200007`) fecha apenas mensagens intermediárias (`assistant to=self`, `to=commentary` e
+                chamadas paralelas) dentro do mesmo turno do assistente e nunca deve encerrar a geração.
         """
         return TOKENS_PARADA_GLIMMER15
 
@@ -355,16 +368,32 @@ class TokenizadorGlimmer15:
         @param texto_token Representação literal (ex.: `"<|eot|>"`).
         @return int ID inteiro correspondente.
         @throws KeyError Se não for um token especial registrado.
+        @llmdoc Consulta em `O(1)` a tabela `added_tokens` validada na inicialização.
         """
         if texto_token not in self._especiais_str_para_id:
             raise KeyError(f"Unknown Muse Glimmer 1.5 special token: {texto_token!r}")
         return self._especiais_str_para_id[texto_token]
+
+    def texto_token(self, token: int) -> str:
+        """Retorna o texto individual de um ID de token para eventos `logprobs`.
+
+        @param token ID inteiro devolvido pela cabeça do modelo.
+        @return str Texto UTF-8 do token, string vazia nos tokens especiais (`200000..202047`) ou `"<id:N>"` fora do vocabulário.
+        @llmdoc Mantém o mesmo contrato de `TokenizadorCru.texto_token` para uso direto em `conduzir_sequencia`.
+        """
+        tid = int(token)
+        if tid < 0 or tid >= VOCABULARIO_TOTAL_ESPERADO:
+            return f"<id:{tid}>"
+        if tid >= VOCABULARIO_BPE_ESPERADO:
+            return ""
+        return self.decodificar([tid], pular_especiais=True)
 
     def _bpe_peca(self, peca_unicode: str) -> tuple[int, ...]:
         """Aplica BPE com `ignore_merges = True` sobre uma fatia já convertida para alfabeto `ByteLevel`.
 
         @param peca_unicode String não vazia no alfabeto `ByteLevel`.
         @return tuple[int, ...] Tupla de IDs BPE (`0..199999`).
+        @llmdoc Consulta primeiro o cache LRU e o vocabulário direto (`ignore_merges`), aplicando fusões por menor rank.
         """
         achado = self._cache_bpe.get(peca_unicode)
         if achado is not None:
@@ -417,7 +446,13 @@ class TokenizadorGlimmer15:
         return res
 
     def _guardar_cache(self, chave: str, valor: tuple[int, ...]) -> None:
-        """Insere entrada no cache LRU limitando a `self._cap_cache`."""
+        """Insere entrada no cache LRU limitando a `self._cap_cache`.
+
+        @param chave Peça no alfabeto `ByteLevel`.
+        @param valor Tupla de IDs BPE correspondente.
+        @return None
+        @llmdoc Descarta a entrada menos recentemente usada quando `len(self._cache_bpe)` ultrapassa `self._cap_cache`.
+        """
         self._cache_bpe[chave] = valor
         if len(self._cache_bpe) > self._cap_cache:
             self._cache_bpe.popitem(last=False)
@@ -427,6 +462,7 @@ class TokenizadorGlimmer15:
 
         @param texto Texto UTF-8 arbitrário.
         @return list[int] Lista de IDs BPE (`0..199999`).
+        @llmdoc Garante que nenhuma sequência textual produza IDs `>= 200000`.
         """
         if not texto:
             return []
@@ -456,6 +492,7 @@ class TokenizadorGlimmer15:
         @param ignorar_especiais IDs especiais (ex.: `ID_PATCH`, `ID_VIDEO`) mantidos como texto mesmo com `reconhecer_especiais`.
         @return list[int] Sequência de IDs (`0..202047`).
         @throws TypeError Se `texto` não for `str`.
+        @llmdoc Por padrão (`reconhecer_especiais=False`) todo `<|...|>` é codificado apenas como texto BPE comum.
         """
         if not isinstance(texto, str):
             raise TypeError(f"Expected str in TokenizadorGlimmer15.codificar, got {type(texto).__name__}")
@@ -494,6 +531,7 @@ class TokenizadorGlimmer15:
         @param add_special_tokens Mapeado para `adicionar_bos`.
         @param allowed_special Mapeado para `reconhecer_especiais`.
         @return list[int] Lista de IDs.
+        @llmdoc Mantém assinatura externa compatível com clientes HuggingFace/OpenAI.
         """
         return self.codificar(texto, adicionar_bos=add_special_tokens, reconhecer_especiais=allowed_special)
 
@@ -504,6 +542,7 @@ class TokenizadorGlimmer15:
         @param pular_especiais Quando verdadeiro, omite tokens especiais (`200000..202047`).
         @return str Texto UTF-8 reconstruído (`errors="replace"` apenas em sequências UTF-8 truncadas de streaming).
         @throws ValueError Se algum ID estiver fora de `[0, 202048)`.
+        @llmdoc Acumula bytes contíguos antes da decodificação UTF-8 para não quebrar codepoints multibyte entre tokens.
         """
         c2b = self._c2b
         partes_str: list[str] = []
@@ -536,6 +575,7 @@ class TokenizadorGlimmer15:
         @param ids Sequência de IDs.
         @param skip_special_tokens Mapeado para `pular_especiais`.
         @return str Texto UTF-8.
+        @llmdoc Mantém assinatura externa compatível com clientes HuggingFace/OpenAI.
         """
         return self.decodificar(ids, pular_especiais=skip_special_tokens)
 
@@ -545,7 +585,15 @@ class TokenizadorGlimmer15:
 
     @staticmethod
     def _linha_funcao_ferramenta(nome: str, fn: dict[str, Any], adiada: bool, modo_adiado: str) -> str:
-        """Formata uma linha JSONSchema de função exatamente como `fn_line` em `chat_template.jinja`."""
+        """Formata uma linha JSONSchema de função exatamente como `fn_line` em `chat_template.jinja`.
+
+        @param nome Nome qualificado ou simples da função.
+        @param fn Dicionário da função (`description`, `parameters`).
+        @param adiada Verdadeiro quando o carregamento do esquema completo é adiado (`defer_loading`).
+        @param modo_adiado `"tool_name_and_description"` ou `"tool_name_only"`.
+        @return str Linha precedida por `\\n` com o objeto JSON neutralizado.
+        @llmdoc Injeta `"additionalProperties": false` quando ausente e expande `{}` para esquema de objeto vazio.
+        """
         desc = str(fn.get("description") or "")
         params = fn.get("parameters") if fn.get("parameters") is not None else {}
         if adiada:
@@ -573,7 +621,13 @@ class TokenizadorGlimmer15:
         ferramentas: list[dict[str, Any]],
         modo_adiado: str = "tool_name_and_description",
     ) -> str:
-        """Reproduz o macro `render_tool_defs(tools)` de `chat_template.jinja` caractere por caractere."""
+        """Reproduz o macro `render_tool_defs(tools)` de `chat_template.jinja` caractere por caractere.
+
+        @param ferramentas Lista de ferramentas OpenAI ou namespaces ATEM.
+        @param modo_adiado Modo de renderização de funções adiadas.
+        @return str Bloco completo de instruções, metadados, esquemas e exemplos ATEM.
+        @llmdoc Mantém paridade exata com `chat_template.jinja` para preservar o cache de prefixo e o formato de treino.
+        """
         meta = ""
         fns = ""
         loose = False
@@ -653,7 +707,12 @@ class TokenizadorGlimmer15:
 
     @staticmethod
     def _renderizar_destinatarios_validos(ferramentas: list[dict[str, Any]] | None) -> str:
-        """Reproduz o macro `render_valid_recipients(tools)` de `chat_template.jinja`."""
+        """Reproduz o macro `render_valid_recipients(tools)` de `chat_template.jinja`.
+
+        @param ferramentas Lista opcional de ferramentas declaradas na conversa.
+        @return str Bloco de instruções de destinatários terminado em `# Valid recipients: ...`.
+        @llmdoc Ordena destinatários de ferramentas por codepoint Unicode, idêntico ao filtro `sort(case_sensitive=true)` do Jinja.
+        """
         linhas = [
             "Use the appropriate recipient for each message:\n\n"
             '- "self": private reasoning and tool planning.\n'
@@ -684,7 +743,13 @@ class TokenizadorGlimmer15:
 
     @staticmethod
     def _renderizar_atem(chamada: dict[str, Any]) -> str:
-        """Formata uma chamada de ferramenta em bloco `<atem:function_calls>` conforme `render_atem`."""
+        """Formata uma chamada de ferramenta em bloco `<atem:function_calls>` conforme `render_atem`.
+
+        @param chamada Dicionário da chamada (`function.name` e `function.arguments`, ou equivalentes em português).
+        @return str Bloco `<atem:function_calls>...</atem:function_calls>` formatado.
+        @throws ValueError Se o nome da função estiver ausente ou `arguments` não representar um objeto JSON (`dict`).
+        @llmdoc Serializa booleanos (`true`/`false`), `null`, coleções JSON e escalares sem remover espaços de strings.
+        """
         fn = chamada.get("function") if isinstance(chamada.get("function"), dict) else chamada
         nome = fn.get("name") or fn.get("nome")
         if not isinstance(nome, str) or not nome:
@@ -723,6 +788,8 @@ class TokenizadorGlimmer15:
         @param tokens_por_midia Lista opcional com a quantidade de patches `<|patch|>`/`<|video|>` de cada mídia em ordem.
         @param cursor_midia Contador mutável `[idx]` compartilhado ao longo da conversa.
         @return list[tuple[str, Any]] Lista de segmentos seguros.
+        @throws ValueError Se `conteudo` ou algum bloco multimodal tiver tipo inválido ou exceder `tokens_por_midia`.
+        @llmdoc Neutraliza `<|`, `<image>` e `<video>` em todo segmento textual antes da tokenização.
         """
         if conteudo is None:
             return []
@@ -774,7 +841,7 @@ class TokenizadorGlimmer15:
         *,
         ferramentas: list[dict[str, Any]] | None = None,
         adicionar_prompt_geracao: bool = True,
-        esforco_raciocinio: str = "xhigh",
+        esforco_raciocinio: str | None = "xhigh",
         data_corte: str = "2026-02-28",
         data_atual: str | None = None,
         formato_resposta: dict[str, Any] | None = None,
@@ -783,13 +850,29 @@ class TokenizadorGlimmer15:
     ) -> list[tuple[str, Any]]:
         """Gera a sequência exata de eventos estruturais (`("esp", id)` / `("txt", str)`) da conversa.
 
+        @param mensagens Lista de mensagens da conversa.
+        @param ferramentas Lista opcional de ferramentas ou namespaces ATEM.
+        @param adicionar_prompt_geracao Quando verdadeiro, acrescenta `<|start|>assistant` ao final.
+        @param esforco_raciocinio `"low"` (`8`), `"medium"` (`32`), `"high"` (`256`) ou `"xhigh"` (`512`); `None` ou `""`
+               assumem `"xhigh"` exatamente como `reasoning_effort | default('xhigh', true)` no `chat_template.jinja`.
+        @param data_corte Data de corte do conhecimento (`"2026-02-28"`).
+        @param data_atual Data atual opcional (`"YYYY-MM-DD"`).
+        @param formato_resposta Esquema JSON opcional (`response_format`).
+        @param modo_adiado Modo de renderização de ferramentas com `defer_loading`.
+        @param tokens_por_midia Lista opcional com a contagem de tokens visuais por mídia anexada.
+        @return list[tuple[str, Any]] Sequência de pares `("esp", token_id)` e `("txt", texto_neutralizado)`.
+        @throws ValueError Se `esforco_raciocinio`, papéis, mensagens `tool` ou contagens de mídia violarem o template oficial.
         @llmdoc Separar tokens estruturais (`("esp", id)`) de texto livre (`("txt", str)`) garante matematicamente que
                 `codificar_conversa` NUNCA emite IDs `>= 200000` a partir de texto de usuário/sistema/ferramenta, enquanto
-                `formatar_conversa` produz a string exata do `chat_template.jinja`.
+                `formatar_conversa` produz a string exata do `chat_template.jinja`. O template oficial do Muse Glimmer 1.5
+                aceita exclusivamente `low`/`medium`/`high`/`xhigh` (não possui nível `none`/`off` nem pré-fecha `to=self`);
+                quando o chamador desliga o pensamento na API (`enable_thinking=False`), o adaptador reduz o esforço para
+                `"low"` (`Reasoning strength: 8.`).
         """
-        if not isinstance(esforco_raciocinio, str) or esforco_raciocinio not in MAPA_ESFORCO_RACIOCINIO:
+        esforco_efetivo = "xhigh" if (esforco_raciocinio is None or esforco_raciocinio == "") else esforco_raciocinio
+        if not isinstance(esforco_efetivo, str) or esforco_efetivo not in MAPA_ESFORCO_RACIOCINIO:
             raise ValueError(
-                f"Unsupported reasoning_effort: {esforco_raciocinio!r}. Expected one of: low, medium, high, xhigh."
+                f"Unsupported reasoning_effort: {esforco_efetivo}. Expected one of: low, medium, high, xhigh."
             )
 
         cursor_midia = [0]
@@ -893,7 +976,7 @@ class TokenizadorGlimmer15:
                 f"schema: {esquema_txt}"
             )
         if "reasoning strength:" not in (instrucoes or "").lower():
-            partes_depois_inst.append(f"Reasoning strength: {MAPA_ESFORCO_RACIOCINIO[esforco_raciocinio]}.")
+            partes_depois_inst.append(f"Reasoning strength: {MAPA_ESFORCO_RACIOCINIO[esforco_efetivo]}.")
         partes_depois_inst.append(self._renderizar_destinatarios_validos(ferramentas).strip())
 
         eventos.extend([("esp", ID_START), ("txt", "system"), ("esp", ID_MESSAGE)])
@@ -911,16 +994,6 @@ class TokenizadorGlimmer15:
 
         # Mapa auxiliar tool_call_id -> function.name para mensagens `tool` sem `name` explícito.
         mapa_id_chamada: dict[str, str] = {}
-        for m in msgs_norm:
-            tcs = _campo_msg(m, "chamadas", "tool_calls")
-            if isinstance(tcs, list):
-                for tc in tcs:
-                    if isinstance(tc, dict):
-                        tcid = tc.get("id") or tc.get("id_chamada")
-                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
-                        fn_nome = fn.get("name") or fn.get("nome")
-                        if isinstance(tcid, str) and isinstance(fn_nome, str) and fn_nome:
-                            mapa_id_chamada[tcid] = fn_nome
 
         for i, m in enumerate(resto):
             papel = m["_role"]
@@ -954,7 +1027,11 @@ class TokenizadorGlimmer15:
                 tname = m.get("name") or m.get("nome")
                 if not tname:
                     tcid = _campo_msg(m, "id_chamada", "tool_call_id")
-                    tname = mapa_id_chamada.get(str(tcid), str(tcid) if tcid else "")
+                    if tcid is not None:
+                        tcid_txt = str(tcid)
+                        tname = mapa_id_chamada.get(tcid_txt, tcid_txt if tcid else "")
+                    else:
+                        tname = ""
                 if not tname:
                     raise ValueError("tool message has no name and no matching tool_call_id")
                 eventos.extend([
@@ -970,7 +1047,13 @@ class TokenizadorGlimmer15:
                 )
                 eventos.extend([("txt", "\n</tool_output>"), ("esp", ID_EOT)])
             elif papel == "assistant":
-                raciocinio = _campo_msg(m, "raciocinio", "reasoning_content") or m.get("reasoning")
+                # Os IDs de chamadas só são únicos na mensagem que abriu o lote.
+                mapa_id_chamada.clear()
+                raciocinio = (
+                    _campo_msg(m, "raciocinio", "reasoning_content")
+                    or m.get("reasoning")
+                    or m.get("thinking")
+                )
                 if raciocinio:
                     eventos.extend([
                         ("esp", ID_START),
@@ -993,6 +1076,9 @@ class TokenizadorGlimmer15:
                         fn_nome = fn.get("name") or fn.get("nome")
                         if not isinstance(fn_nome, str) or not fn_nome:
                             raise ValueError("Assistant tool_call is missing function.name")
+                        tcid = tc.get('id') or tc.get('id_chamada')
+                        if isinstance(tcid, str) and tcid:
+                            mapa_id_chamada[tcid] = fn_nome
                         eventos.extend([
                             ("esp", ID_START),
                             ("txt", f"assistant to={_escapar_cabecalho_g15(fn_nome)}"),
@@ -1034,7 +1120,7 @@ class TokenizadorGlimmer15:
         *,
         ferramentas: list[dict[str, Any]] | None = None,
         adicionar_prompt_geracao: bool = True,
-        esforco_raciocinio: str = "xhigh",
+        esforco_raciocinio: str | None = "xhigh",
         data_corte: str = "2026-02-28",
         data_atual: str | None = None,
         formato_resposta: dict[str, Any] | None = None,
@@ -1045,12 +1131,14 @@ class TokenizadorGlimmer15:
         @param mensagens Lista de mensagens OpenAI ou internas do NAPKIN.
         @param ferramentas Lista opcional de ferramentas OpenAI ou namespaces ATEM.
         @param adicionar_prompt_geracao Quando verdadeiro, termina com `<|start|>assistant`.
-        @param esforco_raciocinio `"low"`, `"medium"`, `"high"` ou `"xhigh"` (padrão).
+        @param esforco_raciocinio `"low"`, `"medium"`, `"high"` ou `"xhigh"` (padrão; `None`/`""` assumem `"xhigh"`).
         @param data_corte Data de corte do conhecimento (`"2026-02-28"`).
         @param data_atual Data atual opcional (`"YYYY-MM-DD"`).
         @param formato_resposta Esquema opcional `{"type": "json_schema", "json_schema": {"schema": ...}}`.
         @param tokens_por_midia Quantidade opcional de tokens `<|patch|>`/`<|video|>` por mídia anexada.
         @return str Prompt completo renderizado.
+        @throws ValueError Se algum parâmetro ou mensagem violar o contrato do `chat_template.jinja`.
+        @llmdoc Materializa os eventos de `_montar_eventos_conversa` usando as strings literais dos tokens especiais.
         """
         eventos = self._montar_eventos_conversa(
             mensagens,
@@ -1076,7 +1164,7 @@ class TokenizadorGlimmer15:
         *,
         ferramentas: list[dict[str, Any]] | None = None,
         adicionar_prompt_geracao: bool = True,
-        esforco_raciocinio: str = "xhigh",
+        esforco_raciocinio: str | None = "xhigh",
         data_corte: str = "2026-02-28",
         data_atual: str | None = None,
         formato_resposta: dict[str, Any] | None = None,
@@ -1087,12 +1175,14 @@ class TokenizadorGlimmer15:
         @param mensagens Lista de mensagens OpenAI ou internas do NAPKIN.
         @param ferramentas Lista opcional de ferramentas OpenAI ou namespaces ATEM.
         @param adicionar_prompt_geracao Quando verdadeiro, termina com `[ID_START, ...'assistant']`.
-        @param esforco_raciocinio `"low"`, `"medium"`, `"high"` ou `"xhigh"`.
+        @param esforco_raciocinio `"low"`, `"medium"`, `"high"` ou `"xhigh"` (`None`/`""` assumem `"xhigh"`).
         @param data_corte Data de corte (`"2026-02-28"`).
         @param data_atual Data atual opcional (`"YYYY-MM-DD"`).
         @param formato_resposta Esquema JSON opcional.
         @param tokens_por_midia Lista opcional de comprimentos `<|patch|>`/`<|video|>` por mídia.
         @return list[int] Sequência completa de IDs pronta para `ExecutorGlimmer15HIP`.
+        @throws ValueError Se algum parâmetro ou mensagem violar o contrato do `chat_template.jinja`.
+        @llmdoc Concatena segmentos adjacentes de texto puro antes de `_codificar_texto_puro` para respeitar fronteiras BPE.
         """
         eventos = self._montar_eventos_conversa(
             mensagens,
@@ -1122,12 +1212,16 @@ class TokenizadorGlimmer15:
         return ids
 
 
-_RE_ATEM_BLOCO = re.compile(
-    r"<atem:function_calls>\s*<atem:invoke\s+name=\"([^\"]+)\">\s*(.*?)</atem:invoke>\s*</atem:function_calls>",
+_RE_ATEM_BLOCO_EXTERNO = re.compile(
+    r"<atem:function_calls>\s*(.*?)\s*</atem:function_calls>",
+    re.DOTALL,
+)
+_RE_ATEM_INVOKE = re.compile(
+    r"<atem:invoke\b[^>]*?\bname=\"([^\"]+)\"[^>]*?>\s*(.*?)</atem:invoke>(?=\s*(?:<atem:invoke\b|\Z))",
     re.DOTALL,
 )
 _RE_ATEM_PARAM = re.compile(
-    r"<atem:parameter\s+name=\"([^\"]+)\">(.*?)</atem:parameter>",
+    r"<atem:parameter\b[^>]*?\bname=\"([^\"]+)\"[^>]*?>(.*?)</atem:parameter>(?=\s*(?:<atem:parameter\b|\Z))",
     re.DOTALL,
 )
 
@@ -1136,7 +1230,10 @@ def preparar_ferramentas_glimmer15(pedido: dict[str, Any]):
     """Valida ferramentas/histórico via `prepare_tools(..., format_='qwen')` e ajusta `prefix` nativo ATEM do Glimmer 1.5.
 
     @param pedido Dicionário da requisição HTTP.
-    @return PreparedTools com `prefix` no formato `<|start|>assistant to=<nome><|message|><atem:function_calls>...`.
+    @return PreparedTools com `prefix` no formato ` to=<nome><|message|><atem:function_calls>...` ou ` to=`.
+    @throws ValueError Se a lista `tools` ou `tool_choice` for inválida.
+    @llmdoc Para escolha específica (`required_name`), força o cabeçalho do destinatário e a abertura `<atem:invoke>`;
+            para `tool_choice="required"` genérico, abre ` to=` após `<|start|>assistant`.
     """
     from dataclasses import replace
     from llm_http_server.tools import prepare_tools
@@ -1152,27 +1249,28 @@ def preparar_ferramentas_glimmer15(pedido: dict[str, Any]):
             f'<atem:invoke name="{nome_atr}">\n'
         )
         return replace(prep, prefix=novo_prefixo)
-    # `tool_choice="required"` sem função específica: força abertura de invocação ATEM após `<|message|>`.
+    # `tool_choice="required"` sem função específica: força abertura de destinatário após `<|start|>assistant`.
     return replace(prep, prefix=" to=")
 
 
-def _decodificar_bloco_atem_glimmer15(
-    texto_corpo: str,
-    destinatario: str,
+def _decodificar_argumentos_atem_glimmer15(
+    corpo_params: str,
+    nome_fn: str,
     schemas: dict[str, Any],
-) -> tuple[str, dict[str, Any]] | None:
-    """Extrai `(nome, argumentos)` de uma mensagem `<atem:function_calls>` do Muse Glimmer 1.5."""
-    from html import unescape
-    from llm_http_server.tools import ParseError, convert_value
+) -> dict[str, Any] | None:
+    """Extrai e converte os parâmetros `<atem:parameter>` de um único bloco `<atem:invoke>` do Muse Glimmer 1.5.
 
-    m_inv = _RE_ATEM_BLOCO.search(texto_corpo)
-    if m_inv is None:
-        return None
-    nome = unescape(m_inv.group(1)).strip() or destinatario.strip()
-    if not nome:
-        return None
-    corpo_params = m_inv.group(2)
-    esquema_fn = (schemas or {}).get(nome) if isinstance(schemas, dict) else None
+    @param corpo_params Trecho interno entre `<atem:invoke ...>` e `</atem:invoke>`.
+    @param nome_fn Nome da função invocada.
+    @param schemas Mapa `nome -> JSON Schema` das ferramentas do pedido.
+    @return dict[str, Any] | None Dicionário de argumentos convertidos, ou `None` se houver texto espúrio fora das tags.
+    @llmdoc Respeita `strip: false` de `response_template` em `tokenizer_config.json` (espaços em strings preservados) e
+            rejeita floats não finitos (`NaN`/`Infinity`) na inferência JSON sem esquema.
+    """
+    from html import unescape
+    from llm_http_server.tools import ParseError, _defect, convert_value
+
+    esquema_fn = (schemas or {}).get(nome_fn) if isinstance(schemas, dict) else None
     props = esquema_fn.get("properties", {}) if isinstance(esquema_fn, dict) else {}
     argumentos: dict[str, Any] = {}
     pos = 0
@@ -1195,50 +1293,307 @@ def _decodificar_bloco_atem_glimmer15(
             ):
                 try:
                     val_json = json.loads(texto_limpo)
-                    argumentos[chave] = val_json
+                    if _defect(val_json, levels_above=1) is None:
+                        argumentos[chave] = val_json
+                    else:
+                        argumentos[chave] = bruto
                 except Exception:
                     argumentos[chave] = bruto
             else:
                 argumentos[chave] = bruto
     if corpo_params[pos:].strip():
         return None
-    return nome, argumentos
+    return argumentos
 
 
-def traduzir_eventos_glimmer15(eventos, preparo):
+def _decodificar_blocos_atem_glimmer15(
+    texto_corpo: str,
+    destinatario: str,
+    schemas: dict[str, Any],
+) -> tuple[str, list[tuple[str, dict[str, Any]]], str] | None:
+    """Extrai todas as invocações `<atem:invoke>` de um ou mais blocos `<atem:function_calls>` de uma mensagem.
+
+    @param texto_corpo Corpo completo da mensagem do assistente.
+    @param destinatario Destinatário declarado no cabeçalho (`to=<dest>`).
+    @param schemas Mapa `nome -> JSON Schema` das ferramentas do pedido.
+    @return tuple[str, list[tuple[str, dict[str, Any]]], str] | None `(texto_antes, chamadas, texto_depois)`, ou `None`
+            quando o bloco ATEM estiver incompleto ou malformado.
+    @llmdoc Compatível com `repeats: true` do `response_template` oficial em `tokenizer_config.json` e preserva eventual
+            prosa anterior ao primeiro `<atem:function_calls>` para invariância entre streaming token a token e em lote.
+    """
+    from html import unescape
+
+    blocos = list(_RE_ATEM_BLOCO_EXTERNO.finditer(texto_corpo))
+    if not blocos:
+        return None
+    texto_antes = texto_corpo[:blocos[0].start()]
+    texto_depois = texto_corpo[blocos[-1].end():]
+    if texto_depois.strip():
+        return None
+    chamadas: list[tuple[str, dict[str, Any]]] = []
+    for idx_b, m_bloco in enumerate(blocos):
+        if idx_b > 0 and texto_corpo[blocos[idx_b - 1].end():m_bloco.start()].strip():
+            return None
+        corpo_bloco = m_bloco.group(1)
+        invokes = list(_RE_ATEM_INVOKE.finditer(corpo_bloco))
+        if not invokes:
+            return None
+        pos_inv = 0
+        for m_inv in invokes:
+            if corpo_bloco[pos_inv:m_inv.start()].strip():
+                return None
+            pos_inv = m_inv.end()
+            nome = unescape(m_inv.group(1)).strip() or destinatario.strip()
+            if not nome:
+                return None
+            argumentos = _decodificar_argumentos_atem_glimmer15(m_inv.group(2), nome, schemas)
+            if argumentos is None:
+                return None
+            chamadas.append((nome, argumentos))
+        if corpo_bloco[pos_inv:].strip():
+            return None
+    return texto_antes, chamadas, texto_depois
+
+
+def _decodificar_bloco_atem_glimmer15(
+    texto_corpo: str,
+    destinatario: str,
+    schemas: dict[str, Any],
+) -> tuple[str, dict[str, Any]] | None:
+    """Extrai `(nome, argumentos)` de uma mensagem com uma única invocação `<atem:function_calls>`.
+
+    @param texto_corpo Corpo da mensagem do assistente.
+    @param destinatario Destinatário do cabeçalho (`to=<dest>`).
+    @param schemas Mapa `nome -> JSON Schema` das ferramentas do pedido.
+    @return tuple[str, dict[str, Any]] | None `(nome, argumentos)` quando houver invocação única válida, ou `None`.
+    @llmdoc Mantido como atalho unitário sobre `_decodificar_blocos_atem_glimmer15`.
+    """
+    extraido = _decodificar_blocos_atem_glimmer15(texto_corpo, destinatario, schemas)
+    if extraido is None or len(extraido[1]) != 1:
+        return None
+    return extraido[1][0]
+
+
+def destinatario_glimmer15(cab_bruto: str) -> str:
+    """Interpreta o cabeçalho da mesma forma no controle de orçamento e no fluxo de saída."""
+    cab = cab_bruto.strip()
+    while cab.startswith(('<|start|>', '<|begin_of_text|>', '<|finetune_right_pad|>')):
+        cab = cab.split('>', 1)[1].strip()
+    if cab == 'assistant' or cab.startswith(('assistant ', 'assistant\t', 'assistant\n', 'assistant\r')):
+        cab = cab[len('assistant'):].strip()
+    if cab.startswith('to='):
+        return cab[3:].strip() or 'user'
+    return cab or 'user'
+
+
+def traduzir_eventos_glimmer15(eventos, preparo, *, validar_abertura_privada=None, fronteiras=None):
     """Converte o fluxo bruto de eventos do Muse Glimmer 1.5 (`to=self` / `to=commentary` / `to=user` / `<atem:...>`)
     em eventos estruturados `thinking`, `text` e `tool_call` compatíveis com `llm_http_server.tools.parse_events`.
 
     @param eventos Iterador de eventos de `conduzir_sequencia` (`decodificar` com tokens especiais preservados).
+    @param fronteiras fila de posições e comprimentos a consumir dos IDs EOM e START do motor real.
+    @param validar_abertura_privada com orçamento, confere o fim do cabeçalho na posição do fluxo gerado, sem prefixo.
     @param preparo `PreparedTools` devolvido por `preparar_ferramentas_glimmer15`.
     @return Iterator[dict] Eventos prontos para `parse_events(..., open_thinking=False, format_='qwen')`.
+    @llmdoc Trata todas as transições de canais do protocolo oficial do Muse Glimmer 1.5:
+            - `assistant to=self<|message|>...<|eom|>`: streaming incremental em `thinking` (descartando blocos `to=self`
+              vazios ou compostos apenas de espaço/quebra de linha);
+            - `assistant to=commentary<|message|>...<|eom|>` e `assistant to=user<|message|>...<|eot|>` (bem como
+              `assistant<|message|>...<|eot|>` sem `to=` explícito ou quando `thinking` está desligado/ausente): streaming
+              incremental em `text`, separando mensagens consecutivas do mesmo canal no mesmo turno sem colar palavras
+              e preservando exemplos `<atem:function_calls>` em pedidos sem `tools` ou seguidos de explicação em prosa;
+            - `assistant to=<ferramenta><|message|><atem:function_calls>...`: emissão de `tool_call` estruturado sem
+              vazar prefixos forçados nem fragmentos ATEM malformados/truncados sob política estrita;
+            - fronteiras de controle `<|eom|>`, `<|eot|>`, `<|end_of_text|>` e `<|start|>` tanto no cabeçalho (cabeçalho
+              abortado sem `<|message|>`) quanto no corpo (transição sem `<|eom|>` ou com `ignore_eos`), preservando a
+              ordem dos eventos `logprobs`, `phase` e `end`.
     """
+    from llm_http_server.tools import perfil_ferramentas, politicas_ferramentas
+
     TAG_MSG = "<|message|>"
     TAG_EOM = "<|eom|>"
     TAG_EOT = "<|eot|>"
     TAG_EOS = "<|end_of_text|>"
     TAG_START = "<|start|>"
+    TAG_BOS = "<|begin_of_text|>"
+    TAG_PAD = "<|finetune_right_pad|>"
     MARCAS_FIM = (TAG_EOM, TAG_EOT, TAG_EOS)
 
+    schemas = getattr(preparo, "schemas", {}) or {}
+    tem_ferramentas = bool(schemas)
     estado = "cabecalho"
     destinatario = ""
     buf = ""
+    prefixo_corpo_injetado = ""
     if getattr(preparo, "prefix", ""):
         buf = str(preparo.prefix)
+        idx_pref_msg = buf.find(TAG_MSG)
+        if idx_pref_msg >= 0:
+            prefixo_corpo_injetado = buf[idx_pref_msg + len(TAG_MSG):]
+    primeira_msg_com_prefixo = bool(prefixo_corpo_injetado)
+    caracteres_gerados = 0
+
+    self_viu_conteudo = False
+    canal_emitiu_atual = False
+    canal_viu_prosa_atual = False
+    ultimo_char_canal = {"thinking": "", "text": ""}
+    fechou_bloco_canal = {"thinking": False, "text": False}
 
     def _emitir_delta_seguro(canal: str, trecho: str):
-        if trecho:
-            yield {"type": canal, "delta": trecho}
+        """Emite evento incremental `thinking` ou `text`, inserindo separador entre blocos consecutivos sem espaço.
 
-    def _fechar_mensagem_ferramenta(corpo_msg: str, dest: str):
-        extraido = _decodificar_bloco_atem_glimmer15(corpo_msg, dest, getattr(preparo, "schemas", {}) or {})
+        @param canal Nome do canal de saída (`"thinking"` ou `"text"`).
+        @param trecho Texto incremental a emitir.
+        @return Iterator[dict] Zero ou um evento `{"type": canal, "delta": ...}`.
+        @llmdoc Evita colar palavras quando duas mensagens consecutivas do mesmo canal fecham e reabrem sem espaço.
+        """
+        nonlocal canal_emitiu_atual, canal_viu_prosa_atual
+        if not trecho:
+            return
+        if fechou_bloco_canal[canal]:
+            fechou_bloco_canal[canal] = False
+            ult = ultimo_char_canal[canal]
+            if ult and not ult.isspace() and not trecho[0].isspace():
+                trecho = "\n\n" + trecho
+        ultimo_char_canal[canal] = trecho[-1]
+        canal_emitiu_atual = True
+        if canal == "text" and trecho.strip():
+            canal_viu_prosa_atual = True
+        yield {"type": canal, "delta": trecho}
+
+    def _eh_cabecalho_truncado(texto: str) -> bool:
+        """Indica se `texto` parece apenas um prefixo incompleto de cabeçalho `<|start|>assistant to=...<|message|>`.
+
+        @param texto Conteúdo pendente no estado `"cabecalho"`.
+        @return bool Verdadeiro quando `texto` é vazio ou prefixo estrutural de cabeçalho truncado.
+        @llmdoc Impede vazar fragmentos de controle como texto visível quando a geração corta antes de `<|message|>`.
+        """
+        s = texto.strip()
+        if not s:
+            return True
+        if s.endswith("<") or "<|" in s:
+            if TAG_START.startswith(s):
+                return True
+            if s.startswith(TAG_START):
+                resto = s[len(TAG_START):].lstrip()
+                if not resto or "assistant".startswith(resto):
+                    return True
+                if resto == "assistant" or resto.startswith(("assistant ", "assistant\t", "assistant\n", "assistant\r")):
+                    resto = resto[len("assistant"):].lstrip()
+                if not resto or "to=".startswith(resto):
+                    return True
+                if resto.startswith("to=") and not any(ch.isspace() for ch in resto[3:].strip()):
+                    return True
+            idx_lt = s.rfind("<")
+            if idx_lt >= 0 and (
+                TAG_MSG.startswith(s[idx_lt:])
+                or TAG_START.startswith(s[idx_lt:])
+                or any(m.startswith(s[idx_lt:]) for m in MARCAS_FIM)
+            ):
+                antes = s[:idx_lt].strip()
+                if not antes or _eh_cabecalho_truncado(antes):
+                    return True
+            return False
+        if "to=".startswith(s):
+            return True
+        if s.startswith("to="):
+            rec = s[3:].strip()
+            return not any(ch.isspace() for ch in rec)
+        return False
+
+    def _fechar_mensagem_ferramenta(corpo_msg: str, dest: str, *, foi_prefixo: bool, truncado: bool):
+        """Finaliza uma mensagem candidata a chamada ATEM respeitando `schemas` e a política de ferramentas ativa.
+
+        @param corpo_msg Corpo acumulado da mensagem desde `<|message|>` (ou após os deltas já transmitidos).
+        @param dest Destinatário normalizado do cabeçalho (`to=<dest>`).
+        @param foi_prefixo Verdadeiro quando o início do corpo veio de `preparo.prefix` (`tool_choice` forçado).
+        @param truncado Verdadeiro quando a sequência encerrou em `max_tokens`.
+        @return Iterator[dict] Eventos `text` e/ou `tool_call` compatíveis com `llm_http_server.tools.parse_events`.
+        @llmdoc Sem `schemas` (`not tem_ferramentas`), canais visíveis (`user`/`commentary`) nunca chegam aqui, e canais
+                alucinados `to=<ferramenta>` emitem `tool_call` para `_calls_without_tools` registrar `disallowed_function`
+                (falhando alto em `strict` ou caindo para texto em `compat`/`recover` quando não há bloco ATEM). Com
+                `schemas` presente, se `_decodificar_blocos_atem_glimmer15` retornar `None` em `user`/`commentary` (ex.:
+                `<atem:function_calls>...` seguido de explicação em prosa ou malformado), preserva o texto em `recover`
+                quando há prosa fora do bloco e, em `strict`, sinaliza o defeito a `parse_events` sem descartar prosa
+                adjacente em silêncio.
+        """
+        canal_visivel = dest in ("user", "commentary", "")
+        extraido = _decodificar_blocos_atem_glimmer15(corpo_msg, dest, schemas)
         if extraido is not None:
-            nome_fn, args_fn = extraido
-            yield {"type": "tool_call", "name": nome_fn, "arguments": args_fn}
-        elif corpo_msg:
-            yield {"type": "text", "delta": corpo_msg}
+            texto_antes, chamadas, _ = extraido
+            if canal_visivel and texto_antes.strip():
+                yield from _emitir_delta_seguro("text", texto_antes)
+            for nome_fn, args_fn in chamadas:
+                yield {"type": "tool_call", "name": nome_fn, "arguments": args_fn}
+            return
+
+        corpo_restante = corpo_msg
+        if foi_prefixo and prefixo_corpo_injetado and corpo_restante.startswith(prefixo_corpo_injetado):
+            corpo_restante = corpo_restante[len(prefixo_corpo_injetado):]
+
+        perfil, _ = perfil_ferramentas()
+        validar, falhar = politicas_ferramentas()
+
+        if not tem_ferramentas:
+            if validar or falhar:
+                if perfil == "strict" or "<atem:" in corpo_msg or not corpo_restante.strip():
+                    yield {"type": "tool_call", "name": dest or "", "arguments": {}}
+                    return
+            if corpo_restante:
+                yield from _emitir_delta_seguro("text", corpo_restante)
+            return
+
+        if canal_visivel and not foi_prefixo:
+            if not (validar or falhar):
+                if corpo_restante:
+                    yield from _emitir_delta_seguro("text", corpo_restante)
+                return
+            idx_ini = corpo_restante.find("<atem:function_calls>")
+            if idx_ini < 0:
+                idx_ini = corpo_restante.find("<atem:")
+            antes_atem = corpo_restante[:idx_ini] if idx_ini >= 0 else ""
+            fecho_tag = "</atem:function_calls>"
+            idx_fecho = corpo_restante.rfind(fecho_tag) if idx_ini >= 0 else -1
+            depois_atem = (
+                corpo_restante[idx_fecho + len(fecho_tag):]
+                if (idx_ini >= 0 and idx_fecho >= idx_ini)
+                else ""
+            )
+            tem_prosa_fora = bool(canal_viu_prosa_atual or antes_atem.strip() or depois_atem.strip())
+            eh_estrito_sem_recuperacao = falhar and perfil != "recover"
+            if not eh_estrito_sem_recuperacao:
+                if tem_prosa_fora:
+                    if corpo_restante:
+                        yield from _emitir_delta_seguro("text", corpo_restante)
+                    return
+                if not truncado:
+                    yield {"type": "tool_call", "name": "", "arguments": {}}
+                return
+            if antes_atem:
+                yield from _emitir_delta_seguro("text", antes_atem)
+            if not truncado:
+                yield {"type": "tool_call", "name": "", "arguments": {}}
+            if depois_atem:
+                yield from _emitir_delta_seguro("text", depois_atem)
+            return
+
+        parece_chamada = ("<atem:" in corpo_msg) or foi_prefixo or (dest in schemas) or not canal_visivel
+        if parece_chamada and (validar or falhar):
+            if not truncado:
+                yield {"type": "tool_call", "name": "", "arguments": {}}
+            return
+        if corpo_restante:
+            yield from _emitir_delta_seguro("text", corpo_restante)
 
     def _maior_sufixo_prefixo(texto: str, marcas: tuple[str, ...]) -> int:
+        """Calcula quantos caracteres no sufixo de `texto` formam prefixo parcial de alguma entrada em `marcas`.
+
+        @param texto Buffer atual ainda não emitido.
+        @param marcas Tupla de marcadores estruturais que não podem ser partidos no streaming.
+        @return int Comprimento do maior sufixo retido (`0` quando nenhum marcador começa no fim de `texto`).
+        @llmdoc Garante que marcadores como `<|eom|>`, `<|eot|>`, `<|start|>` e `<atem:function_calls>` sejam detectados
+                inteiros mesmo quando chegam fragmentados token a token.
+        """
         melhor = 0
         for marca in marcas:
             max_k = min(len(texto), len(marca) - 1)
@@ -1248,102 +1603,193 @@ def traduzir_eventos_glimmer15(eventos, preparo):
                     break
         return melhor
 
+    def _primeira_marca_corpo(texto: str) -> tuple[int, int]:
+        """Localiza a primeira marca de fechamento ou transição de mensagem dentro de `texto`.
+
+        @param texto Buffer atual do corpo da mensagem.
+        @return tuple[int, int] `(posicao, bytes_consumidos)`, ou `(-1, 0)` se nenhuma marca estiver presente.
+        @llmdoc Consome `<|eom|>`, `<|eot|>` e `<|end_of_text|>`, mas preserva `<|start|>` (`consumir=0`) para o próximo
+                ciclo de cabeçalho.
+        """
+        if fronteiras is not None:
+            inicio = caracteres_gerados - len(texto)
+            while fronteiras and fronteiras[0][0] < inicio:
+                fronteiras.popleft()
+            if fronteiras:
+                pos, consumir = fronteiras[0]
+                if pos + (consumir or len(TAG_START)) <= caracteres_gerados:
+                    return pos - inicio, consumir
+            return -1, 0
+        pos_melhor = -1
+        consumir = 0
+        for m_fim in MARCAS_FIM:
+            idx_f = texto.find(m_fim)
+            if idx_f >= 0 and (pos_melhor < 0 or idx_f < pos_melhor):
+                pos_melhor = idx_f
+                consumir = len(m_fim)
+        idx_st = texto.find(TAG_START)
+        if idx_st >= 0 and (pos_melhor < 0 or idx_st < pos_melhor):
+            pos_melhor = idx_st
+            consumir = 0
+        return pos_melhor, consumir
+
     try:
         for ev in eventos:
             if ev.get("type") != "text":
                 if ev.get("type") == "end":
-                    # Descarrega qualquer resto pendente antes do evento `end`
+                    truncado = ev.get("reason") == "max_tokens"
+                    # Descarrega qualquer resto pendente antes do evento `end`.
                     if estado == "corpo" and buf:
-                        for m_fim in MARCAS_FIM:
-                            idx_f = buf.find(m_fim)
-                            if idx_f >= 0:
-                                buf = buf[:idx_f]
+                        if fronteiras is None:
+                            for m_fim in (*MARCAS_FIM, TAG_START):
+                                idx_f = buf.find(m_fim)
+                                if idx_f >= 0:
+                                    buf = buf[:idx_f]
+                        eh_msg_tool_fim = (destinatario != "self") and (
+                            destinatario not in ("user", "commentary", "")
+                            or primeira_msg_com_prefixo
+                            or (tem_ferramentas and "<atem:function_calls>" in buf)
+                        )
                         if destinatario == "self":
-                            yield from _emitir_delta_seguro("thinking", buf)
-                        elif destinatario in ("user", "commentary", ""):
-                            if "<atem:function_calls>" in buf:
-                                yield from _fechar_mensagem_ferramenta(buf, destinatario)
-                            else:
-                                yield from _emitir_delta_seguro("text", buf)
+                            if self_viu_conteudo or buf.strip():
+                                yield from _emitir_delta_seguro("thinking", buf)
+                        elif eh_msg_tool_fim:
+                            yield from _fechar_mensagem_ferramenta(
+                                buf,
+                                destinatario,
+                                foi_prefixo=primeira_msg_com_prefixo,
+                                truncado=truncado,
+                            )
                         else:
-                            yield from _fechar_mensagem_ferramenta(buf, destinatario)
+                            yield from _emitir_delta_seguro("text", buf)
+                        primeira_msg_com_prefixo = False
                         buf = ""
                     elif estado == "cabecalho" and buf:
-                        # Caso o modelo tenha respondido texto direto sem envelope `<|message|>`
+                        # Caso o modelo tenha respondido texto direto sem envelope `<|message|>`.
                         limpo = buf
-                        for m_esp in (*MARCAS_FIM, TAG_START):
+                        for m_esp in (*MARCAS_FIM, TAG_BOS, TAG_PAD):
                             limpo = limpo.replace(m_esp, "")
-                        if limpo and not limpo.lstrip().startswith(("to=", "assistant")):
-                            yield from _emitir_delta_seguro("text", limpo)
+                        if limpo and not _eh_cabecalho_truncado(limpo):
+                            limpo = limpo.replace(TAG_START, "")
+                            if limpo:
+                                yield from _emitir_delta_seguro("text", limpo)
                         buf = ""
                 yield ev
                 continue
 
-            buf += ev.get("delta", "")
+            delta = ev.get('delta', '')
+            if fronteiras is not None:
+                while fronteiras and fronteiras[0][0] < caracteres_gerados - len(buf):
+                    fronteiras.popleft()
+            caracteres_gerados += len(delta)
+            buf += delta
             progrediu = True
             while progrediu and buf:
                 progrediu = False
                 if estado == "cabecalho":
-                    # Consome prefixos `<|start|>assistant` entre mensagens `to=self<|eom|><|start|>assistant to=user`
-                    s_trim = buf.lstrip()
-                    if s_trim.startswith(TAG_START):
-                        resto_st = s_trim[len(TAG_START):]
-                        if resto_st.startswith("assistant"):
-                            buf = resto_st[len("assistant"):]
-                            progrediu = True
-                            continue
-                        if "assistant".startswith(resto_st):
-                            break
+                    while buf.startswith((TAG_BOS, TAG_PAD)):
+                        buf = buf[len(TAG_BOS):] if buf.startswith(TAG_BOS) else buf[len(TAG_PAD):]
+                    if not buf:
+                        break
                     idx_msg = buf.find(TAG_MSG)
-                    if idx_msg >= 0:
-                        cab = buf[:idx_msg].strip()
-                        if cab.startswith("assistant"):
-                            cab = cab[len("assistant"):].strip()
-                        destinatario = cab[3:].strip() if cab.startswith("to=") else (cab or "user")
-                        buf = buf[idx_msg + len(TAG_MSG):]
-                        estado = "corpo"
+                    pos_fim_cab = -1
+                    tam_fim_cab = 0
+                    for m_fim in MARCAS_FIM:
+                        idx_f = buf.find(m_fim)
+                        if idx_f >= 0 and (pos_fim_cab < 0 or idx_f < pos_fim_cab):
+                            pos_fim_cab = idx_f
+                            tam_fim_cab = len(m_fim)
+                    desloc_ws = len(buf) - len(buf.lstrip())
+                    busca_st_de = desloc_ws + len(TAG_START) if buf.startswith(TAG_START, desloc_ws) else max(1, desloc_ws)
+                    idx_novo_st = buf.find(TAG_START, busca_st_de)
+                    if idx_novo_st >= 0 and (pos_fim_cab < 0 or idx_novo_st < pos_fim_cab):
+                        pos_fim_cab = idx_novo_st
+                        tam_fim_cab = 0
+
+                    # Fronteira `<|eom|>`/`<|eot|>`/`<|start|>` antes de `<|message|>`: cabeçalho abortado ou texto nu.
+                    if pos_fim_cab >= 0 and (idx_msg < 0 or pos_fim_cab < idx_msg):
+                        trecho_cab = buf[:pos_fim_cab]
+                        buf = buf[pos_fim_cab + tam_fim_cab:]
+                        if trecho_cab and not _eh_cabecalho_truncado(trecho_cab):
+                            limpo_cab = trecho_cab.replace(TAG_START, "")
+                            if limpo_cab:
+                                yield from _emitir_delta_seguro("text", limpo_cab)
+                                fechou_bloco_canal["text"] = True
+                        primeira_msg_com_prefixo = False
                         progrediu = True
                         continue
-                    # Se já acumulou bastante texto sem `to=` nem `<|message|>`, trata como resposta direta ao usuário
-                    if len(buf) > 96 and "to=" not in buf and "<|" not in buf:
+
+                    if idx_msg >= 0:
+                        destinatario = destinatario_glimmer15(buf[:idx_msg])
+                        buf = buf[idx_msg + len(TAG_MSG):]
+                        if destinatario == 'self' and validar_abertura_privada is not None:
+                            validar_abertura_privada(caracteres_gerados - len(buf))
+                        estado = "corpo"
+                        self_viu_conteudo = False
+                        canal_emitiu_atual = False
+                        canal_viu_prosa_atual = False
+                        progrediu = True
+                        continue
+
+                    # Se já acumulou bastante texto sem cabeçalho parcial nem tags `<|`, trata como resposta direta.
+                    if len(buf) > 96 and "<|" not in buf and not _eh_cabecalho_truncado(buf):
                         destinatario = "user"
                         estado = "corpo"
+                        self_viu_conteudo = False
+                        canal_emitiu_atual = False
+                        canal_viu_prosa_atual = False
                         progrediu = True
                         continue
                 elif estado == "corpo":
-                    pos_fim = -1
-                    marca_usada = ""
-                    for m_fim in MARCAS_FIM:
-                        idx_f = buf.find(m_fim)
-                        if idx_f >= 0 and (pos_fim < 0 or idx_f < pos_fim):
-                            pos_fim = idx_f
-                            marca_usada = m_fim
-                    eh_msg_tool = (
-                        destinatario not in ("self", "user", "commentary", "")
-                        or "<atem:function_calls>" in buf
+                    pos_fim, tam_fim = _primeira_marca_corpo(buf)
+                    eh_msg_tool = (destinatario != "self") and (
+                        destinatario not in ("user", "commentary", "")
+                        or primeira_msg_com_prefixo
+                        or (tem_ferramentas and "<atem:function_calls>" in buf)
                     )
                     if pos_fim >= 0:
                         corpo_fechado = buf[:pos_fim]
-                        buf = buf[pos_fim + len(marca_usada):]
+                        buf = buf[pos_fim + tam_fim:]
                         if destinatario == "self":
-                            yield from _emitir_delta_seguro("thinking", corpo_fechado)
+                            if self_viu_conteudo or corpo_fechado.strip():
+                                self_viu_conteudo = True
+                                yield from _emitir_delta_seguro("thinking", corpo_fechado)
                         elif eh_msg_tool:
-                            yield from _fechar_mensagem_ferramenta(corpo_fechado, destinatario)
+                            yield from _fechar_mensagem_ferramenta(
+                                corpo_fechado,
+                                destinatario,
+                                foi_prefixo=primeira_msg_com_prefixo,
+                                truncado=False,
+                            )
                         else:
                             yield from _emitir_delta_seguro("text", corpo_fechado)
+                        if canal_emitiu_atual:
+                            fechou_bloco_canal["thinking" if destinatario == "self" else "text"] = True
+                        primeira_msg_com_prefixo = False
                         estado = "cabecalho"
                         destinatario = ""
                         progrediu = True
                         continue
                     if not eh_msg_tool:
                         # Faz streaming imediato de `thinking` (`to=self`) ou `text` (`to=user`/`commentary`),
-                        # retendo apenas sufixo parcial de `<|eom|>`, `<|eot|>`, `<|end_of_text|>` ou `<atem:`.
-                        ret = _maior_sufixo_prefixo(buf, (*MARCAS_FIM, "<atem:function_calls>"))
+                        # retendo apenas sufixo parcial de marcas de fim, `<|start|>` ou `<atem:function_calls>`.
+                        marcas_ret = (
+                            (*MARCAS_FIM, TAG_START, "<atem:function_calls>")
+                            if (tem_ferramentas and destinatario != "self")
+                            else (*MARCAS_FIM, TAG_START)
+                        )
+                        ret = _maior_sufixo_prefixo(buf, marcas_ret)
                         pronto = buf[:len(buf) - ret] if ret else buf
                         if pronto:
-                            canal = "thinking" if destinatario == "self" else "text"
-                            yield from _emitir_delta_seguro(canal, pronto)
-                            buf = buf[len(pronto):]
+                            if destinatario == "self":
+                                if self_viu_conteudo or pronto.strip():
+                                    self_viu_conteudo = True
+                                    yield from _emitir_delta_seguro("thinking", pronto)
+                                    buf = buf[len(pronto):]
+                            else:
+                                if not tem_ferramentas or canal_viu_prosa_atual or pronto.strip():
+                                    yield from _emitir_delta_seguro("text", pronto)
+                                    buf = buf[len(pronto):]
     finally:
         close_fn = getattr(eventos, "close", None)
         if callable(close_fn):

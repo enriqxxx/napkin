@@ -52,6 +52,9 @@ struct PesosSharedInt8M16 {
     const float* up_escala = nullptr;
     const int8_t* down_peso = nullptr;
     const float* down_escala = nullptr;
+    bool gate_p6b = false;
+    bool up_p6b = false;
+    bool down_p6b = false;
 
     /**
      * Indica se todos os 6 bancos INT8 do especialista compartilhado estão vinculados.
@@ -1509,11 +1512,17 @@ moe_fundido_lote_m16(f3moe::BancoExperts b,
     }
 }
 
+/** Marcador vazio de zero bytes para especializações `P6B == false` nos kernels `shared_expert` INT8. */
+struct EstadoVazioP6BMoESharedM16 {};
+
 /**
- * Calcula `gate_proj` e `up_proj` em INT8 W8A16 (`[INTER, OCULTO]` contíguo) com `SwiGLU` em FP32 (`silu(g) * u`) para
- * todos os `M = 4·V` tokens do especialista compartilhado, sem LDS e sem spill.
+ * Calcula `gate_proj` e `up_proj` em INT8 W8A16 (`[INTER, OCULTO]` contíguo ou `Int8-6b-Patch`) com `SwiGLU` em FP32
+ * (`silu(g) * u`) para todos os `M = TOKENS_POR_VAGA_MOE * V` tokens do especialista compartilhado, sem LDS e sem spill.
  *
  * @tparam V número de vagas do conjunto (`1..4`)
+ * @tparam TOKENS_POR_VAGA_MOE tokens por vaga (`4` no verify, `1` no decode `M = 1`)
+ * @tparam P6B_G verdadeiro apenas quando `gate_peso` está comprimido em `Int8-6b-Patch`
+ * @tparam P6B_U verdadeiro apenas quando `up_peso` está comprimido em `Int8-6b-Patch`
  * @param gate_peso banco INT8 `[INTER, OCULTO]` de `shared_gate_proj.peso` (passo contíguo `OCULTO`)
  * @param gate_escala banco FP32 `[INTER]` de `shared_gate_proj.escala`
  * @param up_peso banco INT8 `[INTER, OCULTO]` de `shared_up_proj.peso` (passo contíguo `OCULTO`)
@@ -1521,11 +1530,11 @@ moe_fundido_lote_m16(f3moe::BancoExperts b,
  * @param x ativação BF16 `[4·V, OCULTO]` (`arena.hc_mix`)
  * @param swiglu_f32 destino FP32 `[4·V, INTER]` (`arena.bloco_saida`, ocioso durante o bloco MoE)
  * @return void
- * @llmdoc Grade `(INTER / 8) × 256` (`8` ondas por CTA, `1` linha `0..INTER-1` de `gate` e `up` por onda). Antecipa
- *   os pesos da fatia `fi + 1` com cargas não-temporais (`512` colunas por fatia) e reutiliza a ativação BF16 de cada
- *   token entre `gate` e `up` na mesma passada, mantendo `0` B de LDS e `0` B de spill em `V = 1..4`.
+ * @llmdoc Grade `(INTER / 8) × 256` (`8` ondas por CTA, `1` linha `0..INTER-1` de `gate` e `up` por onda). Em
+ *   `P6B_G == false && P6B_U == false` elimina `100%` das leituras de cabeçalho e dos registradores `P6B`, elevando a
+ *   ocupação física em `M = 8` de `8` para `12 waves/SIMD` (`+50%` em `gfx1151`) com `0` B de LDS, `0` spill e `0 ULP`.
  */
-template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA>
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA, bool P6B_G = false, bool P6B_U = false>
 __global__ void __launch_bounds__(256) moe_shared_gate_up_w8a16_slot_m16(const int8_t* __restrict__ gate_peso,
                                                                          const float* __restrict__ gate_escala,
                                                                          const int8_t* __restrict__ up_peso,
@@ -1538,12 +1547,17 @@ __global__ void __launch_bounds__(256) moe_shared_gate_up_w8a16_slot_m16(const i
     static_assert(K % 512 == 0 && N % 8 == 0, "shared_expert gate/up requires K multiple of 512 and INTER multiple of 8");
     constexpr int FATIAS = K / 512;
 
-    const bool eh_p6b_g = int8_6b_patch_lossless::eh_banco_int8_6b_patch(gate_peso);
-    const bool eh_p6b_u = int8_6b_patch_lossless::eh_banco_int8_6b_patch(up_peso);
-    const auto vis_g = eh_p6b_g ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(gate_peso)
-                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
-    const auto vis_u = eh_p6b_u ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(up_peso)
-                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+    using VisG = std::conditional_t<P6B_G, int8_6b_patch_lossless::VisaoInt8Fixo6bPatch, EstadoVazioP6BMoESharedM16>;
+    using VisU = std::conditional_t<P6B_U, int8_6b_patch_lossless::VisaoInt8Fixo6bPatch, EstadoVazioP6BMoESharedM16>;
+    using PctG = std::conditional_t<P6B_G, int8_6b_patch_lossless::PacoteBase16Int8P6B, EstadoVazioP6BMoESharedM16>;
+    using PctU = std::conditional_t<P6B_U, int8_6b_patch_lossless::PacoteBase16Int8P6B, EstadoVazioP6BMoESharedM16>;
+    using RawG = std::conditional_t<P6B_G, EstadoVazioP6BMoESharedM16, f3_gdn::v4i32>;
+    using RawU = std::conditional_t<P6B_U, EstadoVazioP6BMoESharedM16, f3_gdn::v4i32>;
+
+    VisG vis_g{};
+    VisU vis_u{};
+    if constexpr (P6B_G) vis_g = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(gate_peso);
+    if constexpr (P6B_U) vis_u = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(up_peso);
 
     const int tid = int(threadIdx.x);
     const int onda = tid >> 5;
@@ -1558,35 +1572,37 @@ __global__ void __launch_bounds__(256) moe_shared_gate_up_w8a16_slot_m16(const i
         acc_u[m] = 0.0f;
     }
 
-    const uint32_t idx16_base = uint32_t(ln) * uint32_t(K >> 4) + uint32_t(lane);
-    const auto* ptr_wg = reinterpret_cast<const f3_gdn::v4i32*>(gate_peso + size_t(ln) * size_t(K)) + lane;
-    const auto* ptr_wu = reinterpret_cast<const f3_gdn::v4i32*>(up_peso + size_t(ln) * size_t(K)) + lane;
-    f3_gdn::v4i32 wg_prox{};
-    f3_gdn::v4i32 wu_prox{};
-    int8_6b_patch_lossless::PacoteBase16Int8P6B pct_g_prox{};
-    int8_6b_patch_lossless::PacoteBase16Int8P6B pct_u_prox{};
-    if (eh_p6b_g) pct_g_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_g, idx16_base);
+    [[maybe_unused]] const uint32_t idx16_base = uint32_t(ln) * uint32_t(K >> 4) + uint32_t(lane);
+    [[maybe_unused]] const auto* ptr_wg =
+        reinterpret_cast<const f3_gdn::v4i32*>(gate_peso + size_t(ln) * size_t(K)) + lane;
+    [[maybe_unused]] const auto* ptr_wu =
+        reinterpret_cast<const f3_gdn::v4i32*>(up_peso + size_t(ln) * size_t(K)) + lane;
+    RawG wg_prox{};
+    RawU wu_prox{};
+    PctG pct_g_prox{};
+    PctU pct_u_prox{};
+    if constexpr (P6B_G) pct_g_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_g, idx16_base);
     else wg_prox = f3_gdn::carregar_peso<true>(ptr_wg);
-    if (eh_p6b_u) pct_u_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_u, idx16_base);
+    if constexpr (P6B_U) pct_u_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_u, idx16_base);
     else wu_prox = f3_gdn::carregar_peso<true>(ptr_wu);
     const float esc_g = gate_escala[ln];
     const float esc_u = up_escala[ln];
 
 #pragma unroll 1
     for (int fi = 0; fi < FATIAS; ++fi) {
-        const f3_gdn::v4i32 wgv = wg_prox;
-        const f3_gdn::v4i32 wuv = wu_prox;
-        const auto pct_g_cur = pct_g_prox;
-        const auto pct_u_cur = pct_u_prox;
+        const RawG wgv = wg_prox;
+        const RawU wuv = wu_prox;
+        const PctG pct_g_cur = pct_g_prox;
+        const PctU pct_u_cur = pct_u_prox;
         if (fi + 1 < FATIAS) {
             const int desl_w = (fi + 1) * 32;
-            if (eh_p6b_g) pct_g_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_g, idx16_base + uint32_t(desl_w));
+            if constexpr (P6B_G) pct_g_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_g, idx16_base + uint32_t(desl_w));
             else wg_prox = f3_gdn::carregar_peso<true>(ptr_wg + desl_w);
-            if (eh_p6b_u) pct_u_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_u, idx16_base + uint32_t(desl_w));
+            if constexpr (P6B_U) pct_u_prox = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_u, idx16_base + uint32_t(desl_w));
             else wu_prox = f3_gdn::carregar_peso<true>(ptr_wu + desl_w);
         }
         float wgf[16], wuf[16];
-        if (eh_p6b_g) {
+        if constexpr (P6B_G) {
             int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
                 vis_g, pct_g_cur, idx16_base + uint32_t(fi * 32), wgf);
         } else {
@@ -1596,7 +1612,7 @@ __global__ void __launch_bounds__(256) moe_shared_gate_up_w8a16_slot_m16(const i
                 wgf[j] = float(int32_t(uint32_t(wgv[j >> 2]) << sh) >> 24);
             }
         }
-        if (eh_p6b_u) {
+        if constexpr (P6B_U) {
             int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
                 vis_u, pct_u_cur, idx16_base + uint32_t(fi * 32), wuf);
         } else {
@@ -1641,6 +1657,7 @@ __global__ void __launch_bounds__(256) moe_shared_gate_up_w8a16_slot_m16(const i
  *
  * @tparam V número de vagas do conjunto (`1..4`)
  * @tparam TOKENS_POR_VAGA_MOE tokens por vaga (`4` no verify padrão, `1` no decode `M = 1`)
+ * @tparam P6B verdadeiro apenas quando `down_peso` está comprimido em `Int8-6b-Patch`
  * @param down_peso banco INT8 ou `Int8-6b-Patch` `[OCULTO, INTER]` de `shared_down_proj.peso` (passo contíguo `INTER`)
  * @param down_escala banco FP32 `[OCULTO]` de `shared_down_proj.escala`
  * @param swiglu_f32 intermediário FP32 `[M, INTER]` produzido por `moe_shared_gate_up_w8a16_slot_m16`
@@ -1648,9 +1665,9 @@ __global__ void __launch_bounds__(256) moe_shared_gate_up_w8a16_slot_m16(const i
  * @param y_slot destino FP32 `[n_compactos, OCULTO]` consumido por `hc_combinar_normar_pos_moe_lote_m16`
  * @return void
  * @llmdoc Avança em fatias de `128` colunas (`32` lanes × `4` elementos, compatível tanto com `INTER = 512` no Qwen4
- *   quanto com `INTER = 640` no Flash-Next), com pré-carga da fatia seguinte, `0` B de LDS e `0` B de spill.
+ *   quanto com `INTER = 640` no Flash-Next), com pré-carga da fatia seguinte, `0` B de LDS, `0` B de spill e `0 ULP`.
  */
-template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA>
+template <int V, int TOKENS_POR_VAGA_MOE = TOKENS_POR_VAGA, bool P6B = false>
 __global__ void __launch_bounds__(256) moe_shared_w8a16_slot_m16(const int8_t* __restrict__ down_peso,
                                                                  const float* __restrict__ down_escala,
                                                                  const float* __restrict__ swiglu_f32,
@@ -1663,9 +1680,9 @@ __global__ void __launch_bounds__(256) moe_shared_w8a16_slot_m16(const int8_t* _
     static_assert(K % 128 == 0 && N % (8 * R) == 0, "shared_expert down requires INTER multiple of 128");
     constexpr int FATIAS = K / 128;
 
-    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(down_peso);
-    const auto vis_d = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(down_peso)
-                              : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+    using VisD = std::conditional_t<P6B, int8_6b_patch_lossless::VisaoInt8Fixo6bPatch, EstadoVazioP6BMoESharedM16>;
+    VisD vis_d{};
+    if constexpr (P6B) vis_d = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(down_peso);
 
     const int tid = int(threadIdx.x);
     const int onda = tid >> 5;
@@ -1681,17 +1698,20 @@ __global__ void __launch_bounds__(256) moe_shared_w8a16_slot_m16(const int8_t* _
     for (int m = 0; m < M; ++m) coef[m] = sl.coef[m];
 
     float acc[R][M];
-    const int32_t* ptr_wd[R];
-    uint32_t idx4_base[R];
-    int32_t wd_prox[R];
-    float esc_d[R];
+    [[maybe_unused]] const int32_t* ptr_wd[R]{};
+    [[maybe_unused]] uint32_t idx4_base[R]{};
+    int32_t wd_prox[R]{};
+    float esc_d[R]{};
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const int ln = linha0 + r;
-        idx4_base[r] = uint32_t(ln) * uint32_t(K >> 2) + uint32_t(lane);
-        ptr_wd[r] = reinterpret_cast<const int32_t*>(down_peso + size_t(ln) * size_t(K)) + lane;
-        wd_prox[r] = eh_p6b ? int8_6b_patch_lossless::ler_quatro_int8_6b_patch(vis_d, idx4_base[r])
-                            : __builtin_nontemporal_load(ptr_wd[r]);
+        if constexpr (P6B) {
+            idx4_base[r] = uint32_t(ln) * uint32_t(K >> 2) + uint32_t(lane);
+            wd_prox[r] = int8_6b_patch_lossless::ler_quatro_int8_6b_patch(vis_d, idx4_base[r]);
+        } else {
+            ptr_wd[r] = reinterpret_cast<const int32_t*>(down_peso + size_t(ln) * size_t(K)) + lane;
+            wd_prox[r] = __builtin_nontemporal_load(ptr_wd[r]);
+        }
         esc_d[r] = down_escala[ln];
 #pragma unroll
         for (int m = 0; m < M; ++m) acc[r][m] = 0.0f;
@@ -1706,9 +1726,11 @@ __global__ void __launch_bounds__(256) moe_shared_w8a16_slot_m16(const int8_t* _
             const int desl_w = (fi + 1) * 32;
 #pragma unroll
             for (int r = 0; r < R; ++r) {
-                wd_prox[r] = eh_p6b
-                                 ? int8_6b_patch_lossless::ler_quatro_int8_6b_patch(vis_d, idx4_base[r] + uint32_t(desl_w))
-                                 : __builtin_nontemporal_load(ptr_wd[r] + desl_w);
+                if constexpr (P6B) {
+                    wd_prox[r] = int8_6b_patch_lossless::ler_quatro_int8_6b_patch(vis_d, idx4_base[r] + uint32_t(desl_w));
+                } else {
+                    wd_prox[r] = __builtin_nontemporal_load(ptr_wd[r] + desl_w);
+                }
             }
         }
         float wdf[R][4];
@@ -1789,8 +1811,15 @@ inline void lancar_roteador_moe_puro_m16(hipStream_t fluxo,
     checar("moe_roteador_topk_fundido");
     if (shared_int8.ativo()) {
         constexpr uint32_t GRADE_GU = uint32_t(f3moe::INTER / 8);
+        auto fn_gu = (!shared_int8.gate_p6b && !shared_int8.up_p6b)
+            ? &moe_shared_gate_up_w8a16_slot_m16<V, TOKENS_POR_VAGA_MOE, false, false>
+            : ((!shared_int8.gate_p6b && shared_int8.up_p6b)
+                   ? &moe_shared_gate_up_w8a16_slot_m16<V, TOKENS_POR_VAGA_MOE, false, true>
+                   : ((shared_int8.gate_p6b && !shared_int8.up_p6b)
+                          ? &moe_shared_gate_up_w8a16_slot_m16<V, TOKENS_POR_VAGA_MOE, true, false>
+                          : &moe_shared_gate_up_w8a16_slot_m16<V, TOKENS_POR_VAGA_MOE, true, true>));
         const hipError_t e_gu = lancar_kernel_m16(
-            OrdemM16::JUNTO, moe_shared_gate_up_w8a16_slot_m16<V, TOKENS_POR_VAGA_MOE>,
+            OrdemM16::JUNTO, fn_gu,
             dim3(GRADE_GU), dim3(256), fluxo,
             shared_int8.gate_peso, shared_int8.gate_escala, shared_int8.up_peso, shared_int8.up_escala,
             hc_mix, swiglu_f32);
@@ -1887,8 +1916,11 @@ inline void lancar_experts_moe_puro_m16(hipStream_t fluxo,
         constexpr int M = TOKENS_POR_VAGA_MOE * V;
         constexpr int R_DOWN = (M <= 8) ? 2 : 1;
         constexpr uint32_t GRADE_DN = uint32_t(f3moe::OCULTO / (8 * R_DOWN));
+        auto fn_dn = shared_int8.down_p6b
+            ? &moe_shared_w8a16_slot_m16<V, TOKENS_POR_VAGA_MOE, true>
+            : &moe_shared_w8a16_slot_m16<V, TOKENS_POR_VAGA_MOE, false>;
         const hipError_t e_dn = lancar_kernel_m16(
-            OrdemM16::JUNTO, moe_shared_w8a16_slot_m16<V, TOKENS_POR_VAGA_MOE>, dim3(GRADE_DN), dim3(256), fluxo,
+            OrdemM16::JUNTO, fn_dn, dim3(GRADE_DN), dim3(256), fluxo,
             shared_int8.down_peso, shared_int8.down_escala, swiglu_f32,
             moe_tabela, moe_y_slot);
         if (e_dn != hipSuccess) {

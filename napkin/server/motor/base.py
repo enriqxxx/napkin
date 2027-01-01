@@ -7,7 +7,7 @@ Responsabilidades:
 O contrato entre o motor e o servidor (pedido, eventos, estado, recusas, capacidades) é o de `llm_http_server.contract`.
 
 @package napkin.server.motor
-@llmdoc Sem E/S e sem dependência do motor: o catálogo da troca de modelo também o importa.
+@llmdoc Sem E/S e sem dependência do motor: o catálogo dos modelos também o importa.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ MODO_FAST_PADRAO_POR_MODELO = {
     "qwen4-35b-a3b": 3,
     "mistral-5-nano": 6,
     "muse-glimmer-1.5": 6,
+    "muse-glimmer-1.5-30b": 6,
 }
 """Código `gdn_mxfp4` padrão inicial do modo `-fast` oficial de cada modelo."""
 MODOS_FAST_OFICIAIS_POR_MODELO = {
@@ -37,6 +38,7 @@ MODOS_FAST_OFICIAIS_POR_MODELO = {
     "qwen4-35b-a3b": (3,),
     "mistral-5-nano": (6,),
     "muse-glimmer-1.5": (1, 6),
+    "muse-glimmer-1.5-30b": (1, 6),
 }
 """Códigos `gdn_mxfp4` validados para o ID público `<id_base>-fast` de cada família."""
 SUFIXO_MODO_FAST = "-fast"

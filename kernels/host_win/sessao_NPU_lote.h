@@ -307,6 +307,11 @@ public:
         return sessao_.dono() == std::optional<uint32_t>(vaga_) && sessao_.coordenador().usa_lookahead_denso_NPU();
     }
 
+    /** @copydoc PlugPrefillE3::slots_lookahead_ativos */
+    uint32_t slots_lookahead_ativos() const noexcept override {
+        return sessao_.coordenador().slots_lookahead_ativos();
+    }
+
     /** @copydoc PlugPrefillE3::fatias_lookahead_denso_M2048 */
     uint32_t fatias_lookahead_denso_M2048(bool ehQSA,uint32_t k,uint32_t subblocosCheios) const noexcept override {
         return sessao_.coordenador().fatias_lookahead_denso_M2048(ehQSA,k,subblocosCheios);

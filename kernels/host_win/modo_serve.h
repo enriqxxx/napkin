@@ -1221,6 +1221,17 @@ struct LoteDecodeMTP {
      */
     virtual void definir_trabalho(uint64_t assinatura) noexcept { (void)assinatura; }
     /**
+     * Informa o regime de contexto QSA e eventual cauda assíncrona prévia no stream nulo para isolar `PrevisaoEspera`.
+     * @param posicao posição causal da vaga no passo corrente
+     * @param cauda_assincrona verdadeiro quando há lançamentos assíncronos prévios no stream nulo antes deste lote
+     * @return void
+     * @llmdoc Evita que decodes pós-prefill longo (`8k`/`32k`) ou caudas assíncronas `DFlash2`/`Lookup` contaminem a
+     *   previsão do regime estacionário `MTP-3`. O padrão ignora.
+     */
+    virtual void definir_contexto_previsao(int32_t posicao,bool cauda_assincrona) noexcept {
+        (void)posicao;(void)cauda_assincrona;
+    }
+    /**
      * Enfileira a marca do fim atrás do que já está na fila e envia tudo ao dispositivo.
      * @return void
      * @throws std::runtime_error lançamento ou envio recusado
@@ -1491,6 +1502,7 @@ private:
     megakernel::amostragem::ConfigAmostragemReq amostragem_{};
     IndiceLookupRolanteO1 indiceLookup_;
     bool slotAncoraMtpPronto_=false;
+    bool caudaAdaptativaEmVoo_=false;
     int32_t streakAlta_=0;
     int32_t lookupCooldown_=0;
 
@@ -1615,6 +1627,7 @@ private:
         promptTexto_.clear();cabecaTextoPendente_=true;
         indiceLookup_.limpar();
         slotAncoraMtpPronto_=false;
+        caudaAdaptativaEmVoo_=false;
         filaVerificada_.limpar();
         streakAlta_=0;
         lookupCooldown_=0;
@@ -1745,6 +1758,8 @@ private:
         auto& area=loteDecode_->area();
         area.draft_token=ancora;
         for(int32_t j=0;j<3;++j) area.draft_comprimentos[j]=comprimento+j;
+        const bool hiddenNaGPU=linhaAnteriorNaGPU_>=0;
+        const bool caudaPrevia=std::exchange(caudaAdaptativaEmVoo_,false) || !hiddenNaGPU;
         if(redraftAdiado_) {
             const uint32_t k=uint32_t(redraftAdiado_);
             redraftAdiado_=0;
@@ -1752,6 +1767,7 @@ private:
             auto& v=*unidosRedraft_.at(k);
             const uint32_t bytes=k*uint32_t(sizeof(int32_t));
             enfileirar_no_lote([&] {
+                loteDecode_->definir_contexto_previsao(comprimento+1,caudaPrevia);
                 v.ex.enfileirar_escrita(v.entrada.buffer,&area.draft_token,4);
                 for(size_t j=0;j<3;++j) v.ex.enfileirar_escrita(v.comprimentos[j]->buffer,&area.draft_comprimentos[j],4);
                 v.ex.enfileirar_execucao_com_entradas({{v.tokensRedraft.buffer,area.redraft_tokens,bytes},
@@ -1761,9 +1777,9 @@ private:
             return;
         }
         auto& u=*unidos_;
-        const bool hiddenNaGPU=linhaAnteriorNaGPU_>=0;
         if(!hiddenNaGPU) std::copy_n(anterior_.data(),LARGURA_HIDDEN,area.draft_hidden);  // primeiro passo após o prefill
         enfileirar_no_lote([&] {
+            loteDecode_->definir_contexto_previsao(comprimento+1,caudaPrevia);
             u.ex.enfileirar_escrita(u.entrada.buffer,&area.draft_token,4);
             if(!hiddenNaGPU) u.ex.enfileirar_escrita(u.hidden.buffer,area.draft_hidden,LARGURA_HIDDEN*4);
             for(size_t j=0;j<3;++j) u.ex.enfileirar_escrita(u.comprimentos[j]->buffer,&area.draft_comprimentos[j],4);
@@ -2254,7 +2270,10 @@ private:
         }
         if(!entradasAntecipadas) preencher_entradas_verify(a,posicao);
         const bool publicacaoFundida=publicarNoVerify && (modoM1 || a.ex.suporta_publicacao_verify_fundida());
+        const bool caudaPrevia=std::exchange(caudaAdaptativaEmVoo_,false) || !entradasAntecipadas || modoM1 ||
+                               logitsInteiros || (logprobsK>0u);
         enfileirar_no_lote([&] {
+            loteDecode_->definir_contexto_previsao(posicao,caudaPrevia);
             constexpr size_t LINHAS=AreaFixadaDecodeMTP::LINHAS_VERIFY;
             if(!entradasAntecipadas) enfileirar_entradas_verify(a);
             a.ex.definir_modo_m1_proximo(modoM1);
@@ -2324,7 +2343,8 @@ private:
         conferir_bloco_alvo(tokens,posicao);
         if(redraftAdiado_) throw std::runtime_error("verify with a deferred re-draft not consumed by the drafts");
         a4_.ex.entregar_engram_adiado(tokens,contexto_);
-        enfileirar_no_lote([] {});
+        caudaAdaptativaEmVoo_=false;
+        enfileirar_no_lote([&] { loteDecode_->definir_contexto_previsao(posicao,false); });
         loteDecode_->concluir();
         if(!a4_.ex.engram_adiado_vencido()) return;
         std::fprintf(stderr,"mtp verify repeated position=%d reason=engram_deadline%s\n",posicao,marca_sequencia_stderr());
@@ -2371,6 +2391,7 @@ private:
                                uint64_t(plano.linhaInicial)*LARGURA_HIDDEN*sizeof(float);
         adaptativoB1_->executar_redraft(rtoks,rcomps,plano.linhasRedraft+1,hid_gpu);
         redraftAdiado_=0;
+        caudaAdaptativaEmVoo_=true;
     }
     /**
      * Verifica se o passo atual em B1 solo atende todas as invariantes físicas para o verify adaptativo T = 8 (δ = 0).
@@ -2413,6 +2434,7 @@ private:
                                                       const ResultadoLookupDraft& lk,bool usar_dflash2) {
         if(antecipados_.ativos) concluir_lote_decode();
         if(loteDecode_->aberto()) loteDecode_->concluir();
+        caudaAdaptativaEmVoo_=false;
         auto& area=loteDecode_->area();
         const uint64_t base_hid_a4=a4_.ex.endereco_dispositivo(a4_.hidden.buffer);
         const bool slot_ancora_ja_pronto=std::exchange(slotAncoraMtpPronto_,false);
@@ -2443,7 +2465,9 @@ private:
             const bool coletou=dflash2B1_->coletar_arvore_encadeada_t8(ancora,posicao,props.data(),topologia,preparar_cpu);
             if(!coletou) {
                 dflash2B1_->descartar_proposta_encadeada();
-                if(!slot_ancora_ja_pronto) gravar_slot_ancora_lookup(ancora,posicao);
+                if(!slot_ancora_ja_pronto) {
+                    gravar_slot_ancora_lookup(ancora,posicao);
+                }
                 dflash2B1_->propor_arvore_t8(ancora,posicao,props.data(),topologia,preparar_cpu);
             }
         } else {
@@ -2523,6 +2547,7 @@ private:
         linhaAnteriorNaGPU_=0;
         redraftAdiado_=0;
         slotAncoraMtpPronto_=usou_dflash2;
+        caudaAdaptativaEmVoo_=true;
 
         if(usou_lookup) {
             lookupCooldown_=(res.bonus<=1) ? 1 : 0;
@@ -2641,9 +2666,12 @@ private:
                 usouLookupPasso=true;
             }
         }
-        if(propostas.empty()) {
+        if(!propostas.empty()) {
+            // Lookup 3-tok em B1 pulou os drafts; preserva `caudaAdaptativaEmVoo_` para `lancar_verify`.
+        } else {
             if(!antecipados) enfileirar_drafts(ancora,posicao-1);
             propostas=concluir_drafts();
+            caudaAdaptativaEmVoo_=false;
             // Em lote B2..B4, só substitui propostas por Lookup com N-gram longo de altíssima confiança (N >= 7).
             if(!passoSolo_ && lookupCooldown_==0) {
                 const auto lk3=indiceLookup_.consultar(ancora,3,lookupMinNgramLote_,8,vocab_);
@@ -3128,6 +3156,7 @@ public:
         promptTexto_.assign(externo.ids.begin(),externo.ids.end());
         indiceLookup_.sincronizar_prefixo(externo.ids.data(),externo.ids.size());
         slotAncoraMtpPronto_ = false;
+        caudaAdaptativaEmVoo_ = false;
         filaVerificada_.limpar();
         streakAlta_=0;
         lookupCooldown_=0;
@@ -3187,6 +3216,7 @@ public:
         promptTexto_.assign(prefixo_.ids.begin(),prefixo_.ids.end());
         indiceLookup_.sincronizar_prefixo(prefixo_.ids.data(),prefixo_.ids.size());
         slotAncoraMtpPronto_ = false;
+        caudaAdaptativaEmVoo_ = false;
         filaVerificada_.limpar();
         streakAlta_=0;
         lookupCooldown_=0;
@@ -3394,6 +3424,7 @@ public:
         if(antecipados_.abertura) descartar_abertura();
         antecipados_={};
         if(loteDecode_->aberto()) loteDecode_->concluir();
+        caudaAdaptativaEmVoo_=false;
     }
 
     /**
@@ -3621,6 +3652,7 @@ public:
         concluir_lote_decode();
         linhaAnteriorNaGPU_=-1;
         slotAncoraMtpPronto_=false;
+        caudaAdaptativaEmVoo_=false;
         aberta_=false;alcanceAberto_=0;totalRequisicao_=0;maximoRequisicao_=0;
         definir_amostragem({});
         poolPaginas_->liberar_vaga(vagaPool_);

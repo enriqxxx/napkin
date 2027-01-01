@@ -13,6 +13,7 @@
 set -euo pipefail
 
 raiz="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ulimit -l unlimited 2>/dev/null || true
 
 if [[ -x "$raiz/.venv/bin/python" ]]; then
   exec "$raiz/.venv/bin/python" -m napkin "$@"

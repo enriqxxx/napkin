@@ -170,6 +170,8 @@ struct ConfiguracaoPrefill {
     bool guardarInicioUltimo = false;
     /// Enfileira, no fluxo da chamada, a cópia dos estados vivos de uma camada para o banco de um dos dois pontos.
     const std::function<void(uint32_t, EstadosGuarda, PontoGuarda)>* guardarCamada = nullptr;
+    /// Notificação opcional sem bloqueio invocada na camada `CAMADA_PLE` assim que o último sub-bloco publica o Engram.
+    void (*aoConcluirEngram)() noexcept = nullptr;
 };
 
 /** @llmdoc Resultado device concluído; controles/contexto só podem ser comprometidos pelo dono depois do retorno. */
@@ -497,6 +499,20 @@ inline uint32_t* enfileirar_combinacao_adiada_antes_misturador(const f3_qsahc::P
 }
 
 /**
+ * Copia por valor um descritor `ParamAmostragemDev` para a arena GPU sem cópia paginável síncrona no host.
+ *
+ * @param destino ponteiro device para `ParamAmostragemDev`
+ * @param valor parâmetros de amostragem da última linha do prefill
+ * @return void
+ * @llmdoc Kernel escalar de 1 lane enfileirado no stream do prefill antes de `lancar_sorteio`.
+ */
+static __global__ void __launch_bounds__(1) gravar_param_sorteio_prefill_kernel(
+    megakernel::amostragem::ParamAmostragemDev* destino,
+    megakernel::amostragem::ParamAmostragemDev valor) {
+    *destino = valor;
+}
+
+/**
  * Enfileira baixoDenso e cimaDenso reais de um mixer sobre a norma já pronta.
  * @param pesos pesos readonly do mixer
  * @param m tokens externos
@@ -512,40 +528,34 @@ inline uint32_t* enfileirar_combinacao_adiada_antes_misturador(const f3_qsahc::P
  *   HC, expansão normada, combinação fundida ou soma do prólogo do draft)
  * @param linhasInvertidas o HC baixo percorre as linhas de ladrilho do último token ao primeiro (HC_atencao e HC_MoE)
  * @param passoEntrada elementos BF16 entre linhas de entrada
+ * @param scratchP6B buffer scratch opcional para descompressão `Int8-6b-Patch` de `pesos.baixo`
+ * @param bytesScratchP6B capacidade em bytes de `scratchP6B`
+ * @param baixoJaMaterializado verdadeiro quando o chamador já pré-materializou `pesos.baixo` antes de `normar`
  * @return void
  * @throws std::runtime_error arena insuficiente
  * @throws std::invalid_argument contrato denso inválido, ou contadores zerados diferentes dos do HC baixo
  * @llmdoc Scratch vem do planejador denso. O HC baixo lê o normado em ordem crescente de token e o HC cima o relê
  *   no epílogo; o normado M2048 (42 MB) passa do MALL de 32 MB. Inverter o HC baixo faz o HC cima começar pelos
- *   tokens que o HC baixo tocou por último; o HC cima continua crescente.
+ *   tokens que o HC baixo tocou por último; o HC cima continua crescente. Com `baixoJaMaterializado == true`, evita
+ *   qualquer consulta ou lançamento entre `normar` e `HC_BAIXO`, preservando `normado` quente no MALL.
  */
-/**
- * Copia por valor um descritor `ParamAmostragemDev` para a arena GPU sem cópia paginável síncrona no host.
- *
- * @param destino ponteiro device para `ParamAmostragemDev`
- * @param valor parâmetros de amostragem da última linha do prefill
- * @return void
- */
-static __global__ void __launch_bounds__(1) gravar_param_sorteio_prefill_kernel(
-    megakernel::amostragem::ParamAmostragemDev* destino,
-    megakernel::amostragem::ParamAmostragemDev valor) {
-    *destino = valor;
-}
-
 inline void enfileirar_misturador(const PesosHC& pesos, uint32_t m, uint16_t* normado, uint16_t* baixo,
     float* injecao, uint16_t* entrada, uint64_t baseTemporarios, uint64_t bytesTemporarios,
     bool final, hipStream_t fluxo, const uint32_t* contadoresZerados, bool linhasInvertidas = false,
     int passoEntrada = dimensoes_modelo::OCULTO,
-    int8_t* scratchP6B = nullptr, size_t bytesScratchP6B = 0) {
+    int8_t* scratchP6B = nullptr, size_t bytesScratchP6B = 0,
+    bool baixoJaMaterializado = false) {
     const int n = final ? int(dimensoes_modelo::HC_POSTO) : int(dimensoes_modelo::HC_LINHAS_BAIXO);
     const auto reserva = reservar_temporarios_HC_baixo(m, final, baseTemporarios, bytesTemporarios);
     const auto& plano = reserva.plano;
     if (!contadoresZerados || contadoresZerados != reserva.contadores)
         throw std::invalid_argument("HC low counters of this mixer were not zeroed by the previous kernel");
     const uint32_t passoBaixo = uint32_t(leiaute_densas::passo_linha_int8(dimensoes_modelo::HC_LARGURA));
-    const int8_t* const pesoBaixoMat = int8_6b_patch_lossless::materializar_int8_6b_patch_se_comprimido(
-        pesos.baixo, scratchP6B, bytesScratchP6B,
-        uint32_t(n), uint32_t(dimensoes_modelo::HC_LARGURA), passoBaixo, fluxo);
+    const int8_t* const pesoBaixoMat = baixoJaMaterializado
+        ? pesos.baixo
+        : int8_6b_patch_lossless::materializar_int8_6b_patch_se_comprimido(
+              pesos.baixo, scratchP6B, bytesScratchP6B,
+              uint32_t(n), uint32_t(dimensoes_modelo::HC_LARGURA), passoBaixo, fluxo);
     prefill_denso::ParametrosDensos baixoDenso{};
     baixoDenso.peso = pesoBaixoMat; baixoDenso.escala = pesos.escalaBaixo; baixoDenso.x = normado;
     baixoDenso.m = int(m); baixoDenso.n = n; baixoDenso.k = dimensoes_modelo::HC_LARGURA; baixoDenso.saidaF32 = injecao; baixoDenso.saidaBF16 = baixo;
@@ -1142,6 +1152,16 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
                            porFases ? &combinacao : nullptr);
             if (!porFases) std::swap(atual, outro);
         }
+        PesosHC hcAtnEfetivos = camada.HCAtencao;
+        if (int8_6b_patch_lossless::eh_ponteiro_device_int8_6b_patch_host(hcAtnEfetivos.baixo)) {
+            const uint32_t passoHC = uint32_t(leiaute_densas::passo_linha_int8(dimensoes_modelo::HC_LARGURA));
+            const size_t reqHC = size_t(dimensoes_modelo::HC_LINHAS_BAIXO) * size_t(passoHC);
+            const auto scratchHCAtn = obter_slot_p6b(
+                slotP6BC, BYTES_SCRATCH_P6B_SLOT_C_POR_MIXER, "Slot C (HCAtencao)", reqHC);
+            hcAtnEfetivos.baixo = int8_6b_patch_lossless::materializar_int8_6b_patch_se_comprimido(
+                hcAtnEfetivos.baixo, scratchHCAtn.first, scratchHCAtn.second,
+                uint32_t(dimensoes_modelo::HC_LINHAS_BAIXO), uint32_t(dimensoes_modelo::HC_LARGURA), passoHC, fluxo);
+        }
         f3_qsahc::ParamHCNorma norma{atual, nullptr, nullptr, nullptr, camada.HCAtencao.norma, normado};
         const uint32_t* contadoresAtencao = contadoresDaCombinacaoFundida ? contadoresDaCombinacaoFundida :
             enfileirar_norma_antes_misturador<false>(norma, m, capacidades, false, temporariosHC, fluxo);
@@ -1150,18 +1170,8 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
         const int passoEntrada = porFases && !entrada_cedida(indice)
             ? dimensoes_modelo::PASSO_ENTRADA_DENSA
             : dimensoes_modelo::OCULTO;
-        {
-            int8_t* ptrHCAtn = nullptr;
-            size_t capHCAtn = 0u;
-            if (int8_6b_patch_lossless::eh_ponteiro_device_int8_6b_patch_host(camada.HCAtencao.baixo)) {
-                const size_t reqHC = size_t(dimensoes_modelo::HC_LINHAS_BAIXO) *
-                                     size_t(leiaute_densas::passo_linha_int8(dimensoes_modelo::HC_LARGURA));
-                std::tie(ptrHCAtn, capHCAtn) = obter_slot_p6b(
-                    slotP6BC, BYTES_SCRATCH_P6B_SLOT_C, "Slot C (HCAtencao)", reqHC);
-            }
-            enfileirar_misturador(camada.HCAtencao, m, normado, baixo, injecao, entrada, temporariosHC.first,
-                temporariosHC.second, false, fluxo, contadoresAtencao, true, passoEntrada, ptrHCAtn, capHCAtn);
-        }
+        enfileirar_misturador(hcAtnEfetivos, m, normado, baixo, injecao, entrada, temporariosHC.first,
+            temporariosHC.second, false, fluxo, contadoresAtencao, true, passoEntrada, nullptr, 0u, true);
         if constexpr (!dflash2::TAP_MODO_HC_MEAN_DF2) {
             if (df2TailLen > 0u) {
                 const int tapIdx = dflash2::indice_tap_camada(int(indice));
@@ -1347,6 +1357,17 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
         } else
             prefill_denso::lancar_densa(densa, prefill_denso::ModoSaidaDensa::F32, 0, 0, fluxo);
         metadeSaidaGDN = 0;
+        PesosHC hcMoEEfetivos = camada.HCMoE;
+        if (int8_6b_patch_lossless::eh_ponteiro_device_int8_6b_patch_host(hcMoEEfetivos.baixo)) {
+            const uint32_t passoHC = uint32_t(leiaute_densas::passo_linha_int8(dimensoes_modelo::HC_LARGURA));
+            const size_t reqHC = size_t(dimensoes_modelo::HC_LINHAS_BAIXO) * size_t(passoHC);
+            int8_t* const baseSlotCMoE = slotP6BC ? (slotP6BC + BYTES_SCRATCH_P6B_SLOT_C_POR_MIXER) : nullptr;
+            const auto scratchHCMoE = obter_slot_p6b(
+                baseSlotCMoE, BYTES_SCRATCH_P6B_SLOT_C_POR_MIXER, "Slot C (HCMoE)", reqHC);
+            hcMoEEfetivos.baixo = int8_6b_patch_lossless::materializar_int8_6b_patch_se_comprimido(
+                hcMoEEfetivos.baixo, scratchHCMoE.first, scratchHCMoE.second,
+                uint32_t(dimensoes_modelo::HC_LINHAS_BAIXO), uint32_t(dimensoes_modelo::HC_LARGURA), passoHC, fluxo);
+        }
         norma = {atual, saida, injecao, outro, camada.HCMoE.norma, normado};
         // A combinação desta camada se funde com a norma da seguinte: plano por fases, menos na camada anterior à PLE.
         const bool fundirCombinacao = porFases && indice + 1 != CAMADA_PLE;
@@ -1361,18 +1382,8 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
                 // A norma combinada da camada 0 é a única leitora do resíduo da entrada em ramo único.
                 indice == 0 && porFases);
         std::swap(atual, outro);
-        {
-            int8_t* ptrHCMoE = nullptr;
-            size_t capHCMoE = 0u;
-            if (int8_6b_patch_lossless::eh_ponteiro_device_int8_6b_patch_host(camada.HCMoE.baixo)) {
-                const size_t reqHC = size_t(dimensoes_modelo::HC_LINHAS_BAIXO) *
-                                     size_t(leiaute_densas::passo_linha_int8(dimensoes_modelo::HC_LARGURA));
-                std::tie(ptrHCMoE, capHCMoE) = obter_slot_p6b(
-                    slotP6BC, BYTES_SCRATCH_P6B_SLOT_C, "Slot C (HCMoE)", reqHC);
-            }
-            enfileirar_misturador(camada.HCMoE, m, normado, baixo, injecao, entrada, temporariosHC.first,
-                temporariosHC.second, false, fluxo, contadoresMoE, true, dimensoes_modelo::OCULTO, ptrHCMoE, capHCMoE);
-        }
+        enfileirar_misturador(hcMoEEfetivos, m, normado, baixo, injecao, entrada, temporariosHC.first,
+            temporariosHC.second, false, fluxo, contadoresMoE, true, dimensoes_modelo::OCULTO, nullptr, 0u, true);
         if (cedeShared) {
             configuracao.npu->enfileirar_preparo_shared_M2048(indice, 0u, 1u, m, entrada, fluxo);
         }
@@ -1381,7 +1392,18 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
         trabalho.roteador.matriz = camada.roteador;
         trabalho.roteador.matriz_compartilhada = camada.portaCompartilhada;
         moe_grande::enfileirar_roteador(trabalho.roteador, fluxo);
-        const auto [lotesRoTi, mTileRoTi] = cedeRoTi
+        std::array<uint32_t, moe_grande::PALAVRAS_MASCARA_MOE_NPU> mascCache{};
+        bool temCacheCamadaRoTi = false;
+        if (cedeRoTi && configuracao.npu) {
+            mascCache = configuracao.npu->mascara_cache_moe_roteado(indice);
+            for (const uint32_t w : mascCache) {
+                if (w != 0u) {
+                    temCacheCamadaRoTi = true;
+                    break;
+                }
+            }
+        }
+        const auto [lotesRoTi, mTileRoTi] = (cedeRoTi && temCacheCamadaRoTi)
             ? configuracao.npu->plano_lotes_moe_roteado(1u, camada.QSA)
             : std::pair<uint32_t, uint32_t>{0u, 512u};
         const bool cedeMoECamada = cedeShared || (lotesRoTi > 0u);
@@ -1389,9 +1411,6 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
         std::function<void(const moe_grande::Agrupamento&)> aposAgrupMoE;
         std::function<void()> entrePortaEReducaoMoE;
         if (cedeMoECamada) {
-            const auto mascCache = (lotesRoTi > 0u && configuracao.npu)
-                ? configuracao.npu->mascara_cache_moe_roteado(indice)
-                : std::array<uint32_t, moe_grande::PALAVRAS_MASCARA_MOE_NPU>{};
             areasMoENPU = moe_grande::ligar_areas_moe_npu(
                 m, trabalho.saidas, trabalho.agrupamento, cedeShared, lotesRoTi, mTileRoTi, 2048u,
                 (lotesRoTi > 0u) ? mascCache.data() : nullptr);
@@ -1472,26 +1491,26 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
         }
     }
     if (!configuracao.pularCabeca) {
+        PesosHC hcFinalEfetivos = modelo.finalHC;
+        if (int8_6b_patch_lossless::eh_ponteiro_device_int8_6b_patch_host(hcFinalEfetivos.baixo)) {
+            const uint32_t passoHC = uint32_t(leiaute_densas::passo_linha_int8(dimensoes_modelo::HC_LARGURA));
+            const size_t reqHC = size_t(dimensoes_modelo::HC_POSTO) * size_t(passoHC);
+            const auto scratchHCFinal = obter_slot_p6b(
+                slotP6BC, BYTES_SCRATCH_P6B_SLOT_C_POR_MIXER, "Slot C (finalHC)", reqHC);
+            hcFinalEfetivos.baixo = int8_6b_patch_lossless::materializar_int8_6b_patch_se_comprimido(
+                hcFinalEfetivos.baixo, scratchHCFinal.first, scratchHCFinal.second,
+                uint32_t(dimensoes_modelo::HC_POSTO), uint32_t(dimensoes_modelo::HC_LARGURA), passoHC, fluxo);
+        }
         f3_qsahc::ParamHCNorma normaFinal{atual, nullptr, nullptr, nullptr, modelo.finalHC.norma, normado};
         const uint32_t* contadoresFinal = contadoresDaCombinacaoFundida ? contadoresDaCombinacaoFundida :
             enfileirar_norma_antes_misturador<false>(normaFinal, m, capacidades, true, temporariosHC, fluxo,
                                                      janelaFinal.linhas);
-        {
-            int8_t* ptrHCFinal = nullptr;
-            size_t capHCFinal = 0u;
-            if (int8_6b_patch_lossless::eh_ponteiro_device_int8_6b_patch_host(modelo.finalHC.baixo)) {
-                const size_t reqHC = size_t(dimensoes_modelo::HC_POSTO) *
-                                     size_t(leiaute_densas::passo_linha_int8(dimensoes_modelo::HC_LARGURA));
-                std::tie(ptrHCFinal, capHCFinal) = obter_slot_p6b(
-                    slotP6BC, BYTES_SCRATCH_P6B_SLOT_C, "Slot C (finalHC)", reqHC);
-            }
-            enfileirar_misturador(modelo.finalHC, janelaFinal.linhas,
-                                 normado + uint64_t(janelaFinal.inicio) * dimensoes_modelo::PASSO_NORMADO,
-                                 baixo + uint64_t(janelaFinal.inicio) * dimensoes_modelo::HC_POSTO, nullptr,
-                                 entrada + uint64_t(janelaFinal.inicio) * dimensoes_modelo::OCULTO,
-                                 temporariosHC.first, temporariosHC.second, true, fluxo, contadoresFinal, false,
-                                 dimensoes_modelo::OCULTO, ptrHCFinal, capHCFinal);
-        }
+        enfileirar_misturador(hcFinalEfetivos, janelaFinal.linhas,
+                             normado + uint64_t(janelaFinal.inicio) * dimensoes_modelo::PASSO_NORMADO,
+                             baixo + uint64_t(janelaFinal.inicio) * dimensoes_modelo::HC_POSTO, nullptr,
+                             entrada + uint64_t(janelaFinal.inicio) * dimensoes_modelo::OCULTO,
+                             temporariosHC.first, temporariosHC.second, true, fluxo, contadoresFinal, false,
+                             dimensoes_modelo::OCULTO, nullptr, 0u, true);
         CursorTemporarios cursorCabeca(temporariosCabeca.first, temporariosCabeca.second);
         const auto planoCabeca = prefill_denso::planejar_cabeca_prompt(int(m), configuracao.blocosCabeca);
         auto* parciais = cursorCabeca.reservar<f3s::ResultadoCabeca>(configuracao.blocosCabeca);

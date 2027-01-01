@@ -96,6 +96,7 @@ inline void conferir_ligacao_qsa(const ContratoBloco& contrato,
     if ((preparar.escala_k == nullptr) != (preparar.escala_v == nullptr) ||
         atender.escala_k != preparar.escala_k || atender.escala_v != preparar.escala_v)
         throw std::invalid_argument("causal binding of the large QSA: inconsistent KV FP8 scales");
+    (void)usar_wmma_indexador_QSA(contrato.grupos);
 }
 
 /** Ondas por CTA da atenção parcial do prefill: as mesmas da primitiva, uma parte por onda. */
@@ -717,13 +718,17 @@ constexpr int GRUPOS_TILE_QSA = f3_qsahc::TILE / f3_qsahc::COMPRESSAO;
  */
 constexpr int GRUPOS_ANEL_QSA = 16;
 /** @llmdoc Cauda das duas linhas do par, em registradores: só existe depois do laço de tiles, quando há registradores livres. */
+template <bool KV_FP8 = false>
 struct CaudaParQSA {
-    float prob[4];                        ///< tokens 2v + metade: v = 0, 1 da primeira linha e 2, 3 da segunda
-    uint4 valores[2][TOKENS_CAUDA_QSA];   ///< V da lane em BF16, por linha e token
+    float prob[4];                                                    ///< tokens 2v + metade: v = 0, 1 da 1ª linha e 2, 3 da 2ª
+    std::conditional_t<KV_FP8, uint2, uint4> valores[2][TOKENS_CAUDA_QSA]; ///< V da lane (FP8 uint2 ou BF16 uint4)
+    float esc_v[2][KV_FP8 ? TOKENS_CAUDA_QSA : 1];                    ///< escala FP32 de V na cauda quando KV_FP8
 };
 
-/** Passos de K em voo na consulta do par: com 6 ondas/SIMD (252 VGPRs) e V fora da região viva de `consultar`, os 16 cabem inteiros. */
+/** Passos de K em voo na consulta do par BF16: com 6 ondas/SIMD (252 VGPRs) e V fora da região viva de `consultar`, os 16 cabem inteiros. */
 constexpr int LOTE_K_PAR_QSA = 16;
+/** Linhas de V FP8 em voo no par com seleção (`KV_FP8`): 4 × `uint2` (`8` VGPRs, `0` spill). */
+constexpr int LOTE_V_FP8_PAR_QSA = 4;
 
 /** @llmdoc Um tile da consulta por chave do par: quatro grupos da união das duas listas, valores uniformes na onda. */
 struct TileParQSA {
@@ -757,8 +762,9 @@ struct TileParQSA {
  *   A linha adiantada em GRUPOS_ANEL_QSA grupos sobre o tile corrente espera; se o grupo adiado era comum, ele é calculado de
  *   novo para ela. Por isso nenhuma vaga é regravada antes de lida.
  */
+template <bool KV_FP8 = false>
 __device__ __forceinline__ void atender_QSA_par_prefill(const f3_qsahc::ParamAtencao& p,
-    const uint16_t (*q_lds)[PASSO_Q_LDS_PREFILL], float2 (*notas)[32], CaudaParQSA& cauda,
+    const uint16_t (*q_lds)[PASSO_Q_LDS_PREFILL], float2 (*notas)[32], CaudaParQSA<KV_FP8>& cauda,
     float* maximos_cauda, float* denominadores_cauda, int parte, int g, const int (&m)[2], const int (&T)[2],
     Vetor8FP32QSA (&o)[2 * f3_qsahc::Q_POR_KV], float& maximo_corrido, float& denominador_corrido) {
     using namespace f3_qsahc;
@@ -768,7 +774,7 @@ __device__ __forceinline__ void atender_QSA_par_prefill(const f3_qsahc::ParamAte
     const bool segunda = linha >= Q_POR_KV;  // a lane guarda uma cabeça da segunda linha M
     const uint4* linha_q = reinterpret_cast<const uint4*>(&q_lds[linha][0]);
     const int indice_primeira = linha << 2, indice_segunda = (linha + 16) << 2;
-    const uint32_t deslocamento_v = uint32_t(lane) * uint32_t(sizeof(uint4));
+    const uint32_t deslocamento_v = uint32_t(lane) * uint32_t(KV_FP8 ? sizeof(uint2) : sizeof(uint4));
     const int* const tabela = p.tabela;
     const int* const lista[2] = {p.ids + size_t(m[0]) * TOKENS_MAX, p.ids + size_t(m[1]) * TOKENS_MAX};
     maximo_corrido = -INFINITY;
@@ -819,22 +825,52 @@ __device__ __forceinline__ void atender_QSA_par_prefill(const f3_qsahc::ParamAte
         const int grupo = j == 0 ? tile.grupo[0] : j == 1 ? tile.grupo[1] : j == 2 ? tile.grupo[2] : tile.grupo[3];
         return grupo * COMPRESSAO + linha % COMPRESSAO;
     };
-    /** @param base elemento de K do token da lane @return notas dos 16 tokens com as 16 cabeças @throws Nenhuma. */
-    const auto consultar = [&](int base) __attribute__((always_inline)) {
-        const v4u* __restrict__ linha_k = reinterpret_cast<const v4u*>(p.cache_k + base);
+    /** @param base elemento de K do token da lane @param k_esc_lane escala FP32 do token da lane em KV_FP8 @return notas dos 16 tokens com as 16 cabeças @throws Nenhuma. */
+    const auto consultar = [&](int base, float& k_esc_lane) __attribute__((always_inline)) {
         v8f s = {};
-        v4u k_metade[LOTE_K_PAR_QSA];
+        if constexpr (KV_FP8) {
+            const uint8_t* const cache_k_u8 = reinterpret_cast<const uint8_t*>(p.cache_k);
+            const uint2* __restrict__ linha_k_fp8 = reinterpret_cast<const uint2*>(cache_k_u8 + base);
+            k_esc_lane = p.escala_k[base >> 8];
 #pragma unroll
-        for (int d = 0; d < LOTE_K_PAR_QSA; ++d) k_metade[d] = linha_k[2 * d + metade];
-        segurar_lote_K_QSA(k_metade);
+            for (int d0 = 0; d0 < DIM / 16; d0 += 2) {
+                uint2 kb0 = linha_k_fp8[2 * d0 + metade];
+                uint2 kb1 = linha_k_fp8[2 * (d0 + 1) + metade];
+                asm("" : "+v"(kb0), "+v"(kb1));
+                const uint2 kb[2] = {kb0, kb1};
 #pragma unroll
-        for (int dc0 = 0; dc0 < DIM / 16; ++dc0) {
-            union { uint4 u[2]; v16s v; } a, b;
-            a.u[0] = buscar_lane_QSA(indice_primeira, k_metade[dc0]);
-            a.u[1] = buscar_lane_QSA(indice_segunda, k_metade[dc0]);
-            b.u[0] = linha_q[2 * dc0];
-            b.u[1] = linha_q[2 * dc0 + 1];
-            s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a.v, b.v, s);
+                for (int r = 0; r < 2; ++r) {
+                    const int dc = d0 + r;
+                    const uint2 km0 = make_uint2(
+                        uint32_t(__builtin_amdgcn_ds_bpermute(indice_primeira, int(kb[r].x))),
+                        uint32_t(__builtin_amdgcn_ds_bpermute(indice_primeira, int(kb[r].y))));
+                    const uint2 km1 = make_uint2(
+                        uint32_t(__builtin_amdgcn_ds_bpermute(indice_segunda, int(kb[r].x))),
+                        uint32_t(__builtin_amdgcn_ds_bpermute(indice_segunda, int(kb[r].y))));
+                    union { uint4 u[2]; v16s v; } a, b;
+                    a.u[0] = fp8x8_para_bf16x8(km0);
+                    a.u[1] = fp8x8_para_bf16x8(km1);
+                    b.u[0] = linha_q[2 * dc];
+                    b.u[1] = linha_q[2 * dc + 1];
+                    s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a.v, b.v, s);
+                }
+            }
+        } else {
+            k_esc_lane = 1.0f;
+            const v4u* __restrict__ linha_k = reinterpret_cast<const v4u*>(p.cache_k + base);
+            v4u k_metade[LOTE_K_PAR_QSA];
+#pragma unroll
+            for (int d = 0; d < LOTE_K_PAR_QSA; ++d) k_metade[d] = linha_k[2 * d + metade];
+            segurar_lote_K_QSA(k_metade);
+#pragma unroll
+            for (int dc0 = 0; dc0 < DIM / 16; ++dc0) {
+                union { uint4 u[2]; v16s v; } a, b;
+                a.u[0] = buscar_lane_QSA(indice_primeira, k_metade[dc0]);
+                a.u[1] = buscar_lane_QSA(indice_segunda, k_metade[dc0]);
+                b.u[0] = linha_q[2 * dc0];
+                b.u[1] = linha_q[2 * dc0 + 1];
+                s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a.v, b.v, s);
+            }
         }
         return s;
     };
@@ -843,6 +879,13 @@ __device__ __forceinline__ void atender_QSA_par_prefill(const f3_qsahc::ParamAte
         ByteGlobalQSA* fila = prender_endereco_SGPR_QSA((ByteGlobalQSA*)(p.cache_v + __builtin_amdgcn_readlane(base_tile, t)));
         const v4u bloco = *(BlocoGlobalQSA*)(fila + renovar_deslocamento_QSA(deslocamento_v, base_tile));
         return make_uint4(bloco.x, bloco.y, bloco.z, bloco.w);
+    };
+    /** @param base_tile bases dos tokens @param t lane do token @param desl deslocamento renovado @return 8 bytes FP8 de V da lane @throws Nenhuma. */
+    const auto carregar_linha_v_fp8 = [&](const int base_tile, const int t, const uint32_t desl) __attribute__((always_inline)) {
+        const uint8_t* const cache_v_u8 = reinterpret_cast<const uint8_t*>(p.cache_v);
+        ByteGlobalQSA* fila = prender_endereco_SGPR_QSA((ByteGlobalQSA*)(cache_v_u8 + __builtin_amdgcn_readlane(base_tile, t)));
+        const Vetor2U32QSA bloco = *(BlocoGlobalU2QSA*)(fila + desl);
+        return make_uint2(bloco.x, bloco.y);
     };
     /** @param k tile das listas @return base do token da lane: os 16 da primeira linha nas lanes 0..15, os da segunda nas demais @throws Nenhuma. */
     const auto enderecar_valores = [&](int k) {
@@ -859,11 +902,23 @@ __device__ __forceinline__ void atender_QSA_par_prefill(const f3_qsahc::ParamAte
             const bool tem_proximo = min(atual.feitos[0], atual.feitos[1]) < GRUPOS_PARTE_QSA;
             if (tem_proximo) planejar(proximo);
             const int base_proxima = tem_proximo ? enderecar(posicionar(proximo)) : 0;
-            const v8f s = consultar(base);
+            float k_esc_lane = 1.0f;
+            const v8f s = consultar(base, k_esc_lane);
 #pragma unroll
             for (int j = 0; j < GRUPOS_TILE_QSA; ++j) {
                 const int vaga = segunda ? atual.vaga[1][j] : atual.vaga[0][j];
-                if (vaga >= 0) notas[vaga][lane] = make_float2(s[2 * j], s[2 * j + 1]);
+                if constexpr (KV_FP8) {
+                    const float ke0 = __int_as_float(
+                        __builtin_amdgcn_ds_bpermute((2 * (2 * j) + metade) << 2, __float_as_int(k_esc_lane)));
+                    const float ke1 = __int_as_float(
+                        __builtin_amdgcn_ds_bpermute((2 * (2 * j + 1) + metade) << 2, __float_as_int(k_esc_lane)));
+                    float n0 = s[2 * j] * (ke0 * escala);
+                    float n1 = s[2 * j + 1] * (ke1 * escala);
+                    asm("" : "+v"(n0), "+v"(n1));
+                    if (vaga >= 0) notas[vaga][lane] = make_float2(n0, n1);
+                } else {
+                    if (vaga >= 0) notas[vaga][lane] = make_float2(s[2 * j], s[2 * j + 1]);
+                }
             }
             com_nota[0] = atual.feitos[0];
             com_nota[1] = atual.feitos[1];
@@ -875,16 +930,30 @@ __device__ __forceinline__ void atender_QSA_par_prefill(const f3_qsahc::ParamAte
 #pragma unroll
         for (int j = 0; j < GRUPOS_TILE_QSA; ++j) {
             const float2 nota = notas[(k * GRUPOS_TILE_QSA + j) % GRUPOS_ANEL_QSA][lane];
-            prob[2 * j] = nota.x * escala;
-            prob[2 * j + 1] = nota.y * escala;
-            // O produto arredonda sozinho, como na primitiva: sem isto o compilador o funde com a subtração do máximo
-            asm("" : "+v"(prob[2 * j]), "+v"(prob[2 * j + 1]));
+            if constexpr (KV_FP8) {
+                prob[2 * j] = nota.x;
+                prob[2 * j + 1] = nota.y;
+            } else {
+                prob[2 * j] = nota.x * escala;
+                prob[2 * j + 1] = nota.y * escala;
+                // O produto arredonda sozinho, como na primitiva: sem isto o compilador o funde com a subtração do máximo
+                asm("" : "+v"(prob[2 * j]), "+v"(prob[2 * j + 1]));
+            }
         }
 #pragma unroll
         for (int v = 0; v < 8; ++v) maximo_local = fmaxf(maximo_local, prob[v]);
-        uint4 v_bf16[LOTE_V_PAR_QSA];
+        uint4 v_bf16[KV_FP8 ? 1 : LOTE_V_PAR_QSA];
+        uint2 v_fp8[KV_FP8 ? LOTE_V_FP8_PAR_QSA : 1];
+        float v_esc_lane = 1.0f;
+        const uint32_t desl_v_tile = renovar_deslocamento_QSA(deslocamento_v, base_v);
+        if constexpr (KV_FP8) {
+            v_esc_lane = p.escala_v[base_v >> 8];
 #pragma unroll
-        for (int t = 0; t < LOTE_V_PAR_QSA; ++t) v_bf16[t] = carregar_linha_v(base_v, t);
+            for (int t = 0; t < LOTE_V_FP8_PAR_QSA; ++t) v_fp8[t] = carregar_linha_v_fp8(base_v, t, desl_v_tile);
+        } else {
+#pragma unroll
+            for (int t = 0; t < LOTE_V_PAR_QSA; ++t) v_bf16[t] = carregar_linha_v(base_v, t);
+        }
         const int base_v_proxima = k + 1 < TILES ? enderecar_valores(k + 1) : 0;
         maximo_local = fmaxf(maximo_local, outra_linha16(maximo_local));
         const float maximo_novo = fmaxf(maximo_corrido, maximo_local);
@@ -905,14 +974,41 @@ __device__ __forceinline__ void atender_QSA_par_prefill(const f3_qsahc::ParamAte
             for (int j = 0; j < 8; ++j) o[h][j] *= a_h;
             asm volatile("" : "+v"(o[h]));
         }
-        /** @param w token: 0..15 da primeira linha, 16..31 da segunda @param h cabeça da linha dele @return P em registrador escalar @throws Nenhuma. */
-        const auto ler_probabilidade = [&](int w, int h) __attribute__((always_inline)) {
-            const int t = w % TILE, r = w / TILE;
-            return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(prob[t / 2]), 16 * (t % 2) + r * Q_POR_KV + h));
-        };
-        somar_valores_QSA<2 * TILE, Q_POR_KV>(
-            v_bf16, ler_probabilidade, [&](int w) { return carregar_linha_v(base_v, w); },
-            [&](int w, int h) -> Vetor8FP32QSA& { return o[w / TILE * Q_POR_KV + h]; });
+        if constexpr (KV_FP8) {
+#pragma unroll
+            for (int w = 0; w < 2 * TILE; ++w) {
+                const float v_esc = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v_esc_lane), w));
+                float vf_escalar[8];
+                fp8x8_para_f32_escalado(v_fp8[w % LOTE_V_FP8_PAR_QSA], v_esc, vf_escalar);
+                if (w + LOTE_V_FP8_PAR_QSA < 2 * TILE) {
+                    v_fp8[w % LOTE_V_FP8_PAR_QSA] = carregar_linha_v_fp8(base_v, w + LOTE_V_FP8_PAR_QSA, desl_v_tile);
+                }
+                Vetor8FP32QSA vf = {vf_escalar[0], vf_escalar[1], vf_escalar[2], vf_escalar[3],
+                                    vf_escalar[4], vf_escalar[5], vf_escalar[6], vf_escalar[7]};
+                asm volatile("" : "+v"(vf));
+                const int t = w % TILE, r = w / TILE;
+                const float prob_tk = prob[t >> 1];
+                const int base_via = 16 * (t & 1) + r * Q_POR_KV;
+#pragma unroll
+                for (int h = 0; h < Q_POR_KV; ++h) {
+                    const float ph = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(prob_tk), base_via + h));
+#pragma unroll
+                    for (int j = 0; j < 8; j += 2) {
+                        o[r * Q_POR_KV + h][j] = fmaf(ph, vf[j], o[r * Q_POR_KV + h][j]);
+                        o[r * Q_POR_KV + h][j + 1] = fmaf(ph, vf[j + 1], o[r * Q_POR_KV + h][j + 1]);
+                    }
+                }
+            }
+        } else {
+            /** @param w token: 0..15 da primeira linha, 16..31 da segunda @param h cabeça da linha dele @return P em registrador escalar @throws Nenhuma. */
+            const auto ler_probabilidade = [&](int w, int h) __attribute__((always_inline)) {
+                const int t = w % TILE, r = w / TILE;
+                return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(prob[t / 2]), 16 * (t % 2) + r * Q_POR_KV + h));
+            };
+            somar_valores_QSA<2 * TILE, Q_POR_KV>(
+                v_bf16, ler_probabilidade, [&](int w) { return carregar_linha_v(base_v, w); },
+                [&](int w, int h) -> Vetor8FP32QSA& { return o[w / TILE * Q_POR_KV + h]; });
+        }
         base_v = base_v_proxima;
     }
     if (parte != p.partes - 2 || max(T[0], T[1]) <= ORCAMENTO) return;
@@ -920,14 +1016,21 @@ __device__ __forceinline__ void atender_QSA_par_prefill(const f3_qsahc::ParamAte
     const int r_token = linha / COMPRESSAO, t_token = linha % COMPRESSAO;
     const bool existe = r_token < 2 && t_token < (r_token == 1 ? T[1] : T[0]) - ORCAMENTO;
     const int base_cauda = enderecar(existe ? (r_token == 1 ? lista[1] : lista[0])[ORCAMENTO + t_token] : lista[0][0]);
-    const v8f s = consultar(base_cauda);
+    float k_esc_cauda = 1.0f;
+    const v8f s = consultar(base_cauda, k_esc_cauda);
     const int tokens_coluna = (segunda ? T[1] : T[0]) - ORCAMENTO;
     float (&prob)[4] = cauda.prob;
     float maximo = -INFINITY;
 #pragma unroll
     for (int v = 0; v < 4; ++v) {
         const bool valido = (v >= 2) == segunda && 2 * (v % 2) + metade < tokens_coluna;
-        prob[v] = valido ? s[v] * escala : -INFINITY;
+        if constexpr (KV_FP8) {
+            const float ke = __int_as_float(
+                __builtin_amdgcn_ds_bpermute((2 * v + metade) << 2, __float_as_int(k_esc_cauda)));
+            prob[v] = valido ? s[v] * (ke * escala) : -INFINITY;
+        } else {
+            prob[v] = valido ? s[v] * escala : -INFINITY;
+        }
         maximo = fmaxf(maximo, prob[v]);
     }
     maximo = fmaxf(maximo, outra_linha16(maximo));
@@ -938,11 +1041,24 @@ __device__ __forceinline__ void atender_QSA_par_prefill(const f3_qsahc::ParamAte
         soma += prob[v];
     }
     soma += outra_linha16(soma);
+    if constexpr (KV_FP8) {
+        const float v_esc_cauda = p.escala_v[base_cauda >> 8];
+        const uint32_t desl_cauda = renovar_deslocamento_QSA(deslocamento_v, base_cauda);
 #pragma unroll
-    for (int r = 0; r < 2; ++r)
+        for (int r = 0; r < 2; ++r)
 #pragma unroll
-        for (int t = 0; t < TOKENS_CAUDA_QSA; ++t)
-            cauda.valores[r][t] = carregar_linha_v(base_cauda, r * COMPRESSAO + t);
+            for (int t = 0; t < TOKENS_CAUDA_QSA; ++t) {
+                const int via_tok = r * COMPRESSAO + t;
+                cauda.valores[r][t] = carregar_linha_v_fp8(base_cauda, via_tok, desl_cauda);
+                cauda.esc_v[r][t] = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v_esc_cauda), via_tok));
+            }
+    } else {
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+            for (int t = 0; t < TOKENS_CAUDA_QSA; ++t)
+                cauda.valores[r][t] = carregar_linha_v(base_cauda, r * COMPRESSAO + t);
+    }
     if (!metade) {
         maximos_cauda[linha] = maximo;
         denominadores_cauda[linha] = soma;
@@ -1070,7 +1186,7 @@ constexpr int ONDAS_SIMD_QSA = LINHAS == 1 ? ONDAS_SIMD_ATENCAO_FUNDIDA_QSA
  * Atenção do prefill fundida à combinação: um CTA por (cabeça KV, LINHAS linhas M) com uma onda por parte cheia, grade
  * (2, ⌈linhas/LINHAS⌉) × 32·ondas; grava y (BF16, entrada do o_proj) sem parciais globais.
  * @tparam KV_FP8 false = padrão BF16 (δ = 0); true = modo opt-in FP8 E4M3FN
- * @tparam LINHAS linhas M por onda: 1, ou LINHAS_DENSAS_QSA no trecho denso e, com K e V em BF16, também no trecho com seleção
+ * @tparam LINHAS linhas M por onda: 1, ou LINHAS_DENSAS_QSA no trecho denso e no trecho com seleção (BF16 e FP8)
  * @tparam PARTES partes combinadas: PARTES_CURTAS_FUNDIDA, PARTES_CHEIAS_FUNDIDA ou, com a cauda, PARTES_FUNDIDA
  * @param p parâmetros da faixa de linhas (q, entrada, y, ids e contagem já deslocados à primeira linha da faixa;
  *   parc_o/parc_ml não são lidos nem gravados)
@@ -1108,7 +1224,7 @@ static __global__ __launch_bounds__(32 * (PARTES < PARTES_CHEIAS_FUNDIDA ? PARTE
     constexpr int CABECAS = LINHAS * Q_POR_KV;
     constexpr bool COM_CAUDA = PARTES == PARTES_FUNDIDA;
     constexpr bool PAR = COM_CAUDA && LINHAS > 1;  // duas linhas com listas próprias
-    static_assert(!PAR || (!KV_FP8 && LINHAS == 2), "the selected pair reads BF16 caches");
+    static_assert(!PAR || LINHAS == 2, "the selected pair processes 2 query rows per wave");
     __shared__ __attribute__((aligned(16))) AreaAtencaoFundidaQSA<PARTES, PAR> area;
     __shared__ float maximos[PARTES][CABECAS];
     __shared__ float denominadores[PARTES][CABECAS];
@@ -1125,10 +1241,11 @@ static __global__ __launch_bounds__(32 * (PARTES < PARTES_CHEIAS_FUNDIDA ? PARTE
     Vetor8FP32QSA o[CABECAS];
     float maximo_corrido, denominador_corrido;
     __shared__ __attribute__((aligned(16))) std::conditional_t<COM_CAUDA && !PAR, AreaCaudaQSA<KV_FP8>, uint4> area_cauda;
-    std::conditional_t<PAR, CaudaParQSA, SemCaudaQSA> cauda_par;
+    std::conditional_t<PAR, CaudaParQSA<KV_FP8>, SemCaudaQSA> cauda_par;
     if constexpr (PAR)
-        atender_QSA_par_prefill(p, area.atencao.q, area.atencao.notas[onda], cauda_par, maximos[PARTES_CHEIAS_FUNDIDA],
-                                denominadores[PARTES_CHEIAS_FUNDIDA], onda, g, m, inicio.T, o, maximo_corrido, denominador_corrido);
+        atender_QSA_par_prefill<KV_FP8>(
+            p, area.atencao.q, area.atencao.notas[onda], cauda_par, maximos[PARTES_CHEIAS_FUNDIDA],
+            denominadores[PARTES_CHEIAS_FUNDIDA], onda, g, m, inicio.T, o, maximo_corrido, denominador_corrido);
     else if constexpr (COM_CAUDA)
         atender_QSA_onda_prefill<KV_FP8, LINHAS>(
             p, area.atencao.q, onda, g, m, inicio, o, maximo_corrido, denominador_corrido,
@@ -1212,7 +1329,11 @@ static __global__ __launch_bounds__(32 * (PARTES < PARTES_CHEIAS_FUNDIDA ? PARTE
                             const int r = h0 / Q_POR_KV;
                             ph = __int_as_float(__builtin_amdgcn_readlane(
                                 __float_as_int(cauda_par.prob[r * TOKENS_METADE + t / 2]), 16 * (t % 2) + h0 + c));
-                            bf16x8_para_f32(cauda_par.valores[r][t], x);
+                            if constexpr (KV_FP8) {
+                                fp8x8_para_f32_escalado(cauda_par.valores[r][t], cauda_par.esc_v[r][t], x);
+                            } else {
+                                bf16x8_para_f32(cauda_par.valores[r][t], x);
+                            }
                         } else if constexpr (KV_FP8) {
                             ph = area_cauda.probabilidades[t][h0 + c];
                             const float4 a = area_cauda.valores[t][lane][0], b = area_cauda.valores[t][lane][1];
@@ -1341,8 +1462,9 @@ inline uint32_t partes_atencao_fundida(const ContratoBloco& contrato, uint32_t l
  * @return lançamentos feitos
  * @throws std::runtime_error lançamento recusado
  * @llmdoc A linha com até ORCAMENTO tokens atende todos eles, então linhas vizinhas dividem K, V e os WMMAs, LINHAS_DENSAS_QSA
- *   por onda. As demais têm lista própria: com K e V em BF16 e lugar para duas linhas nas colunas do WMMA, vão aos pares e
- *   dividem a consulta por chave (atender_QSA_par_prefill); no Flash e com K e V em FP8, vão uma por onda.
+ *   por onda. As demais têm lista própria: quando há lugar para duas linhas nas colunas do WMMA (`LINHAS_DENSAS_QSA == 2`,
+ *   Qwen4), vão aos pares tanto com K e V em BF16 quanto em FP8 e dividem a consulta pela união ordenada das duas listas
+ *   (`atender_QSA_par_prefill<KV_FP8>`); no Flash (`LINHAS_DENSAS_QSA == 1`), vão uma por onda.
  */
 inline uint32_t lancar_atencao_fundida_QSA(const ContratoBloco& contrato, uint32_t inicio, uint32_t linhas,
                                            const f3_qsahc::ParamAtencao& atencao, hipStream_t fluxo) {
@@ -1361,8 +1483,7 @@ inline uint32_t lancar_atencao_fundida_QSA(const ContratoBloco& contrato, uint32
         const auto lancar_partes = [&](auto kv_FP8, auto partes_CTA) {
             constexpr bool KV_FP8 = decltype(kv_FP8)::value;
             constexpr int PARTES = decltype(partes_CTA)::value;
-            // Com lista própria, o par só existe com K e V em BF16
-            constexpr int LINHAS = PARTES == PARTES_FUNDIDA && KV_FP8 ? 1 : LINHAS_DENSAS_QSA;
+            constexpr int LINHAS = LINHAS_DENSAS_QSA;
             constexpr int ONDAS = PARTES == PARTES_FUNDIDA ? PARTES_CHEIAS_FUNDIDA : PARTES;
             hipLaunchKernelGGL((atender_combinar_QSA_prefill<KV_FP8, LINHAS, PARTES>),
                                dim3(f3_qsahc::CAB_KV, (quantas + LINHAS - 1) / LINHAS), dim3(32 * ONDAS), 0, fluxo, faixa,
@@ -1510,8 +1631,12 @@ inline void lancar_preparacao_QSA(f3_qsahc::ParamPreparar preparar, uint32_t lin
  *   somente a preparação Q/K aplica a bijeção local 8x8 antes da norma/RoPE original,
  *   no mesmo lançamento inicial; a entrada compartilhada e os demais modos ficam lineares.
  *   O lançamento inicial passa por lancar_preparacao_QSA.
- *   Até ORCAMENTO_GRUPOS_QSA grupos a janela preenche os ids sem pontuar; acima, lança
- *   pontuar_linhas_QSA_prefill, que grava as chaves no banco de escores, e selecionar_linha_QSA_prefill.
+ *   Até ORCAMENTO_GRUPOS_QSA grupos a janela preenche os ids sem pontuar; acima disso `lancar_indexador_fundido_QSA`
+ *   pontua e seleciona os top-512 grupos em LDS: FP32 VOPD (`δ = 0`) por ladrilhos de 2.048 grupos até 65.536 tokens
+ *   (publicando direto até 8.192 tokens e fundindo via `fundir_candidatos_linha_QSA_prefill` acima de 8.192 tokens), e
+ *   WMMA BF16 em 4 fatias streaming (`pontuar_selecionar_4fatias_wmma_QSA_prefill` + `fundir_4fatias_QSA_prefill`)
+ *   automaticamente acima de 65.536 tokens com `janela_execucao = 2.048` inteira sem fatiar dentro dos 64 MiB de
+ *   `contrato.escores` (respeitando override estrito `NAPKIN_QSA_INDEXER_WMMA=0|1`).
  */
 inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
                                   f3_qsahc::ParamPreparar preparar,
@@ -1526,10 +1651,21 @@ inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
         throw std::invalid_argument("four-stage QSA chain without global window partials");
     lancar_preparacao_QSA(preparar, contrato.tokens, projecaoQSABlocada, fluxo, int32_t(contrato.posicao));
     conferir_lancamento(hipGetLastError(), "QSA prepare large block");
+    uint32_t janela_execucao = contrato.janela;
+    if (fundir && contrato.grupos > LIMIAR_GRUPOS_AUTO_WMMA_QSA && usar_wmma_indexador_QSA(contrato.grupos)) {
+        const size_t cap_escores = contrato.escores / size_t(PALAVRAS_LINHA_4FATIAS_WMMA_QSA);
+        const size_t cap_ids = contrato.ids / size_t(f3_qsahc::TOKENS_MAX);
+        const size_t cap_linhas = std::min(cap_escores, std::min(cap_ids, contrato.contagens));
+        if (cap_linhas >= size_t(contrato.tokens)) {
+            janela_execucao = contrato.tokens;
+        } else if (cap_linhas >= size_t(contrato.janela)) {
+            janela_execucao = std::max(contrato.janela, uint32_t(cap_linhas & ~size_t(15u)));
+        }
+    }
     uint32_t lancamentos = 1;
-    for (uint32_t inicio = 0; inicio < contrato.tokens; inicio += contrato.janela) {
+    for (uint32_t inicio = 0; inicio < contrato.tokens; inicio += janela_execucao) {
         const uint32_t restantes = contrato.tokens - inicio;
-        const uint32_t linhas = restantes < contrato.janela ? restantes : contrato.janela;
+        const uint32_t linhas = restantes < janela_execucao ? restantes : janela_execucao;
         auto indice = indexar;
         indice.iq += size_t(inicio) * (dimensoes_modelo::INDEXADOR_CABECAS * dimensoes_modelo::INDEXADOR_DIM_CABECA);
         indice.comprimentos += inicio;
@@ -1538,20 +1674,7 @@ inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
             conferir_lancamento(hipGetLastError(), "QSA fill direct shortcut");
             ++lancamentos;
         } else {
-            // Janela menor que um bloco de linhas: blocos de uma linha
-            const auto pontuar = [&](auto largura) {
-                constexpr uint32_t LINHAS = decltype(largura)::value;
-                hipLaunchKernelGGL((pontuar_linhas_QSA_prefill<int(LINHAS)>),
-                                   dim3(GRUPOS_FAIXA_PONTUACAO / VIAS_PONTUACAO, (linhas + LINHAS - 1) / LINHAS,
-                                        (contrato.grupos + GRUPOS_FAIXA_PONTUACAO - 1) / GRUPOS_FAIXA_PONTUACAO),
-                                   dim3(VIAS_PONTUACAO), 0, fluxo, indice, linhas);
-            };
-            if (linhas >= LINHAS_BLOCO_PONTUACAO) pontuar(std::integral_constant<uint32_t, LINHAS_BLOCO_PONTUACAO>{});
-            else pontuar(std::integral_constant<uint32_t, 1u>{});
-            conferir_lancamento(hipGetLastError(), "QSA score rows");
-            hipLaunchKernelGGL(selecionar_linha_QSA_prefill, dim3(linhas), dim3(32 * ONDAS_SELECAO_QSA), 0, fluxo, indice);
-            conferir_lancamento(hipGetLastError(), "QSA select groups");
-            lancamentos += 2;
+            lancamentos += lancar_indexador_fundido_QSA(indice, linhas, contrato.grupos, fluxo, contrato.escores);
         }
         auto atencao = atender;
         atencao.q += size_t(inicio) * dimensoes_modelo::ATENCAO_DIM;

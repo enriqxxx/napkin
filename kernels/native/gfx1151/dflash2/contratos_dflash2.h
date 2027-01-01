@@ -432,6 +432,30 @@ public:
         return modo_;
     }
 
+    /**
+     * Verifica se o teto matemático `max_comprometidos` (`max_prof + 1`) da topologia atual garante saída de
+     * `DFLASH2_ATIVO` em `registrar_passo_dflash2` (ou se é o 1º passo de sonda não confirmada em árvore bifurcada
+     * num perfil estrito `baixos_saida <= 1 && al_min >= 6.0f`).
+     *
+     * @param max_comprometidos maior número possível de tokens comprometidos permitido pela árvore (`1..8`)
+     * @param eh_arvore verdadeiro quando o seletor bifurcou a árvore por baixa margem (`max_prof < 7`)
+     * @return bool verdadeiro quando encadear especulativamente o próximo passo DFlash2 na GPU seria descartado
+     * @llmdoc Preserva `100% δ = 0` (`0 ULP`): quando retorna `true`, apenas evita lançar `encadear_pos_verify_gpu`
+     *   em vão; se o controlador permanecer em `DFLASH2_ATIVO`, o próximo passo propõe sincronamente os mesmos IDs.
+     */
+    bool garante_saida_por_teto(int32_t max_comprometidos, bool eh_arvore = false) const noexcept {
+        if (modo_ != ModoEspeculacaoDF2::DFLASH2_ATIVO) return true;
+        if (em_sonda_abertura_ && passos_janela_ == 0 && max_comprometidos <= cfg_.piso_sonda_inicial) return true;
+        if (max_comprometidos <= cfg_.piso_passo_baixo && (baixos_seguidos_ + 1) >= cfg_.baixos_saida) return true;
+        const int32_t prox_passos = passos_janela_ + 1;
+        if (prox_passos >= cfg_.janela_min) {
+            const float al_teto = float(tokens_janela_ + max_comprometidos) / float(prox_passos);
+            if (al_teto < cfg_.al_min) return true;
+        }
+        if (eh_arvore && passos_janela_ == 0 && cfg_.baixos_saida <= 1 && cfg_.al_min >= 6.0f) return true;
+        return false;
+    }
+
     ModoEspeculacaoDF2 modo() const noexcept { return modo_; }
     int32_t pos_ctx_valido() const noexcept { return pos_ctx_valido_; }
     int32_t pos_ctx_base() const noexcept { return pos_ctx_base_; }

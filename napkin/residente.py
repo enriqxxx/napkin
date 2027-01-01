@@ -16,6 +16,7 @@ Responsabilidades:
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
 import json
@@ -24,6 +25,7 @@ import re
 import secrets
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -301,7 +303,8 @@ def derrubar_residente_novo(processo: subprocess.Popen, controle: str, identidad
 
 
 def subir_residente(argv: list[str], controle: str, ambiente: dict, log: Path, *, creationflags: int,
-                    gdn_esperado: int) -> ResidenteVivo:
+                    gdn_esperado: int, sem_npu_esperado: bool = False,
+                    cancelar: threading.Event | None = None) -> ResidenteVivo:
     """Sobe o residente, espera os pesos carregarem e confere o estado vivo.
 
     @param argv Argv completo do residente (o executável primeiro, com `controle=<controle>`).
@@ -310,9 +313,10 @@ def subir_residente(argv: list[str], controle: str, ambiente: dict, log: Path, *
     @param log Arquivo do log (stdout e stderr do residente).
     @param creationflags Flags do `Popen` (`DETACHED_PROCESS`, `CREATE_NEW_PROCESS_GROUP`).
     @param gdn_esperado Modo `gdn_mxfp4` exigido no estado.
+    @param cancelar Evento que interrompe a espera, ou None.
     @return ResidenteVivo Processo, identidade, estado e tempo até ficar pronto.
-    @throws RuntimeError Saída precoce (com a cauda do log), prazo esgotado, residente contaminado, Delta-E8M0 ou modo
-            diferente do pedido. Em qualquer falha (ou Ctrl+C) o processo novo é derrubado antes de relançar.
+    @throws RuntimeError Saída precoce (com a cauda do log), prazo esgotado, carga cancelada, residente contaminado,
+            Delta-E8M0 ou modo diferente do pedido. Em qualquer falha (ou Ctrl+C) o processo novo é derrubado antes de relançar.
     @llmdoc Lê o log a cada 0,5 s procurando `MARCA_PRONTO`; o estado vem do pipe de controle, com a identidade lida
             logo depois do `Popen`.
     """
@@ -340,6 +344,8 @@ def subir_residente(argv: list[str], controle: str, ambiente: dict, log: Path, *
             raise RuntimeError(f"the resident exited prematurely ({processo.returncode}):\n{cauda}") from None
         limite = time.monotonic() + PRAZO_PRONTO_S
         while time.monotonic() < limite:
+            if cancelar is not None and cancelar.is_set():
+                raise RuntimeError("the load was cancelled because the server is stopping")
             if processo.poll() is not None:
                 cauda = log.read_text(encoding="utf-8", errors="replace")[-2500:]
                 raise RuntimeError(f"the resident exited prematurely ({processo.returncode}):\n{cauda}")
@@ -354,6 +360,9 @@ def subir_residente(argv: list[str], controle: str, ambiente: dict, log: Path, *
                 if "gdn_mxfp4_modo" in estado and estado["gdn_mxfp4_modo"] != gdn_esperado:
                     raise RuntimeError(f"the resident started with gdn_mxfp4_modo={estado.get('gdn_mxfp4_modo')}, "
                                        f"expected {gdn_esperado}")
+                if "sem_npu" in estado and bool(estado["sem_npu"]) != bool(sem_npu_esperado):
+                    raise RuntimeError(f"the resident started with sem_npu={estado.get('sem_npu')}, "
+                                       f"expected {bool(sem_npu_esperado)}")
                 return ResidenteVivo(processo, controle, identidade, estado, pronto_s, log)
             time.sleep(0.5)
         raise RuntimeError(f"timed out after {PRAZO_PRONTO_S:.0f} s waiting for the resident to load the weights "
@@ -465,9 +474,17 @@ def consultar_residentes_vivos(pasta_dados: Path) -> dict[str, dict]:
     """
     if not pasta_dados.is_dir():
         return {}
+    nomes_auxiliares = {
+        NOME_REGISTRO,
+        "energia-eco-sistema.json",
+        "energia-antes-do-eco.json",
+        "leases-eco.json",
+        "fclk-npu-linux.json",
+        "leases-fclk-npu-linux.json",
+    }
     candidatos = sorted(
         arq for arq in pasta_dados.glob("*.json")
-        if arq.is_file() and not arq.name.startswith(".") and arq.name != NOME_REGISTRO
+        if arq.is_file() and not arq.name.startswith(".") and arq.name not in nomes_auxiliares
     )
     legado = pasta_dados / NOME_REGISTRO
     if legado.is_file():
@@ -567,8 +584,14 @@ def _sincronizar_espelho_legado(pasta_dados: Path, preferido: dict | None = None
 
 def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_dll: str, gdn_mxfp4: int,
                     primeiro_plano: bool, modo_eco: bool = False,
+                    aplicar_potencia_sistema: bool = False,
                     limite_potencia_eco_w: int | None = None,
-                    atualizar_espelho_legado: bool = True) -> int:
+                    instancia_lease_carga_eco: str | None = None,
+                    instancia_lease_carga_fclk: str | None = None,
+                    sem_npu: bool = False,
+                    aviso_sem_npu: str | None = None,
+                    atualizar_espelho_legado: bool = True,
+                    cancelar: threading.Event | None = None) -> int:
     """Sobe o residente de `napkin resident`, grava `<modelo_id>.json` (e espelha `compartilhado.json`) e o mantém vivo.
 
     @param argv Argv do residente (de `argv_residente`), com `controle=`, `pesos=` e `contexto=`.
@@ -578,8 +601,13 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
     @param gdn_mxfp4 Modo `gdn_mxfp4` pedido (0 no modo normal).
     @param primeiro_plano Verdadeiro com `--foreground`: a CLI fica com o residente até o Ctrl+C.
     @param modo_eco Verdadeiro quando o residente foi iniciado com `--eco-mode` (`< 40 W`).
+    @param aplicar_potencia_sistema Verdadeiro quando `--apply-system-power` alterou o modo de energia do SO.
     @param limite_potencia_eco_w Teto de potência em Watts aplicado para `--eco-mode`, ou None.
+    @param instancia_lease_carga_eco Token transitório em `leases-eco.json` removido assim que `<modelo_id>.json` é gravado.
+    @param sem_npu Verdadeiro quando o residente sobe em modo somente-GPU (`--no-npu`).
+    @param aviso_sem_npu Mensagem opcional do banner de segurança AGESA/PMFW, ou None.
     @param atualizar_espelho_legado Verdadeiro para espelhar este residente em `compartilhado.json`.
+    @param cancelar O de `subir_residente`.
     @return int 0 com o residente pronto em segundo plano ou encerrado pelo Ctrl+C; o código do residente se ele sair
             sozinho em primeiro plano.
     @throws SystemExit Residente deste mesmo modelo ainda vivo, ROCm SDK ausente ou falha na subida (com o log).
@@ -597,6 +625,7 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
         raise SystemExit(f"a resident is already running for {modelo_id} (PID {ident_exist['PID']}, "
                          f"registry {arq_exist}): unload it first with 'napkin resident --stop'")
     opcoes = opcoes_argv(argv)
+    sem_npu_efetivo = bool(sem_npu or opcoes.get("sem_npu") in ("1", "sim", "true"))
     controle = opcoes["controle"]
     ambiente = os.environ.copy()
     rocm_dirs = pastas_rocm_runtime(Path(argv[0]))
@@ -607,11 +636,12 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
         ambiente["LD_LIBRARY_PATH"] = os.pathsep.join(rocm_dirs + ([atual_ld] if atual_ld else []))
     ambiente["GPU_RESOURCE_CACHE_SIZE"] = "0"
     log = pasta_dados / f"resident-{modelo_id}-{datetime.datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}.log"
-    print(f"Loading {modelo['name']} on the GPU (log: {log}) ...", flush=True)
+    etiqueta_carga = " (GPU-only, --no-npu)" if sem_npu_efetivo else ""
+    print(f"Loading {modelo['name']}{etiqueta_carga} on the GPU (log: {log}) ...", flush=True)
     try:
         flags = CREATE_NEW_PROCESS_GROUP if primeiro_plano else DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         vivo = subir_residente(argv, controle, ambiente, log, creationflags=flags,
-                               gdn_esperado=gdn_mxfp4)
+                               gdn_esperado=gdn_mxfp4, sem_npu_esperado=sem_npu_efetivo, cancelar=cancelar)
     except RuntimeError as erro:
         raise SystemExit(f"napkin resident: {erro}") from None
     try:
@@ -625,7 +655,10 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
             "motor_dll": motor_dll,
             "modelo": modelo["id"],
             "modo_eco": bool(modo_eco),
+            "aplicar_potencia_sistema": bool(aplicar_potencia_sistema),
             "limite_potencia_eco_w": limite_potencia_eco_w,
+            "sem_npu": sem_npu_efetivo,
+            "aviso_sem_npu": aviso_sem_npu,
             "estado": vivo.estado,
             "pronto_s": vivo.pronto_s,
             "carga_inicial": linhas_carga(log),
@@ -634,18 +667,37 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
         gravar_texto_atomico(registro, texto_json)
         if atualizar_espelho_legado:
             _sincronizar_espelho_legado(pasta_dados, conteudo)
+        if instancia_lease_carga_eco is not None:
+            from . import energia as modulo_energia
+            modulo_energia.remover_detentor_lease_eco(pasta_dados, instancia_lease_carga_eco)
+        if instancia_lease_carga_fclk is not None:
+            from . import seguranca_npu as modulo_seguranca_npu
+            modulo_seguranca_npu.remover_detentor_lease_fclk_linux(pasta_dados, instancia_lease_carga_fclk)
     except BaseException:
         registro.unlink(missing_ok=True)
         derrubar_residente_novo(vivo.processo, controle, vivo.identidade, pronto=True)
         raise
-    print(f"Resident ready in {vivo.pronto_s:.1f} s (PID {vivo.identidade['PID']}). Registry: {registro}", flush=True)
+    _dizer(f"Resident ready in {vivo.pronto_s:.1f} s (PID {vivo.identidade['PID']}). Registry: {registro}")
     if not primeiro_plano:
-        flag_eco = " --eco-mode" if modo_eco else ""
-        print("The weights stay on the GPU in the background. Next: napkin serve --model "
-              f"{modelo['id']}{flag_eco}   (unload with: napkin resident --stop)", flush=True)
+        flag_eco = (
+            " --eco-mode --apply-system-power"
+            if (modo_eco and aplicar_potencia_sistema)
+            else (" --eco-mode" if modo_eco else "")
+        )
+        _dizer("The weights stay on the GPU in the background. Next: napkin serve --model "
+               f"{modelo['id']}{flag_eco}   (unload with: napkin resident --stop)")
         return 0
     print("Keep this window open; press Ctrl+C to unload the weights.", flush=True)
     return manter_ate_interromper(vivo, registro, restaurar_eco=bool(modo_eco))
+
+
+def _dizer(texto: str) -> None:
+    """Escreve uma linha no stdout, sem que a saída fechada impeça o residente de parar.
+
+    @param texto Linha.
+    """
+    with contextlib.suppress(OSError, ValueError):
+        print(texto, flush=True)
 
 
 def _encerrar_processo_residente_registrado(registro: Path, dados: dict, vivo: dict) -> None:
@@ -660,13 +712,13 @@ def _encerrar_processo_residente_registrado(registro: Path, dados: dict, vivo: d
     pid = int(vivo["PID"])
     modelo_nome = dados.get("modelo")
     sufixo_mod = f" [{modelo_nome}]" if modelo_nome else ""
-    print(f"Unloading the weights (resident PID {pid}{sufixo_mod}) ...", flush=True)
+    _dizer(f"Unloading the weights (resident PID {pid}{sufixo_mod}) ...")
     prazo_saida = 60.0
     try:
         resposta = comando_controle_residente(dados["controle"], vivo, {"comando": "encerrar"}, prazo=8.0)
-        print(f"Resident reply: {resposta}", flush=True)
+        _dizer(f"Resident reply: {resposta}")
     except Exception as erro:
-        print(f"Control pipe unavailable ({erro}); terminating the verified process.", flush=True)
+        _dizer(f"Control pipe unavailable ({erro}); terminating the verified process.")
         prazo_saida = 0.0
     limite = time.monotonic() + prazo_saida
     while pid_listado(pid) and time.monotonic() < limite:
@@ -675,7 +727,7 @@ def _encerrar_processo_residente_registrado(registro: Path, dados: dict, vivo: d
         try:
             terminar_pid_verificado(pid, int(vivo["criacao_FILETIME"]))
         except OSError as erro:
-            print(f"TerminateProcess refused ({erro}); waiting for the resident to exit.", flush=True)
+            _dizer(f"TerminateProcess refused ({erro}); waiting for the resident to exit.")
         limite = time.monotonic() + 15.0
         while True:
             try:
@@ -695,7 +747,7 @@ def _encerrar_processo_residente_registrado(registro: Path, dados: dict, vivo: d
 
 
 def _restaurar_eco_se_nenhum_vivo(pasta_dados: Path, *, restaurar_energia_eco: bool = True) -> None:
-    """Restaura limites de potência `--eco-mode` apenas quando nenhum residente co-residente vivo permanece em eco.
+    """Restaura limites de potência `--eco-mode` apenas quando nenhum residente nem `serve` co-residente vivo permanece em eco.
 
     @param pasta_dados Pasta `dados/residente`.
     @param restaurar_energia_eco Falso quando o coordenador externo gerencia leases refcounted de energia.
@@ -703,15 +755,34 @@ def _restaurar_eco_se_nenhum_vivo(pasta_dados: Path, *, restaurar_energia_eco: b
     """
     if not restaurar_energia_eco:
         return
-    restantes = consultar_residentes_vivos(pasta_dados)
-    if any(bool(d.get("modo_eco")) for d in restantes.values()):
-        return
     from . import energia as modulo_energia
+    if modulo_energia.algum_detentor_eco_externo_vivo(pasta_dados, pasta_residente=pasta_dados):
+        return
     modulo_energia.restaurar_potencia_eco(pasta_dados)
 
 
+def _restaurar_fclk_npu_se_nenhum_vivo(
+    pasta_dados: Path, *, permitir_sudo_interativo: bool = False
+) -> None:
+    """Restaura o DPM do `FCLK` no Linux quando nenhum residente NPU nem carga NPU concorrente permanece vivo.
+
+    @param pasta_dados Pasta `dados/residente`.
+    @param permitir_sudo_interativo Verdadeiro apenas em `napkin resident --stop` interativo.
+    @return None
+    """
+    if eh_windows():
+        return
+    from . import seguranca_npu as modulo_seguranca_npu
+    modulo_seguranca_npu.restaurar_fclk_npu_se_nenhum_vivo(
+        pasta_dados,
+        pasta_residente=pasta_dados,
+        permitir_sudo_interativo=permitir_sudo_interativo,
+    )
+
+
 def parar_residente(pasta_dados: Path, modelo_id: str | None = None, *,
-                    restaurar_energia_eco: bool = True) -> int:
+                    restaurar_energia_eco: bool = True,
+                    permitir_sudo_interativo: bool = False) -> int:
     """Descarrega um residente específico (`modelo_id`) ou todos os residentes registrados (`modelo_id=None`).
 
     @param pasta_dados Pasta `dados\\residente`.
@@ -719,6 +790,8 @@ def parar_residente(pasta_dados: Path, modelo_id: str | None = None, *,
            encerra todos os residentes registrados (comportamento legado de `napkin resident --stop`).
     @param restaurar_energia_eco Verdadeiro para restaurar o teto de potência `--eco-mode` quando nenhum residente eco
            permanecer ativo.
+    @param permitir_sudo_interativo Verdadeiro apenas quando invocado diretamente por `napkin resident --stop` na CLI;
+           falso em descargas automáticas de `napkin serve` para nunca bloquear o roteador esperando senha.
     @return int 0 com o(s) residente(s) encerrado(s) ou quando nenhum estava vivo.
     @throws SystemExit Se algum residente alvo continuar vivo depois do encerramento pelo pipe e do término verificado.
     @llmdoc Ao parar um único `modelo_id`, remove apenas `<modelo_id>.json` e reconcilia `compartilhado.json` para
@@ -734,7 +807,10 @@ def parar_residente(pasta_dados: Path, modelo_id: str | None = None, *,
             reg_modelo.unlink(missing_ok=True)
             _sincronizar_espelho_legado(pasta_dados)
             _restaurar_eco_se_nenhum_vivo(pasta_dados, restaurar_energia_eco=restaurar_energia_eco)
-            print(f"No resident for {alvo} is running.", flush=True)
+            _restaurar_fclk_npu_se_nenhum_vivo(
+                pasta_dados, permitir_sudo_interativo=permitir_sudo_interativo
+            )
+            _dizer(f"No resident for {alvo} is running.")
             return 0
         ident_alvo = info["identidade_servidor_controle"]
         arq_principal = Path(info.get("caminho_registro", str(reg_modelo)))
@@ -746,7 +822,10 @@ def parar_residente(pasta_dados: Path, modelo_id: str | None = None, *,
                 legado.unlink(missing_ok=True)
         _sincronizar_espelho_legado(pasta_dados)
         _restaurar_eco_se_nenhum_vivo(pasta_dados, restaurar_energia_eco=restaurar_energia_eco)
-        print("Resident stopped.", flush=True)
+        _restaurar_fclk_npu_se_nenhum_vivo(
+            pasta_dados, permitir_sudo_interativo=permitir_sudo_interativo
+        )
+        _dizer("Resident stopped.")
         return 0
 
     vivos = consultar_residentes_vivos(pasta_dados)
@@ -757,7 +836,10 @@ def parar_residente(pasta_dados: Path, modelo_id: str | None = None, *,
     if not vivos:
         legado.unlink(missing_ok=True)
         _restaurar_eco_se_nenhum_vivo(pasta_dados, restaurar_energia_eco=restaurar_energia_eco)
-        print("No resident is running.", flush=True)
+        _restaurar_fclk_npu_se_nenhum_vivo(
+            pasta_dados, permitir_sudo_interativo=permitir_sudo_interativo
+        )
+        _dizer("No resident is running.")
         return 0
     for id_mod, info in vivos.items():
         arq_principal = Path(info.get("caminho_registro", str(pasta_dados / f"{id_mod}.json")))
@@ -765,7 +847,10 @@ def parar_residente(pasta_dados: Path, modelo_id: str | None = None, *,
         (pasta_dados / f"{id_mod}.json").unlink(missing_ok=True)
     legado.unlink(missing_ok=True)
     _restaurar_eco_se_nenhum_vivo(pasta_dados, restaurar_energia_eco=restaurar_energia_eco)
-    print("Resident stopped.", flush=True)
+    _restaurar_fclk_npu_se_nenhum_vivo(
+        pasta_dados, permitir_sudo_interativo=permitir_sudo_interativo
+    )
+    _dizer("Resident stopped.")
     return 0
 
 
@@ -796,18 +881,18 @@ def manter_ate_interromper(vivo: ResidenteVivo, registro: Path, *, restaurar_eco
             print(f"napkin resident: the resident exited on its own ({codigo}):\n{cauda}", flush=True)
             return codigo
     except KeyboardInterrupt:
-        print("Unloading the weights ...", flush=True)
+        _dizer("Unloading the weights ...")
         try:
             resposta = comando_controle_residente(vivo.controle, vivo.identidade, {"comando": "encerrar"}, prazo=8.0)
-            print(f"Resident reply: {resposta}", flush=True)
+            _dizer(f"Resident reply: {resposta}")
         except Exception as erro:
-            print(f"Control pipe unavailable ({erro}); terminating the verified process.", flush=True)
+            _dizer(f"Control pipe unavailable ({erro}); terminating the verified process.")
         try:
             vivo.processo.wait(timeout=60.0)
         except subprocess.TimeoutExpired:
             terminar_pid_verificado(vivo.processo.pid, int(vivo.identidade["criacao_FILETIME"]))
             vivo.processo.wait(timeout=15.0)
-        print("Resident stopped.", flush=True)
+        _dizer("Resident stopped.")
         return 0
     finally:
         pasta_dados = registro.parent
@@ -823,3 +908,4 @@ def manter_ate_interromper(vivo: ResidenteVivo, registro: Path, *, restaurar_eco
         _sincronizar_espelho_legado(pasta_dados)
         if restaurar_eco:
             _restaurar_eco_se_nenhum_vivo(pasta_dados, restaurar_energia_eco=True)
+        _restaurar_fclk_npu_se_nenhum_vivo(pasta_dados)

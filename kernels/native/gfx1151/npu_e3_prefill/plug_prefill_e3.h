@@ -67,9 +67,12 @@ public:
      * @llmdoc Implementações retêm capacidades não fechadas além da própria vida. */
     virtual ~PlugPrefillE3() = default;
 
-    /** Capacidade ativa de slots do anel `lookahead_denso` (`16` em 128 GB, `8` em 64/48 GB).
-     * @return uint32_t slots ativos montados no anel `lookahead_denso` */
-    virtual uint32_t slots_lookahead_ativos() const noexcept { return 16u; }
+    /** Capacidade ativa de slots do anel `lookahead_denso` (`16` no `Qwen4` e `12` no `Flash-Next` em 128 GB; `8` em 64/48 GB; `4` em `<= 36 GiB`).
+     * @return uint32_t slots ativos montados no anel `lookahead_denso`
+     * @llmdoc Define o passo máximo de janela sem cruzamento em `executar_prefill_M8B`. */
+    virtual uint32_t slots_lookahead_ativos() const noexcept {
+        return propriedades_modelo::FLASH_NEXT ? 12u : 16u;
+    }
 
     /**
      * Informa se a receita cedeu a entrada densa da camada ao E3.

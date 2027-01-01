@@ -129,14 +129,51 @@ def _do_site(site: Path, python: Path) -> Instalacao | None:
     return Instalacao(raiz, versao_de(raiz), python)
 
 
+def _bases_compartilhadas_busca() -> list[Path]:
+    """Pastas candidatas para procurar wheels compartilhadas do ROCm (incluindo `~SUDO_USER` sob `sudo` no Linux).
+
+    @return list[Path] Lista sem duplicatas iniciada por `_base_compartilhada()`.
+    @llmdoc Em distribuições como Ubuntu onde `sudo` define `HOME=/root`, incluir `~/.local/share/napkin` de `SUDO_USER`
+            permite que `sudo ./napkin.sh` localize as wheels do ROCm instaladas previamente pelo usuário comum.
+    """
+    bases = [_base_compartilhada()]
+    if (
+        not eh_windows()
+        and not os.environ.get("XDG_DATA_HOME")
+        and hasattr(os, "geteuid")
+        and os.geteuid() == 0
+    ):
+        usuario_sudo = os.environ.get("SUDO_USER", "").strip()
+        if usuario_sudo and usuario_sudo != "root":
+            with contextlib.suppress(ImportError, KeyError):
+                import pwd
+
+                cand = Path(pwd.getpwnam(usuario_sudo).pw_dir) / ".local" / "share" / "napkin"
+                if cand not in bases:
+                    bases.append(cand)
+    return bases
+
+
 def compartilhadas() -> list[Instalacao]:
     """Instalações compartilhadas completas, a da versão padrão primeiro e as demais da mais nova para a mais antiga."""
     def ordem(pasta: Path) -> tuple:
         """Chave de ordenação: versão padrão no topo, depois os números da versão."""
-        return pasta == pasta_compartilhada(), [int(n) for n in re.findall(r"\d+", pasta.name)]
+        return pasta.name == f"rocm-{VERSAO}", [int(n) for n in re.findall(r"\d+", pasta.name)]
+
+    pastas_rocm: list[Path] = []
+    vistas: set[Path] = set()
+    for base in _bases_compartilhadas_busca():
+        for pasta in base.glob("rocm-*"):
+            try:
+                chave = pasta.resolve()
+            except OSError:
+                chave = pasta
+            if chave not in vistas:
+                vistas.add(chave)
+                pastas_rocm.append(pasta)
 
     saida = []
-    for pasta in sorted(_base_compartilhada().glob("rocm-*"), key=ordem, reverse=True):
+    for pasta in sorted(pastas_rocm, key=ordem, reverse=True):
         sites = [pasta / "Lib" / "site-packages"] if eh_windows() else sorted(pasta.glob("lib/python3*/site-packages"))
         saida += [i for s in sites if (i := _do_site(s, _python_de(pasta))) is not None]
     return saida

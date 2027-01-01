@@ -2,9 +2,11 @@
  * Pipeline lookahead zero-drain na NPU XDNA 2 para as projeções densas de entrada (`30` GDN + `10` QSA) no prefill.
  *
  * Responsabilidades:
- * - pré-formatar sem perda (`δ_W = 0`) na montagem da sessão E3 até `3` fatias `[4096, 2048]` por camada GDN
- *   (`q|k`, `v` e `z`, tanto em MXFP4 seletivo quanto em INT8 monolítico `gdn_mxfp4 == 0`) e até `4` fatias por camada
- *   QSA (`Q_0..15`, `gate_0..15`, `k|v` e `indexer`) em BOs XRT `host_only` (`0 B` de VRAM permanente retida);
+ * - pré-formatar sem perda (`δ_W = 0`) na montagem da sessão E3 até `3` fatias por camada GDN (`q|k`, `v` e `z`,
+ *   tanto em MXFP4 seletivo quanto em INT8 monolítico `gdn_mxfp4 == 0`, decodificando nativamente `I8` bruto ou
+ *   `Int8-6b-Patch` sem banco `U8_E3_B` duplicado) e até `4` fatias por camada QSA (`Q_0..15`, `gate_0..15`, `k|v` e
+ *   `indexer`) diretamente em BOs `BufferPesoSomenteNPUE3` (`host_only`) via `RegistroEfemeroCoarseNPU` (`0 B` de VRAM
+ *   e `0 B` de pin GPU permanente retido);
  * - codificar na GPU as ativações `entrada_k` (`[2048, 2048]` BF16) no anel `A[slot]` (`bfp16ebs8`) para todos os
  *   sub-blocos cheios no início da camada e publicar `seq_a_pronto` em escopo de sistema (`__MEMORY_SCOPE_SYSTEM`)
  *   sem `hipEventSynchronize` no host;
@@ -37,8 +39,12 @@
 
 namespace cadeia_NPU_E3 {
 
-/** @llmdoc Capacidade do anel coerente (cobre até `16 × 2048 = 32768` tokens por chamada M8B sem reuso intra-camada). */
+/** @llmdoc Capacidade máxima de sub-blocos indexáveis por chamada M8B no host (`16 × 2048 = 32768` tokens; slots `>= slots_ativos` não alocam BOs XRT). */
 inline constexpr uint32_t SLOTS_ANEL_LOOKAHEAD_DENSO_E3 = 16u;
+
+/** @llmdoc Slots `A`/`C` efetivamente montados por padrão no anel coerente `lookahead_denso` (`16` no `Qwen4` e `12` no `Flash-Next` em `>= 112 GiB`, cobrindo integralmente janelas M8B de `16384` tokens sem colisão inter-camada e meias-ondas de `16384` tokens em `P = 32768` sem wrap-around). */
+inline constexpr uint32_t SLOTS_ATIVOS_ANEL_LOOKAHEAD_DENSO_E3 =
+    propriedades_modelo::FLASH_NEXT ? 12u : 16u;
 
 /** @llmdoc Canais `N` da 3ª fatia GDN (`q|k` `[0, 4096)` + `b|a` `[4096, 4192)` INT8 em `N=6144`) no `Qwen3.8-Flash-Next` (`ENTRADAS_MXFP4`). */
 inline constexpr int N_FATIA3_GDN_MX_E3 = N_FAIXA_NPU_E3;
@@ -165,11 +171,13 @@ constexpr uint32_t fatias_lookahead_denso_E3(
 
 /** Bytes totais dos BOs XRT do pipeline lookahead denso zero-drain (`slots_anel` slots `A`/`C` e bancos `B`).
  * @param forma forma validada de `densa_M2048_K2048_N4096.e3`
- * @param slots_anel quantidade ativa de slots do anel coerente (`8` em 64/48 GB, `16` em 128 GB)
+ * @param slots_anel quantidade ativa de slots do anel coerente (`16` no `Qwen4` e `12` no `Flash-Next` em `>= 112 GiB`; `8` em `48..64 GB`; `4` em `<= 36 GiB`)
+ * @param camadas_gdn_compartilhadas camadas GDN cuja fatia `0` (`q|k`) reutiliza `denso.B[s]` sem alocar novo BO
  * @return size_t bytes arredondados a 64 KiB
- * @llmdoc Soma apenas os slots `A` e `C` efetivamente montados para o orçamento ativo da sessão. */
+ * @llmdoc Soma apenas os slots `A`, `C` e os bancos `B` efetivamente alocados para o orçamento ativo da sessão. */
 inline size_t bytes_BO_lookahead_denso_E3(const Forma &forma,
-                                          uint32_t slots_anel = SLOTS_ANEL_LOOKAHEAD_DENSO_E3) {
+                                          uint32_t slots_anel = SLOTS_ATIVOS_ANEL_LOOKAHEAD_DENSO_E3,
+                                          size_t camadas_gdn_compartilhadas = 0u) {
   const auto arredondar = [](size_t bytes) { return ((bytes + 65535u) / 65536u) * 65536u; };
   const size_t cap_A = arredondar(static_cast<size_t>(forma.linhas) * forma.reducao / 8u * 9u);
   const size_t cap_B = arredondar(static_cast<size_t>(forma.colunas) * forma.reducao / 8u * 9u);
@@ -177,6 +185,7 @@ inline size_t bytes_BO_lookahead_denso_E3(const Forma &forma,
   const size_t camadas_qsa = size_t(dimensoes_modelo::CAMADAS / dimensoes_modelo::INTERVALO_ATENCAO);
   const size_t camadas_gdn = size_t(dimensoes_modelo::CAMADAS) - camadas_qsa;
   if constexpr (!propriedades_modelo::ENTRADAS_MXFP4_SELETIVO) {
+    (void)camadas_gdn_compartilhadas;
     const size_t cap_B_gdn3 = arredondar(static_cast<size_t>(N_FATIA3_GDN_MX_E3) * forma.reducao / 8u * 9u);
     const size_t cap_B_qsa3 = arredondar(static_cast<size_t>(N_FATIA3_QSA_MX_E3) * forma.reducao / 8u * 9u);
     const size_t cap_C_fat2 = arredondar(static_cast<size_t>(forma.linhas) * size_t(N_FATIA3_GDN_MX_E3) * 2u);
@@ -189,22 +198,31 @@ inline size_t bytes_BO_lookahead_denso_E3(const Forma &forma,
   const size_t cap_C_qsa3_sel = TEM_FATIA4_QSA_SELETIVO_E3
       ? arredondar(static_cast<size_t>(forma.linhas) * size_t(N_FATIA3_QSA_MX_E3) * 2u)
       : 0u;
-  const size_t total_b = 3u * camadas_gdn + 2u * camadas_qsa;
+  const size_t gdn_dedup = std::min(camadas_gdn_compartilhadas, camadas_gdn);
+  const size_t total_b = (3u * camadas_gdn - gdn_dedup) + 2u * camadas_qsa;
   const size_t mult_qsa_extra = (TEM_FATIA3_QSA_SELETIVO_E3 ? 1u : 0u) + (TEM_FATIA4_QSA_SELETIVO_E3 ? 1u : 0u);
   return size_t(slots_anel) * (cap_A + 3u * cap_C + cap_C_qsa3_sel) +
          total_b * cap_B + mult_qsa_extra * camadas_qsa * cap_B_qsa3_sel;
 }
 
-/** Ponteiros GPU imutáveis de uma camada (`GDN` ou `QSA`) para pré-formatação dos BOs `B` na montagem da sessão E3. */
+/** Ponteiros GPU imutáveis de uma camada (`GDN` ou `QSA`) para pré-formatação zero-pin dos BOs `B` na montagem E3.
+ * @llmdoc Quando `peso_b_preformatado == nullptr`, a fatia `0` é formatada diretamente na GPU a partir de `peso_int8`
+ *   (tanto `I8` bruto com passo `passo_linha_int8` ou `leiaute_densas::passo_linha_int8(K)`, quanto comprimido sem
+ *   perda em `Int8-6b-Patch` quando `bytes_int8_p6b > 0` ou com assinatura mágica no cabeçalho). */
 struct EntradaCamadaLookaheadDensoMontagemE3 {
   uint32_t camada = 0;
   bool eh_qsa = false;
-  const int8_t *peso_int8 = nullptr;           ///< `gdn.in_proj_qk.peso` ou `qsa.entrada_int8.peso`
-  const uint8_t *peso_b_preformatado = nullptr; ///< `L00.gdn.in_proj_npu_b` opcional já formatado na carga
-  const uint8_t *peso_mxfp4 = nullptr;         ///< `gdn.in_proj.peso` (`v|z`) ou `qsa.entrada.peso` (`gate|v`)
-  const uint8_t *escala_e8m0 = nullptr;        ///< `gdn.in_proj.escala` ou `qsa.entrada.escala`
-  const int8_t *peso_ab_int8 = nullptr;        ///< `gdn.in_proj_ab.peso` (`[96, 2560]` INT8 nas camadas GDN do Flash-Next)
+  const int8_t *peso_int8 = nullptr;            ///< `gdn.in_proj_qk.peso` / `gdn.in_proj.peso` ou `qsa.entrada_int8.peso` / `qsa.entrada.peso`
+  const uint8_t *peso_b_preformatado = nullptr; ///< banco `bfp16ebs8` opcional pré-formatado (`nullptr` = formatação GPU direta)
+  const uint8_t *peso_mxfp4 = nullptr;          ///< `gdn.in_proj.peso` (`v|z`) ou `qsa.entrada.peso` (`gate|v`)
+  const uint8_t *escala_e8m0 = nullptr;         ///< `gdn.in_proj.escala` ou `qsa.entrada.escala`
+  const int8_t *peso_ab_int8 = nullptr;         ///< `gdn.in_proj_ab.peso` (`[96, 2560]` INT8 nas camadas GDN do Flash-Next)
+  uint64_t bytes_int8_p6b = 0;                  ///< `> 0` quando `peso_int8` reside comprimido em `Int8-6b-Patch` (`0 ULP`)
+  uint32_t passo_linha_int8 = 0;                ///< passo em bytes por linha de `peso_int8` bruto (`0` = `leiaute_densas::passo_linha_int8(K)`)
 };
+
+/** Alias de compatibilidade para o descritor de camada do lookahead denso na montagem E3. */
+using EntradaCamadaLookaheadDensoE3 = EntradaCamadaLookaheadDensoMontagemE3;
 
 /** Caixa de sinalização coerente GPU↔CPU de 64 B (uma linha de cache por slot do anel, zero falso compartilhamento). */
 struct alignas(64) CaixaSinalLookaheadDensoE3 {
@@ -230,21 +248,29 @@ struct ItemFilaLookaheadDensoE3 {
 };
 
 /**
- * Formata sem perda (`δ_W = 0`) uma fatia INT8 `[forma.colunas, forma.reducao]` a partir de `desl_linha` em `bfp16ebs8`
- * na ordem física `indice_B` da NPU E3.
+ * Formata sem perda (`δ_W = 0`, `0 ULP`) uma fatia INT8 `[forma.colunas, forma.reducao]` a partir de `desl_linha` em
+ * `bfp16ebs8` na ordem física `indice_B` da NPU E3, lendo tanto `I8` bruto quanto `Int8-6b-Patch` comprimido.
  *
- * @param pesos banco INT8 de origem (`gdn.in_proj_qk` ou `qsa.entrada_int8`)
+ * @param pesos banco INT8 de origem (`I8` bruto ou `CabecalhoBancoInt8Fixo6bPatch`)
  * @param B_out buffer `bfp16ebs8` de saída (`forma.colunas * (forma.reducao / 8) * 9` bytes)
  * @param desl_linha primeira linha dentro de `pesos`
  * @param forma forma validada do artefato E3
  * @param col_validas quantidade de colunas ativas antes do zero-pad (`0` = todas as `forma.colunas`)
+ * @param bytes_int8_p6b bytes do banco comprimido `Int8-6b-Patch` quando `> 0` (`0` = autodetectar mágica / `I8` bruto)
+ * @param passo_linha_int8 passo em bytes por linha quando `I8` bruto (`0` = `leiaute_densas::passo_linha_int8(forma.reducao)`)
+ * @return void
+ * @llmdoc Preserva `0 B/lane` de scratch e `0` VGPR/SGPR spill, reconstruindo `bfp16ebs8` bit a bit sobre BOs
+ *   registrados efemeramente em modo `CoarseGrained`.
  */
 __global__ __launch_bounds__(256) inline void preparar_B_denso_W8_E3(
-    const int8_t *pesos, uint8_t *B_out, uint32_t desl_linha, Forma forma, uint32_t col_validas = 0u) {
+    const int8_t *pesos, uint8_t *B_out, uint32_t desl_linha, Forma forma, uint32_t col_validas = 0u,
+    uint64_t bytes_int8_p6b = 0ull, uint32_t passo_linha_int8 = 0u) {
   const size_t grupos_k8 = static_cast<size_t>(forma.reducao / 8);
   const size_t total = static_cast<size_t>(forma.colunas) * grupos_k8;
-  const size_t passo_peso = leiaute_densas::passo_linha_int8(static_cast<uint64_t>(forma.reducao));
-  const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(pesos);
+  const size_t passo_peso = (passo_linha_int8 != 0u)
+      ? static_cast<size_t>(passo_linha_int8)
+      : static_cast<size_t>(leiaute_densas::passo_linha_int8(static_cast<uint64_t>(forma.reducao)));
+  const bool eh_p6b = (bytes_int8_p6b != 0ull) || int8_6b_patch_lossless::eh_banco_int8_6b_patch(pesos);
   int8_6b_patch_lossless::VisaoInt8Fixo6bPatch visao_p6b{};
   if (eh_p6b) visao_p6b = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(pesos);
   for (size_t item = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -287,21 +313,26 @@ __global__ __launch_bounds__(256) inline void preparar_B_denso_W8_E3(
  * (`gdn_mxfp4 == 0`, onde `self_attn.q_proj` permanece intercalado por cabeça em `[0, 8192)`) para `bfp16ebs8`
  * na ordem física `indice_B` da NPU E3.
  *
- * @param pesos banco INT8 monolítico `qsa.entrada.peso` com passo `leiaute_densas::passo_linha_int8(forma.reducao)`
+ * @param pesos banco INT8 monolítico `qsa.entrada.peso` (`I8` bruto ou `Int8-6b-Patch`)
  * @param B_out buffer `bfp16ebs8` de saída (`forma.colunas * (forma.reducao / 8) * 9` bytes)
  * @param eh_porta falso para `Q_0..15` (fatia 0), verdadeiro para `gate_0..15` (fatia 1)
  * @param forma forma validada do artefato `densa_M2048_K2048_N4096`
+ * @param bytes_int8_p6b bytes do banco comprimido `Int8-6b-Patch` quando `> 0` (`0` = autodetectar mágica / `I8` bruto)
+ * @param passo_linha_int8 passo em bytes por linha quando `I8` bruto (`0` = `leiaute_densas::passo_linha_int8(forma.reducao)`)
  * @return void
  * @llmdoc Desintercala os pares `[DIM_CAB Q, DIM_CAB Gate]` por cabeça `h = 0..15` com `δ_W = 0`, preservando o mesmo
  *   leiaute lógico consumido por `consumir_fatias_lookahead_denso_E3`.
  */
 __global__ __launch_bounds__(256) inline void preparar_B_qsa_q_porta_int8_monolitico_E3(
-    const int8_t *pesos, uint8_t *B_out, bool eh_porta, Forma forma) {
+    const int8_t *pesos, uint8_t *B_out, bool eh_porta, Forma forma,
+    uint64_t bytes_int8_p6b = 0ull, uint32_t passo_linha_int8 = 0u) {
   constexpr uint32_t DIM_CAB = uint32_t(dimensoes_modelo::ATENCAO_DIM_CABECA);
   const size_t grupos_k8 = static_cast<size_t>(forma.reducao / 8);
   const size_t total = static_cast<size_t>(forma.colunas) * grupos_k8;
-  const size_t passo_peso = leiaute_densas::passo_linha_int8(static_cast<uint64_t>(forma.reducao));
-  const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(pesos);
+  const size_t passo_peso = (passo_linha_int8 != 0u)
+      ? static_cast<size_t>(passo_linha_int8)
+      : static_cast<size_t>(leiaute_densas::passo_linha_int8(static_cast<uint64_t>(forma.reducao)));
+  const bool eh_p6b = (bytes_int8_p6b != 0ull) || int8_6b_patch_lossless::eh_banco_int8_6b_patch(pesos);
   int8_6b_patch_lossless::VisaoInt8Fixo6bPatch visao_p6b{};
   if (eh_p6b) visao_p6b = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(pesos);
   for (size_t item = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -777,22 +808,69 @@ __global__ __launch_bounds__(256) inline void consumir_fatias_lookahead_denso_E3
           const VecU4C vc = __builtin_nontemporal_load(reinterpret_cast<const VecU4C *>(C + bloco_c * 64u + r * 8u));
           const uint4 raw = make_uint4(vc[0], vc[1], vc[2], vc[3]);
           const size_t canal = desl_canal + static_cast<size_t>(grupo) * 8u;
+          const bool aplicar_escala_qsa_i8 = (monolitico_int8 && escala_int8 != nullptr);
           if (compactar_porta_bf16 && ((qg_local % (2u * QUADS_CAB_QSA_MX)) >= QUADS_CAB_QSA_MX)) {
+            uint4 out_porta = raw;
+            if (aplicar_escala_qsa_i8) {
+              float vals[8];
+              desempacotar_C_u4_em_f32(raw, vals);
+              const auto *e = reinterpret_cast<const float4 *>(escala_int8 + canal);
+              const float4 e0 = e[0], e1 = e[1];
+              const uint16_t b0 = f32_para_bf16_rne_lookahead_E3(vals[0] * e0.x);
+              const uint16_t b1 = f32_para_bf16_rne_lookahead_E3(vals[1] * e0.y);
+              const uint16_t b2 = f32_para_bf16_rne_lookahead_E3(vals[2] * e0.z);
+              const uint16_t b3 = f32_para_bf16_rne_lookahead_E3(vals[3] * e0.w);
+              const uint16_t b4 = f32_para_bf16_rne_lookahead_E3(vals[4] * e1.x);
+              const uint16_t b5 = f32_para_bf16_rne_lookahead_E3(vals[5] * e1.y);
+              const uint16_t b6 = f32_para_bf16_rne_lookahead_E3(vals[6] * e1.z);
+              const uint16_t b7 = f32_para_bf16_rne_lookahead_E3(vals[7] * e1.w);
+              out_porta = make_uint4(
+                  uint32_t(b0) | (uint32_t(b1) << 16),
+                  uint32_t(b2) | (uint32_t(b3) << 16),
+                  uint32_t(b4) | (uint32_t(b5) << 16),
+                  uint32_t(b6) | (uint32_t(b7) << 16));
+            }
             const size_t h = canal / PASSO_CAB_QSA_MX;
             const size_t base_porta = h * PASSO_CAB_QSA_MX + DIM_CAB_QSA_MX;
             const size_t dentro_porta = canal - base_porta;
             *reinterpret_cast<uint4 *>(
                 reinterpret_cast<uint16_t *>(Y + static_cast<size_t>(linha) * PASSO_QSA + base_porta) + dentro_porta) =
-                raw;
+                out_porta;
           } else if (compactar_v_bf16 && qg_local >= 16u && qg_local < 32u) {
+            uint4 out_v = raw;
+            if (aplicar_escala_qsa_i8) {
+              float vals[8];
+              desempacotar_C_u4_em_f32(raw, vals);
+              const auto *e = reinterpret_cast<const float4 *>(escala_int8 + canal);
+              const float4 e0 = e[0], e1 = e[1];
+              const uint16_t b0 = f32_para_bf16_rne_lookahead_E3(vals[0] * e0.x);
+              const uint16_t b1 = f32_para_bf16_rne_lookahead_E3(vals[1] * e0.y);
+              const uint16_t b2 = f32_para_bf16_rne_lookahead_E3(vals[2] * e0.z);
+              const uint16_t b3 = f32_para_bf16_rne_lookahead_E3(vals[3] * e0.w);
+              const uint16_t b4 = f32_para_bf16_rne_lookahead_E3(vals[4] * e1.x);
+              const uint16_t b5 = f32_para_bf16_rne_lookahead_E3(vals[5] * e1.y);
+              const uint16_t b6 = f32_para_bf16_rne_lookahead_E3(vals[6] * e1.z);
+              const uint16_t b7 = f32_para_bf16_rne_lookahead_E3(vals[7] * e1.w);
+              out_v = make_uint4(
+                  uint32_t(b0) | (uint32_t(b1) << 16),
+                  uint32_t(b2) | (uint32_t(b3) << 16),
+                  uint32_t(b4) | (uint32_t(b5) << 16),
+                  uint32_t(b6) | (uint32_t(b7) << 16));
+            }
             *reinterpret_cast<uint4 *>(
                 reinterpret_cast<uint16_t *>(
                     Y + static_cast<size_t>(linha) * PASSO_QSA +
                     static_cast<size_t>(dimensoes_modelo::ATENCAO_DESLOCAMENTO_V)) +
-                static_cast<size_t>(grupo - 64u) * 8u) = raw;
+                static_cast<size_t>(grupo - 64u) * 8u) = out_v;
           } else {
             float vals[8];
             desempacotar_C_u4_em_f32(raw, vals);
+            if (aplicar_escala_qsa_i8) {
+              const auto *e = reinterpret_cast<const float4 *>(escala_int8 + canal);
+              const float4 e0 = e[0], e1 = e[1];
+              vals[0] *= e0.x; vals[1] *= e0.y; vals[2] *= e0.z; vals[3] *= e0.w;
+              vals[4] *= e1.x; vals[5] *= e1.y; vals[6] *= e1.z; vals[7] *= e1.w;
+            }
             auto *dst = reinterpret_cast<float4 *>(Y + static_cast<size_t>(linha) * PASSO_QSA + canal);
             dst[0] = make_float4(vals[0], vals[1], vals[2], vals[3]);
             dst[1] = make_float4(vals[4], vals[5], vals[6], vals[7]);

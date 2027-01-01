@@ -873,11 +873,10 @@ def _converter(argumentos: argparse.Namespace, origem: Origem, base: Base, nome:
     for resto in (NOME_ESTADO, NOME_TRAVA):
         (destino / resto).unlink(missing_ok=True)
     print(f"\n{nome} is ready in {destino}")
-    from . import troca
     try:
-        if troca.atualizar_catalogo():
-            print("The running server lists it now: choose it in the model menu of the chat.")
+        variantes.escrever_variantes()
+        print("If NAPKIN is serving, its model menu lists it now.")
     except (SystemExit, OSError, ValueError, KeyError, RuntimeError) as erro:
-        print(f"The running server will list it after a restart ({erro}).")
+        print(f"If NAPKIN is serving, it will list the model after a restart ({erro}).")
     print(f"Load it with: napkin resident --fast --model {nome.lower()}")
     return 0

@@ -1581,36 +1581,49 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa_complemento_lookahead_E3(
 
         const int nTotalQSA = int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA);
         const int nFatiaQSA = int(dimensoes_modelo::GDN_DIM_V);
-        if (entrada.n != nTotalQSA || fatiasNPU < 1u || fatiasNPU > 3u || !entrada.pesoMXFP4 || !entrada.escalaE8M0 ||
-            entrada.peso || entrada.pesoAB || entrada.escalaAB)
+        const bool temMX = (entrada.pesoMXFP4 != nullptr && entrada.escalaE8M0 != nullptr);
+        const bool temI8 = (entrada.peso != nullptr && entrada.escala != nullptr);
+        if (entrada.n != nTotalQSA || fatiasNPU < 1u || fatiasNPU > 3u || (temMX == temI8) ||
+            (temMX && (entrada.peso != nullptr || entrada.escala != nullptr)) ||
+            (!temMX && (entrada.pesoMXFP4 != nullptr || entrada.escalaE8M0 != nullptr)) ||
+            entrada.pesoAB || entrada.escalaAB)
             throw std::invalid_argument("lookahead E3 QSA complementary range received invalid ENTRADAS_MXFP4 descriptors");
         if (fatiasNPU == 3u) {
             return;
         }
         const int pularQSA = int(fatiasNPU) * nFatiaQSA;
-        ParametrosDensos sMX = entrada;
-        sMX.pesoMXFP4 = entrada.pesoMXFP4 + (size_t(pularQSA) / 16u) * passoMX;
-        sMX.escalaE8M0 = entrada.escalaE8M0 + size_t(pularQSA) * size_t(entrada.k / 32);
-        sMX.linhasPuladasMXFP4 = pularQSA;
-        sMX.n = nTotalQSA - pularQSA;
-        sMX.passoSaidaF32 = nTotalQSA;
-        sMX.deslocamentoColunaSaida = pularQSA;
-        sMX.mapaColunaSaida = 0u;
-        ParametrosDensos dMX = completar_passos_densa(sMX);
-        const PlanoDenso pMX = validar_densa(dMX, ModoSaidaDensa::F32, 0, 0);
-        if (semBarreiraPrimeiro && dMX.n >= COLUNAS && pMX.partesK == 1 && !pMX.bytesContadores && (dMX.k % 64 == 0) &&
-            linhas_principais_cauda_densa(ModoSaidaDensa::F32, dMX.m) == dMX.m) {
-            dMX.grupoM = pMX.grupoM;
-            const int blocosMX = ((dMX.m + LINHAS - 1) / LINHAS) * ((dMX.n + COLUNAS - 1) / COLUNAS);
-            void* argumentosMX[] = {&dMX};
-            const void* fnMX = reinterpret_cast<const void*>(
-                gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32, false, true>);
-            exigir_densa_hip(hipExtLaunchKernel(fnMX, dim3(blocosMX), dim3(FIOS), argumentosMX, 0, fluxo,
+        ParametrosDensos sQSA = entrada;
+        if (temMX) {
+            sQSA.pesoMXFP4 = entrada.pesoMXFP4 + (size_t(pularQSA) / 16u) * passoMX;
+            sQSA.escalaE8M0 = entrada.escalaE8M0 + size_t(pularQSA) * size_t(entrada.k / 32);
+            sQSA.linhasPuladasMXFP4 = pularQSA;
+        } else {
+            const size_t passoI8 = leiaute_densas::passo_linha_int8(uint64_t(entrada.k));
+            sQSA.peso = entrada.peso + size_t(pularQSA) * passoI8;
+            sQSA.escala = entrada.escala + pularQSA;
+        }
+        sQSA.n = nTotalQSA - pularQSA;
+        sQSA.passoSaidaF32 = nTotalQSA;
+        sQSA.deslocamentoColunaSaida = pularQSA;
+        sQSA.mapaColunaSaida = 0u;
+        ParametrosDensos dQSA = completar_passos_densa(sQSA);
+        const PlanoDenso pQSA = validar_densa(dQSA, ModoSaidaDensa::F32, 0, 0);
+        if (semBarreiraPrimeiro && dQSA.n >= COLUNAS && pQSA.partesK == 1 && !pQSA.bytesContadores && (dQSA.k % 64 == 0) &&
+            linhas_principais_cauda_densa(ModoSaidaDensa::F32, dQSA.m) == dQSA.m) {
+            dQSA.grupoM = pQSA.grupoM;
+            const int blocosQSA = ((dQSA.m + LINHAS - 1) / LINHAS) * ((dQSA.n + COLUNAS - 1) / COLUNAS);
+            void* argumentosQSA[] = {&dQSA};
+            const void* fnQSA = temMX
+                ? reinterpret_cast<const void*>(
+                      gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32, false, true>)
+                : reinterpret_cast<const void*>(
+                      gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32>);
+            exigir_densa_hip(hipExtLaunchKernel(fnQSA, dim3(blocosQSA), dim3(FIOS), argumentosQSA, 0, fluxo,
                                                 nullptr, nullptr, hipExtAnyOrderLaunch),
                              "launch lookahead ENTRADAS_MXFP4 QSA tail without barrier");
             exigir_densa_hip(hipGetLastError(), "launch lookahead ENTRADAS_MXFP4 QSA tail without barrier");
         } else {
-            lancar_densa(sMX, ModoSaidaDensa::F32, 0, 0, fluxo);
+            lancar_densa(sQSA, ModoSaidaDensa::F32, 0, 0, fluxo);
         }
     } else {
         const bool temMX = (entrada.pesoMXFP4 != nullptr || entrada.escalaE8M0 != nullptr);

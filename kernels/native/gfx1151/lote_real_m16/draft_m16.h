@@ -611,7 +611,7 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) draft_densa_w8a16_valu_m16(con
  * @param saida_bf16 destino BF16 (nulo no GEMV_F32)
  * @return void
  * @llmdoc Zero LDS e zero __syncthreads(): antecipa a carga de pesos da fatia fi+1 antes dos FMAs da fatia fi e lê x
- *   direto do L1/L2. Reproduz bit a bit draft_densa_w8a16_valu_m16 (δ = 0).
+ *   direto do L1/L2. Reproduz bit a bit draft_densa_w8a16_valu_m16 (δ = 0, 0 B spill).
  */
 template <int M, int K, int MODO, int R = 2, int ONDAS_BLK = 4>
 __global__ void __launch_bounds__(ONDAS_BLK * 32) draft_densa_w8a16_valu_sem_lds_m16(const int8_t* __restrict__ W,

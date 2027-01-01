@@ -7,12 +7,13 @@ Responsabilidades:
   nomes lógicos de canal de controle para `\\\\.\\pipe\\<nome>` (Windows) ou `<runtime>/<nome>.sock` (POSIX);
 - consultar e encerrar processos POSIX com verificação estrita de identidade `(PID, starttime)` via `/proc/<pid>/stat`
   (equivalente ao par `(PID, criacao_FILETIME)` do Windows, evitando atingir PID reciclado);
-- consultar memória física livre e total do host (`GlobalMemoryStatusEx` no Windows, `/proc/meminfo` no Linux);
+- consultar memória física livre e total do host (`GlobalMemoryStatusEx` no Windows, `/proc/meminfo` no Linux) e a RAM que um
+  processo ocupa no Windows;
 - normalizar caminhos relativos/de argumento vindos dos moldes `models/engines/*.json` para o separador do SO atual.
 
 @package napkin.plataforma
 @llmdoc Módulo sem dependências pesadas (só biblioteca padrão), compartilhado entre `cli.py`, `pacote.py`, `residente.py`,
-        `troca.py`, `build.py` e `server/motor/real.py`. No Linux, `identidade_processo_posix` mantém o mesmo par de
+        `build.py` e `server/motor/real.py`. No Linux, `identidade_processo_posix` mantém o mesmo par de
         chaves JSON `{"PID": int, "criacao_FILETIME": int}` (preenchendo o segundo campo com `starttime` em ticks de
         `/proc/<pid>/stat`) para preservar o contrato de `compartilhado.json` e dos testes existentes.
 """
@@ -312,6 +313,41 @@ def memoria_host_livre() -> int:
     if "MemAvailable" not in info:
         raise OSError("/proc/meminfo does not report MemAvailable")
     return info["MemAvailable"]
+
+
+def memoria_processo_windows(pid: int) -> int:
+    """RAM física que um processo ocupa agora no Windows (`WorkingSetSize`), o `conjunto_host` dos registros do residente.
+
+    @param pid PID do processo.
+    @return int Bytes.
+    @throws OSError Processo ausente ou consulta recusada.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class ContadoresMemoria(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    *((nome, ctypes.c_size_t) for nome in (
+                        "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                        "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage"))]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.K32GetProcessMemoryInfo.argtypes = (wintypes.HANDLE, ctypes.POINTER(ContadoresMemoria), wintypes.DWORD)
+    kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    consulta_limitada = 0x1000
+    processo = kernel32.OpenProcess(consulta_limitada, False, pid)
+    if not processo:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        contadores = ContadoresMemoria(cb=ctypes.sizeof(ContadoresMemoria))
+        if not kernel32.K32GetProcessMemoryInfo(processo, ctypes.byref(contadores), contadores.cb):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return int(contadores.WorkingSetSize)
+    finally:
+        kernel32.CloseHandle(processo)
 
 
 def memoria_host_total_gb() -> float:

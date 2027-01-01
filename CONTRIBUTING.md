@@ -22,7 +22,7 @@ For anything larger than a small fix, open an issue first describing the problem
    PYTHONPATH=. pytest -q tests/
    ```
 
-4. Kernel changes must build with `napkin build` for all affected catalog models (`qwen3.8-flash-next`, `qwen4-35b-a3b`, and `mistral-5-nano`), verify `0 B/lane` register spill, and keep generated tokens unchanged at the same settings unless the change is explicitly justified.
+4. Kernel changes must build with `napkin build` for all affected catalog models (`qwen3.8-flash-next`, `qwen4-35b-a3b`, `mistral-5-nano`, and `muse-glimmer-1.5`), verify `0 B/lane` register spill, and keep generated tokens unchanged at the same settings unless the change is explicitly justified.
 5. Performance changes need before/after numbers measured on the same machine, power limit and starting temperature, in the format of [BENCHMARKS.md](BENCHMARKS.md).
 6. Fill in the pull request template.
 

@@ -2,7 +2,7 @@
  * Primitivas numéricas e kernels elementares RDNA 3.5 (`gfx1150`, `gfx1151`, `gfx1152`) do Muse Glimmer 1.5 (`30B`).
  *
  * Responsabilidades:
- * - conversões sem perda / IEEE RNE entre `BF16`, `FP32` e `FP8 OCP E4M3FN` (`0 B/lane` spill);
+ * - conversões sem perda / IEEE RNE entre `BF16`, `FP16`, `FP32`, `INT8 QAT` e `FP8 OCP E4M3FN` (`0 B/lane` spill);
  * - reduções intra-onda `wave32` (`somar_onda32_g15`, `max_onda32_g15`) e função monotônica exata do softcap final
  *   `f(z) = 20.0f * tanhf(z * (MULTIPLICADOR_SAIDA / 20.0f))`;
  * - `glimmer15_embedding_norm_m16`: gather de `embed_tokens` (`BF16`, `INT8` ou `Int8-6b-Patch` lossless) com injeção
@@ -58,6 +58,136 @@ __host__ __device__ __forceinline__ uint16_t f32_para_bf16_g15(float f) noexcept
 /** Empacota dois `BF16` em uma palavra `uint32_t`. */
 __host__ __device__ __forceinline__ uint32_t empacotar_bf16x2_g15(uint16_t lo, uint16_t hi) noexcept {
     return uint32_t(lo) | (uint32_t(hi) << 16);
+}
+
+/**
+ * Converte `FP16` (`uint16_t` IEEE-754 binary16) em `FP32` exato em host ou device.
+ *
+ * @param h palavra de `16` bits em formato IEEE-754 binary16
+ * @return float valor `FP32` exato correspondente (preservando subnormais, `±0`, `±Inf` e `NaN`)
+ * @throws Não lança (`noexcept`).
+ * @llmdoc Em device RDNA 3.5 emite `v_cvt_f32_f16_e32` de `1` ciclo; em host executa reconstrução IEEE-754 sem LUT.
+ */
+__host__ __device__ __forceinline__ float fp16_para_f32_g15(uint16_t h) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<float>(__builtin_bit_cast(_Float16, h));
+#else
+    const uint32_t s = uint32_t(h & 0x8000u) << 16;
+    const uint32_t e = (h >> 10) & 0x1Fu;
+    const uint32_t m = h & 0x03FFu;
+    uint32_t bits = 0u;
+    if (e == 0u) {
+        if (m == 0u) {
+            bits = s;
+        } else {
+            const float v = static_cast<float>(m) * (1.0f / 16777216.0f);
+            return (h & 0x8000u) ? -v : v;
+        }
+    } else if (e == 31u) {
+        bits = s | 0x7F800000u | ((m != 0u ? (m | 0x0200u) : 0u) << 13);
+    } else {
+        bits = s | ((e + (127u - 15u)) << 23) | (m << 13);
+    }
+    float out = 0.0f;
+    __builtin_memcpy(&out, &bits, sizeof(float));
+    return out;
+#endif
+}
+
+/**
+ * Arredonda `FP32` para `FP16` (`uint16_t` IEEE-754 binary16) segundo round-to-nearest-even (RTNE) em host ou device.
+ *
+ * @param v valor `FP32` de entrada
+ * @return uint16_t bits IEEE-754 binary16 arredondados com RTNE
+ * @throws Não lança (`noexcept`).
+ * @llmdoc Em device RDNA 3.5 emite `v_cvt_f16_f32_e32` (RTNE nativo); em host trata subnormais, ties-to-even, overflow e `NaN`.
+ */
+__host__ __device__ __forceinline__ uint16_t f32_para_fp16_g15(float v) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_bit_cast(uint16_t, static_cast<_Float16>(v));
+#else
+    uint32_t u = 0u;
+    __builtin_memcpy(&u, &v, sizeof(uint32_t));
+    const uint32_t s = (u >> 16) & 0x8000u;
+    const uint32_t abs_u = u & 0x7FFFFFFFu;
+    if (abs_u > 0x7F800000u) return static_cast<uint16_t>(s | 0x7E00u);
+    if (abs_u >= 0x477FF000u) return static_cast<uint16_t>(s | 0x7C00u);
+    if (abs_u < 0x33000000u) return static_cast<uint16_t>(s);
+    if (abs_u < 0x38800000u) {
+        const uint32_t mant = (abs_u & 0x007FFFFFu) | 0x00800000u;
+        const uint32_t shift_bits = 126u - (abs_u >> 23);
+        uint32_t q = mant >> shift_bits;
+        const uint32_t rem = mant & ((1u << shift_bits) - 1u);
+        const uint32_t half_bit = 1u << (shift_bits - 1u);
+        if (rem > half_bit || (rem == half_bit && (q & 1u))) ++q;
+        return static_cast<uint16_t>(s | q);
+    }
+    const uint32_t e_f16 = (abs_u >> 23) - 112u;
+    const uint32_t m_f32 = abs_u & 0x007FFFFFu;
+    uint32_t q = (e_f16 << 10) | (m_f32 >> 13);
+    const uint32_t rem = m_f32 & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) ++q;
+    return static_cast<uint16_t>(s | q);
+#endif
+}
+
+/**
+ * Calcula a escala dinâmica por token `scale_x = fp16(max(amax / 127.0f, 2^-24))` da receita QAT `INT4w × INT8a`.
+ *
+ * @param amax máximo valor absoluto `max_k |x_k|` do token (ou `NaN`/`Inf` se houver entrada não-finita)
+ * @return float escala arredondada a `FP16` promovida a `FP32` (`NAN` se `!isfinite(amax)`)
+ * @throws Não lança (`noexcept`).
+ * @llmdoc Reproduz bit a bit `torch.clamp(amax / 127.0, min=2**-24).to(torch.float16).float()` de `qat_quantization_spec.json`.
+ */
+__host__ __device__ __forceinline__ float arredondar_escala_fp16_qat_g15(float amax) noexcept {
+    if (!isfinite(amax)) return NAN;
+    constexpr float PISO_QAT = 1.0f / 16777216.0f;  // 2^-24 exato (menor subnormal positivo FP16)
+    const float bruto = fmaxf(amax / 127.0f, PISO_QAT);
+    return fp16_para_f32_g15(f32_para_fp16_g15(bruto));
+}
+
+/**
+ * Quantiza uma ativação escalar `xf` para `int8_t` simétrico `[-127, +127]` segundo `rtne(xf / scale_x)` da receita QAT.
+ *
+ * @param xf valor `FP32` da ativação
+ * @param scale_x escala `FP16->FP32` do token calculada por `arredondar_escala_fp16_qat_g15`
+ * @return int8_t inteiro quantizado em `[-127, +127]` (`0` quando `xf` ou `scale_x` não for finito)
+ * @throws Não lança (`noexcept`).
+ * @llmdoc Usa `__builtin_rintf` (`v_rndne_f32_e32`) no device e `nearbyintf` no host sem conversão indefinida em `NaN`.
+ */
+__host__ __device__ __forceinline__ int8_t quantizar_escalar_qat_int8_g15(float xf, float scale_x) noexcept {
+    if (!isfinite(xf) || !isfinite(scale_x)) return 0;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float qf = __builtin_rintf(xf / scale_x);
+#else
+    const float qf = nearbyintf(xf / scale_x);
+#endif
+    if (qf <= -127.0f) return static_cast<int8_t>(-127);
+    if (qf >= 127.0f) return static_cast<int8_t>(127);
+    return static_cast<int8_t>(static_cast<int32_t>(qf));
+}
+
+/**
+ * Empacota quatro inteiros `int8_t` em uma palavra `uint32_t` little-endian sem poluição por extensão de sinal.
+ *
+ * @param q0 byte `0` (`bits 0..7`)
+ * @param q1 byte `1` (`bits 8..15`)
+ * @param q2 byte `2` (`bits 16..23`)
+ * @param q3 byte `3` (`bits 24..31`)
+ * @return uint32_t pacote pronto para `__builtin_amdgcn_sudot4` ou `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`
+ * @throws Não lança (`noexcept`).
+ * @llmdoc Converte via `uint8_t` antes do deslocamento para evitar overwrite dos bytes superiores quando `q_i < 0`.
+ */
+__host__ __device__ __forceinline__ uint32_t empacotar_i8x4_u32_g15(
+    int8_t q0,
+    int8_t q1,
+    int8_t q2,
+    int8_t q3
+) noexcept {
+    return uint32_t(static_cast<uint8_t>(q0)) |
+           (uint32_t(static_cast<uint8_t>(q1)) << 8) |
+           (uint32_t(static_cast<uint8_t>(q2)) << 16) |
+           (uint32_t(static_cast<uint8_t>(q3)) << 24);
 }
 
 /**
@@ -167,6 +297,24 @@ __device__ __forceinline__ float max_onda32_g15(float v) noexcept {
         v = (o > v) ? o : v;
     }
     return v;
+}
+
+/**
+ * Barreira intra-CTA restrita exclusivamente à LDS (`s_waitcnt lgkmcnt(0)` + `s_barrier`), preservando leituras
+ * globais `VMEM` (`vmcnt`) em voo no modo WGP (`gfx1150`, `gfx1151`, `gfx1152`).
+ *
+ * @return void
+ * @throws Não lança (`noexcept`).
+ * @llmdoc Substitui `__syncthreads()` quando a sincronização entre ondas do CTA envolve apenas leituras e escritas em LDS.
+ */
+__device__ __forceinline__ void barreira_lds_g15() noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+#else
+    __syncthreads();
+#endif
 }
 
 /**

@@ -3,8 +3,9 @@
 Responsabilidades:
 - Ser o único dono do canal de linhas da troca em lote: uma thread envia as linhas do protocolo LOTE-MUX v1
   (`protocolo_lote.py`) e lê as respostas; as threads HTTP nunca escrevem no canal.
-- Admitir sequências em vagas livres (`admitir`), fazer o prefill de cada uma (uma linha por vez, intercalada com os
-  passos de decode das outras) e um `mtp_lote` por passo com todas as sequências em decode.
+- Admitir sequências em vagas livres (`admitir`), fazer o prefill de cada uma (uma linha por vez, ou coalescendo `2..4`
+  prefills curtos finais num único `bloco_lote` quando o HOST anuncia `bloco_lote=1`, intercalado com os passos de
+  decode das outras) e um `mtp_lote` por passo com todas as sequências em decode.
 - Aplicar a cada sequência a mesma regra que ela teria sozinha: plano de prefill, âncora, posição e limite em cada
   passo MTP e corte por EOS e por `max_tokens`. É o que permite que os tokens de cada sequência não dependam das
   outras, desde que o motor cumpra o contrato por vaga.
@@ -39,29 +40,78 @@ Responsabilidades:
 from __future__ import annotations
 
 import queue
+from collections import deque
 import threading
 import time
 from dataclasses import replace
 from typing import Callable, Generator, Iterator
 
+from ...tokenizer_glimmer15 import ID_BOS, ID_EOM, ID_EOT, ID_EOS, ID_MESSAGE, ID_PAD, ID_START, destinatario_glimmer15
 from .montador import MontadorTexto
 from .prefixo_kv import (CAUDA_MINIMA, LINHA_COM_GUARDA, SUBBLOCO_MINIMO, SUBBLOCO_PREFIXO, ArvorePrefixoRadix,
                          chave_igual_prefixo, deve_guardar_fronteira_prefixo, empacotar_ids_i32, fnv1a64_ids,
                          fnv1a64_prefixo_com_ids, fronteira_na_linha, guarda_do_prompt, guarda_prefixo, guardas_no_bloco,
                          plano_prefill_reaproveitado, tem_marcas, ultima_fronteira_prefixo)
 from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, LIMITE_MTP_LOTE_T16, ErroProtocoloLote, RecusaLinha,
-                             RecusaSequencia, ler_aceitos_lote, ler_argmax, ler_argmax_logprobs,
-                             ler_entrada, ler_fim, ler_imagem, linha_bloco, linha_entrar, linha_fim, linha_imagem,
-                             linha_mtp_lote, linha_passo, recusa_imagem_do_pedido)
+                             RecusaSequencia, conferir_recusas, ler_aceitos_e_propostos_lote, ler_argmax,
+                             ler_argmax_logprobs, ler_entrada, ler_fim, ler_imagem, linha_bloco, linha_entrar,
+                             linha_fim, linha_imagem, linha_mtp_lote, linha_passo, recusa_imagem_do_pedido)
 
 DRAFTS_MTP_LOTE = 3
-"""Drafts propostos por passo MTP com limite 4 (mesma conta da aceitação pelo protocolo no lote 1)."""
+"""Drafts propostos por passo MTP com limite padrão 4 (`_mtp` usa `self._limite_mtp_lote - 1` por motor)."""
+
+LIMITE_PREFILL_CURTO_COALESCIDO = 512
+"""Maior prompt de linha única (`<= 512` tokens) admitido sem esperar 4 passos `mtp_lote` para formar lote `B = 4`."""
+
+MAX_VAGAS_BLOCO_LOTE = 4
+"""Maior número de vagas agrupadas num único comando `bloco_lote` (`2 <= K <= 4`)."""
+
+JANELA_COALESCENCIA_BLOCO_LOTE_S = 0.0015
+"""Micro-janela cooperativa (`1,5 ms`) para agrupar requisições HTTP concorrentes no mesmo `bloco_lote` quando ocioso."""
+
+TETO_COALESCENCIA_BLOCO_LOTE_S = 0.003
+"""Teto máximo (`3,0 ms`) de espera cooperativa desde a 1ª vaga pronta em leitura na micro-rajada de `bloco_lote`."""
 
 INTERVALO_SINAL_ESPERA_S = 1.0
 """Segundos entre os sinais de uma sequência que espera a vaga ou a vez: é neles que o servidor vê que o cliente saiu."""
 
 SO_NA_ARVORE = -1
 """Banco de um prefixo que o HOST publica na árvore Radix sem deixar na vaga (`CondutorLote._fronteiras`)."""
+
+
+def _ler_argmax_lote(resposta: str, vagas_esperadas: list[int], vocabulario: int | None) -> list[int]:
+    """Confere `argmax_lote <K> <vaga_0> <tok_0> ...` e devolve os primeiros tokens gerados na ordem pedida.
+
+    @param resposta resposta textual do HOST a um comando `bloco_lote`, sem espaços nas pontas.
+    @param vagas_esperadas lista ordenada das `K` vagas enviadas em `bloco_lote`.
+    @param vocabulario tamanho do vocabulário para conferir os IDs, ou None.
+    @return list[int] lista com `K` IDs de tokens devolvidos pelo HOST.
+    @throws RecusaLinha se o HOST responder `recusado <motivo>`.
+    @throws ErroProtocoloLote se a resposta vier fora do formato, com outra contagem, outra ordem de vagas ou ID fora
+            do vocabulário.
+    @llmdoc Valida estritamente cada campo decimal antes de mutar o estado das sequências no condutor.
+    """
+    conferir_recusas(resposta, None)
+    partes = resposta.split()
+    k_esp = len(vagas_esperadas)
+    if len(partes) != 2 + 2 * k_esp or partes[0] != "argmax_lote":
+        raise ErroProtocoloLote("out-of-protocol response to bloco_lote: %r" % resposta)
+    if not all(p.isdecimal() for p in partes[1:]):
+        raise ErroProtocoloLote("argmax_lote with a non-decimal field: %r" % resposta)
+    if int(partes[1]) != k_esp:
+        raise ErroProtocoloLote("argmax_lote count %s differs from %d" % (partes[1], k_esp))
+    tokens: list[int] = []
+    for idx, vaga_esp in enumerate(vagas_esperadas):
+        vaga_lida = int(partes[2 + 2 * idx])
+        tok = int(partes[3 + 2 * idx])
+        if vaga_lida != vaga_esp:
+            raise ErroProtocoloLote(
+                "argmax_lote slot %d differs from expected slot %d: %r" % (vaga_lida, vaga_esp, resposta)
+            )
+        if vocabulario is not None and tok >= vocabulario:
+            raise ErroProtocoloLote("argmax_lote token %d outside the vocabulary" % tok)
+        tokens.append(tok)
+    return tokens
 
 
 class ErroLote(RuntimeError):
@@ -78,6 +128,83 @@ class ErroSequenciaLote(RuntimeError):
             mesma exceção, na admissão normal, sobe para a requisição dona sem tocar no condutor, e aqui também. A
             exceção original vai em `__cause__`. Não herda de ErroLote, que o motor trata como falha fatal da troca.
     """
+
+
+class OrcamentoRaciocinio:
+    """Limite por sequência, aplicado pelo produtor antes de publicar a próxima âncora.
+
+    O último ID devolvido por um passo ainda não entrou no KV. Ao chegar ao teto, o próximo
+    passo recebe limite 1: compromete a última entrada de raciocínio e só propõe a saída.
+    Substituir essa proposta pelo delimitador não exige desfazer nenhuma linha de KV.
+    """
+
+    def __init__(self, limite: int, fechamento: int, *,
+                 glimmer: Callable[[list[int]], str] | None = None, prefixo: str = ''):
+        if type(limite) is not int or limite < 0:
+            raise ValueError('thinking_budget must be a non-negative integer')
+        self.restantes = limite
+        self.fechamento = fechamento
+        self.glimmer = glimmer
+        self.fronteira_mensagem = False
+        self.pensando = glimmer is None
+        self.cabecalho: list[int] | None = [] if glimmer is not None and '<|message|>' not in prefixo else None
+        self.prefixo = prefixo
+        self.usados = 0
+        self.forcados = 0
+        # Só o consumidor acessa estas posições; uma parada parcial pode reter vários deltas.
+        self.aberturas_privadas: deque[int] = deque()
+
+    def validar_abertura_privada(self, posicao: int) -> None:
+        """Vincula um canal textual `self` ao ID estrutural reconhecido pelo produtor."""
+        if not self.aberturas_privadas or self.aberturas_privadas.popleft() != posicao:
+            raise ErroSequenciaLote('Glimmer private channel without a matching message token')
+
+    def limitar(self, limite: int) -> int:
+        """Não deixar o verify comprometer o sucessor que talvez tenha de ser substituído."""
+        if self.pensando:
+            return min(limite, max(1, self.restantes))
+        if self.glimmer is not None and not self.fronteira_mensagem:
+            # Antes de outro corpo privado há ao menos MESSAGE e, no corpo público, uma fronteira.
+            return min(limite, self.restantes + (1 if self.cabecalho is not None else 2))
+        return limite
+
+    def consumir(self, token: int) -> int:
+        """Conta apenas o corpo privado; um fechamento natural não gasta orçamento."""
+        # EOS normal é tratado pelo produtor. EOS ignorado é invisível para o parser:
+        # não fecha um corpo privado nem entra no nome do próximo destinatário.
+        if self.glimmer is not None and token in (ID_EOT, ID_EOS) and not self.pensando:
+            return token
+        fronteira = token == self.fechamento or (self.glimmer is not None and token == ID_START)
+        if self.pensando and not self.restantes and not fronteira:
+            token = self.fechamento
+            self.forcados += 1
+            fronteira = True
+        if fronteira:
+            self.pensando = False
+            if self.glimmer is not None:
+                self.cabecalho = []
+                self.prefixo = ''
+        elif self.cabecalho is not None and self.glimmer is not None:
+            if token in (ID_BOS, ID_PAD) and not self.cabecalho and not self.prefixo.strip():
+                return token
+            if token == ID_MESSAGE:
+                texto = self.prefixo + self.glimmer(self.cabecalho)
+                self.pensando = destinatario_glimmer15(texto) == 'self'
+                self.cabecalho = None
+            else:
+                self.cabecalho.append(token)
+                if len(self.cabecalho) == 96:
+                    # Só um destinatário curto pode abrir `self`. Compactar espaços de
+                    # cabeçalho e abandonar prosa direta sem acumular a resposta inteira.
+                    texto = self.prefixo + self.glimmer(self.cabecalho)
+                    self.prefixo = ' '.join(texto.split()) + (' ' if texto[-1:].isspace() else '')
+                    self.cabecalho = [] if len(self.prefixo) <= 96 else None
+                    if self.cabecalho is None:
+                        self.prefixo = ''
+        elif self.pensando:
+            self.restantes -= 1
+            self.usados += 1
+        return token
 
 
 class SequenciaLote:
@@ -142,6 +269,8 @@ class SequenciaLote:
         self.seed = seed
         self.ignorar_eos = bool(ignorar_eos)
         self.logprobs = int(logprobs)
+        self.orcamento: OrcamentoRaciocinio | None = None
+        self.fronteiras_glimmer: deque[tuple[int, int]] = deque()
         self.publicar: Callable[[int], tuple[object, tuple]] | None = None
         self.imagens_prontas = True
         self.secao = None
@@ -199,7 +328,7 @@ class CondutorLote:
                  relogio: Callable[[], float] = time.perf_counter, nome: str = "mk395-condutor-lote",
                  fatia_prefill_com_decode: int = 0, guarda_no_bloco: bool = False,
                  prefixo_sem_deslocamento: bool = False, limite_mtp_lote: int = LIMITE_MTP_LOTE,
-                 fim_em_leitura: bool = False):
+                 fim_em_leitura: bool = False, recursos_prontidao: frozenset[str] = frozenset()):
         """Guarda o canal e sobe a thread do condutor.
 
         @param comando função que envia uma linha (sem quebra) e devolve a resposta (sem espaços nas pontas).
@@ -216,6 +345,7 @@ class CondutorLote:
         @param guarda_no_bloco verdadeiro quando o HOST guarda o prefixo no meio do bloco (Mistral 5), sem cortar a linha.
         @param prefixo_sem_deslocamento verdadeiro quando o KV não depende do d das imagens (Mistral 5, sem RoPE no texto): o
                prefixo da vaga continua valendo quando uma imagem nova muda o d do pedido.
+        @param recursos_prontidao campos anunciados pelo HOST na abertura desta troca.
         @param fim_em_leitura verdadeiro quando o motor aceita `fim` com o prompt incompleto (`fim_parcial=1`).
         @return None
         @throws ValueError capacidade < 1 ou capacidade de linha < 2048.
@@ -230,6 +360,10 @@ class CondutorLote:
             raise ValueError("batch conductor requires 1 <= limite_mtp_lote <= %d: %r"
                              % (LIMITE_MTP_LOTE_T16, limite_mtp_lote))
         self._limite_mtp_lote = limite_mtp_lote
+        self.recursos_prontidao = recursos_prontidao
+        self._suporta_bloco_lote = "bloco_lote=1" in self.recursos_prontidao
+        self._inicio_rajada_bloco_lote: float | None = None
+        self._prazo_coalescencia_bloco_lote = 0.0
         self._fim_em_leitura = bool(fim_em_leitura)
         self._comando = comando
         self.capacidade = capacidade
@@ -246,6 +380,7 @@ class CondutorLote:
         self._vez_prefill = True
         self._passos_decode_seguidos = 0
         self._limite_decode_entre_prefill = 4
+        self._prefills_curtos_seguidos = 0
         self._passos_lote = self._entradas_mtp = self._linhas = 0
         self.capacidade_linha = capacidade_linha
         self.guarda_no_bloco = bool(guarda_no_bloco)
@@ -287,7 +422,8 @@ class CondutorLote:
                            publicar: Callable[[int], tuple[object, tuple]] | None = None,
                            temperatura: float = 0.0, top_p: float = 1.0, top_k: int = 0,
                            seed: int | None = None, ignorar_eos: bool = False, logprobs: int = 0,
-                           usar_prefixo: bool = True) -> Generator[None, None, SequenciaLote]:
+                           usar_prefixo: bool = True, orcamento: OrcamentoRaciocinio | None = None
+                           ) -> Generator[None, None, SequenciaLote]:
         """Ocupa uma vaga livre com uma sequência nova, rendendo um sinal por intervalo enquanto espera.
 
         @param id_requisicao ID do pedido.
@@ -307,6 +443,7 @@ class CondutorLote:
                imagens que não estão inteiras antes da base (as outras vão com a fonte `prefixo`).
         @param ignorar_eos verdadeiro gera até `maximo` mesmo depois de um EOS.
         @param logprobs log-probabilidades por token pedidas ao motor (0 = nenhuma).
+        @param orcamento controle privado da sequência, instalado antes de a vaga poder produzir tokens.
         @param usar_prefixo falso calcula o prompt inteiro: base 0, sem esperar o prefill do mesmo prefixo noutra vaga.
         @return Generator que rende None a cada INTERVALO_SINAL_ESPERA_S de espera e devolve a SequenciaLote cuja
                 caixa recebe os resultados.
@@ -408,6 +545,7 @@ class CondutorLote:
                                           chave=chave, imagens=imagens, temperatura=temperatura, top_p=top_p,
                                           top_k=top_k, seed=seed, chave_mv=chave_mv, ignorar_eos=ignorar_eos,
                                           logprobs=logprobs)
+                sequencia.orcamento = orcamento
                 if base and com_marcas and pos_c > 0:
                     sequencia.fnv_ids_pos, sequencia.fnv_ids_acum = pos_c, fnv_c
                 elif base and any(len(p[0]) == base and tem_marcas(p[0]) for p in self._prefixos[livre].values()):
@@ -428,6 +566,7 @@ class CondutorLote:
         @param total tokens do prompt.
         @param base prefixo reaproveitado.
         @return int posição, ou 0 sem guarda nova.
+        @llmdoc Usa `guardas_no_bloco` quando `self.guarda_no_bloco` é verdadeiro e `guarda_do_prompt` nos demais motores.
         """
         return guardas_no_bloco(total)[1] if self.guarda_no_bloco else guarda_do_prompt(total, base)
 
@@ -568,6 +707,7 @@ class CondutorLote:
         @param vagas vagas do lote.
         @return list tuplas `(vaga, prefixo_ids, prefixo_mv, fnv, uso)`, uma por prefixo; a vaga sem nenhum entra com a lista
                 de ids vazia.
+        @llmdoc Cópia leve das referências imutáveis para avaliação de admissão fora de `self._condicao`.
         """
         return [(v, *p, self._uso_prefixos[v]) for v in vagas for p in (self._prefixos[v].values() or [([], None, None)])]
 
@@ -805,17 +945,119 @@ class CondutorLote:
         """
         return sorted((s for s in self._vagas if s is not None), key=lambda s: s.ordem)
 
+    def _elegivel_bloco_lote(self, s: SequenciaLote) -> bool:
+        """Indica se uma sequência pode ser agrupada num único comando `bloco_lote` (`2 <= K <= 4`, `sum <= 2048`).
+
+        @param s sequência candidata (em `admitting` ou `reading`).
+        @return bool verdadeiro quando o HOST suporta `bloco_lote=1` e `s` tem um único bloco final só-texto `2..512`
+                tokens sem `logprobs` nem cancelamento pendente.
+        @llmdoc Chamada sob a condição. Exige `>= 2` tokens para preservar o comando `passo` em caudas unitárias `M = 1`.
+        """
+        if not self._suporta_bloco_lote or self.capacidade < 2 or s.encerrar:
+            return False
+        if s.imagens or not s.imagens_prontas or s.publicar is not None or s.logprobs:
+            return False
+        if len(s.plano) != 1 or s.indice_plano != 0 or s.consumidos_item != 0 or s.consumidos != s.base:
+            return False
+        restante = len(s.ids) - s.consumidos
+        return 2 <= restante <= LIMITE_PREFILL_CURTO_COALESCIDO
+
+    def _pode_entrar_para_bloco_lote(self, s: SequenciaLote, ordenadas: list[SequenciaLote]) -> bool:
+        """Permite o `entrar` imediato de `s` quando todas as vagas anteriores em `reading` também formarão o mesmo `bloco_lote`.
+
+        @param s sequência em `admitting` com `imagens_prontas`.
+        @param ordenadas sequências ocupando vagas ordenadas por `ordem`.
+        @return bool verdadeiro se `s` e todas as anteriores ativas em `reading` são elegíveis a `bloco_lote` dentro de
+                `MAX_VAGAS_BLOCO_LOTE` (`4`) e soma de tokens `<= SUBBLOCO_PREFIXO` (`2048`).
+        @llmdoc Mantém prompts longos (`> 512` ou multi-bloco) 100% serializados sem intercalação de linhas.
+        """
+        if not self._elegivel_bloco_lote(s):
+            return False
+        em_leitura_antes = [
+            outra for outra in ordenadas
+            if outra.estado == "reading" and outra.ordem < s.ordem
+            and not (outra.encerrar and (self._fim_em_leitura or self.guarda_no_bloco or outra.consumidos == outra.base))
+        ]
+        if not em_leitura_antes or len(em_leitura_antes) >= MAX_VAGAS_BLOCO_LOTE:
+            return False
+        if not all(self._elegivel_bloco_lote(outra) for outra in em_leitura_antes):
+            return False
+        soma = sum(len(outra.ids) - outra.consumidos for outra in em_leitura_antes) + (len(s.ids) - s.consumidos)
+        return soma <= SUBBLOCO_PREFIXO
+
+    def _montar_grupo_bloco_lote(self, prefill: list[SequenciaLote]) -> list[SequenciaLote]:
+        """Agrupa em ordem FIFO `2..4` sequências em `reading` elegíveis a um único `bloco_lote` (`soma <= 2048`).
+
+        @param prefill sequências em `reading` ordenadas pela prioridade do condutor.
+        @return list[SequenciaLote] grupo com `2..4` sequências, ou lista vazia quando o despacho deve ser unitário.
+        @llmdoc Para imediatamente na primeira sequência não elegível para nunca ultrapassar um prompt admitido antes.
+        """
+        if not self._suporta_bloco_lote or len(prefill) < 2 or not self._elegivel_bloco_lote(prefill[0]):
+            return []
+        grupo: list[SequenciaLote] = []
+        soma = 0
+        for s in prefill:
+            if not self._elegivel_bloco_lote(s):
+                break
+            n_tok = len(s.ids) - s.consumidos
+            if soma + n_tok > SUBBLOCO_PREFIXO:
+                break
+            grupo.append(s)
+            soma += n_tok
+            if len(grupo) >= MAX_VAGAS_BLOCO_LOTE:
+                break
+        return grupo if len(grupo) >= 2 else []
+
+    def _espera_coalescencia_bloco_lote_s(self, acao: tuple[str, object]) -> float:
+        """Calcula a espera cooperativa residual (`<= 1,5 ms`, teto `3,0 ms`) para coalescer uma micro-rajada HTTP em `bloco_lote`.
+
+        @param acao par `(nome_acao, alvo)` recém-escolhido por `_escolher`.
+        @return float segundos restantes a aguardar em `self._condicao.wait`, ou `0.0` para despachar imediatamente.
+        @llmdoc Só aguarda quando não há nenhuma vaga em decode/finalização, há vaga livre e `1 <= prontas < min(4, capacidade)`.
+                Assim que todas as vagas entram em `reading`, devolve `0.0` sem atraso extra.
+        """
+        if not self._suporta_bloco_lote or self.capacidade < 2 or self._parar:
+            self._inicio_rajada_bloco_lote = None
+            return 0.0
+        nome_acao, alvo = acao
+        if nome_acao == "entrar":
+            return 0.0
+        if nome_acao == "bloco_lote":
+            qtd_prontas = len(alvo)
+        elif nome_acao == "prefill" and self._elegivel_bloco_lote(alvo):
+            qtd_prontas = 1
+        else:
+            self._inicio_rajada_bloco_lote = None
+            return 0.0
+        meta_vagas = min(MAX_VAGAS_BLOCO_LOTE, self.capacidade)
+        ha_vaga_livre = any(v is None for v in self._vagas)
+        ha_decode_ativo = any(
+            v is not None and v.estado in ("generating", "finishing")
+            for v in self._vagas
+        )
+        if qtd_prontas >= meta_vagas or not ha_vaga_livre or ha_decode_ativo:
+            self._inicio_rajada_bloco_lote = None
+            return 0.0
+        agora = time.monotonic()
+        if self._inicio_rajada_bloco_lote is None:
+            self._inicio_rajada_bloco_lote = agora
+            self._prazo_coalescencia_bloco_lote = agora + JANELA_COALESCENCIA_BLOCO_LOTE_S
+        restante = self._prazo_coalescencia_bloco_lote - agora
+        if restante <= 0.0:
+            self._inicio_rajada_bloco_lote = None
+            return 0.0
+        return restante
+
     def _escolher(self):
         """Escolhe a próxima ação (chamada sob a condição).
 
         @return tuple (ação, argumento) ou None quando não há o que fazer.
         @llmdoc Ações: `descartar` (encerrada antes do `entrar`), `readmitir` (a sequência espera o prefixo de outra vaga
                 e a admissão mudou desde a última avaliação), `entrar` (só com as imagens prontas: a sequência que
-                espera a publicação dos pixels fica para depois, sem segurar as outras), `fim`, `prefill` e `mtp` (lista
-                das sequências em decode). Prefill e decode se alternam quando ambos existem.
-                O `entrar` espera a leitura das sequências admitidas antes: até ele, uma desistência só libera a vaga;
-                depois dele, o motor exige o prompt inteiro. A base da árvore Radix entra logo, porque é o `entrar` que
-                fixa o nó no HOST, e sem ele o nó poderia ser despejado durante a espera.
+                espera a publicação dos pixels fica para depois, sem segurar as outras), `fim`, `bloco_lote`, `prefill`
+                e `mtp` (lista das sequências em decode). Prefill e decode se alternam quando ambos existem.
+                O `entrar` espera a leitura das sequências admitidas antes, salvo pela base Radix ou quando todas as
+                anteriores em leitura e a nova são elegíveis ao mesmo `bloco_lote`.
         """
         ordenadas = self._ordenadas()
         for s in ordenadas:
@@ -830,7 +1072,7 @@ class CondutorLote:
                 if s.geracao_espera != self._geracao_admissao:
                     return "readmitir", s
                 continue
-            if s.imagens_prontas and (s.via_radix or not any(
+            if s.imagens_prontas and (s.via_radix or self._pode_entrar_para_bloco_lote(s, ordenadas) or not any(
                     outra.estado == "reading" and outra.ordem < s.ordem
                     and not (outra.encerrar and (self._fim_em_leitura or self.guarda_no_bloco or outra.consumidos == outra.base))
                     for outra in ordenadas)):
@@ -845,22 +1087,48 @@ class CondutorLote:
         )
         decode = [s for s in ordenadas if s.estado == "generating" and not s.encerrar]
         if prefill and decode:
+            grupo_lote = self._montar_grupo_bloco_lote(prefill)
+            p0 = prefill[0]
+            admissao_curta = (
+                p0.consumidos == p0.base
+                and len(p0.plano) == 1
+                and (len(p0.ids) - p0.consumidos) <= LIMITE_PREFILL_CURTO_COALESCIDO
+            )
+            teto_coalescer = max(1, self.capacidade - 1)
             if self._vez_prefill:
                 self._vez_prefill = False
                 self._passos_decode_seguidos = 0
-                return "prefill", prefill[0]
+                if len(grupo_lote) >= 2:
+                    self._prefills_curtos_seguidos = min(teto_coalescer, len(grupo_lote))
+                    return "bloco_lote", grupo_lote
+                self._prefills_curtos_seguidos = 1 if admissao_curta else teto_coalescer
+                return "prefill", p0
+            if admissao_curta and self._prefills_curtos_seguidos < teto_coalescer:
+                if len(grupo_lote) >= 2:
+                    self._prefills_curtos_seguidos = min(
+                        teto_coalescer, self._prefills_curtos_seguidos + len(grupo_lote)
+                    )
+                    return "bloco_lote", grupo_lote
+                self._prefills_curtos_seguidos += 1
+                return "prefill", p0
             self._passos_decode_seguidos += 1
             if self._passos_decode_seguidos >= self._limite_decode_entre_prefill:
                 self._vez_prefill = True
                 self._passos_decode_seguidos = 0
+                self._prefills_curtos_seguidos = 0
             return "mtp", decode
         if prefill:
             self._vez_prefill = True
             self._passos_decode_seguidos = 0
+            self._prefills_curtos_seguidos = 0
+            grupo_lote = self._montar_grupo_bloco_lote(prefill)
+            if len(grupo_lote) >= 2:
+                return "bloco_lote", grupo_lote
             return "prefill", prefill[0]
         if decode:
             self._vez_prefill = True
             self._passos_decode_seguidos = 0
+            self._prefills_curtos_seguidos = 0
             return "mtp", decode
         return None
 
@@ -877,6 +1145,10 @@ class CondutorLote:
                         return
                     acao = self._escolher()
                     if acao is not None:
+                        espera_s = self._espera_coalescencia_bloco_lote_s(acao)
+                        if espera_s > 0.0:
+                            self._condicao.wait(espera_s)
+                            continue
                         break
                     if self._parar:
                         return
@@ -942,6 +1214,8 @@ class CondutorLote:
             linha = linha_entrar(alvo.vaga, len(alvo.ids), alvo.maximo, alvo.base, alvo.fnv_base,
                                  temperatura=alvo.temperatura, top_p=alvo.top_p, top_k=alvo.top_k, seed=alvo.seed,
                                  logprobs=alvo.logprobs)
+            if alvo.orcamento is not None and alvo.orcamento.fronteira_mensagem:
+                linha += ' fronteira_mensagem=1'
             try:
                 ler_entrada(self._enviar(linha), alvo.vaga)
             except (RecusaSequencia, RecusaLinha) as recusa:
@@ -976,11 +1250,20 @@ class CondutorLote:
                 return
             with self._condicao:
                 alvo.estado, alvo.entrou_em = "reading", self._relogio()
+                if self._inicio_rajada_bloco_lote is not None and self._elegivel_bloco_lote(alvo):
+                    agora_m = time.monotonic()
+                    self._prazo_coalescencia_bloco_lote = min(
+                        self._inicio_rajada_bloco_lote + TETO_COALESCENCIA_BLOCO_LOTE_S,
+                        agora_m + JANELA_COALESCENCIA_BLOCO_LOTE_S,
+                    )
                 if alvo.base:
                     self._reaproveitamentos += 1
                     self._tokens_reaproveitados += alvo.base
                     if alvo.via_radix:
                         self._reaproveitamentos_radix += 1
+            return
+        if acao == "bloco_lote":
+            self._prefill_lote(alvo)
             return
         if acao == "prefill":
             self._prefill(alvo)
@@ -1111,25 +1394,7 @@ class CondutorLote:
                 self._liberar(s)
                 s.caixa.put(("recusa", recusa))
             return
-        pos_novo = s.consumidos + m
-        fronteiras = self._fronteiras(s, m) if s.guarda else {}
-        novo_cursor_pos = s.fnv_ids_pos
-        novo_cursor_acum = s.fnv_ids_acum
-        novos_prefixos = {}
-        # Avança o FNV-1a dos IDs incrementalmente O(m) fora de self._condicao (total O(N) sem bloquear decode/HTTP).
-        for banco, pos_hash in fronteiras.items() or [(None, pos_novo)]:
-            if not s.guarda or pos_hash > s.guarda:
-                continue
-            if banco is not None and pos_hash == s.guarda and s.fnv_guarda is not None:
-                fnv_pos = s.fnv_guarda
-            else:
-                if pos_hash > novo_cursor_pos:
-                    novo_cursor_acum = fnv1a64_ids(s.ids[novo_cursor_pos:pos_hash], novo_cursor_acum)
-                    novo_cursor_pos = pos_hash
-                fnv_pos = (fnv1a64_prefixo_com_ids(s.chave[:pos_hash], novo_cursor_acum)
-                           if banco is not None and tem_marcas(s.chave) else novo_cursor_acum)
-            if banco is not None:
-                novos_prefixos[banco] = (s.chave[:pos_hash], s.chave_mv[:pos_hash] if s.chave_mv is not None else None, fnv_pos)
+        pos_novo, novo_cursor_pos, novo_cursor_acum, novos_prefixos = self._calcular_avanco_prefixo_prefill(s, m)
         with self._condicao:
             if s.radix_fixado:
                 # O HOST restaura o nó na primeira linha, antes de guardar o que ela calcula.
@@ -1163,6 +1428,93 @@ class CondutorLote:
             s.caixa.put(("progresso", 1.0))
             self._comprometer(s, [token], agora, None if logprobs is None else [logprobs])
 
+    def _calcular_avanco_prefixo_prefill(
+        self, s: SequenciaLote, m: int
+    ) -> tuple[int, int, int | None, dict[int, tuple[list[int], memoryview | None, int]]]:
+        """Calcula fora da trava do condutor o avanço incremental `O(m)` de FNV-1a e as guardas salvas num bloco de prefill.
+
+        @param s sequência em `reading`.
+        @param m quantidade de tokens enviados na linha (`bloco` ou fatia de `bloco_lote`).
+        @return tuple `(pos_novo, novo_cursor_pos, novo_cursor_acum, novos_prefixos)`.
+        @llmdoc Compartilhado entre `_prefill` e `_prefill_lote` para manter FNV e guardas `grossa`/`fina` idênticos.
+        """
+        pos_novo = s.consumidos + m
+        fronteiras = self._fronteiras(s, m) if s.guarda else {}
+        novo_cursor_pos = s.fnv_ids_pos
+        novo_cursor_acum = s.fnv_ids_acum
+        novos_prefixos: dict[int, tuple[list[int], memoryview | None, int]] = {}
+        for banco, pos_hash in fronteiras.items() or [(None, pos_novo)]:
+            if not s.guarda or pos_hash > s.guarda:
+                continue
+            if banco is not None and pos_hash == s.guarda and s.fnv_guarda is not None:
+                fnv_pos = s.fnv_guarda
+            else:
+                if pos_hash > novo_cursor_pos:
+                    novo_cursor_acum = fnv1a64_ids(s.ids[novo_cursor_pos:pos_hash], novo_cursor_acum)
+                    novo_cursor_pos = pos_hash
+                fnv_pos = (fnv1a64_prefixo_com_ids(s.chave[:pos_hash], novo_cursor_acum)
+                           if banco is not None and tem_marcas(s.chave) else novo_cursor_acum)
+            if banco is not None:
+                novos_prefixos[banco] = (
+                    s.chave[:pos_hash],
+                    s.chave_mv[:pos_hash] if s.chave_mv is not None else None,
+                    fnv_pos,
+                )
+        return pos_novo, novo_cursor_pos, novo_cursor_acum, novos_prefixos
+
+    def _prefill_lote(self, lote: list[SequenciaLote]) -> None:
+        """Envia um único comando `bloco_lote` coalescendo `2..4` prefills curtos finais e transiciona todas para `generating`.
+
+        @param lote lista ordenada de `2..4` sequências em `reading` elegíveis a `bloco_lote`.
+        @return None
+        @throws RecusaLinha ou ErroProtocoloLote se o HOST recusar ou violar `argmax_lote` (fatal pós-`entrou`).
+        @llmdoc Executa uma única ida e volta no canal para as `K` vagas, atualizando guardas `grossa`/`fina`, Radix,
+                `primeiro_token_em` e comprometendo o 1º token gerado de cada vaga antes do primeiro `mtp_lote`.
+        """
+        itens: list[tuple[SequenciaLote, int, list[int]]] = []
+        for s in lote:
+            m = s.plano[s.indice_plano] - s.consumidos_item
+            trecho = s.ids[s.consumidos:s.consumidos + m]
+            if s.consumidos_item == 0 and s.preaquecimento is not None:
+                s.preaquecimento.liberar_para_envio(s.indice_plano)
+            itens.append((s, m, trecho))
+        cabecalho = " ".join(f"{s.vaga:d} {m:d}" for s, m, _ in itens)
+        corpo = " ".join(" ".join(map(str, trecho)) for _, _, trecho in itens)
+        linha = f"bloco_lote {len(itens):d} {cabecalho} : {corpo}"
+        tokens = _ler_argmax_lote(
+            self._enviar(linha),
+            [s.vaga for s, _, _ in itens],
+            self._vocabulario,
+        )
+        avancos = [self._calcular_avanco_prefixo_prefill(s, m) for s, m, _ in itens]
+        with self._condicao:
+            agora = self._relogio()
+            for (s, m, _), token, (pos_novo, novo_cursor_pos, novo_cursor_acum, novos_prefixos) in zip(
+                itens, tokens, avancos
+            ):
+                if s.radix_fixado:
+                    self._radix.restaurar(s.base, s.fnv_base)
+                    self._soltar_radix(s)
+                s.consumidos = pos_novo
+                s.consumidos_item += m
+                s.fnv_ids_pos, s.fnv_ids_acum = novo_cursor_pos, novo_cursor_acum
+                if s.consumidos_item >= s.plano[s.indice_plano]:
+                    s.indice_plano += 1
+                    s.consumidos_item = 0
+                if novos_prefixos:
+                    da_vaga = {banco: p for banco, p in novos_prefixos.items() if banco != SO_NA_ARVORE}
+                    self._prefixos[s.vaga] = {**self._prefixos[s.vaga], **da_vaga}
+                    self._uso_prefixos[s.vaga] = s.ordem
+                    if not s.logprobs:
+                        for prefixo_ids, _mv, fnv_pos in novos_prefixos.values():
+                            self._radix.registrar(prefixo_ids, len(prefixo_ids), fnv_pos)
+                s.posicao, s.ancora, s.primeiro_token_em = len(s.ids), token, agora
+                s.estado = "generating"
+                s.caixa.put(("progresso", 1.0))
+                self._comprometer(s, [token], agora, None)
+            self._geracao_admissao += 1
+            self._condicao.notify_all()
+
     def _fronteiras(self, s: SequenciaLote, m: int) -> dict[int, int]:
         """Prefixos que o HOST guarda ao atender a próxima linha da sequência (a mesma regra dele).
 
@@ -1170,6 +1522,7 @@ class CondutorLote:
         @param m tokens da linha.
         @return dict[int, int] banco → posição, em ordem crescente de posição; vazio se a linha não guarda nada. O banco
                 SO_NA_ARVORE marca o prefixo que o HOST publica na árvore sem deixar na vaga.
+        @llmdoc Reproduz exatamente as fronteiras grossa/fina do HOST para manter os hashes FNV sincronizados por vaga.
         """
         fim = s.consumidos + m
         if not self.guarda_no_bloco:
@@ -1212,9 +1565,14 @@ class CondutorLote:
                 item `recusa` e fica marcada para encerrar, e o condutor conclui a vaga com `fim <s>` (o prompt dela
                 já foi consumido). Repetir a linha não serve: a recusa vem de um estado que o servidor não conhece.
         """
-        entradas = [(s.vaga, s.ancora, s.posicao, min(self._limite_mtp_lote, s.maximo - s.emitidos)) for s in decode]
+        entradas = []
+        for s in decode:
+            limite = min(self._limite_mtp_lote, s.maximo - s.emitidos)
+            if s.orcamento is not None:
+                limite = s.orcamento.limitar(limite)
+            entradas.append((s.vaga, s.ancora, s.posicao, limite))
         try:
-            listas = ler_aceitos_lote(
+            listas, propostos_motor = ler_aceitos_e_propostos_lote(
                 self._enviar(linha_mtp_lote(entradas, limite_max=self._limite_mtp_lote)),
                 entradas,
             )
@@ -1228,11 +1586,15 @@ class CondutorLote:
             agora = self._relogio()
             self._passos_lote += 1
             self._entradas_mtp += len(decode)
-            for s, entrada, tokens in zip(decode, entradas, listas):
+            max_drafts_passo = max(DRAFTS_MTP_LOTE, self._limite_mtp_lote - 1)
+            for idx, (s, entrada, tokens) in enumerate(zip(decode, entradas, listas)):
                 s.passos += 1
                 aceitos_passo = len(tokens) - 1
                 s.drafts_aceitos += aceitos_passo
-                s.drafts_propostos += max(min(DRAFTS_MTP_LOTE, entrada[3] - 1), aceitos_passo)
+                if propostos_motor is not None:
+                    s.drafts_propostos += propostos_motor[idx]
+                else:
+                    s.drafts_propostos += max(min(max_drafts_passo, entrada[3] - 1), aceitos_passo)
                 s.posicao += len(tokens)
                 s.ancora = tokens[-1]
                 self._comprometer(s, tokens, agora)
@@ -1249,14 +1611,28 @@ class CondutorLote:
                 EOS não encerra: só `max_tokens`.
         """
         entregues = []
+        contagens = [] if s.orcamento is not None else None
         for token in tokens:
+            if s.orcamento is not None:
+                # O EOS natural encerra antes do orçamento, sem contar como pensamento.
+                cabecalho = token == ID_MESSAGE and s.orcamento.cabecalho is not None
+                escolhido = token if token in self._eos and not s.ignorar_eos else s.orcamento.consumir(token)
+                contagens.append((s.orcamento.usados, s.orcamento.forcados, cabecalho and s.orcamento.pensando))
+                if escolhido != token:
+                    if len(tokens) != 1:
+                        raise ErroProtocoloLote('reasoning boundary crossed by speculative decode')
+                    # A próxima entrada do HOST deve ser o fechamento, nunca a proposta descartada.
+                    token = s.ancora = escolhido
+                    if logprobs is not None:
+                        logprobs = [None]  # nenhuma probabilidade medida para o delimitador imposto
             s.emitidos += 1
             entregues.append(token)
             if (token in self._eos and not s.ignorar_eos) or s.emitidos >= s.maximo:
                 s.estado = "finishing"
                 break
         s.ultimo_token_em = agora
-        s.caixa.put(("tokens", entregues, logprobs))
+        pacote = ("tokens", entregues, None if logprobs is None else logprobs[:len(entregues)])
+        s.caixa.put(pacote if contagens is None else (*pacote, contagens))
 
     def _metricas_finais(self, s: SequenciaLote) -> tuple[dict, dict]:
         """Métricas do evento `end` e detalhe do lote de uma sequência concluída (sob a condição).
@@ -1386,26 +1762,55 @@ def estado_de_lote(retrato: dict, falha: BaseException | None, contexto_max: int
             "current_request": atual, "sequences": sequencias, "batch": retrato["batch"]}
 
 
+def _resolver_texto_token(tokenizador) -> Callable[[int], str]:
+    """Resolve a função `id -> str` usada nos eventos `logprobs` a partir do tokenizador recebido.
+
+    @param tokenizador Objeto com `texto_token(id)` (ex.: `TokenizadorCru`, `TokenizadorSimuladoLote`,
+           `TokenizadorGlimmer15`) ou com `decodificar(ids)`, `eos` e opcionalmente `tamanho_vocabulario`
+           (adaptadores de chat do checkpoint).
+    @return Callable[[int], str] Função determinística que converte cada ID de token em texto para `logprobs`.
+    @throws TypeError Se `tokenizador` não expuser `texto_token` nem `decodificar`.
+    @llmdoc Mantém a chamada direta a `tokenizador.texto_token` quando presente e oferece fallback seguro para
+            adaptadores de chat sem esse método, formatando IDs fora do vocabulário como `"<id:N>"` e `eos` como `""`.
+    """
+    metodo = getattr(tokenizador, "texto_token", None)
+    if callable(metodo):
+        return metodo
+    decodificar = getattr(tokenizador, "decodificar", None)
+    if not callable(decodificar):
+        raise TypeError("logprobs requires a tokenizer with texto_token(id) or decodificar(ids)")
+    tam_attr = getattr(tokenizador, "tamanho_vocabulario", None)
+    limite_vocab = tam_attr() if callable(tam_attr) else (tam_attr if isinstance(tam_attr, int) else None)
+    eos_tok = getattr(tokenizador, "eos", ()) or ()
+
+    def _texto_fallback(token: int) -> str:
+        tid = int(token)
+        if tid < 0 or (limite_vocab is not None and tid >= limite_vocab):
+            return "<id:%d>" % tid
+        if tid in eos_tok:
+            return ""
+        return decodificar([tid])
+
+    return _texto_fallback
+
+
 def conduzir_sequencia(condutor: CondutorLote, sequencia: SequenciaLote, tokenizador, paradas: list[str], *,
-                       anti_loop: bool = False, thinking_budget: int | None = None,
-                       raciocinio_aberto: bool = False, fim_raciocinio: str = "</think>",
-                       logprobs: int | None = None) -> Iterator[dict]:
+                       anti_loop: bool = False, logprobs: int | None = None) -> Iterator[dict]:
     """Eventos do contrato do Motor para uma sequência já admitida, a partir da caixa dela.
 
     @param condutor condutor dono da sequência.
     @param sequencia sequência admitida (`admitir`).
-    @param tokenizador objeto com `decodificar(ids)` e `eos`.
+    @param tokenizador objeto com `decodificar(ids)` e `eos` (e `texto_token(id)` opcional para `logprobs`).
     @param paradas sequências de parada do pedido.
     @param anti_loop quando verdadeiro, interrompe loops repetitivos degenerados em decodificação greedy.
-    @param thinking_budget teto opcional de tokens dentro do bloco de raciocínio antes de `fim_raciocinio`.
-    @param raciocinio_aberto verdadeiro quando o prompt abriu `<think>` / `[THINK]`.
-    @param fim_raciocinio marca de fechamento do bloco de raciocínio (`"</think>"` ou `"[/THINK]"`).
     @param logprobs quantos tokens mais prováveis vão em cada item do evento `logprobs` (0 = só o token gerado), ou
-           None sem o evento; exige a sequência admitida com `logprobs` e um tokenizador com `texto_token(id)`.
+           None sem o evento; exige a sequência admitida com `logprobs >= max(1, logprobs)`.
     @return Iterator[dict] `phase reading` (progresso, repetido a cada INTERVALO_SINAL_ESPERA_S sem novidade),
-            `phase generating`, `logprobs` (antes do texto do token),
-            `text` e `end` (com `batch` no lugar de `real_engine`).
-    @throws RecusaSequencia ou RecusaLinha recusa limpa da vaga (`recusado_seq` no `entrar` ou na primeira linha do
+            `phase generating`, `logprobs` (um item por token gerado, incluindo o EOS, sempre antes do texto produzido
+            por esse token conforme `llm_http_server.contract`), `text` e `end` (com `batch` no lugar de `real_engine`).
+    @throws ValueError `logprobs` fora de domínio ou sequência admitida sem `logprobs` suficiente;
+            TypeError tokenizador sem `texto_token` nem `decodificar` quando `logprobs` é pedido;
+            RecusaSequencia ou RecusaLinha recusa limpa da vaga (`recusado_seq` no `entrar` ou na primeira linha do
             prompt, `recusado` no `entrar` ou no `mtp_lote`), que quem conduz transforma no 400 `engine_refusal`;
             ErroSequenciaLote falha só desta sequência (pré-aquecimento da readmissão), com a troca
             seguindo; ErroLote falha fatal do condutor.
@@ -1417,18 +1822,27 @@ def conduzir_sequencia(condutor: CondutorLote, sequencia: SequenciaLote, tokeniz
             thread de quem conduz, e entrega a seção e as linhas ao condutor; a exceção da publicação sobe como está,
             e o `finally` encerra a sequência, que o condutor descarta sem mandar o `entrar`. Com `ignorar_eos` na
             sequência, o EOS conta como token de saída e não acrescenta texto, e o detector de repetição fica
-            desligado, porque o pedido quer a saída inteira.
+            desligado, porque o pedido quer a saída inteira. No EOS que encerra a geração, eventual sufixo retido no
+            `MontadorTexto` pertence aos tokens anteriores (cujos `logprobs` já saíram) e é descarregado antes do
+            evento `logprobs` do próprio EOS. O condutor já aplicou o orçamento antes de publicar os IDs.
     """
     from .detector_loop import DetectorLoopGreedy
+    fn_texto_token: Callable[[int], str] | None = None
+    if logprobs is not None:
+        if isinstance(logprobs, bool) or not isinstance(logprobs, int) or logprobs < 0:
+            raise ValueError("logprobs must be an integer >= 0 or None: %r" % (logprobs,))
+        if sequencia.logprobs < max(1, logprobs):
+            raise ValueError(
+                "sequence on slot %d admitted with logprobs=%d cannot report logprobs=%d"
+                % (sequencia.vaga, sequencia.logprobs, logprobs)
+            )
+        fn_texto_token = _resolver_texto_token(tokenizador)
 
     montador = MontadorTexto(tokenizador, paradas)
     detector_loop = DetectorLoopGreedy() if anti_loop and not sequencia.ignorar_eos else None
     eos_ignorados = 0
-    no_raciocinio = bool(raciocinio_aberto and thinking_budget is not None and thinking_budget > 0)
-    buf_raciocinio = ""
-    tokens_raciocinio = 0
     loop_detectado = False
-    raciocinio_truncado = False
+    contagem = None
     emitidos, motivo, gerando = 0, None, False
     progresso = 0.0
     try:
@@ -1449,44 +1863,68 @@ def conduzir_sequencia(condutor: CondutorLote, sequencia: SequenciaLote, tokeniz
                     yield {"type": "phase", "phase": "generating"}
                 if motivo is not None:
                     continue
+                if fn_texto_token is not None and (item[2] is None or len(item[2]) < len(item[1])):
+                    raise ErroLote("missing logprobs payload on slot %d" % sequencia.vaga)
                 for indice, token in enumerate(item[1]):
                     emitidos += 1
-                    if logprobs is not None:
-                        (_, valor), *maiores = item[2][indice]
-                        yield {"type": "logprobs", "tokens": [{
-                            "token": tokenizador.texto_token(token), "logprob": valor,
-                            "top": [(tokenizador.texto_token(i), v) for i, v in maiores[:logprobs]]}]}
-                    if token in tokenizador.eos and sequencia.ignorar_eos:
+                    if len(item) > 3:
+                        contagem = item[3][indice]
+                    eh_eos = token in tokenizador.eos
+                    if eh_eos and sequencia.ignorar_eos:
                         eos_ignorados += 1
-                        delta = ""
                         if emitidos >= sequencia.maximo:
-                            delta, motivo = montador.concluir(), "max_tokens"
-                    elif token in tokenizador.eos:
-                        delta, motivo = montador.concluir(), "end_turn"
+                            delta_anterior = montador.concluir()
+                            if delta_anterior:
+                                yield {"type": "text", "delta": delta_anterior}
+                            motivo = "max_tokens"
+                        if fn_texto_token is not None and item[2][indice] is not None:
+                            (_, valor), *maiores = item[2][indice]
+                            yield {"type": "logprobs", "tokens": [{
+                                "token": fn_texto_token(token), "logprob": valor,
+                                "top": [(fn_texto_token(i), v) for i, v in maiores[:logprobs]]}]}
+                        delta = ""
+                    elif eh_eos:
+                        delta_anterior = montador.concluir()
+                        if delta_anterior:
+                            yield {"type": "text", "delta": delta_anterior}
+                        if fn_texto_token is not None and item[2][indice] is not None:
+                            (_, valor), *maiores = item[2][indice]
+                            yield {"type": "logprobs", "tokens": [{
+                                "token": fn_texto_token(token), "logprob": valor,
+                                "top": [(fn_texto_token(i), v) for i, v in maiores[:logprobs]]}]}
+                        delta, motivo = "", "end_turn"
                     else:
+                        if fn_texto_token is not None:
+                            if item[2][indice] is None:
+                                yield {'type': 'logprobs', 'tokens': [{'token': fn_texto_token(token),
+                                       'logprob': -9999.0, 'top': [], 'forced': True}]}
+                            else:
+                                (_, valor), *maiores = item[2][indice]
+                                item_lp = {'token': fn_texto_token(token), 'logprob': valor,
+                                           'top': [(fn_texto_token(i), v) for i, v in maiores[:logprobs]]}
+                                if token == ID_MESSAGE and getattr(tokenizador, 'formato_ferramentas', None) == 'glimmer':
+                                    item_lp['channel_start'] = True
+                                yield {'type': 'logprobs', 'tokens': [item_lp]}
                         delta, parou = montador.adicionar(token)
-                        if no_raciocinio:
-                            tokens_raciocinio += 1
-                            if delta:
-                                buf_raciocinio += delta
-                                if fim_raciocinio in buf_raciocinio:
-                                    no_raciocinio = False
-                                    buf_raciocinio = ""
-                                elif len(buf_raciocinio) > len(fim_raciocinio) * 2:
-                                    buf_raciocinio = buf_raciocinio[-(len(fim_raciocinio) * 2):]
+                        if token in (ID_EOM, ID_START) and getattr(tokenizador, 'formato_ferramentas', None) == 'glimmer':
+                            # A posição é a do início da marca. START pertence ao próximo cabeçalho.
+                            marca = '<|eom|>' if token == ID_EOM else '<|start|>'
+                            sequencia.fronteiras_glimmer.append((len(montador.texto) - len(marca), len(marca) if token == ID_EOM else 0))
+                        if contagem is not None and contagem[2]:
+                            sequencia.orcamento.aberturas_privadas.append(len(montador.texto))
                         if parou:
                             motivo = "stop_sequence"
                         elif emitidos >= sequencia.maximo:
                             delta, motivo = delta + montador.concluir(), "max_tokens"
-                        elif no_raciocinio and thinking_budget is not None and tokens_raciocinio >= thinking_budget:
-                            delta, motivo = delta + montador.concluir(), "max_tokens"
-                            raciocinio_truncado = True
                         elif detector_loop is not None and detector_loop.alimentar(int(token)):
                             delta, motivo = delta + montador.concluir(), "max_tokens"
                             loop_detectado = True
                     if delta:
                         yield {"type": "text", "delta": delta}
                     if motivo is not None:
+                        if montador.parou:
+                            motivo = 'stop_sequence'
+                            loop_detectado = False
                         condutor.encerrar(sequencia)
                         break
             elif tipo == "concluida":
@@ -1494,10 +1932,10 @@ def conduzir_sequencia(condutor: CondutorLote, sequencia: SequenciaLote, tokeniz
                     raise ErroLote("conductor finished slot %d without EOS, stop or max_tokens" % sequencia.vaga)
                 metricas = dict(item[1]) if isinstance(item[1], dict) else item[1]
                 if isinstance(metricas, dict):
+                    if contagem is not None:
+                        metricas['reasoning_tokens'], metricas['forced_reasoning_closures'], _ = contagem
                     if loop_detectado:
                         metricas["loop_detectado"] = True
-                    if raciocinio_truncado:
-                        metricas["raciocinio_truncado"] = True
                 yield {"type": "end", "reason": motivo, "output_tokens": len(montador.ids) + eos_ignorados,
                        "metrics": metricas,
                        "batch": item[2]}

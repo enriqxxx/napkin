@@ -763,20 +763,6 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
                                          config["rope_parameters"]["rope_theta"].numero);
         p.calculados.push_back({p.banco("peso","global.rope_freq","F32",freq.size()*4,forma_texto({freq.size()}),-1),freq});
     }
-    // Banco `bfp16ebs8` pré-formatado para a NPU E3 (`L00.gdn.in_proj_npu_b`), preenchido na carga do residente:
-    // camada 0 do perfil padrão no Qwen4 (`ENTRADAS_MXFP4_SELETIVO`, ~18,7 GiB residentes); camadas adicionais (e o
-    // Qwen3.8, onde os ~62,7 GiB residentes preservam a folga da abertura local dedicada de 64 GiB) usam formatação
-    // dinâmica em `SessaoE3::montar()` (`B_fallback`) na abertura da troca.
-    if constexpr (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO) {
-        const auto& tipos_npu=config["layer_types"].lista;
-        constexpr uint64_t bytes_npu_b=uint64_t(dimensoes_modelo::GDN_DIM_V)*(uint64_t(dimensoes_modelo::OCULTO)/8ull)*9ull;
-        for(size_t i=0;i<tipos_npu.size();++i) {
-            if(tipos_npu[i].str()!="linear_attention") continue;
-            if(i!=0u) continue;
-            char b[8];std::snprintf(b,sizeof b,"L%02d",int(i));
-            p.banco("peso",std::string(b)+".gdn.in_proj_npu_b","U8_E3_B",bytes_npu_b,forma_texto({bytes_npu_b}),int(i));
-        }
-    }
     // Banco `U8_BITPACK_I8` sem perda (`δ = 0`) para `global.lm_head` no decode, comprimido e verificado na GPU
     // durante a carga do residente sem tocar no banco `I8` bruto do prefill e do refino WMMA `V>=3`.
     {

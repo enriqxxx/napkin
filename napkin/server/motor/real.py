@@ -71,6 +71,7 @@ no mesmo commit do residente.
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import json
 import math
@@ -88,7 +89,7 @@ from typing import Callable, Iterator
 from llm_http_server.contract import (REFUSAL_CONTEXT_EXCEEDED, REFUSAL_ENGINE, REFUSAL_MEDIA_EXCEEDED,
                                       REFUSAL_VISION_MISSING, ROLES, Capabilities, Engine, InvalidRequest, Media,
                                       MediaBudget, output_budget)
-from llm_http_server.reasoning import MISTRAL_THINKING_END, THINKING_END
+from llm_http_server.reasoning import THINKING_END
 from llm_http_server.tools import PreparedTools, parse_events, prepare_tools, validate_history
 
 from ...pacote import _modelo_do_catalogo
@@ -96,8 +97,9 @@ from ...variantes import ler_manifesto
 from .base import MODELO_PADRAO, id_no_modo_gdn, interpretar_modo_gdn_mxfp4
 from .bancada_windows import (NOME_GPU, ErroSonda, ErroSondaFechada, PossePOSIX, PosseWindows, SondaPOSIX,
                               SondaWindows, nome_posse_modelo)
-from .cache_trechos import CodificadorMensagens
-from .condutor_lote import CondutorLote, ErroLote, ErroSequenciaLote, conduzir_sequencia, estado_de_lote
+from .cache_trechos import CacheTrechos, CodificadorMensagens
+from .condutor_lote import (CondutorLote, ErroLote, ErroSequenciaLote, OrcamentoRaciocinio,
+                            conduzir_sequencia, estado_de_lote)
 from .paginas_pdf import AVISO_PAGINA_EM_FERRAMENTA, DocumentoPreparado, preparar_pdf
 from .preaquecimento_engram import PreaquecimentoEngram, PreaquecimentoRequisicao, pode_preaquecer
 from .prefixo_kv import SUBBLOCO_PREFIXO, plano_prefill_reaproveitado
@@ -105,8 +107,8 @@ from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LOGPROBS_MAXIMO, OPCAO_PREFIX
                              TEMPERATURA_MINIMA_ESTOCASTICA, ErroProtocoloLote, ImagemLinha, RecusaLinha,
                              RecusaSequencia, argv_troca_lote, conferir_prontidao_lote, ler_kv_pool_paginas,
                              ler_lugares_radix, ler_mtp_max_prontidao, linhas_imagem_max, pedaco_M8B)
-from .visao import (IdsVisao, ImagemNoPrompt, ImagemPreparada, PromptTokenizado, carregar_tokenizador_texto_comum,
-                    chave_identidade, ids_visao_do_tokenizador, imagem_de_bytes, limpar_cache_imagens, montar_ids_prompt)
+from .visao import (TRIO_IMAGEM, IdsVisao, ImagemNoPrompt, ImagemPreparada, PromptTokenizado,
+                    chave_identidade, ids_visao_do_tokenizador, imagem_de_bytes, limpar_cache_imagens)
 
 VERSAO_MOTOR = "NAPKIN " + tomllib.loads(
     (Path(__file__).resolve().parents[3] / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
@@ -114,9 +116,11 @@ VERSAO_MOTOR = "NAPKIN " + tomllib.loads(
 MARCA_PRONTO = b"serve MTP pronto k=3 "
 BLOCO_FIM_STDERR = 65536
 BLOCO_EXTERNO = 2048
-PEDACO_PREFILL_MISTRAL5 = 4096
-"""Pedaço em que o motor do Mistral 5 divide a linha de prefill (`M_MAX` do executor): cortar nele não muda as contas."""
+PEDACO_PREFILL_MISTRAL5 = 2048
+"""Fatia de prefill do Mistral 5 quando há outra vaga gerando (`M_BLOCO_M5_E3 = 2048`, alinhada à guarda `SUBBLOCO_PREFIXO`)."""
 DRAFTS_MTP = 3
+TOP_P_MINIMO_ESTOCASTICO = 1e-7
+"""Limiar inferior de `top_p` abaixo do qual o núcleo de massa acumulada contém apenas o token argmax (decodificação gulosa)."""
 INTERVALO_SINAL_PREPARO_S = 5.0
 # @llmdoc Saída do motor fora do protocolo. Antes de `separar_protocolo` (mk395_host.cpp), todo printf do motor vai ao
 #   pipe de saída da troca: é ali que sai `RESULTADO host failed with exception: ...` quando a carga falha, com o stderr da
@@ -168,7 +172,7 @@ CONTEXTOS_PERFIL_LOTE = (1048576, 524288, 262144, 131072, 65536)
 #   (respeitando `max_position_embeddings * yarn_fator`).
 CONTEXTO_MAXIMO_VARIAS_VAGAS = 262144
 CHAVES_PERFIL_VAGAS = ("motor_dll", "manifesto_referencia", "lote_rota", "lote_pedaco_M8B", OPCAO_PREFIXO_LOTE)
-# @llmdoc Chaves do topo da configuração que o `napkin serve` grava para outros leitores (`napkin/troca.py` e os
+# @llmdoc Chaves do topo da configuração que o `napkin serve` grava para outros leitores (os
 #   benchmarks). O motor as aceita e não as usa: a biblioteca e o manifesto da troca são os do perfil de vagas.
 CHAVES_DE_OUTROS_LEITORES = ("manifesto_referencia", "motor_dll")
 CHAVES_OPCIONAIS_PERFIL_VAGAS = ("dflash2_pesos", "lote_kv_paginas", "kv_cache", "motor_nativo", "yarn_fator",
@@ -622,6 +626,74 @@ def esforcos_do_modelo(familia_ui: str, formato: str) -> tuple[str, ...]:
     return ("xhigh", "high", "low") if familia_ui == "qwen4-35b-a3b" else ("xhigh", "medium", "low")
 
 
+def padroes_amostragem_do_modelo(formato: str) -> dict[str, float | int]:
+    """Padrões oficiais de amostragem de cada família de checkpoint quando omitidos pelo cliente HTTP.
+
+    @param formato `"qwen"`, `"mistral"` ou `"glimmer"`.
+    @return dict[str, float | int] dicionário novo com `temperature`, `top_p` e, quando oficial da família, `top_k`.
+    @llmdoc Valores medidos nos `generation_config.json` oficiais de `qwen4-35b-a3b` e `qwen3.8-flash-next`
+            (`temperature=1.0, top_p=0.95, top_k=20`), `muse-glimmer-1.5` (`temperature=1.0, top_p=0.95, top_k=64`)
+            e na especificação oficial do `mistral-5-nano` (`temperature=1.0, top_p=1.0`, sem `min_p`, que não é
+            anunciado em `Capabilities.parameters`). Qualquer valor explícito enviado pelo cliente prevalece em
+            `llm_http_server.translators.read_sampling`.
+    """
+    if formato == "mistral":
+        return {"temperature": 1.0, "top_p": 1.0}
+    if formato == "glimmer":
+        return {"temperature": 1.0, "top_p": 0.95, "top_k": 64}
+    return {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
+
+
+def template_suporta_add_vision_id(pasta_pesos: str | None, familia_ui: str | None = None) -> bool:
+    """Indica se o chat template Jinja de um checkpoint Qwen implementa a variável `add_vision_id`.
+
+    @param pasta_pesos pasta do checkpoint declarada no perfil ou no tokenizador, ou None.
+    @param familia_ui identificador `ui_family` do modelo ativo, usado apenas quando a pasta sintética de testes em CPU
+           não possui `tokenizer_config.json` nem `chat_template.jinja` no disco.
+    @return bool verdadeiro somente quando o template do checkpoint referencia `add_vision_id`.
+    @throws OSError falha de leitura em arquivo de configuração existente; json.JSONDecodeError JSON malformado em
+            `tokenizer_config.json` existente.
+    @llmdoc Inspeciona `chat_template` em `tokenizer_config.json` (mesma fonte que `serve_395.montar_prompt` compila) e,
+            na ausência dessa chave, `chat_template.jinja`. Apenas checkpoints cujo template real numera imagens
+            (`Picture 1: `, como `qwen3.8-flash-next`) anunciam `add_vision_id` em `http_features`.
+    """
+    if pasta_pesos:
+        raiz = _caminho_leitura_local(pasta_pesos)
+        caminho_cfg = raiz / "tokenizer_config.json"
+        if caminho_cfg.is_file():
+            cfg = json.loads(caminho_cfg.read_text(encoding="utf-8"))
+            modelo = cfg.get("chat_template") if isinstance(cfg, dict) else None
+            if isinstance(modelo, str) and modelo:
+                return "add_vision_id" in modelo
+            if isinstance(modelo, list):
+                return any(
+                    isinstance(item, dict) and "add_vision_id" in str(item.get("template") or "")
+                    for item in modelo
+                )
+        caminho_jinja = raiz / "chat_template.jinja"
+        if caminho_jinja.is_file():
+            return "add_vision_id" in caminho_jinja.read_text(encoding="utf-8")
+    return familia_ui == "qwen3.8-flash-next"
+
+
+def _aceita_opcoes_midia(funcao: Callable) -> str | None:
+    """Nome do parâmetro opcional de opções de mídia aceito por `funcao`, ou None se não suportado.
+
+    @param funcao função de preparo de mídia (`imagem_de_bytes` ou `preparar_pdf`).
+    @return str | None `"opcoes"` ou `"options"` quando presente na assinatura; None caso contrário.
+    @llmdoc Inspeciona `inspect.signature(funcao)` em tempo de execução para repassar `media_item.options` apenas
+            quando suportado pela implementação de visão carregada.
+    """
+    parametros = inspect.signature(funcao).parameters
+    if "opcoes" in parametros:
+        return "opcoes"
+    if "options" in parametros:
+        return "options"
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parametros.values()):
+        return "opcoes"
+    return None
+
+
 def _conteudo_template(papel: str, conteudo) -> str | list[dict]:
     """Conteúdo de uma mensagem do contrato na forma que o chat template consome.
 
@@ -709,23 +781,84 @@ def tokens_imagem_do_pedido(pedido: dict, formato: str = "qwen") -> int:
     return total
 
 
+def _ler_preservar_raciocinio(variaveis_template: dict | None) -> bool:
+    """Lê e valida a preferência booleana opcional `preserve_thinking` das variáveis de template do pedido.
+
+    @param variaveis_template dicionário `template_variables` do pedido, ou None.
+    @return bool falso somente quando `preserve_thinking` vier explicitamente `False`; verdadeiro nos demais casos.
+    @throws ValueError quando `preserve_thinking` vier com tipo diferente de `bool` e `None`.
+    @llmdoc Permite que chamadas diretas a `MotorReal.count_tokens` e `MotorReal.generate` apliquem o mesmo corte
+            cronológico de raciocínio anterior ao último turno `user` que `preparar_historico` aplica nas rotas HTTP.
+    """
+    if not variaveis_template or "preserve_thinking" not in variaveis_template:
+        return True
+    valor = variaveis_template["preserve_thinking"]
+    if valor is None:
+        return True
+    if not isinstance(valor, bool):
+        raise ValueError("preserve_thinking must be a boolean: %r" % (valor,))
+    return valor
+
+
+def _validar_orcamento_raciocinio(pedido: dict) -> int | None:
+    """Valida e normaliza `thinking_budget` do pedido sem converter `0` em `None`.
+
+    @param pedido dict do contrato.
+    @return int | None inteiro `>= 0` quando presente no pedido (preservando `0` explicitamente); `None` quando ausente.
+    @throws ValueError quando `thinking_budget` não é inteiro `>= 0` (ou é `bool`).
+    @llmdoc Corrige a coerção por verdade lógica onde `0` virava `None` (ilimitado).
+    """
+    tb = pedido.get("thinking_budget")
+    if tb is None:
+        return None
+    if isinstance(tb, bool) or not isinstance(tb, int) or tb < 0:
+        raise ValueError("thinking_budget must be an integer >= 0 or None: %r" % (tb,))
+    return int(tb)
+
+
+def _orcamento_da_sequencia(prompt, tokenizador, formato: str) -> OrcamentoRaciocinio | None:
+    """Resolve o ID estrutural na admissão, nunca na thread HTTP que consome as respostas."""
+    limite = prompt.thinking_budget
+    if limite is None or prompt.cru:
+        return None
+    if formato == 'glimmer':
+        from ...tokenizer_glimmer15 import ID_EOM
+        return OrcamentoRaciocinio(limite, ID_EOM, glimmer=tokenizador.decodificar, prefixo=prompt.preparo.prefix)
+    if not prompt.raciocinio:
+        return None
+    if formato == 'mistral':
+        from .tokenizador_tekken import ID_FIM_PENSAR
+        fechamento = ID_FIM_PENSAR
+    else:
+        ids = tokenizador.ids_texto(THINKING_END)
+        if len(ids) != 1 or tokenizador.decodificar(ids) != THINKING_END:
+            raise ValueError('thinking_budget requires a single closing token in the Qwen tokenizer')
+        fechamento = ids[0]
+    if fechamento in tokenizador.eos:
+        raise ValueError('reasoning end token must not be an EOS token')
+    return OrcamentoRaciocinio(limite, fechamento)
+
+
 def mensagens_chatml(pedido: dict) -> list[dict]:
     """Converte sistema e mensagens do contrato para as mensagens que o chat template do checkpoint consome.
 
-    @param pedido dict do contrato (`sistema` opcional e `mensagens` com `papel`, `conteudo` em texto ou em partes de
-           texto e imagem, `chamadas` no assistente e `id_chamada` nas mensagens `tool`).
-    @return list[dict] [{"role", "content"}], com a mensagem de sistema primeiro quando houver; o conteúdo em partes
-            vira a lista de itens do template (`_conteudo_template`); o assistente com chamadas leva `tool_calls`
-            ([{"id", "type": "function", "function": {"name", "arguments": dict}}]) e a mensagem `tool` leva
-            `tool_call_id`.
-    @throws ValueError papel fora de `ROLES`, conteúdo que não é texto nem partes válidas, imagem fora de `user` e
-            `tool`, lista vazia ou histórico de ferramentas inválido (`validate_history`).
+    @param pedido dict do contrato (`system` opcional e `messages` com `role`, `content` em texto ou em partes de
+           texto e imagem, `thinking` e `tool_calls` no assistente e `tool_call_id` nas mensagens `tool`).
+    @return list[dict] [{"role", "content"}], com a mensagem de sistema do topo primeiro quando houver e mensagens
+            `system` tardias mantidas na sua posição cronológica exata; o conteúdo em partes vira a lista de itens do
+            template (`_conteudo_template`); o assistente com `thinking` preenchido leva `reasoning_content` (respeitando
+            `preserve_thinking=False` antes do último `user`, sem mutar os dicionários de entrada); o assistente com
+            chamadas leva `tool_calls` ([{"id", "type": "function", "function": {"name", "arguments": dict}}]) e a
+            mensagem `tool` leva `tool_call_id`.
+    @throws ValueError papel fora de `ROLES`, conteúdo que não é texto nem partes válidas, `thinking` fora de `str`,
+            imagem fora de `user` e `tool`, lista vazia ou histórico de ferramentas inválido (`validate_history`).
     @llmdoc O template é o do `tokenizer_config.json`; o servidor não inventa marcadores de papel. O template lê
-            `tool_call.function.name` e percorre `arguments|items`, por isso os argumentos vão como mapeamento.
+            `tool_call.function.name` e percorre `arguments|items`, por isso os argumentos vão como mapeamento novo.
     """
     mensagens = pedido.get("messages")
     if not isinstance(mensagens, list) or not mensagens:
         raise ValueError("request without messages")
+    preservar_raciocinio = _ler_preservar_raciocinio(pedido.get("template_variables"))
     saida = []
     sistema = pedido.get("system") or ""
     if not isinstance(sistema, str):
@@ -737,31 +870,52 @@ def mensagens_chatml(pedido: dict) -> list[dict]:
         if papel not in ROLES:
             raise ValueError("invalid message: role %r" % (papel,))
         _conteudo_template(papel, mensagem.get("content"))
+        raciocinio = mensagem.get("thinking")
+        if raciocinio is not None and not isinstance(raciocinio, str):
+            raise ValueError("invalid message: thinking must be a string, got %s" % type(raciocinio).__name__)
     validate_history(mensagens)
-    for mensagem in mensagens:
-        convertida = {"role": mensagem["role"], "content": _conteudo_template(mensagem["role"],
-                                                                                 mensagem["content"])}
+    ultimo_usuario = next((i for i in range(len(mensagens) - 1, -1, -1) if mensagens[i]["role"] == "user"), 0)
+    for indice, mensagem in enumerate(mensagens):
+        papel = mensagem["role"]
+        convertida = {"role": papel, "content": _conteudo_template(papel, mensagem["content"])}
+        raciocinio = mensagem.get("thinking")
+        if papel == "assistant" and raciocinio and (preservar_raciocinio or indice >= ultimo_usuario):
+            convertida["reasoning_content"] = raciocinio
         if mensagem.get("tool_calls"):
-            convertida["tool_calls"] = [{"id": c["id"], "type": "function",
-                                         "function": {"name": c["name"], "arguments": c["arguments"]}}
-                                        for c in mensagem["tool_calls"]]
-        if mensagem["role"] == "tool":
+            convertida["tool_calls"] = [
+                {
+                    "id": c["id"],
+                    "type": "function",
+                    "function": {
+                        "name": c["name"],
+                        "arguments": dict(c["arguments"]) if isinstance(c.get("arguments"), dict) else c["arguments"],
+                    },
+                }
+                for c in mensagem["tool_calls"]
+            ]
+        if papel == "tool":
             convertida["tool_call_id"] = mensagem["tool_call_id"]
         saida.append(convertida)
     return saida
 
 
-def variaveis_da_geracao(variaveis_template: dict | None, preparo: PreparedTools) -> dict | None:
-    """Variáveis do template para um prompt, com o raciocínio desligado na chamada forçada.
+def variaveis_da_geracao(variaveis_template: dict | None, preparo: PreparedTools,
+                         orcamento_raciocinio: int | None = None) -> dict | None:
+    """Variáveis do template para um prompt, com o raciocínio desligado na chamada forçada ou em orçamento zero.
 
-    @param variaveis_template preferências do pedido (`variaveis_template`), ou None.
+    @param variaveis_template preferências do pedido (`template_variables`), ou None.
     @param preparo ferramentas validadas do pedido.
-    @return dict | None as preferências com `enable_thinking` falso quando há prefixo forçado; None sem preferências.
+    @param orcamento_raciocinio `thinking_budget` já validado (`0` fecha o raciocínio já no prompt), ou None.
+    @return dict | None as preferências filtradas (sem `preserve_thinking`, já aplicado em `mensagens_chatml`) com
+            `enable_thinking` falso quando há prefixo forçado ou `orcamento_raciocinio == 0`; None sem preferências.
+    @throws ValueError quando `preserve_thinking` presente em `variaveis_template` não é booleano.
     @llmdoc Ponto único da regra, usado por `generate` e por `count_tokens`, para a contagem medir o mesmo prompt da
             geração.
     """
+    _ler_preservar_raciocinio(variaveis_template)
     variaveis = dict(variaveis_template or {})
-    if preparo.prefix:
+    variaveis.pop("preserve_thinking", None)
+    if preparo.prefix or orcamento_raciocinio == 0:
         variaveis["enable_thinking"] = False
     return variaveis or None
 
@@ -816,6 +970,263 @@ class VariaveisTemplate:
         return self._variaveis_efetivas(variaveis_template).get("enable_thinking") is not False
 
 
+class _ProtecaoTokensEspeciais:
+    """Proteção anti-injeção de tokens adicionados/especiais na renderização Jinja do `TokenizadorCheckpoint`.
+
+    @llmdoc Lê todos os `added_tokens` do `tokenizer.json` do checkpoint (incluindo `<|im_end|>`, `<|im_start|>`,
+            `<|endoftext|>`, `<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<tool_response>`,
+            `</tool_response>`, `<|vision_start|>`, `<|image_pad|>`, `<|video_pad|>`, etc.) e constrói uma instância BPE
+            pura com todas as entradas de `added_tokens` neutralizadas por marcadores únicos de 128 bits (preservando os
+            IDs do vocabulário). Quando dados de `messages` ou `tools` contêm algum desses literais (ou há imagens a
+            expandir), substitui os literais nos dados por códigos de escape efêmeros antes do template Jinja: assim os
+            únicos tokens adicionados presentes na string renderizada são os estruturais emitidos pelo próprio template
+            ou por `prefixo_resposta`, enquanto os trechos de dados restaurados são tokenizados inteiros pela BPE pura,
+            preservando fusões BPE de borda e estabilidade de prefixo LCP entre turnos.
+    """
+
+    def __init__(self, pasta_pesos: str) -> None:
+        """Carrega `tokenizer.json` e prepara o mapa de tokens adicionados e o cache BPE puro.
+
+        @param pasta_pesos pasta do checkpoint contendo `tokenizer.json`.
+        @return None
+        @throws FileNotFoundError `tokenizer.json` ausente; ImportError pacote `tokenizers` ausente.
+        @llmdoc Mantém o caminho rápido intacto quando não há literais especiais nem imagens.
+        """
+        from tokenizers import Tokenizer
+
+        caminho = Path(pasta_pesos) / "tokenizer.json"
+        if not caminho.is_file():
+            caminho = _caminho_leitura_local(pasta_pesos) / "tokenizer.json"
+        if not caminho.is_file():
+            raise FileNotFoundError("tokenizer.json missing: %s" % caminho)
+        dados = json.loads(caminho.read_text(encoding="utf-8"))
+        adicionados = dados.get("added_tokens") or []
+        mapa: dict[str, int] = {}
+        codigo = secrets.token_hex(16)
+        for token in adicionados:
+            if isinstance(token, dict) and token.get("content"):
+                conteudo = str(token["content"])
+                ident = int(token["id"])
+                mapa[conteudo] = ident
+                token["content"] = "<|mk395-sem-uso-%d-%s|>" % (ident, codigo)
+        self.mapa_especiais = mapa
+        self.especiais_ordenados = tuple(sorted(mapa, key=len, reverse=True))
+        # O Jinja termina a chave de <parameter=...> com '>'. Essa fronteira também
+        # pode completar um especial; só o texto de dados é escapado, nunca a sintaxe.
+        parciais = tuple(t[:-1] for t in self.especiais_ordenados if len(t) > 1 and t.endswith('>'))
+        self.literais_dados = self.especiais_ordenados + parciais
+        if self.especiais_ordenados:
+            alternativas = "|".join(re.escape(t) for t in self.especiais_ordenados)
+            sufixos = '|'.join(re.escape(t) for t in parciais)
+            self.re_busca: re.Pattern[str] | None = re.compile(
+                alternativas + (rf'|(?:{sufixos})\Z' if sufixos else ''))
+            self.re_dividir: re.Pattern[str] | None = re.compile("(" + alternativas + ")")
+        else:
+            self.re_busca = None
+            self.re_dividir = None
+        tok_puro = Tokenizer.from_str(json.dumps(dados, ensure_ascii=False))
+        self.cache_puro = CacheTrechos(lambda trecho: tok_puro.encode(trecho, add_special_tokens=False).ids)
+
+    def contem_especial(self, valor: object) -> bool:
+        """Diz se algum texto em `valor` contém literal de `added_tokens`.
+
+        @param valor estrutura aninhada de mensagens ou ferramentas.
+        @return bool verdadeiro quando há ao menos uma ocorrência literal de token adicionado.
+        @llmdoc Varre textos recursivamente em C via `re_busca.search`.
+        """
+        if self.re_busca is None or valor is None:
+            return False
+        if isinstance(valor, str):
+            return self.re_busca.search(valor) is not None
+        if isinstance(valor, dict):
+            return any(self.contem_especial(k) or self.contem_especial(v) for k, v in valor.items())
+        if isinstance(valor, (list, tuple)):
+            return any(self.contem_especial(item) for item in valor)
+        return False
+
+    def escapar_dados(self, valor: object, escapes: dict[str, str]) -> object:
+        """Copia `valor` trocando cada ocorrência literal de token adicionado pelo seu código de escape.
+
+        @param valor dado arbitrário (texto, lista, tupla, dicionário ou objeto opaco como `ImagemPreparada`).
+        @param escapes mapa `token_especial -> codigo_escape`.
+        @return object cópia com textos escapados em uma única passagem regex, sem mutar a entrada.
+        @llmdoc Preserva objetos não textuais (`ImagemPreparada`, números, booleanos, `None`) por referência.
+        """
+        if self.re_busca is None or valor is None:
+            return valor
+        if isinstance(valor, str):
+            return self.re_busca.sub(lambda m: escapes[m.group(0)], valor)
+        if isinstance(valor, dict):
+            return {self.escapar_dados(k, escapes): self.escapar_dados(v, escapes) for k, v in valor.items()}
+        if isinstance(valor, list):
+            return [self.escapar_dados(item, escapes) for item in valor]
+        if isinstance(valor, tuple):
+            return tuple(self.escapar_dados(item, escapes) for item in valor)
+        return valor
+
+    def escapar_mensagens(self, mensagens: list[dict], escapes: dict[str, str]) -> list[dict]:
+        """Copia a lista de mensagens escapando apenas campos de dados e preservando chaves/papéis do envelope.
+
+        @param mensagens lista de mensagens do formato ChatML.
+        @param escapes mapa `token_especial -> codigo_escape`.
+        @return list[dict] nova lista de mensagens pronta para marcação de imagens e renderização Jinja.
+        @llmdoc Nunca altera `role` nem discriminadores `type` dos itens de conteúdo ou de `tool_calls`.
+        """
+        saida: list[dict] = []
+        for mensagem in mensagens:
+            nova = dict(mensagem)
+            conteudo = mensagem.get("content")
+            if isinstance(conteudo, str):
+                nova["content"] = self.escapar_dados(conteudo, escapes)
+            elif isinstance(conteudo, list):
+                itens = []
+                for item in conteudo:
+                    if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                        itens.append({**item, "text": self.escapar_dados(item["text"], escapes)})
+                    else:
+                        itens.append(item)
+                nova["content"] = itens
+            if isinstance(mensagem.get("reasoning_content"), str):
+                nova["reasoning_content"] = self.escapar_dados(mensagem["reasoning_content"], escapes)
+            if isinstance(mensagem.get("tool_call_id"), str):
+                nova["tool_call_id"] = self.escapar_dados(mensagem["tool_call_id"], escapes)
+            if isinstance(mensagem.get("name"), str):
+                nova["name"] = self.escapar_dados(mensagem["name"], escapes)
+            if mensagem.get("tool_calls"):
+                chamadas = []
+                for chamada in mensagem["tool_calls"]:
+                    funcao = chamada.get("function") or {}
+                    chamadas.append({
+                        **chamada,
+                        "id": self.escapar_dados(chamada.get("id"), escapes),
+                        "function": {
+                            **funcao,
+                            "name": self.escapar_dados(funcao.get("name"), escapes),
+                            "arguments": self.escapar_dados(funcao.get("arguments"), escapes),
+                        },
+                    })
+                nova["tool_calls"] = chamadas
+            saida.append(nova)
+        return saida
+
+    @staticmethod
+    def marcar_imagens_apos(mensagens: list[dict], marca: Callable[[int], str]) -> tuple[list[dict], list[ImagemPreparada]]:
+        """Substitui cada item `image` por `{"type": "image"}` seguido imediatamente do texto marcador.
+
+        @param mensagens mensagens do template (`content` texto ou lista de itens `text`/`image`).
+        @param marca função `indice_imagem -> marcador`.
+        @return tuple[list[dict], list[ImagemPreparada]] mensagens marcadas e imagens na ordem dos marcadores.
+        @throws ValueError item `image` sem `ImagemPreparada`.
+        @llmdoc Coloca o marcador logo após `{"type": "image"}` (colado a `<|vision_end|>`) para preservar prefixos
+                emitidos pelo template antes de `<|vision_start|>`, como `Picture 1: ` com `add_vision_id=True`.
+        """
+        imagens: list[ImagemPreparada] = []
+        saida: list[dict] = []
+        for mensagem in mensagens:
+            conteudo = mensagem.get("content")
+            if not isinstance(conteudo, list):
+                saida.append(mensagem)
+                continue
+            itens = []
+            for item in conteudo:
+                if isinstance(item, dict) and item.get("type") == "image":
+                    imagem = item.get("imagem")
+                    if not isinstance(imagem, ImagemPreparada):
+                        raise ValueError("image item without ImagemPreparada")
+                    itens.append({"type": "image"})
+                    itens.append({"type": "text", "text": marca(len(imagens))})
+                    imagens.append(imagem)
+                else:
+                    itens.append(item)
+            saida.append({**mensagem, "content": itens})
+        return saida, imagens
+
+    def montar_prompt_protegido(
+        self,
+        mensagens: list[dict],
+        renderizar: Callable[[list[dict], list | None], str],
+        codificar_rapido: Callable[[str], list[int]],
+        obter_ids_visao: Callable[[], IdsVisao],
+        ferramentas: list | None = None,
+        prefixo_resposta: str = "",
+    ) -> PromptTokenizado:
+        """Renderiza e tokeniza a conversa protegendo contra injeção de qualquer token adicionado literal.
+
+        @param mensagens mensagens do template já adaptadas para sistema tardio.
+        @param renderizar função `(mensagens, ferramentas) -> str` do template Jinja com `add_generation_prompt`.
+        @param codificar_rapido codificador rápido com cache por mensagem para o caso comum sem especiais nem imagens.
+        @param obter_ids_visao leitor tardio de `IdsVisao` do checkpoint.
+        @param ferramentas lista `tools` do template, ou None.
+        @param prefixo_resposta prefixo estrutural forçado após o prompt de geração.
+        @return PromptTokenizado IDs tokenizados e posições `ImagemNoPrompt` das imagens anexadas.
+        @throws ValueError template que não emitiu exatamente um placeholder por imagem ou deixou marcador residual.
+        @llmdoc Sem imagens e sem literais de `added_tokens` em `mensagens` ou `ferramentas`, usa `codificar_rapido`
+                sem sobrecusto. Caso contrário, escapa literais com nonce de 128 bits antes do Jinja, divide nos
+                placeholders reais de imagem e nos tokens estruturais emitidos pelo template e tokeniza os trechos de
+                dados restaurados inteiros em `cache_puro` (BPE pura, zero injeção de `<|im_end|>` ou outros especiais).
+        """
+        tem_lista = any(isinstance(m.get("content"), list) for m in mensagens)
+        if tem_lista:
+            # O template concatena textos adjacentes sem separador. Procurar especiais
+            # sobre a mesma unidade, preservando a posição de cada mídia.
+            normalizadas = []
+            for mensagem in mensagens:
+                conteudo = mensagem.get('content')
+                if isinstance(conteudo, list):
+                    partes = []
+                    for texto, grupo in itertools.groupby(conteudo, lambda x: isinstance(x, dict) and x.get('type') == 'text'):
+                        if texto:
+                            partes.append({'type': 'text', 'text': ''.join(x['text'] for x in grupo)})
+                        else:
+                            partes.extend(grupo)
+                    mensagem = {**mensagem, 'content': partes}
+                normalizadas.append(mensagem)
+            mensagens = normalizadas
+        imagens_previas = self.marcar_imagens_apos(mensagens, lambda _i: "")[1] if tem_lista else []
+        if not imagens_previas and not self.contem_especial(mensagens) and not self.contem_especial(ferramentas):
+            return PromptTokenizado(codificar_rapido(renderizar(mensagens, ferramentas) + prefixo_resposta))
+
+        nonce = "mk" + secrets.token_hex(16)
+        escapes = {tok: "%se%dz" % (nonce, idx) for idx, tok in enumerate(self.literais_dados)}
+        reverso = {cod: tok for tok, cod in escapes.items()}
+        re_reverso = re.compile("%se\\d+z" % nonce)
+
+        msgs_escapadas = self.escapar_mensagens(mensagens, escapes)
+        ferr_escapadas = self.escapar_dados(ferramentas, escapes) if ferramentas else ferramentas
+        marcadas, imagens = self.marcar_imagens_apos(msgs_escapadas, lambda idx: "%si%dz" % (nonce, idx))
+        texto = renderizar(marcadas, ferr_escapadas) + prefixo_resposta
+
+        cortes = re.split("%s%si(\\d+)z" % (re.escape(TRIO_IMAGEM), nonce), texto)
+        trechos, ordem = cortes[0::2], [int(indice) for indice in cortes[1::2]]
+        if sorted(ordem) != list(range(len(imagens))):
+            raise ValueError("chat template emitted image placeholders %r for %d images" % (ordem, len(imagens)))
+        visao_ids = obter_ids_visao() if imagens else None
+
+        ids: list[int] = []
+        no_prompt: list[ImagemNoPrompt] = []
+        for posicao, trecho in enumerate(trechos):
+            partes = self.re_dividir.split(trecho) if self.re_dividir is not None else [trecho]
+            for parte in partes:
+                if not parte:
+                    continue
+                id_especial = self.mapa_especiais.get(parte)
+                if id_especial is not None:
+                    ids.append(id_especial)
+                else:
+                    restaurada = re_reverso.sub(lambda m: reverso[m.group(0)], parte) if escapes else parte
+                    if nonce in restaurada:
+                        raise ValueError("chat template left an image marker or escape code outside an image placeholder")
+                    ids.extend(self.cache_puro.ids(restaurada))
+            if posicao < len(ordem):
+                assert visao_ids is not None
+                imagem = imagens[ordem[posicao]]
+                ids.append(visao_ids.inicio)
+                no_prompt.append(ImagemNoPrompt(imagem, len(ids)))
+                ids.extend([visao_ids.imagem] * imagem.tokens)
+                ids.append(visao_ids.fim)
+        return PromptTokenizado(ids, tuple(no_prompt))
+
+
 class TokenizadorCheckpoint(VariaveisTemplate):
     """Tokenizador e chat template reais do checkpoint, pelas funções de `napkin.server.serve_395`.
 
@@ -846,7 +1257,7 @@ class TokenizadorCheckpoint(VariaveisTemplate):
             raise ValueError("unknown template variables: %s" % ", ".join(sorted(variaveis)))
         self._tokenizador = serve_395.carregar_tokenizador(pasta_pesos)
         self._codificar = CodificadorMensagens(self._tokenizador)
-        self._codificar_texto_comum = CodificadorMensagens(carregar_tokenizador_texto_comum(pasta_pesos))
+        self._protecao_especiais = _ProtecaoTokensEspeciais(pasta_pesos)
         self._ids_visao: IdsVisao | None = None
         self._tamanho_vocabulario: int | None = None
         self.eos = serve_395.ids_eos(pasta_pesos)
@@ -866,23 +1277,21 @@ class TokenizadorCheckpoint(VariaveisTemplate):
 
     def preparar_prompt(self, mensagens: list[dict], *, variaveis_template: dict | None = None,
                         ferramentas: list | None = None, prefixo_resposta: str = "") -> PromptTokenizado:
-        """IDs do prompt com as imagens expandidas: template com `add_generation_prompt` e tokenização sem especiais
-        acrescentados.
+        """IDs do prompt com as imagens expandidas e proteção anti-injeção de tokens adicionados literais.
 
-        @param mensagens lista do template ({"role", "content"}, `tool_calls` e `tool_call_id`; o conteúdo pode ser
-               a lista de itens de `_conteudo_template`).
+        @param mensagens lista do template ({"role", "content"}, `reasoning_content`, `tool_calls` e `tool_call_id`;
+               o conteúdo pode ser a lista de itens de `_conteudo_template`).
         @param variaveis_template preferências validadas para esta requisição, ou None para manter os padrões.
         @param ferramentas lista `tools` do template, ou None sem ferramentas.
         @param prefixo_resposta texto acrescentado depois do prompt de geração (começo forçado da resposta).
         @return PromptTokenizado IDs (lista nova a cada chamada), imagens com início e posição M-RoPE e o
                 deslocamento do RoPE.
         @throws ValueError exceção levantada pelo template ou template que não emitiu um trio por imagem.
-        @llmdoc Usa `montar_prompt` e `CodificadorMensagens` pela `visao.montar_ids_prompt`: sem imagens e sem token de visão
-                escrito no texto, os IDs são os de sempre; com eles, cada imagem é expandida e os tokens de visão
-                escritos pelo cliente viram texto comum. `tools` só vai ao template quando há ferramentas, porque o
-                template muda o bloco de sistema com qualquer valor verdadeiro. Não guarda nada entre chamadas: quem
-                evita repetir o render e a tokenização do mesmo pedido entre a conferência prévia e a geração é o
-                `MotorReal` (`_prompt_do_pedido`), que guarda o prompt preparado inteiro.
+        @llmdoc Sem imagens e sem literais de `added_tokens` escritos nos dados, usa `CodificadorMensagens` direto;
+                com imagens ou literais como `<|im_end|>`, `<think>`, `<tool_call>` ou `<|image_pad|>` nos textos de
+                usuário/assistente/ferramentas, protege os dados por escape com nonce e tokeniza-os em BPE pura para
+                impedir falsificação de fronteiras ChatML, preservando 100% dos tokens estruturais reais do template,
+                expansão de imagens (inclusive `add_vision_id=True`) e estabilidade de prefixo LCP.
         """
         variaveis = self._variaveis_efetivas(variaveis_template)
         if any(m["role"] == "system" for m in mensagens[1:]) and not self._aceita_sistema_tardio():
@@ -894,15 +1303,16 @@ class TokenizadorCheckpoint(VariaveisTemplate):
             @param mensagens_template mensagens do template.
             @param ferramentas_template lista `tools`, ou None.
             @return str texto renderizado com o prompt de geração.
-            @llmdoc `tools` só entra com ferramentas (regra acima).
+            @llmdoc `tools` só entra com ferramentas, porque o template muda o bloco de sistema com qualquer lista.
             """
             extras = dict(variaveis)
             if ferramentas_template:
                 extras["tools"] = ferramentas_template
             return self._serve.montar_prompt(self.pasta_pesos, mensagens_template, **extras)
 
-        return montar_ids_prompt(mensagens, renderizar, self._codificar, self._codificar_texto_comum,
-                                 self.ids_visao, ferramentas, prefixo_resposta)
+        return self._protecao_especiais.montar_prompt_protegido(
+            mensagens, renderizar, self._codificar, self.ids_visao, ferramentas, prefixo_resposta
+        )
 
     def _aceita_sistema_tardio(self) -> bool:
         """Diz se o template aceita mensagem de sistema no meio da conversa.
@@ -974,6 +1384,24 @@ class TokenizadorCheckpoint(VariaveisTemplate):
         if self._tamanho_vocabulario is None:
             self._tamanho_vocabulario = max(self._tokenizador.get_vocab(with_added_tokens=True).values()) + 1
         return self._tamanho_vocabulario
+
+    def texto_token(self, token_id: int) -> str:
+        """Texto individual de um ID de token para eventos `logprobs` em rotas de chat.
+
+        @param token_id ID inteiro devolvido pela cabeça do modelo.
+        @return str texto UTF-8 do token (incluindo marcas especiais como `</think>` e `</tool_call>`, ou U+FFFD em
+                byte UTF-8 parcial), string vazia nos IDs de parada `eos` ou `"<id:N>"` fora do vocabulário.
+        @throws TypeError quando `token_id` não é `int` (ou é `bool`).
+        @llmdoc Atende `condutor_lote.conduzir_sequencia` e permite que `translators.responses` recorte os logprobs do
+                raciocínio e de chamadas de ferramenta pelas marcas especiais, sem expor `<|im_end|>` no EOS final.
+        """
+        if isinstance(token_id, bool) or not isinstance(token_id, int):
+            raise TypeError("token_id must be an int, got %r" % (token_id,))
+        if token_id < 0 or token_id >= self.tamanho_vocabulario():
+            return "<id:%d>" % token_id
+        if token_id in self.eos:
+            return ""
+        return self.decodificar([token_id])
 
 
 class TokenizadorTekkenCheckpoint(VariaveisTemplate):
@@ -1089,8 +1517,26 @@ class TokenizadorTekkenCheckpoint(VariaveisTemplate):
         """Menor inteiro acima de todos os IDs do tokenizador.
 
         @return int limite dos IDs aceitos num prompt em IDs.
+        @llmdoc Delega diretamente ao vocabulário Tekken carregado (`262.144`).
         """
         return self._tekken.tamanho_vocabulario
+
+    def texto_token(self, token_id: int) -> str:
+        """Texto individual de um ID de token Tekken v15 para eventos `logprobs`.
+
+        @param token_id ID inteiro devolvido pela cabeça do modelo.
+        @return str texto UTF-8 do token (incluindo marcas especiais como `[/THINK]` e `[TOOL_CALLS]`, ou U+FFFD em
+                byte UTF-8 parcial), string vazia em `eos` (`</s>`) ou `"<id:N>"` fora do vocabulário.
+        @throws TypeError quando `token_id` não é `int` (ou é `bool`).
+        @llmdoc Mantém o mesmo contrato de `TokenizadorCheckpoint.texto_token` para `conduzir_sequencia`.
+        """
+        if isinstance(token_id, bool) or not isinstance(token_id, int):
+            raise TypeError("token_id must be an int, got %r" % (token_id,))
+        if token_id < 0 or token_id >= self.tamanho_vocabulario():
+            return "<id:%d>" % token_id
+        if token_id in self.eos:
+            return ""
+        return self.decodificar([token_id])
 
 
 class TokenizadorGlimmer15Checkpoint(VariaveisTemplate):
@@ -1214,8 +1660,25 @@ class TokenizadorGlimmer15Checkpoint(VariaveisTemplate):
         return ids if ids[:1] == [self._bos_id] else [self._bos_id] + ids
 
     def tamanho_vocabulario(self) -> int:
-        """Tamanho total do vocabulário Muse Glimmer 1.5 (`202.048`)."""
+        """Tamanho total do vocabulário Muse Glimmer 1.5 (`202.048`).
+
+        @return int limite superior exclusivo dos IDs do tokenizador.
+        @llmdoc Delega diretamente a `TokenizadorGlimmer15.tamanho_vocabulario`.
+        """
         return self._g15.tamanho_vocabulario
+
+    def texto_token(self, token_id: int) -> str:
+        """Texto individual de um ID de token Muse Glimmer 1.5 para eventos `logprobs`.
+
+        @param token_id ID inteiro devolvido pela cabeça do modelo.
+        @return str texto UTF-8 do token, string vazia nos tokens especiais (`200000..202047`) ou `"<id:N>"` fora do
+                vocabulário.
+        @throws TypeError quando `token_id` não é `int` (ou é `bool`).
+        @llmdoc Delega diretamente para `TokenizadorGlimmer15.texto_token`.
+        """
+        if isinstance(token_id, bool) or not isinstance(token_id, int):
+            raise TypeError("token_id must be an int, got %r" % (token_id,))
+        return self._g15.texto_token(token_id)
 
 
 class TokenizadorCru:
@@ -1251,7 +1714,7 @@ class TokenizadorCru:
         @llmdoc O vocabulário dos logits é maior que o do tokenizador: o ID sem texto precisa de um nome próprio para
                 não se confundir com os especiais.
         """
-        if token >= self._base.tamanho_vocabulario():
+        if token < 0 or token >= self._base.tamanho_vocabulario():
             return "<id:%d>" % token
         return self._base.decodificar_sem_especiais([token])
 
@@ -2428,19 +2891,44 @@ def identificar_modelo_ativo(pasta_pesos: str, motor_dll: str | None, vagas: int
             "num_hidden_layers", "hidden_size", "num_experts", "num_experts_per_tok", "hc_lowrank"))
 
     texto_busca = f"{pasta_pesos or ''} {motor_dll or ''}".lower()
+    familia_fixa: str | None = None
     if (familia == "qwen4_exp" or arquitetura == "Qwen4ExpForConditionalGeneration"
             or (camadas == 48 and oculto == 2560 and especialistas == 512)):
         id_base = "Qwen3.8-Flash-Next"
+        familia_fixa = "qwen3.8-flash-next"
     elif (familia == "qwen4_moe" or arquitetura == "Qwen4MoeForConditionalGeneration"
           or (camadas == 40 and oculto == 2048 and especialistas == 256)
           or ("qwen4" in texto_busca and "35b" in texto_busca)):
         id_base = "Qwen4-35B-A3B"
+        familia_fixa = "qwen4-35b-a3b"
+    elif (familia == "muse_glimmer" or arquitetura == "MuseGlimmerForConditionalGeneration"
+          or (camadas == 52 and oculto == 6656)):
+        id_base = "Muse-Glimmer-1.5-30B"
+        familia_fixa = "muse-glimmer-1.5"
+    elif (familia == "nemochonk" or (camadas == 44 and oculto == 3072 and especialistas == 512)):
+        id_base = "Mistral-5-Nano"
+        familia_fixa = "mistral-5-nano"
     else:
-        id_base = _nome_e_pasta_caminho(pasta_pesos)[0]
-    familia_ui = id_base.lower().replace(" ", "-")
+        caminho_params = _caminho_leitura_local(pasta_pesos) / "params.json"
+        if caminho_params.is_file():
+            try:
+                prm = json.loads(caminho_params.read_text(encoding="utf-8"))
+                if isinstance(prm, dict) and prm.get("dim") == 3072 and prm.get("vocab_size") == 262144:
+                    id_base = "Mistral-5-Nano"
+                    familia_fixa = "mistral-5-nano"
+                    familia = "nemochonk"
+                    camadas, oculto, especialistas, top_k = 44, 3072, 512, 10
+                else:
+                    id_base = _nome_e_pasta_caminho(pasta_pesos)[0]
+            except (OSError, json.JSONDecodeError):
+                id_base = _nome_e_pasta_caminho(pasta_pesos)[0]
+        else:
+            id_base = _nome_e_pasta_caminho(pasta_pesos)[0]
+    familia_ui = familia_fixa or id_base.lower().replace(" ", "-")
     do_catalogo = _modelo_do_catalogo(familia_ui)
     if do_catalogo is not None:
         id_base = do_catalogo["api_id"]
+        familia_ui = do_catalogo["id"]
     variante = ler_manifesto(caminho_cfg.parent)
     if variante is not None:
         id_base, familia_ui = variante["api_id"], variante["base"]
@@ -2666,16 +3154,32 @@ class MotorReal(Engine):
         self._modelo_ativo["kv_cache"] = opcoes_troca.get(
             "kv_cache", "fp8" if self._motor_nativo == "glimmer15" else "bf16")
         self.modelo = self._modelo_ativo["id"]
+        midia_suportada = frozenset({"image", "pdf"} if self.imagem_linhas_max is not None else ())
+        # O motor nativo do Mistral 5 não devolve os logits pelo protocolo do lote.
+        max_logprobs = LOGPROBS_MAXIMO if self._motor_nativo != "mistral5" else 0
+        extras_capacidades: dict = {}
+        parametros = {"top_p", "top_k", "seed", "anti_loop", "ignore_eos", "cache_prompt"}
+        if "http_features" in Capabilities.__dataclass_fields__:
+            parametros.add('thinking_budget')
+            recursos_http = {"anthropic_effort", "multiple_choices", "thinking_budget"}
+            if max_logprobs > 0:
+                recursos_http.add("chat_logprobs")
+            if midia_suportada:
+                if self._suporta_add_vision_id():
+                    recursos_http.add("add_vision_id")
+                if (_aceita_opcoes_midia(imagem_de_bytes) is not None
+                        and _aceita_opcoes_midia(preparar_pdf) is not None):
+                    recursos_http.add("media_options")
+            extras_capacidades["thinking_history"] = True
+            extras_capacidades["http_features"] = frozenset(recursos_http)
         self.capabilities = Capabilities(
             slots=self.capacidade, max_context=self.contexto_max,
-            media=frozenset({"image", "pdf"} if self.imagem_linhas_max is not None else ()),
-            parameters=frozenset({"top_p", "top_k", "seed", "thinking_budget", "anti_loop", "ignore_eos",
-                                  "cache_prompt"}),
+            media=midia_suportada,
+            parameters=frozenset(parametros),
             default_thinking=self.variaveis_template.get("enable_thinking") is not False,
             thinking_efforts=esforcos_do_modelo(self._modelo_ativo["ui_family"], self._formato_modelo()),
             max_media_tokens=self.imagem_linhas_max, raw_prompt=True,
-            # O motor nativo do Mistral 5 não devolve os logits pelo protocolo do lote.
-            max_logprobs=LOGPROBS_MAXIMO if self._motor_nativo != "mistral5" else 0)
+            max_logprobs=max_logprobs, **extras_capacidades)
         esforco = self.variaveis_template.get("reasoning_effort")
         if esforco is not None and esforco not in self.capabilities.thinking_efforts:
             raise ValueError("variaveis_template: reasoning_effort %r outside %s"
@@ -2712,16 +3216,40 @@ class MotorReal(Engine):
         """
         return len(self._tokenizar_pedido(request)[0])
 
+    def sampling_defaults(self, thinking: bool) -> dict[str, float | int]:
+        """Padrões oficiais de amostragem do modelo ativo quando omitidos no corpo da requisição HTTP.
+
+        @param thinking verdadeiro quando a requisição inicia com raciocínio aberto.
+        @return dict[str, float | int] dicionário novo com os defaults oficiais (`temperature`, `top_p` e `top_k`
+                conforme a família do modelo ativo).
+        @throws ValueError quando `thinking` não é booleano.
+        @llmdoc Consultado por `llm_http_server.translators.read_sampling` apenas para campos omitidos pelo cliente,
+                preservando integralmente qualquer valor explícito enviado na requisição.
+        """
+        if not isinstance(thinking, bool):
+            raise ValueError("thinking must be a boolean, got %r" % (thinking,))
+        return padroes_amostragem_do_modelo(self._formato_modelo())
+
     def prepare_media(self, media_item: Media, budget: MediaBudget) -> ImagemPreparada | DocumentoPreparado:
         """Decodifica e prepara uma imagem ou um PDF escaneado do pedido no formato do modelo servido.
 
-        @param media_item imagem ou PDF já conferido pelo servidor.
+        @param media_item imagem ou PDF já conferido pelo servidor (incluindo `options` opcionais quando presentes).
         @param budget orçamento de mídia do pedido.
         @return ImagemPreparada, ou DocumentoPreparado num PDF; só com o cabeçalho lido quando o pedido é uma contagem.
         @throws ErroImagem imagem ou PDF que não pode ser lido; InvalidRequest acima dos limites.
+        @llmdoc Repassa `media_item.options` apenas quando a função alvo de `visao` / `paginas_pdf` declara suporte a
+                opções de mídia na assinatura.
         """
+        opcoes = getattr(media_item, "options", None)
         if media_item.kind == "pdf":
+            chave_pdf = _aceita_opcoes_midia(preparar_pdf)
+            if chave_pdf is not None:
+                return preparar_pdf(media_item, budget, self.formato_visao(), **{chave_pdf: opcoes})
             return preparar_pdf(media_item, budget, self.formato_visao())
+        chave_img = _aceita_opcoes_midia(imagem_de_bytes)
+        if chave_img is not None:
+            return imagem_de_bytes(media_item.data, media_item.mime, budget.reserve, so_cabecalho=budget.count_only,
+                                   formato=self.formato_visao(), **{chave_img: opcoes})
         return imagem_de_bytes(media_item.data, media_item.mime, budget.reserve, so_cabecalho=budget.count_only,
                                formato=self.formato_visao())
 
@@ -2783,7 +3311,7 @@ class MotorReal(Engine):
         @llmdoc Nunca envia `encerrar`: o residente continua com os pesos. Para
                 o vigia da cessão antes de liberar e fecha a sonda se ela tiver `fechar`, que é terminal: a troca nova
                 pedida depois do `shut_down()` é recusada com BancadaOcupada e o motivo "queue probe closed". Recusa
-                com ErroResidente se ainda houver vaga ocupada, salvo no serviço de vários modelos (`multi_residente`)
+                com ErroResidente se ainda houver vaga ocupada, salvo no serviço de vários modelos (`refazer_cota`)
                 quando só restam vagas de pedidos cancelados: ali a troca é abandonada (`_descartar_lote`), porque quem
                 descarrega o modelo para o residente logo em seguida, e a trava fica tomada até
                 `soltar_trava_residente_parado`. Fecha as vistas do Engram (E16), se abertas, só depois de liberar a troca.
@@ -2794,7 +3322,7 @@ class MotorReal(Engine):
             fechar_sonda()
         with self._trava_lote:
             self._cancelar_temporizador()
-            if (self.multi_residente and not self._ativas_lote
+            if (self.refazer_cota is not None and not self._ativas_lote
                     and self._condutor is not None and self._condutor.ocupadas()):
                 self._trava_retida = True
                 self._descartar_lote(self._condutor)
@@ -2811,6 +3339,47 @@ class MotorReal(Engine):
             self._soltar_trava()
             limpar_cache_imagens()
             return final
+
+    def fechar_sessao_ociosa(self) -> bool:
+        """Fecha a troca aberta sem desligar o motor: o próximo pedido abre outra, com a cota de memória refeita.
+
+        @return bool Verdadeiro sem troca aberta no fim; falso com requisição, vaga ocupada ou abertura em curso.
+        @throws ErroResidente troca que terminou fora do contrato (`_liberar_lote`).
+        @llmdoc Para o coordenador, quando outro modelo vai entrar e este tinha a memória toda. O cache de prefixo da troca se
+                perde.
+        """
+        with self._trava_lote:
+            if (self._ativas_lote or self._trava_retida or self._abertura_lote is not None
+                    or (self._condutor is not None and self._condutor.ocupadas())):
+                return False
+            self._cancelar_temporizador()
+            self._liberar_lote()
+            self._soltar_trava()
+            return True
+
+    @property
+    def trava_retida(self) -> bool:
+        """Diz se o motor, já encerrado, segura a trava até o residente parar (`shut_down`)."""
+        return self._trava_retida
+
+    def pending_work(self) -> str | None:
+        """Diz o que o motor ainda faz sem pedido na fila (contrato `Engine.pending_work`).
+
+        @return str | None "starting" com a troca abrindo; "finishing" com requisição ativa ou vaga ocupada de um pedido
+                cancelado; None ocioso.
+        @llmdoc A abertura segue sem a requisição que a pediu, e um `shut_down()` no meio dela deixaria a troca aberta num motor
+                descartado. Quem segura a trava por mais de um segundo está fechando a troca, o que conta como "finishing":
+                o roteador chama daqui com a trava dele, que os pedidos dos outros modelos esperam.
+        """
+        if not self._trava_lote.acquire(timeout=1.0):
+            return "finishing"
+        try:
+            if self._abertura_lote is not None:
+                return "starting"
+            ocupado = self._ativas_lote > 0 or (self._condutor is not None and self._condutor.ocupadas() > 0)
+            return "finishing" if ocupado else None
+        finally:
+            self._trava_lote.release()
 
     def soltar_trava_residente_parado(self) -> None:
         """Solta a trava da GPU de um motor já encerrado cujo residente terminou.
@@ -2861,6 +3430,20 @@ class MotorReal(Engine):
             else:
                 self._tokenizador = TokenizadorCheckpoint(self.pasta_pesos, self.variaveis_template)
         return self._tokenizador
+
+    def _suporta_add_vision_id(self) -> bool:
+        """Diz se o modelo e o tokenizador carregados suportam numeração de imagens via `add_vision_id`.
+
+        @return bool verdadeiro apenas em checkpoints Qwen cujo `chat_template` implementa `add_vision_id`; falso em
+                `mistral5`, `glimmer15` e checkpoints Qwen sem suporte no template (como `qwen4-35b-a3b`).
+        @llmdoc `TokenizadorTekkenCheckpoint` e `TokenizadorGlimmer15Checkpoint` não usam template Jinja e só consultam
+                `enable_thinking` e `reasoning_effort`, nunca `add_vision_id`.
+        """
+        if self._formato_modelo() != "qwen":
+            return False
+        pasta_tok = getattr(self._tokenizador, "pasta_pesos", None)
+        pasta = pasta_tok if isinstance(pasta_tok, str) and pasta_tok else self.pasta_pesos
+        return template_suporta_add_vision_id(pasta, self._modelo_ativo.get("ui_family"))
 
     def _formato_modelo(self) -> str:
         """Formato de tags de raciocínio e chamadas de ferramenta do modelo (`"qwen"`, `"mistral"` ou `"glimmer"`).
@@ -2991,7 +3574,8 @@ class MotorReal(Engine):
                 if midia_cru is not None:
                     raise ValueError("prompt token id %d is a media token, and a raw prompt has no media" % midia_cru)
             return list(cru), None, preparo, False
-        variaveis = variaveis_da_geracao(pedido.get("template_variables"), preparo)
+        orcamento_raciocinio = _validar_orcamento_raciocinio(pedido)
+        variaveis = variaveis_da_geracao(pedido.get("template_variables"), preparo, orcamento_raciocinio)
         opcoes = {"variaveis_template": variaveis, "ferramentas": preparo.tools, "prefixo_resposta": preparo.prefix}
         raciocinio = tokenizador.raciocinio_ligado(variaveis)
         if not tem_imagens(pedido):
@@ -3041,8 +3625,7 @@ class MotorReal(Engine):
                                  % (recusa, self.contexto_max, self.capacidade),
                                  tokens_needed=recusa.tokens_needed) from recusa
         anti_loop = pedido.get("anti_loop") is not False
-        tb = pedido.get("thinking_budget")
-        thinking_budget = int(tb) if isinstance(tb, int) and not isinstance(tb, bool) and tb > 0 else None
+        thinking_budget = _validar_orcamento_raciocinio(pedido)
         temp_bruta = pedido.get("temperature")
         temperatura = (float(temp_bruta)
                        if isinstance(temp_bruta, (int, float)) and not isinstance(temp_bruta, bool)
@@ -3051,7 +3634,22 @@ class MotorReal(Engine):
         if temperatura > 100.0:
             raise ValueError("temperature above the engine limit (100): %r" % (temp_bruta,))
         top_p_bruto = pedido.get("top_p")
-        top_p = float(top_p_bruto) if isinstance(top_p_bruto, (int, float)) and not isinstance(top_p_bruto, bool) and 0.0 < float(top_p_bruto) <= 1.0 else 1.0
+        if top_p_bruto is not None:
+            if isinstance(top_p_bruto, bool) or not isinstance(top_p_bruto, (int, float)):
+                raise ValueError("top_p must be a number between 0 and 1: %r" % (top_p_bruto,))
+            try:
+                top_p_f = float(top_p_bruto)
+            except OverflowError:
+                top_p_f = math.inf
+            if not math.isfinite(top_p_f) or not (0.0 <= top_p_f <= 1.0):
+                raise ValueError("top_p must be a number between 0 and 1: %r" % (top_p_bruto,))
+            if top_p_f < TOP_P_MINIMO_ESTOCASTICO:
+                temperatura = 0.0
+                top_p = 1.0
+            else:
+                top_p = top_p_f + 0.0
+        else:
+            top_p = 1.0
         top_k_bruto = pedido.get("top_k")
         if top_k_bruto is not None:
             if isinstance(top_k_bruto, bool) or not isinstance(top_k_bruto, int) or not (0 <= top_k_bruto <= 0xFFFFFFFF):
@@ -3550,6 +4148,9 @@ class MotorReal(Engine):
         """
         try:
             prompt = self._prompt_do_pedido(request)
+            fmt = self._formato_modelo()
+            tokenizador = self._obter_tokenizador()
+            orcamento = _orcamento_da_sequencia(prompt, tokenizador, fmt)
         except InvalidRequest as recusa:
             yield recusa.event()
             return
@@ -3586,6 +4187,12 @@ class MotorReal(Engine):
                 condutor, sessao = self._condutor, self._sessao_lote
             if condutor is None or sessao is None:
                 raise ErroResidente("batch session released before admission")
+            if orcamento is not None and fmt in ('mistral', 'glimmer'):
+                recursos = condutor.recursos_prontidao
+                if fmt == 'mistral' and 'ancora_substituivel=1' not in recursos:
+                    raise ErroSequenciaLote('thinking_budget requires a Mistral engine with safe anchor replacement; '
+                                            'update or rebuild the engine')
+                orcamento.fronteira_mensagem = fmt == 'glimmer' and 'fronteira_mensagem=1' in recursos
             desde_stderr = sessao.tamanho_stderr()
             publicar = (lambda base: self._publicar_imagens(prompt, base)) if prompt.imagens else None
             admissao = condutor.admitir_com_sinais(
@@ -3595,7 +4202,7 @@ class MotorReal(Engine):
                 top_k=prompt.top_k, seed=prompt.seed, ignorar_eos=prompt.ignorar_eos,
                 # `logprobs: 0` pede só o token gerado, que o motor devolve junto do mais provável.
                 logprobs=0 if prompt.logprobs is None else max(1, prompt.logprobs),
-                usar_prefixo=prompt.usar_prefixo)
+                usar_prefixo=prompt.usar_prefixo, orcamento=orcamento)
             while sequencia is None:
                 try:
                     next(admissao)
@@ -3603,20 +4210,16 @@ class MotorReal(Engine):
                     sequencia = fim.value
                 else:
                     yield {"type": "phase", "phase": "reading", "progress": 0.0}
-            fmt = self._formato_modelo()
-            fim_rac = MISTRAL_THINKING_END if fmt == "mistral" else ("<|eom|>" if fmt == "glimmer" else THINKING_END)
-            tokenizador = self._obter_tokenizador()
             eventos = conduzir_sequencia(condutor, sequencia, TokenizadorCru(tokenizador) if prompt.cru else tokenizador,
-                                         prompt.paradas, anti_loop=prompt.anti_loop,
-                                         thinking_budget=prompt.thinking_budget,
-                                         raciocinio_aberto=prompt.raciocinio,
-                                         fim_raciocinio=fim_rac, logprobs=prompt.logprobs)
+                                         prompt.paradas, anti_loop=prompt.anti_loop, logprobs=prompt.logprobs)
             if not prompt.cru:
                 if fmt == "glimmer":
                     from dataclasses import replace as _replace_preparo
                     from ...tokenizer_glimmer15 import traduzir_eventos_glimmer15
                     eventos = parse_events(
-                        traduzir_eventos_glimmer15(eventos, prompt.preparo),
+                        traduzir_eventos_glimmer15(
+                            eventos, prompt.preparo, fronteiras=sequencia.fronteiras_glimmer,
+                            validar_abertura_privada=orcamento.validar_abertura_privada if orcamento is not None else None),
                         _replace_preparo(prompt.preparo, prefix=""),
                         False,
                         format_="qwen",
@@ -3626,6 +4229,9 @@ class MotorReal(Engine):
             for evento in eventos:
                 if preaquecimento is not None and evento.get("type") == "phase" and evento.get("phase") == "generating":
                     preaquecimento.encerrar()
+                if (evento.get('type') == 'end' or evento.get('reason') == 'invalid_tool_call') and (
+                        not prompt.cru and prompt.thinking_budget is not None and orcamento is None):
+                    evento.setdefault('metrics', {})['reasoning_tokens'] = 0
                 if evento.get("type") == "end":
                     self._metricas_stderr_lote(evento, sessao.ler_stderr(desde_stderr), sequencia.vaga)
                     evento["real_engine"] = {"mode": MODO_LOTE, "switch": self._detalhe["switch"],
@@ -3705,9 +4311,10 @@ class MotorReal(Engine):
             if self._condutor is not None:
                 self._descartar_lote(self._condutor)
             if self._abertura_lote is None:
-                self._abertura_lote = {"pronta": threading.Event(), "erro": None}
-                threading.Thread(target=self._abrir_lote, args=(self._abertura_lote,), name="mk395-abertura-lote",
-                                 daemon=True).start()
+                nova = {"pronta": threading.Event(), "erro": None}
+                threading.Thread(target=self._abrir_lote, args=(nova,), name="mk395-abertura-lote", daemon=True).start()
+                # Só com a thread no ar, que é quem a limpa, e com a trava, sem a qual ela não a limpa antes daqui.
+                self._abertura_lote = nova
             abertura = self._abertura_lote
         while not abertura["pronta"].wait(INTERVALO_SINAL_PREPARO_S):
             yield None
@@ -3730,8 +4337,10 @@ class MotorReal(Engine):
         campos = json.loads(Path(caminho).read_text(encoding="utf-8"))
         self.orcamento_gpu_mb = campos.get("orcamento_gpu_mb")
         self.orcamento_ram_gb = campos.get("orcamento_ram_gb")
+        self.multi_residente = campos.get("multi_residente")
         self._iniciar_perfil_lote(conferir_perfis_vagas(campos["perfis_vagas"]))
-        self._atualizar(detalhe={"gpu_budget_mb": self.orcamento_gpu_mb, "ram_budget_gb": self.orcamento_ram_gb})
+        self._atualizar(detalhe={"gpu_budget_mb": self.orcamento_gpu_mb, "ram_budget_gb": self.orcamento_ram_gb,
+                                 "multi_resident": bool(self.multi_residente)})
 
     def _abrir_lote(self, abertura: dict) -> None:
         """Abre a troca em lote com a DLL do perfil, espera a prontidão, confere `lote=<N>` e sobe o condutor.
@@ -3774,6 +4383,7 @@ class MotorReal(Engine):
                 limite_mtp = 4
             else:
                 limite_mtp = 8 if opcoes.get("dflash2_pesos") else 4
+            recursos_prontidao = frozenset(sessao.linha_pronto().split())
             condutor = CondutorLote(sessao.comando_bruto, self.capacidade, self._obter_tokenizador().eos,
                                     nome="mk395-condutor-lote-%s" % sessao.troca,
                                     capacidade_linha=self.pedaco_lote,
@@ -3783,7 +4393,8 @@ class MotorReal(Engine):
                                     guarda_no_bloco=self._motor_nativo in ("mistral5", "glimmer15"),
                                     prefixo_sem_deslocamento=self._motor_nativo == "mistral5",
                                     limite_mtp_lote=limite_mtp,
-                                    fim_em_leitura=("fim_parcial=1" in sessao.linha_pronto().split()))
+                                    recursos_prontidao=recursos_prontidao,
+                                    fim_em_leitura=('fim_parcial=1' in recursos_prontidao))
             with self._trava_lote:
                 self._sessao_lote, self._condutor = sessao, condutor
                 self._trava_retida = False

@@ -1341,9 +1341,9 @@ inline constexpr int DF2_SELETOR_H_TILES = SELETOR_RANK_DF2 / 16;
 
 /** Blocos MXFP4 de 256 threads (8 ondas) na Fase 1 híbrida Top-16 (40 CTAs × 8 ondas = 320 ondas, Occ 3 -> 6). */
 inline constexpr int DF2_CABECA_BLOCOS_MX = 40;
-/** Blocos extras de 256 threads (8 ondas) da cauda privada INT8 (3 CTAs × 8 ondas × 11 tiles = 264 tiles = 4224 linhas). */
-inline constexpr int DF2_CABECA_BLOCOS_CAUDA_MX = 3;
-/** Blocos parciais de 256 threads na Fase 1 híbrida (`40 + 3 = 43`). */
+/** Blocos extras de 256 threads (8 ondas) da cauda privada INT8 (12 CTAs: `40 + 12 + 8 = 60` CTAs = `3 CTAs/WGP × 20 WGPs` em 1 onda cheia, `<= 3` tiles/onda). */
+inline constexpr int DF2_CABECA_BLOCOS_CAUDA_MX = 12;
+/** Blocos parciais de 256 threads na Fase 1 híbrida (`40 + 12 = 52`). */
 inline constexpr int DF2_CABECA_BLOCOS_MAX_MX = DF2_CABECA_BLOCOS_MX + DF2_CABECA_BLOCOS_CAUDA_MX;
 /** Blocos de 256 threads de `seletor_h_proj` (`16` tiles Split-K4 / `2` tiles por CTA de 8 ondas = `8` blocos). */
 inline constexpr int DF2_SELETOR_H_BLOCOS_MX = DF2_SELETOR_H_TILES / 2;
@@ -1401,15 +1401,15 @@ __device__ __forceinline__ void df2_inserir_topk16_lds(float* val_arr, int32_t* 
  * @param ctrl controle device contendo `cauda_linhas` (`4224` quando ativa ou `0` quando desligada)
  * @param parc_ids saída parcial Top-16 IDs `[n_blocos_cab, GAMMA_DF2, 16]`
  * @param parc_vals saída parcial Top-16 logits FP32 `[n_blocos_cab, GAMMA_DF2, 16]`
- * @param n_blocos_cab blocos da cabeça (`40` ou `43`); blocos `>= n_blocos_cab` executam `seletor_h_proj` Split-K4 (2 tiles/CTA)
+ * @param n_blocos_cab blocos da cabeça (`40` ou `52`); blocos `>= n_blocos_cab` executam `seletor_h_proj` Split-K4 (2 tiles/CTA)
  * @param sel_w_u4 pesos MXFP4 de `seletor_h_proj` `[16][H/32][16][16 B]`
  * @param sel_esc_e8m0 escalas E8M0 de `seletor_h_proj`
  * @param sel_h_out saída BF16 `[8, 256]` de `seletor_h_proj`
  * @return void
  * @llmdoc Grid `(n_blocos_cab + DF2_SELETOR_H_BLOCOS_MX)` × `256` (`N_WAVES = 8`, `42,0 KiB` LDS -> `3 CTAs/WGP` = `Occ = 6`
- *   ondas/SIMD, dobrando a ocupação física de 3 para 6 e cortando em 50% as cópias `oculto_norm -> x_lds`, `0 B/lane` spill):
+ *   ondas/SIMD = `60` CTAs simultâneos em `1` onda cheia nos `20` WGPs, `0 B/lane` spill):
  *   - Blocos `0..39` varrem a base MXFP4 de 65.536 linhas (`89,1 MiB` vs `167,8 MiB` INT8, `-47%` de banda DRAM);
- *   - Blocos `40..42` (quando ativos) varrem as 4.224 linhas INT8 da cauda privada do prompt (`10,8 MiB`);
+ *   - Blocos `40..51` (quando ativos) varrem as 4.224 linhas INT8 da cauda privada do prompt (`<= 3` tiles/onda com pré-carga `g64 + 1`);
  *   - Os `8` blocos finais executam os `16` tiles Split-K4 de `seletor_h_proj` (2 tiles de 4 ondas por CTA).
  */
 __global__ void __launch_bounds__(256) dflash2_cabeca_mxfp4_topk16_fase1_w32(
@@ -1585,29 +1585,37 @@ __global__ void __launch_bounds__(256) dflash2_cabeca_mxfp4_topk16_fase1_w32(
                 const int n_clamp = min(n_row, n_cauda - 1);
                 const int32_t tok_id = (n_row < n_cauda && cauda_mapa_i32) ? cauda_mapa_i32[n_row] : -1;
                 const int8_t* pl = cauda_peso_i8 + size_t(n_clamp) * size_t(K) + 32 * metade;
+                const auto* p64_0 = reinterpret_cast<const f3_gdn::v4i32*>(pl);
+                f3_gdn::v4i32 c0_prox = f3_gdn::carregar_peso<true>(p64_0 + 0);
+                f3_gdn::v4i32 c1_prox = f3_gdn::carregar_peso<true>(p64_0 + 1);
 
                 f3_gdn::v8f32 acc = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll 1
                 for (int g64 = 0; g64 < NBLOCOS64; ++g64) {
+                    const f3_gdn::v4i32 c0 = c0_prox;
+                    const f3_gdn::v4i32 c1 = c1_prox;
                     const int kf = g64 * 64;
-                    const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl + kf);
-                    const f3_gdn::v4i32 c0 = f3_gdn::carregar_peso<true>(p64 + 0);
-                    const f3_gdn::v4i32 c1 = f3_gdn::carregar_peso<true>(p64 + 1);
                     const f3_gdn::v16i16 b0 = f3_gdn::ler_fragmento(pa_lds + kf + 0);
                     const f3_gdn::v16i16 b1 = f3_gdn::ler_fragmento(pa_lds + kf + 16);
                     const f3_gdn::v16i16 b2 = f3_gdn::ler_fragmento(pa_lds + kf + 32);
                     const f3_gdn::v16i16 b3 = f3_gdn::ler_fragmento(pa_lds + kf + 48);
+                    if (g64 + 1 < NBLOCOS64) {
+                        const auto* p64_nx = reinterpret_cast<const f3_gdn::v4i32*>(pl + (g64 + 1) * 64);
+                        c0_prox = f3_gdn::carregar_peso<true>(p64_nx + 0);
+                        c1_prox = f3_gdn::carregar_peso<true>(p64_nx + 1);
+                    }
 
-                    f3_gdn::v4i32 o0, o1;
+                    f3_gdn::v4i32 o0;
 #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         o0[i] = __builtin_amdgcn_permlanex16(c0[i], c0[i], 0x76543210u, 0xfedcba98u, false, false);
+                    acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, f3_gdn::int8_para_bf16(metade ? o0 : c0), acc);
+                    acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b2, f3_gdn::int8_para_bf16(metade ? c0 : o0), acc);
+
+                    f3_gdn::v4i32 o1;
 #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         o1[i] = __builtin_amdgcn_permlanex16(c1[i], c1[i], 0x76543210u, 0xfedcba98u, false, false);
-
-                    acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, f3_gdn::int8_para_bf16(metade ? o0 : c0), acc);
-                    acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b2, f3_gdn::int8_para_bf16(metade ? c0 : o0), acc);
                     acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, f3_gdn::int8_para_bf16(metade ? o1 : c1), acc);
                     acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b3, f3_gdn::int8_para_bf16(metade ? c1 : o1), acc);
                 }
@@ -1670,7 +1678,7 @@ __global__ void __launch_bounds__(256) dflash2_cabeca_mxfp4_topk16_fase1_w32(
  * @param ctrl controle device contendo `ancora_id`
  * @param parc_ids IDs parciais `[n_blocos, GAMMA_DF2, 16]` produzidos pela Fase 1
  * @param parc_vals logits parciais `[n_blocos, GAMMA_DF2, 16]` produzidos pela Fase 1
- * @param n_blocos quantidade de blocos parciais da Fase 1 (`43`)
+ * @param n_blocos quantidade de blocos parciais da Fase 1 (`52`)
  * @param h_proj projeção do seletor BF16 `[8, 256]` (usa linhas `1..7`)
  * @param pred_codebook dicionário predecessor BF16 `[VOCAB, 256]`
  * @param succ_codebook dicionário sucessor BF16 `[VOCAB, 256]`
@@ -1821,7 +1829,7 @@ inline constexpr float LIMIAR_MARGEM_NIVEL1_DF2 = 1.75f;
  * @param ctrl controle device contendo `ancora_id`
  * @param parc_ids IDs parciais `[n_blocos, GAMMA_DF2, 16]` produzidos pela Fase 1
  * @param parc_vals logits parciais `[n_blocos, GAMMA_DF2, 16]` produzidos pela Fase 1
- * @param n_blocos quantidade de blocos parciais da Fase 1 (`43`)
+ * @param n_blocos quantidade de blocos parciais da Fase 1 (`52`)
  * @param h_proj projeção do seletor BF16 `[8, 256]` (usa linhas `1..7`)
  * @param pred_codebook dicionário predecessor BF16 `[VOCAB, 256]`
  * @param succ_codebook dicionário sucessor BF16 `[VOCAB, 256]`

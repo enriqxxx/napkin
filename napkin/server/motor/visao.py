@@ -6,8 +6,9 @@ Responsabilidades:
   área e os tokens da imagem contra o orçamento do pedido, e convertê-la em RGB de 8 bits com transposição EXIF
   (`ImageOps.exif_transpose`), alinhada ao `load_image` do `transformers`, ao `mistral-common` e ao `vLLM`.
 - Reproduzir o processador de imagem oficial do checkpoint (`Qwen2VLImageProcessorFast` do transformers, configurado
-  pelo `preprocessor_config.json` do Qwen4-35B-A3B): `smart_resize` em múltiplos de 32 entre 65.536 e 16.777.216
-  pixels, reamostragem bicúbica com antialias sobre uint8, normalização (x − 127,5) / 127,5 em float32 e patches
+  pelo `preprocessor_config.json` do Qwen4-35B-A3B, bem como Pixtral 30L e `ViT-G/14`): `smart_resize` em múltiplos de
+  32 entre 65.536 e 16.777.216 pixels (ou dentro dos limites por item `min_pixels` e `max_pixels` de `Media.options`),
+  reamostragem bicúbica com antialias sobre uint8, normalização (x − 127,5) / 127,5 em float32 e patches
   16×16 em blocos de fusão 2×2, cada patch repetido 2 vezes no eixo temporal. A saída é `pixel_values`
   [N_patches, 1536] em float32 e `image_grid_thw` = (1, H/16, W/16), iguais bit a bit às do oficial (prova em
   `/tmp/visao/prova_preprocessamento.py`, relatório em `/tmp/visao/V2-RELATORIO.md`).
@@ -15,7 +16,8 @@ Responsabilidades:
   confere nos bytes lidos; 32 bits altos: BLAKE2b da grade e dos `pixel_values` finais em float32), chave de identidade
   do prefixo reaproveitado: duas imagens diferentes com a mesma grade têm hashes diferentes.
 - Montar os IDs do prompt com imagens pelo chat template do checkpoint (`montar_ids_prompt`): cada imagem vira
-  `<|vision_start|>` + N_patches/4 × `<|image_pad|>` + `<|vision_end|>`, e o texto do cliente que contém um token
+  `<|vision_start|>` + N_patches/4 × `<|image_pad|>` + `<|vision_end|>` (preservando eventual prefixo numerado
+  `Picture <N>: ` emitido por templates com `add_vision_id=True`), e o texto do cliente que contém um token
   especial de visão escrito (`<|image_pad|>`, `<|vision_start|>`...) é tokenizado como texto comum, nunca como o token
   especial.
 - Calcular o deslocamento do RoPE do prompt (`deslocamento_requisicao`) e a chave de identidade do prompt para o
@@ -38,6 +40,7 @@ e padrões (de 1×1 até 4096×4096); não há tolerância.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping
 import hashlib
 import io
 import math
@@ -47,7 +50,7 @@ import threading
 import time
 import zlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from llm_http_server.contract import MediaError
 
@@ -92,6 +95,14 @@ PIXTRAL_FATOR = PIXTRAL_PATCH * PIXTRAL_MERGE
 """Altura e largura redimensionadas no Pixtral são múltiplos de 28."""
 PIXTRAL_MAX_LADO = 1540
 """Maior lado aceito pelo processador Pixtral (1540 = 55 × 28)."""
+PIXTRAL_PIXELS_MAXIMOS = PIXTRAL_MAX_LADO * PIXTRAL_MAX_LADO
+"""Maior área aceita pelas torres de lado máximo 1540 (`1540 × 1540 = 2.371.600` pixels, 3.025 tokens)."""
+FORMATOS_VISAO = ("qwen", "pixtral", "vit_g14")
+"""Formatos de pré-processamento visual suportados."""
+OPCOES_MIDIA_IMAGEM = ("min_pixels", "max_pixels")
+"""Opções de `Media.options` aplicáveis a itens de imagem."""
+OPCOES_MIDIA_VIDEO = ("fps", "max_frames", "do_sample_frames")
+"""Opções de `Media.options` exclusivas de vídeo (recusadas em itens de imagem)."""
 PIXTRAL_LARGURA_PATCH = CANAIS * PIXTRAL_PATCH * PIXTRAL_PATCH
 """Valores por patch no Pixtral: 3 × 14 × 14 = 588."""
 VITG14_LARGURA_PATCH = CANAIS * PATCH_TEMPORAL * PIXTRAL_PATCH * PIXTRAL_PATCH
@@ -144,6 +155,7 @@ class ImagemPreparada:
     altura_original: int
     largura_original: int
     formato: str = "qwen"
+    opcoes_pixels: tuple[int | None, int | None] | None = None
 
     @property
     def patches(self) -> int:
@@ -283,36 +295,319 @@ class ImagemPreparada:
         return hash((self.grade, self.hash))
 
 
+def teto_pixels_do_formato(formato: str) -> int:
+    """Devolve o teto físico de pixels redimensionados suportado pela torre de visão do formato dado.
+
+    @param formato `"qwen"`, `"pixtral"` ou `"vit_g14"`.
+    @return int área máxima em pixels pós-redimensionamento (`16.777.216` em `"qwen"`, `2.371.600` nos demais).
+    @throws ErroImagem formato desconhecido.
+    @llmdoc Mantém os limites solicitados por `Media.options` estritamente dentro da capacidade de cada torre C++/HIP.
+    """
+    if formato == "qwen":
+        return PIXELS_MAXIMOS
+    if formato in ("pixtral", "vit_g14"):
+        return PIXTRAL_PIXELS_MAXIMOS
+    raise ErroImagem("unsupported vision format %r" % formato)
+
+
+def validar_opcoes_midia(opcoes: Mapping[str, Any] | None = None, *, formato: str = "qwen",
+                         teto_pixels: int | None = None) -> tuple[int | None, int | None]:
+    """Valida e normaliza `Media.options` para preparo e estimativa de tokens de imagem.
+
+    @param opcoes mapeamento opcional de opções por item (`min_pixels`, `max_pixels`), ou None/vazio para os padrões.
+    @param formato formato visual (`"qwen"`, `"pixtral"` ou `"vit_g14"`), usado para obter o teto físico quando
+           `teto_pixels` não é informado.
+    @param teto_pixels teto físico opcional de pixels pós-redimensionamento; None usa `teto_pixels_do_formato(formato)`.
+    @return tuple[int | None, int | None] `(min_pixels, max_pixels)` validados, ou `(None, None)` sem opções ativas.
+    @throws ErroImagem `opcoes` fora de `Mapping`, chave desconhecida, opção exclusiva de vídeo (`fps`, `max_frames`,
+            `do_sample_frames`), valor não inteiro ou `<= 0`, `min_pixels > max_pixels`, ou `min_pixels` acima do teto
+            físico da torre do modelo.
+    @llmdoc Valores `None` contam como ausentes (alinhado a `read_media_options` do `llm_http_server`). Toda falha
+            levanta `ErroImagem` (`MediaError`), respondida como HTTP 400 pelos tradutores.
+    """
+    teto = teto_pixels_do_formato(formato) if teto_pixels is None else teto_pixels
+    if opcoes is None:
+        return None, None
+    if not isinstance(opcoes, Mapping):
+        raise ErroImagem("media options must be a mapping")
+    if not opcoes:
+        return None, None
+    min_px: int | None = None
+    max_px: int | None = None
+    for chave, valor in opcoes.items():
+        if chave not in (*OPCOES_MIDIA_IMAGEM, *OPCOES_MIDIA_VIDEO):
+            raise ErroImagem("unsupported media option %r; accepted: min_pixels, max_pixels" % (chave,))
+        if valor is None:
+            continue
+        if chave in OPCOES_MIDIA_VIDEO:
+            raise ErroImagem("`%s` only applies to video" % chave)
+        if isinstance(valor, bool) or not isinstance(valor, int):
+            raise ErroImagem("`%s` must be an integer" % chave)
+        if valor < 1:
+            raise ErroImagem("`%s` must be greater than zero" % chave)
+        if chave == "min_pixels":
+            min_px = int(valor)
+        else:
+            max_px = int(valor)
+    if min_px is not None and max_px is not None and min_px > max_px:
+        raise ErroImagem("`min_pixels` must not be greater than `max_pixels`")
+    if min_px is not None and min_px > teto:
+        raise ErroImagem("`min_pixels` (%d) exceeds the model maximum of %d pixels" % (min_px, teto))
+    return min_px, max_px
+
+
+def intervalo_tokens_grade(
+    fator: int,
+    piso_area: int,
+    teto_area: int,
+    *,
+    teto_lado: int | None = None,
+    min_op: int | None = None,
+    max_op: int | None = None,
+) -> tuple[int, int]:
+    """Menor e maior contagens de blocos `fator×fator` realizáveis dentro de `[piso_area, teto_area]` e limites da torre.
+
+    @param fator múltiplo espacial exigido em cada eixo (`32` em Qwen, `28` em Pixtral e `ViT-G/14`).
+    @param piso_area menor área em pixels aceita (`>= 1`).
+    @param teto_area maior área em pixels aceita (`efetivo_max`).
+    @param teto_lado maior lado permitido em pixels (`1540` em Pixtral e `ViT-G/14`), ou None sem teto fixo por lado.
+    @param min_op `min_pixels` explícito informado pelo cliente, ou None, para compor a mensagem de erro.
+    @param max_op `max_pixels` explícito informado pelo cliente, ou None, para compor a mensagem de erro.
+    @return tuple[int, int] `(menor_tokens, maior_tokens)` realizáveis por pares `(m * fator, n * fator)` válidos.
+    @throws ErroImagem nenhum par alinhado à grade `fator×fator` cabe em `[piso_area, teto_area]` respeitando
+            `teto_lado` e `RAZAO_MAXIMA`.
+    @llmdoc Explora por simetria apenas `1 <= k <= min(lado_max_blocos, isqrt(blocos_max))` (no máximo 128 iterações em
+            Qwen e 55 em Pixtral/`ViT-G/14`), recusando intervalos estreitos sem fatoração válida na grade.
+    """
+    area_bloco = fator * fator
+    if teto_area < area_bloco:
+        limite_exibido = max_op if max_op is not None else teto_area
+        raise ErroImagem(
+            "`max_pixels` (%d) is smaller than the minimum %dx%d grid block (%d pixels)"
+            % (limite_exibido, fator, fator, area_bloco)
+        )
+    blocos_min = max(1, math.ceil(piso_area / area_bloco))
+    blocos_max = teto_area // area_bloco
+    lado_max_blocos = (teto_lado // fator) if teto_lado is not None else blocos_max
+    menor_tokens: int | None = None
+    maior_tokens: int | None = None
+    if blocos_min <= blocos_max and lado_max_blocos >= 1:
+        limite_k = min(lado_max_blocos, math.isqrt(blocos_max))
+        for k in range(1, limite_k + 1):
+            j_lo = max(k, (blocos_min + k - 1) // k)
+            j_hi = min(lado_max_blocos, blocos_max // k, k * RAZAO_MAXIMA)
+            if j_lo > j_hi:
+                continue
+            prod_min = k * j_lo
+            prod_max = k * j_hi
+            menor_tokens = prod_min if menor_tokens is None else min(menor_tokens, prod_min)
+            maior_tokens = prod_max if maior_tokens is None else max(maior_tokens, prod_max)
+    if menor_tokens is None or maior_tokens is None:
+        if min_op is not None and max_op is not None:
+            raise ErroImagem(
+                "no %dx%d-aligned image size fits between min_pixels (%d) and max_pixels (%d)"
+                % (fator, fator, min_op, max_op)
+            )
+        if min_op is not None:
+            raise ErroImagem(
+                "no %dx%d-aligned image size within model limits satisfies min_pixels (%d)"
+                % (fator, fator, min_op)
+            )
+        raise ErroImagem(
+            "no %dx%d-aligned image size fits within max_pixels (%d)"
+            % (fator, fator, max_op if max_op is not None else teto_area)
+        )
+    return menor_tokens, maior_tokens
+
+
+def buscar_dimensoes_grade(
+    altura_orig: float,
+    largura_orig: float,
+    fator: int,
+    piso_area: int,
+    teto_area: int,
+    *,
+    teto_lado: int | None = None,
+    preferir_menor_area: bool = False,
+    min_op: int | None = None,
+    max_op: int | None = None,
+) -> tuple[int, int]:
+    """Escolhe `(altura, largura)` múltiplas de `fator` em `[piso_area, teto_area]` mais próximas da razão de aspecto.
+
+    @param altura_orig altura original da imagem ou página (`> 0`).
+    @param largura_orig largura original da imagem ou página (`> 0`).
+    @param fator múltiplo espacial exigido em cada eixo (`32` ou `28`).
+    @param piso_area menor área em pixels permitida (`>= 1`).
+    @param teto_area maior área em pixels permitida (`efetivo_max`).
+    @param teto_lado maior lado permitido em pixels (`1540` em Pixtral e `ViT-G/14`), ou None sem teto fixo por lado.
+    @param preferir_menor_area verdadeiro quando o ajuste veio de ampliação por `min_pixels` (desempata pela menor área
+           válida acima do piso); falso na redução por `max_pixels` (desempata pela maior área válida abaixo do teto).
+    @param min_op `min_pixels` explícito informado pelo cliente, ou None, para mensagem de erro.
+    @param max_op `max_pixels` explícito informado pelo cliente, ou None, para mensagem de erro.
+    @return tuple[int, int] `(altura_nova, largura_nova)` múltiplas de `fator` satisfazendo `piso_area <= h * w <= teto_area`.
+    @throws ErroImagem nenhum par alinhado à grade `fator×fator` satisfaz simultaneamente `[piso_area, teto_area]`,
+            `teto_lado` e `RAZAO_MAXIMA`.
+    @llmdoc Minimiza `|log((h / w) / (altura_orig / largura_orig))|` de forma global e determinística em no máximo 128
+            iterações inteiras, garantindo que `min_pixels` e `max_pixels` nunca sejam violados em silêncio após `ceil`
+            ou `floor`.
+    """
+    intervalo_tokens_grade(
+        fator, piso_area, teto_area, teto_lado=teto_lado, min_op=min_op, max_op=max_op
+    )
+    area_bloco = fator * fator
+    blocos_min = max(1, math.ceil(piso_area / area_bloco))
+    blocos_max = teto_area // area_bloco
+    lado_max_blocos = (teto_lado // fator) if teto_lado is not None else blocos_max
+    limite_k = min(lado_max_blocos, math.isqrt(blocos_max))
+    orientacao_vertical = altura_orig >= largura_orig
+    melhor_chave: tuple[float, int, int, int] | None = None
+    melhor_par: tuple[int, int] | None = None
+
+    for k in range(1, limite_k + 1):
+        j_lo = max(k, (blocos_min + k - 1) // k)
+        j_hi = min(lado_max_blocos, blocos_max // k, k * RAZAO_MAXIMA)
+        if j_lo > j_hi:
+            continue
+        j_ideal_horizontal = k * (largura_orig / altura_orig)
+        j_ideal_vertical = k * (altura_orig / largura_orig)
+        candidatos = (
+            (k, min(j_hi, max(j_lo, math.floor(j_ideal_horizontal)))),
+            (k, min(j_hi, max(j_lo, math.ceil(j_ideal_horizontal)))),
+            (min(j_hi, max(j_lo, math.floor(j_ideal_vertical))), k),
+            (min(j_hi, max(j_lo, math.ceil(j_ideal_vertical))), k),
+        )
+        for m, n in candidatos:
+            dist_aspecto = round(abs(math.log((m * largura_orig) / (n * altura_orig))), 12)
+            criterio_area = (m * n) if preferir_menor_area else -(m * n)
+            criterio_orientacao = 0 if ((m >= n) == orientacao_vertical) else 1
+            chave = (dist_aspecto, criterio_area, criterio_orientacao, m)
+            if melhor_chave is None or chave < melhor_chave:
+                melhor_chave = chave
+                melhor_par = (m, n)
+
+    assert melhor_par is not None
+    return melhor_par[0] * fator, melhor_par[1] * fator
+
+
+def _aplicar_limites_pixels_lado_fixo(altura_orig: int, largura_orig: int, altura_base: int, largura_base: int,
+                                      fator: int, teto_lado: int, min_op: int | None,
+                                      max_op: int | None) -> tuple[int, int]:
+    """Aplica `min_pixels` e `max_pixels` sobre dimensões múltiplas de `fator` respeitando o teto por lado `teto_lado`.
+
+    @param altura_orig altura original da imagem em pixels.
+    @param largura_orig largura original da imagem em pixels.
+    @param altura_base altura calculada pela regra padrão do formato.
+    @param largura_base largura calculada pela regra padrão do formato.
+    @param fator múltiplo espacial exigido (28 em Pixtral e `ViT-G/14`).
+    @param teto_lado maior dimensão permitida em cada eixo (1540).
+    @param min_op `min_pixels` validado, ou None.
+    @param max_op `max_pixels` validado, ou None.
+    @return tuple[int, int] `(altura, largura)` múltiplas de `fator` dentro de `[fator, teto_lado]`.
+    @throws ErroImagem `max_pixels` abaixo de um bloco `fator×fator` ou intervalo `[min_pixels, max_pixels]` sem nenhum
+            par múltiplo da grade dentro dos limites da torre.
+    @llmdoc Sem opções (`min_op` e `max_op` nulos), devolve `(altura_base, largura_base)` intocadas. Quando o `ceil`
+            de `min_pixels` ou o piso por lado `fator` ultrapassa `efetivo_max` (ou fica abaixo de `min_op`), resolve o
+            par alinhado à grade mais próximo da proporção original via `buscar_dimensoes_grade`, recusando com
+            `ErroImagem` se o intervalo não admitir nenhum tamanho alinhado.
+    """
+    if min_op is None and max_op is None:
+        return altura_base, largura_base
+    teto_area = teto_lado * teto_lado
+    efetivo_max = teto_area if max_op is None else min(max_op, teto_area)
+    area_bloco = fator * fator
+    if max_op is not None and efetivo_max < area_bloco:
+        raise ErroImagem(
+            "`max_pixels` (%d) is smaller than the minimum %dx%d grid block (%d pixels)"
+            % (max_op, fator, fator, area_bloco)
+        )
+    area_base = altura_base * largura_base
+    altura_nova, largura_nova = altura_base, largura_base
+    ampliou = False
+    if max_op is not None and area_base > efetivo_max:
+        beta = math.sqrt((altura_orig * largura_orig) / efetivo_max)
+        altura_nova = min(teto_lado, max(fator, math.floor(altura_orig / beta / fator) * fator))
+        largura_nova = min(teto_lado, max(fator, math.floor(largura_orig / beta / fator) * fator))
+    elif min_op is not None and area_base < min_op:
+        ampliou = True
+        beta = math.sqrt(min_op / (altura_orig * largura_orig))
+        beta = min(beta, teto_lado / max(altura_orig, largura_orig))
+        altura_nova = min(teto_lado, max(fator, math.ceil(altura_orig * beta / fator) * fator))
+        largura_nova = min(teto_lado, max(fator, math.ceil(largura_orig * beta / fator) * fator))
+    area_nova = altura_nova * largura_nova
+    if (max_op is not None and area_nova > efetivo_max) or (min_op is not None and area_nova < min_op):
+        piso = area_bloco if min_op is None else min_op
+        return buscar_dimensoes_grade(
+            altura_orig, largura_orig, fator, piso, efetivo_max,
+            teto_lado=teto_lado, preferir_menor_area=ampliou, min_op=min_op, max_op=max_op,
+        )
+    return altura_nova, largura_nova
+
+
 def redimensionamento_inteligente(altura: int, largura: int, fator: int = FATOR_DIMENSAO,
                                   pixels_minimos: int = PIXELS_MINIMOS,
-                                  pixels_maximos: int = PIXELS_MAXIMOS) -> tuple[int, int]:
-    """Altura e largura redimensionadas pela regra `smart_resize` do processador oficial.
+                                  pixels_maximos: int = PIXELS_MAXIMOS,
+                                  *, opcoes: Mapping[str, Any] | None = None) -> tuple[int, int]:
+    """Altura e largura redimensionadas pela regra `smart_resize` do processador oficial, com suporte a `Media.options`.
 
     @param altura altura original em pixels.
     @param largura largura original em pixels.
     @param fator múltiplo exigido nas duas dimensões (patch 16 × fusão 2).
-    @param pixels_minimos menor área aceita depois do redimensionamento.
-    @param pixels_maximos maior área aceita depois do redimensionamento.
+    @param pixels_minimos menor área padrão depois do redimensionamento.
+    @param pixels_maximos maior área padrão (e teto da torre) depois do redimensionamento.
+    @param opcoes opções por item (`min_pixels`, `max_pixels`), ou None/vazio para manter os padrões.
     @return tuple[int, int] (altura, largura) múltiplos de `fator`.
-    @throws ErroImagem razão de aspecto acima de RAZAO_MAXIMA ou dimensão nula.
+    @throws ErroImagem razão de aspecto acima de RAZAO_MAXIMA, dimensão nula, opções inválidas ou intervalo
+            `[min_pixels, max_pixels]` sem tamanho alinhado à grade `fator×fator`.
     @llmdoc Cópia da função `smart_resize` de `transformers/models/qwen2_vl/image_processing_qwen2_vl.py` (5.19):
             arredonda cada lado ao múltiplo mais próximo; acima do máximo reduz pela raiz da razão com `floor`, abaixo
-            do mínimo aumenta com `ceil`. O `round` do Python arredonda o meio para o par, como no oficial.
+            do mínimo aumenta com `ceil`. O `round` do Python arredonda o meio para o par, como no oficial. Quando
+            `opcoes` define `max_pixels` e/ou `min_pixels`, garante estritamente `altura_nova * largura_nova <= efetivo_max`
+            e `>= min_op` (buscando o múltiplo da grade mais próximo da proporção original ou recusando com `ErroImagem`
+            quando o intervalo não admite nenhum par alinhado).
     """
+    if pixels_minimos > pixels_maximos:
+        raise ErroImagem("`min_pixels` must not be greater than `max_pixels`")
+    min_op, max_op = validar_opcoes_midia(opcoes, formato="qwen", teto_pixels=pixels_maximos)
+    teto_rigido = pixels_maximos
+    efetivo_max = teto_rigido if max_op is None else min(max_op, teto_rigido)
+    area_bloco = fator * fator
+    if efetivo_max < area_bloco:
+        raise ErroImagem(
+            "`max_pixels` (%d) is smaller than the minimum %dx%d grid block (%d pixels)"
+            % (max_op if max_op is not None else efetivo_max, fator, fator, area_bloco)
+        )
+    efetivo_min = min(pixels_minimos, efetivo_max) if min_op is None else min_op
     if altura < 1 or largura < 1:
         raise ErroImagem("image has a zero dimension")
     if max(altura, largura) / min(altura, largura) > RAZAO_MAXIMA:
         raise ErroImagem("image aspect ratio is above %d (%dx%d)" % (RAZAO_MAXIMA, largura, altura))
-    altura_nova = round(altura / fator) * fator
-    largura_nova = round(largura / fator) * fator
-    if altura_nova * largura_nova > pixels_maximos:
-        beta = math.sqrt((altura * largura) / pixels_maximos)
+    if efetivo_min < PIXELS_MINIMOS:
+        altura_nova = max(fator, round(altura / fator) * fator)
+        largura_nova = max(fator, round(largura / fator) * fator)
+    else:
+        altura_nova = round(altura / fator) * fator
+        largura_nova = round(largura / fator) * fator
+    ampliou = False
+    if altura_nova * largura_nova > efetivo_max:
+        beta = math.sqrt((altura * largura) / efetivo_max)
         altura_nova = max(fator, math.floor(altura / beta / fator) * fator)
         largura_nova = max(fator, math.floor(largura / beta / fator) * fator)
-    elif altura_nova * largura_nova < pixels_minimos:
-        beta = math.sqrt(pixels_minimos / (altura * largura))
-        altura_nova = math.ceil(altura * beta / fator) * fator
-        largura_nova = math.ceil(largura * beta / fator) * fator
+    elif altura_nova * largura_nova < efetivo_min:
+        ampliou = True
+        beta = math.sqrt(efetivo_min / (altura * largura))
+        altura_nova = max(fator, math.ceil(altura * beta / fator) * fator)
+        largura_nova = max(fator, math.ceil(largura * beta / fator) * fator)
+        if altura_nova * largura_nova > efetivo_max and min_op is None:
+            beta = math.sqrt((altura * largura) / efetivo_max)
+            altura_nova = max(fator, math.floor(altura / beta / fator) * fator)
+            largura_nova = max(fator, math.floor(largura / beta / fator) * fator)
+    area_nova = altura_nova * largura_nova
+    if area_nova > efetivo_max or (min_op is not None and area_nova < min_op):
+        piso = area_bloco if min_op is None else min_op
+        return buscar_dimensoes_grade(
+            altura, largura, fator, piso, efetivo_max,
+            teto_lado=None, preferir_menor_area=ampliou, min_op=min_op, max_op=max_op,
+        )
     return altura_nova, largura_nova
 
 
@@ -368,12 +663,14 @@ def _preparar_hash_e_bf16(imagem: ImagemPreparada) -> tuple[bytes, bytes | None]
     return hash_b, (bytes(buf) if buf is not None else None)
 
 
-def preparar_rgb(rgb: np.ndarray, altura_original: int, largura_original: int) -> ImagemPreparada:
+def preparar_rgb(rgb: np.ndarray, altura_original: int, largura_original: int,
+                 *, opcoes_pixels: tuple[int | None, int | None] | None = None) -> ImagemPreparada:
     """Imagem preparada a partir do RGB uint8 já redimensionado.
 
     @param rgb matriz H×W×3 uint8, com H e W múltiplos de 32.
     @param altura_original altura antes do redimensionamento.
     @param largura_original largura antes do redimensionamento.
+    @param opcoes_pixels par opcional `(min_pixels, max_pixels)` aplicado no redimensionamento.
     @return ImagemPreparada com a grade (1, H/16, W/16) e o hash de conteúdo (BF16 guardado no cache LRU limitado).
     @throws ErroImagem forma ou tipo fora do contrato.
     @llmdoc Ponto único da montagem: `imagem_de_bytes` passa por aqui depois da reamostragem.
@@ -387,21 +684,24 @@ def preparar_rgb(rgb: np.ndarray, altura_original: int, largura_original: int) -
         raise ErroImagem("internal error: resized image is not a multiple of %d" % FATOR_DIMENSAO)
     grade = (1, altura // TAMANHO_PATCH, largura // TAMANHO_PATCH)
     rgb_cont = np.ascontiguousarray(rgb)
-    provisoria = ImagemPreparada(rgb_cont, grade, b"", altura_original, largura_original)
+    provisoria = ImagemPreparada(rgb_cont, grade, b"", altura_original, largura_original, opcoes_pixels=opcoes_pixels)
     hash_b, bf16_b = _preparar_hash_e_bf16(provisoria)
     if bf16_b is not None:
         _armazenar_bf16_cache("qwen", grade, hash_b, bf16_b)
-    return ImagemPreparada(rgb_cont, grade, hash_b, altura_original, largura_original)
+    return ImagemPreparada(rgb_cont, grade, hash_b, altura_original, largura_original, opcoes_pixels=opcoes_pixels)
 
 
-def preparar_rgb_vitg14(rgb: np.ndarray, altura_original: int, largura_original: int) -> ImagemPreparada:
+def preparar_rgb_vitg14(rgb: np.ndarray, altura_original: int, largura_original: int,
+                        *, opcoes_pixels: tuple[int | None, int | None] | None = None) -> ImagemPreparada:
     """Imagem preparada para a torre `ViT-G/14` do Muse Glimmer 1.5 a partir de RGB uint8 múltiplo de 28.
 
     @param rgb matriz H×W×3 uint8, com H e W múltiplos de `PIXTRAL_FATOR` (28).
     @param altura_original altura antes do redimensionamento.
     @param largura_original largura antes do redimensionamento.
+    @param opcoes_pixels par opcional `(min_pixels, max_pixels)` aplicado no redimensionamento.
     @return ImagemPreparada com grade `(1, H/14, W/14)`, patches em varredura `(t, c, py, px)` e hash de conteúdo.
     @throws ErroImagem forma ou tipo fora do contrato.
+    @llmdoc Ponto único da montagem do formato `"vit_g14"`, alimentando o cache LRU de BF16 quando couber no teto.
     """
     import numpy as np
 
@@ -412,50 +712,67 @@ def preparar_rgb_vitg14(rgb: np.ndarray, altura_original: int, largura_original:
         raise ErroImagem("internal error: resized ViT-G/14 image is not a multiple of %d" % PIXTRAL_FATOR)
     grade = (1, altura // PIXTRAL_PATCH, largura // PIXTRAL_PATCH)
     rgb_cont = np.ascontiguousarray(rgb)
-    provisoria = ImagemPreparada(rgb_cont, grade, b"", altura_original, largura_original, formato="vit_g14")
+    provisoria = ImagemPreparada(
+        rgb_cont, grade, b"", altura_original, largura_original, formato="vit_g14", opcoes_pixels=opcoes_pixels
+    )
     hash_b, bf16_b = _preparar_hash_e_bf16(provisoria)
     if bf16_b is not None:
         _armazenar_bf16_cache("vit_g14", grade, hash_b, bf16_b)
-    return ImagemPreparada(rgb_cont, grade, hash_b, altura_original, largura_original, formato="vit_g14")
+    return ImagemPreparada(
+        rgb_cont, grade, hash_b, altura_original, largura_original, formato="vit_g14", opcoes_pixels=opcoes_pixels
+    )
 
 
 def redimensionamento_pixtral(altura: int, largura: int, fator: int = PIXTRAL_FATOR,
-                              lado_max: int = PIXTRAL_MAX_LADO) -> tuple[int, int]:
+                              lado_max: int = PIXTRAL_MAX_LADO,
+                              *, opcoes: Mapping[str, Any] | None = None) -> tuple[int, int]:
     """Calcula altura e largura da imagem do Mistral 5 Nano, múltiplas de 28 (patch 14 × merge 2).
 
     @param altura altura original em pixels.
     @param largura largura original em pixels.
     @param fator múltiplo exigido nas duas dimensões (28).
     @param lado_max maior dimensão permitida (1540 = 55 × 28).
+    @param opcoes opções por item (`min_pixels`, `max_pixels`), ou None/vazio para manter os padrões.
     @return tuple[int, int] (altura, largura) múltiplos de `fator`.
-    @throws ErroImagem dimensão nula ou razão de aspecto acima de RAZAO_MAXIMA.
+    @throws ErroImagem dimensão nula, razão de aspecto acima de RAZAO_MAXIMA ou opções inválidas.
     @llmdoc A conta de `ImageEncoder._image_to_num_tokens` do `mistral-common`: com um lado acima de `lado_max`, os dois são
             divididos pela mesma razão e arredondados ao inteiro (`round`, no mínimo 1); depois cada um sobe ao múltiplo de
-            `fator`.
+            `fator`. Quando `opcoes` traz `min_pixels` ou `max_pixels`, aplica o ajuste dentro do teto `lado_max`.
     """
+    teto_lado = (lado_max // fator) * fator
+    min_op, max_op = validar_opcoes_midia(opcoes, formato="pixtral", teto_pixels=teto_lado * teto_lado)
     if altura < 1 or largura < 1:
         raise ErroImagem("image has a zero dimension")
     if max(altura, largura) / min(altura, largura) > RAZAO_MAXIMA:
         raise ErroImagem("image aspect ratio is above %d (%dx%d)" % (RAZAO_MAXIMA, largura, altura))
+    altura_orig, largura_orig = altura, largura
     razao = max(altura / lado_max, largura / lado_max)
     if razao > 1:
         altura, largura = max(round(altura / razao), 1), max(round(largura / razao), 1)
-    return ((altura - 1) // fator + 1) * fator, ((largura - 1) // fator + 1) * fator
+    altura_nova = ((altura - 1) // fator + 1) * fator
+    largura_nova = ((largura - 1) // fator + 1) * fator
+    return _aplicar_limites_pixels_lado_fixo(
+        altura_orig, largura_orig, altura_nova, largura_nova, fator, teto_lado, min_op, max_op
+    )
 
 
 def redimensionamento_vitg14(altura: int, largura: int, fator: int = PIXTRAL_FATOR,
-                             lado_max: int = PIXTRAL_MAX_LADO) -> tuple[int, int]:
+                             lado_max: int = PIXTRAL_MAX_LADO,
+                             *, opcoes: Mapping[str, Any] | None = None) -> tuple[int, int]:
     """Calcula altura e largura múltiplas de 28 (patch 14 × merge 2) para a torre `ViT-G/14` do Muse Glimmer 1.5.
 
     @param altura altura original em pixels.
     @param largura largura original em pixels.
     @param fator múltiplo exigido nas duas dimensões (28).
     @param lado_max maior dimensão permitida (1540 = 55 × 28).
+    @param opcoes opções por item (`min_pixels`, `max_pixels`), ou None/vazio para manter os padrões.
     @return tuple[int, int] (altura, largura) múltiplos de `fator`.
-    @throws ErroImagem dimensão nula ou razão de aspecto acima de RAZAO_MAXIMA.
+    @throws ErroImagem dimensão nula, razão de aspecto acima de RAZAO_MAXIMA ou opções inválidas.
     @llmdoc Mantém a proporção da imagem quando algum lado supera `lado_max`, arredondando cada lado para múltiplo
-            de 28 dentro de `[fator, lado_max]`.
+            de 28 dentro de `[fator, lado_max]`, e aplica `min_pixels`/`max_pixels` quando informados em `opcoes`.
     """
+    teto_lado = (lado_max // fator) * fator
+    min_op, max_op = validar_opcoes_midia(opcoes, formato="vit_g14", teto_pixels=teto_lado * teto_lado)
     if altura < 1 or largura < 1:
         raise ErroImagem("image has a zero dimension")
     if max(altura, largura) / min(altura, largura) > RAZAO_MAXIMA:
@@ -465,21 +782,25 @@ def redimensionamento_vitg14(altura: int, largura: int, fator: int = PIXTRAL_FAT
         escala = max(h / lado_max, w / lado_max)
         h = math.floor(h / escala)
         w = math.floor(w / escala)
-    teto = (lado_max // fator) * fator
-    altura_nova = min(teto, max(fator, int(math.ceil(h / fator)) * fator))
-    largura_nova = min(teto, max(fator, int(math.ceil(w / fator)) * fator))
-    return altura_nova, largura_nova
+    altura_nova = min(teto_lado, max(fator, int(math.ceil(h / fator)) * fator))
+    largura_nova = min(teto_lado, max(fator, int(math.ceil(w / fator)) * fator))
+    return _aplicar_limites_pixels_lado_fixo(
+        altura, largura, altura_nova, largura_nova, fator, teto_lado, min_op, max_op
+    )
 
 
-def preparar_rgb_pixtral(rgb: np.ndarray, altura_original: int, largura_original: int) -> ImagemPreparada:
+def preparar_rgb_pixtral(rgb: np.ndarray, altura_original: int, largura_original: int,
+                         *, opcoes_pixels: tuple[int | None, int | None] | None = None) -> ImagemPreparada:
     """Monta `ImagemPreparada` no formato Pixtral (`[H_p*W_p, 588]` BF16 com normalização CLIP e CRC-32).
 
     @param rgb matriz H×W×3 com valores de 0 a 255, com H e W múltiplos de 28: uint8 sem redimensionar, ou o float32 de
            `reamostrar_bicubico_opencv`.
     @param altura_original altura original antes do redimensionamento.
     @param largura_original largura original antes do redimensionamento.
+    @param opcoes_pixels par opcional `(min_pixels, max_pixels)` aplicado no redimensionamento.
     @return ImagemPreparada com `formato="pixtral"`, `grade=(1, H/14, W/14)` e hash de conteúdo.
     @throws ErroImagem forma ou tipo fora do contrato Pixtral.
+    @llmdoc Ponto único da montagem do formato `"pixtral"`, alimentando o cache LRU de BF16 quando couber no teto.
     """
     import numpy as np
 
@@ -490,55 +811,79 @@ def preparar_rgb_pixtral(rgb: np.ndarray, altura_original: int, largura_original
         raise ErroImagem("internal error: resized Pixtral image is not a multiple of %d" % PIXTRAL_FATOR)
     grade = (1, altura // PIXTRAL_PATCH, largura // PIXTRAL_PATCH)
     rgb_cont = np.ascontiguousarray(rgb)
-    provisoria = ImagemPreparada(rgb_cont, grade, b"", altura_original, largura_original, formato="pixtral")
+    provisoria = ImagemPreparada(
+        rgb_cont, grade, b"", altura_original, largura_original, formato="pixtral", opcoes_pixels=opcoes_pixels
+    )
     hash_b, bf16_b = _preparar_hash_e_bf16(provisoria)
     if bf16_b is not None:
         _armazenar_bf16_cache("pixtral", grade, hash_b, bf16_b)
     return ImagemPreparada(
-        rgb_cont, grade, hash_b, altura_original, largura_original, formato="pixtral"
+        rgb_cont, grade, hash_b, altura_original, largura_original, formato="pixtral", opcoes_pixels=opcoes_pixels
     )
 
 
-def converter_para_pixtral(imagem: ImagemPreparada) -> ImagemPreparada:
+def converter_para_pixtral(imagem: ImagemPreparada,
+                           opcoes: Mapping[str, Any] | None = None) -> ImagemPreparada:
     """Converte uma `ImagemPreparada` (inclusive só-cabeçalho) para o contrato da torre Pixtral 30L.
 
     @param imagem imagem preparada pelo tradutor (formato `"qwen"` ou já `"pixtral"`).
+    @param opcoes opções por item (`min_pixels`, `max_pixels`), ou None para preservar `imagem.opcoes_pixels`.
     @return ImagemPreparada no formato `"pixtral"` (múltiplo de 28, patches 14×14, normalização CLIP).
-    @throws ErroImagem dimensões inválidas.
+    @throws ErroImagem dimensões ou opções inválidas.
     @llmdoc Reamostra com `reamostrar_bicubico_opencv`; o caminho só-cabeçalho de `count_tokens` usa a mesma conta de
             tamanho.
     """
-    if imagem.formato == "pixtral":
+    if opcoes is not None:
+        limites = validar_opcoes_midia(opcoes, formato="pixtral")
+        limites_guardados = limites if any(limites) else None
+        opcoes_efetivas: Mapping[str, Any] | None = opcoes
+    elif imagem.opcoes_pixels is not None:
+        min_p, max_p = imagem.opcoes_pixels
+        d_op = {k: v for k, v in (("min_pixels", min_p), ("max_pixels", max_p)) if v is not None}
+        limites = validar_opcoes_midia(d_op, formato="pixtral")
+        limites_guardados = limites if any(limites) else None
+        opcoes_efetivas = d_op or None
+    else:
+        limites_guardados = None
+        opcoes_efetivas = None
+    if imagem.formato == "pixtral" and imagem.opcoes_pixels == limites_guardados:
         return imagem
-    altura_nova, largura_nova = redimensionamento_pixtral(imagem.altura_original, imagem.largura_original)
+    altura_nova, largura_nova = redimensionamento_pixtral(
+        imagem.altura_original, imagem.largura_original, opcoes=opcoes_efetivas
+    )
     if imagem.rgb is None:
         grade = (1, altura_nova // PIXTRAL_PATCH, largura_nova // PIXTRAL_PATCH)
-        return ImagemPreparada(None, grade, b"", imagem.altura_original, imagem.largura_original, formato="pixtral")
+        return ImagemPreparada(
+            None, grade, b"", imagem.altura_original, imagem.largura_original,
+            formato="pixtral", opcoes_pixels=limites_guardados,
+        )
     rgb = imagem.rgb
     if rgb.shape[:2] != (altura_nova, largura_nova):
         rgb = reamostrar_bicubico_opencv(rgb, altura_nova, largura_nova)
-    return preparar_rgb_pixtral(rgb, imagem.altura_original, imagem.largura_original)
+    return preparar_rgb_pixtral(rgb, imagem.altura_original, imagem.largura_original, opcoes_pixels=limites_guardados)
 
 
-def tokens_da_imagem(altura: int, largura: int, formato: str = "qwen") -> int:
+def tokens_da_imagem(altura: int, largura: int, formato: str = "qwen",
+                     opcoes: Mapping[str, Any] | None = None) -> int:
     """Tokens visuais que uma imagem deste tamanho original ocupa no prompt.
 
     @param altura altura original em pixels.
     @param largura largura original em pixels.
     @param formato `"qwen"` (padrão, fator 32 via `redimensionamento_inteligente`), `"pixtral"` (fator 28 via
            `redimensionamento_pixtral`) ou `"vit_g14"` (fator 28 via `redimensionamento_vitg14`).
+    @param opcoes opções por item (`min_pixels`, `max_pixels`), ou None/vazio para os padrões do formato.
     @return int tokens de imagem pós-fusão 2×2, igual a `ImagemPreparada.tokens`.
-    @throws ErroImagem dimensões inválidas ou formato desconhecido.
-    @llmdoc Só depende do tamanho, que o cabeçalho do arquivo dá antes de decodificar: é a conta que
+    @throws ErroImagem dimensões inválidas, formato desconhecido ou opções inválidas.
+    @llmdoc Só depende do tamanho e de `opcoes`, que o cabeçalho do arquivo dá antes de decodificar: é a conta que
             `imagem_de_bytes` confere contra o orçamento do pedido antes do `load()`.
     """
     if formato in ("pixtral", "vit_g14"):
         redimensionar = redimensionamento_pixtral if formato == "pixtral" else redimensionamento_vitg14
-        altura_nova, largura_nova = redimensionar(altura, largura)
+        altura_nova, largura_nova = redimensionar(altura, largura, opcoes=opcoes)
         return (altura_nova // PIXTRAL_FATOR) * (largura_nova // PIXTRAL_FATOR)
     if formato != "qwen":
         raise ErroImagem("unsupported vision format %r" % formato)
-    altura_nova, largura_nova = redimensionamento_inteligente(altura, largura)
+    altura_nova, largura_nova = redimensionamento_inteligente(altura, largura, opcoes=opcoes)
     return (altura_nova // FATOR_DIMENSAO) * (largura_nova // FATOR_DIMENSAO)
 
 
@@ -611,7 +956,8 @@ def _orientacao_exif(imagem) -> int:
 
 
 def _conferir_cabecalho(imagem, formatos: list[str], reservar: Callable[[int], None] | None,
-                        formato_visao: str = "qwen") -> tuple[int, int]:
+                        formato_visao: str = "qwen",
+                        opcoes: Mapping[str, Any] | None = None) -> tuple[int, int]:
     """Confere pelo cabeçalho formato, quadros, modo, área e tokens da imagem aberta, sem decodificar os pixels.
 
     @param imagem `PIL.Image.Image` aberta por `_abrir_imagem`.
@@ -619,16 +965,18 @@ def _conferir_cabecalho(imagem, formatos: list[str], reservar: Callable[[int], N
     @param reservar função chamada com os tokens da imagem (o orçamento do pedido, que levanta a recusa quando a soma
            passa do limite), ou None sem orçamento (prova e testes).
     @param formato_visao `"qwen"` (padrão), `"pixtral"` ou `"vit_g14"`, usado na conta de `tokens_da_imagem`.
+    @param opcoes opções por item (`min_pixels`, `max_pixels`), repassadas a `tokens_da_imagem`.
     @return tuple[int, int] (altura, largura) já orientadas pelo EXIF.
     @throws ErroImagem formato fora dos aceitos, quadros demais, modo fora de MODOS_ACEITOS, área acima de
-            PIXELS_MAXIMOS_ENTRADA ou do `Image.MAX_IMAGE_PIXELS` do Pillow, razão de aspecto acima de 200 ou exceção do
-            Pillow ao ler o cabeçalho; o que `reservar` levantar.
+            PIXELS_MAXIMOS_ENTRADA ou do `Image.MAX_IMAGE_PIXELS` do Pillow, razão de aspecto acima de 200, opções
+            inválidas ou exceção do Pillow ao ler o cabeçalho; o que `reservar` levantar.
     @llmdoc O JPEG com várias imagens (MPF) abre como `MPO` e vale como JPEG, com o quadro 0, que é a imagem principal
             (os demais são imagens auxiliares, como o mapa de profundidade); GIF, PNG (APNG) ou WebP com mais de um
             quadro é recusado, nunca reduzido em silêncio ao primeiro. A área passa primeiro pelo teto próprio
             (PIXELS_MAXIMOS_ENTRADA, 32 Mpx) e depois pelo do Pillow, se alguém o tiver baixado; nenhuma das duas
             recusas decodifica nada. Nas orientações EXIF `5..8`, largura e altura são trocadas para casar com
-            `ImageOps.exif_transpose` na decodificação. Os tokens são reservados por último, ainda antes de qualquer pixel.
+            `ImageOps.exif_transpose` na decodificação. Os tokens (já ajustados por `opcoes`) são reservados por último,
+            ainda antes de qualquer pixel.
     """
     from PIL import Image
 
@@ -659,7 +1007,7 @@ def _conferir_cabecalho(imagem, formatos: list[str], reservar: Callable[[int], N
     if Image.MAX_IMAGE_PIXELS is not None and largura * altura > Image.MAX_IMAGE_PIXELS:
         raise ErroImagem("image of %dx%d pixels is above the decoder limit of %d pixels; send a smaller image"
                          % (largura, altura, Image.MAX_IMAGE_PIXELS))
-    tokens = tokens_da_imagem(altura, largura, formato=formato_visao)
+    tokens = tokens_da_imagem(altura, largura, formato=formato_visao, opcoes=opcoes)
     if reservar is not None:
         reservar(tokens)
     return altura, largura
@@ -667,33 +1015,38 @@ def _conferir_cabecalho(imagem, formatos: list[str], reservar: Callable[[int], N
 
 def tamanho_pelo_cabecalho(dados: bytes, tipo_midia: str | None,
                            reservar: Callable[[int], None] | None,
-                           formato_visao: str = "qwen") -> tuple[int, int]:
+                           formato_visao: str = "qwen",
+                           opcoes: Mapping[str, Any] | None = None) -> tuple[int, int]:
     """Tamanho original da imagem pelo cabeçalho, com todas as conferências de `_conferir_cabecalho`, sem decodificar.
 
     @param dados bytes do arquivo de imagem.
     @param tipo_midia tipo MIME declarado (já conferido contra TIPOS_MIDIA), ou None.
     @param reservar orçamento de tokens do pedido, ou None.
-    @param formato_visao `"qwen"` (padrão) ou `"pixtral"`.
+    @param formato_visao `"qwen"` (padrão), `"pixtral"` ou `"vit_g14"`.
+    @param opcoes opções por item (`min_pixels`, `max_pixels`), ou None/vazio.
     @return tuple[int, int] (altura, largura) originais.
     @throws ErroImagem os de `_abrir_imagem` e `_conferir_cabecalho`; o que `reservar` levantar.
     @llmdoc Caminho da contagem de tokens (`imagem_de_bytes` com `so_cabecalho`): o `count_tokens` recusa e conta como
             a geração, sem pagar a decodificação.
     """
+    validar_opcoes_midia(opcoes, formato=formato_visao)
     imagem, formatos = _abrir_imagem(dados, tipo_midia)
     with imagem:
-        return _conferir_cabecalho(imagem, formatos, reservar, formato_visao=formato_visao)
+        return _conferir_cabecalho(imagem, formatos, reservar, formato_visao=formato_visao, opcoes=opcoes)
 
 
 def _decodificar_rgb(dados: bytes, tipo_midia: str | None,
                      reservar: Callable[[int], None] | None,
-                     formato_visao: str = "qwen") -> np.ndarray:
+                     formato_visao: str = "qwen",
+                     opcoes: Mapping[str, Any] | None = None) -> np.ndarray:
     """Abre a imagem só com o decodificador do formato aceito, confere o cabeçalho e devolve o RGB de 8 bits.
 
     @param dados bytes do arquivo de imagem.
     @param tipo_midia tipo MIME declarado (já conferido contra TIPOS_MIDIA), ou None.
     @param reservar função chamada com os tokens da imagem antes de decodificar os pixels (o orçamento do pedido,
            que levanta a recusa quando a soma passa do limite), ou None sem orçamento (prova e testes).
-    @param formato_visao `"qwen"` (padrão) ou `"pixtral"`.
+    @param formato_visao `"qwen"` (padrão), `"pixtral"` ou `"vit_g14"`.
+    @param opcoes opções por item (`min_pixels`, `max_pixels`), ou None/vazio.
     @return np.ndarray matriz H×W×3 uint8 do primeiro quadro, gravável.
     @throws ErroImagem os de `_abrir_imagem` e `_conferir_cabecalho`, ou qualquer exceção do Pillow na decodificação;
             o que `reservar` levantar; ImportError sem Pillow ou sem numpy.
@@ -707,7 +1060,7 @@ def _decodificar_rgb(dados: bytes, tipo_midia: str | None,
 
     imagem, formatos = _abrir_imagem(dados, tipo_midia)
     with imagem:
-        _conferir_cabecalho(imagem, formatos, reservar, formato_visao=formato_visao)
+        _conferir_cabecalho(imagem, formatos, reservar, formato_visao=formato_visao, opcoes=opcoes)
         orientacao = _orientacao_exif(imagem)
         try:
             imagem.load()
@@ -959,7 +1312,8 @@ def limpar_cache_imagens() -> None:
 
 
 def imagem_de_bytes(dados: bytes, tipo_midia: str | None, reservar: Callable[[int], None] | None,
-                    so_cabecalho: bool = False, formato: str = "qwen") -> ImagemPreparada:
+                    so_cabecalho: bool = False, formato: str = "qwen",
+                    opcoes: Mapping[str, Any] | None = None) -> ImagemPreparada:
     """Decodifica, converte em RGB, redimensiona e prepara uma imagem (ou só lê o tamanho, para a contagem).
 
     @param dados bytes do arquivo de imagem.
@@ -971,31 +1325,39 @@ def imagem_de_bytes(dados: bytes, tipo_midia: str | None, reservar: Callable[[in
     @param formato `"qwen"` (padrão, fator 32 / `redimensionamento_inteligente`), `"pixtral"` (fator 28 /
            `redimensionamento_pixtral`) ou `"vit_g14"` (fator 28 / `redimensionamento_vitg14`); os dois últimos
            redimensionam diretamente do original em uma única reamostragem.
+    @param opcoes opções por item de `Media.options` (`min_pixels`, `max_pixels`), ou None/vazio para os padrões.
     @return ImagemPreparada pronta para o prompt (ou só para contar os tokens dele).
-    @throws ErroImagem tipo declarado fora de TIPOS_MIDIA, formato desconhecido e os de `_decodificar_rgb`; o que
-            `reservar` levantar (InvalidRequest do motor); ImportError sem Pillow ou sem numpy.
+    @throws ErroImagem tipo declarado fora de TIPOS_MIDIA, formato desconhecido, opções inválidas e os de
+            `_decodificar_rgb`; o que `reservar` levantar (InvalidRequest do motor); ImportError sem Pillow ou sem numpy.
     @llmdoc Com orientação EXIF (`ImageOps.exif_transpose`), fundo branco na transparência e reamostragem bicúbica em NumPy puro (`reamostrar_bicubico`, ou
             `reamostrar_bicubico_opencv` no formato `"pixtral"`). No formato `"pixtral"`, redimensiona diretamente do RGB original para múltiplo de 28 sem passar pelo
             redimensionamento Qwen (evita dupla reamostragem e garante contagem de orçamento coerente). Mantém um
             cache LRU+TTL limitado (`_CACHE_VISAO`, 5 min / 16 itens / 128 MiB) indexado por
-            `(formato, tipo_midia, len, blake2b)` para evitar refazer decode + bicúbico quando o cliente reenvia a
-            mesma imagem em turnos sucessivos; mesmo no hit, confere `Image.MAX_IMAGE_PIXELS` e executa `reservar`.
+            `(formato, tipo_midia, limites_opcoes, len, blake2b)` para evitar refazer decode + bicúbico quando o cliente
+            reenvia a mesma imagem com os mesmos limites em turnos sucessivos; mesmo no hit, confere
+            `Image.MAX_IMAGE_PIXELS` e executa `reservar`.
     """
     if tipo_midia is not None and tipo_midia not in TIPOS_MIDIA:
         raise ErroImagem("unsupported media type %r; use %s" % (tipo_midia, ", ".join(TIPOS_MIDIA)))
-    if formato not in ("qwen", "pixtral", "vit_g14"):
+    if formato not in FORMATOS_VISAO:
         raise ErroImagem("unsupported vision format %r" % formato)
+    limites_opcoes = validar_opcoes_midia(opcoes, formato=formato)
+    limites_guardados = limites_opcoes if any(limites_opcoes) else None
     if so_cabecalho:
-        altura, largura = tamanho_pelo_cabecalho(dados, tipo_midia, reservar, formato_visao=formato)
+        altura, largura = tamanho_pelo_cabecalho(
+            dados, tipo_midia, reservar, formato_visao=formato, opcoes=opcoes
+        )
         if formato in ("pixtral", "vit_g14"):
             redimensionar = redimensionamento_pixtral if formato == "pixtral" else redimensionamento_vitg14
-            altura_nova, largura_nova = redimensionar(altura, largura)
+            altura_nova, largura_nova = redimensionar(altura, largura, opcoes=opcoes)
             grade = (1, altura_nova // PIXTRAL_PATCH, largura_nova // PIXTRAL_PATCH)
-            return ImagemPreparada(None, grade, b"", altura, largura, formato=formato)
-        altura_nova, largura_nova = redimensionamento_inteligente(altura, largura)
+            return ImagemPreparada(
+                None, grade, b"", altura, largura, formato=formato, opcoes_pixels=limites_guardados
+            )
+        altura_nova, largura_nova = redimensionamento_inteligente(altura, largura, opcoes=opcoes)
         grade = (1, altura_nova // TAMANHO_PATCH, largura_nova // TAMANHO_PATCH)
-        return ImagemPreparada(None, grade, b"", altura, largura)
-    chave_cache = (formato, tipo_midia, len(dados), hashlib.blake2b(dados, digest_size=16).digest())
+        return ImagemPreparada(None, grade, b"", altura, largura, opcoes_pixels=limites_guardados)
+    chave_cache = (formato, tipo_midia, limites_opcoes, len(dados), hashlib.blake2b(dados, digest_size=16).digest())
     imagem_cache = buscar_preparado(chave_cache)
     if imagem_cache is not None:
         from PIL import Image
@@ -1008,23 +1370,23 @@ def imagem_de_bytes(dados: bytes, tipo_midia: str | None, reservar: Callable[[in
         if reservar is not None:
             reservar(imagem_cache.tokens)
         return imagem_cache
-    rgb = _decodificar_rgb(dados, tipo_midia, reservar, formato_visao=formato)
+    rgb = _decodificar_rgb(dados, tipo_midia, reservar, formato_visao=formato, opcoes=opcoes)
     altura, largura = rgb.shape[:2]
     if formato == "pixtral":
-        altura_nova, largura_nova = redimensionamento_pixtral(altura, largura)
+        altura_nova, largura_nova = redimensionamento_pixtral(altura, largura, opcoes=opcoes)
         if (altura_nova, largura_nova) != (altura, largura):
             rgb = reamostrar_bicubico_opencv(rgb, altura_nova, largura_nova)
-        preparada = preparar_rgb_pixtral(rgb, altura, largura)
+        preparada = preparar_rgb_pixtral(rgb, altura, largura, opcoes_pixels=limites_guardados)
     elif formato == "vit_g14":
-        altura_nova, largura_nova = redimensionamento_vitg14(altura, largura)
+        altura_nova, largura_nova = redimensionamento_vitg14(altura, largura, opcoes=opcoes)
         if (altura_nova, largura_nova) != (altura, largura):
             rgb = reamostrar_bicubico(rgb, altura_nova, largura_nova)
-        preparada = preparar_rgb_vitg14(rgb, altura, largura)
+        preparada = preparar_rgb_vitg14(rgb, altura, largura, opcoes_pixels=limites_guardados)
     else:
-        altura_nova, largura_nova = redimensionamento_inteligente(altura, largura)
+        altura_nova, largura_nova = redimensionamento_inteligente(altura, largura, opcoes=opcoes)
         if (altura_nova, largura_nova) != (altura, largura):
             rgb = reamostrar_bicubico(rgb, altura_nova, largura_nova)
-        preparada = preparar_rgb(rgb, altura, largura)
+        preparada = preparar_rgb(rgb, altura, largura, opcoes_pixels=limites_guardados)
     guardar_preparado(chave_cache, preparada, (preparada,))
     return preparada
 
@@ -1416,14 +1778,16 @@ def _escapar(valor, escapes: dict[str, str]):
 
 
 def _marcar_imagens(mensagens: list[dict], marca: Callable[[int], str]) -> tuple[list[dict], list[ImagemPreparada]]:
-    """Troca cada item `image` do conteúdo por um texto marcador seguido do item `image` sem o objeto.
+    """Troca cada item `image` do conteúdo pelo item `image` sem o objeto seguido de um texto marcador.
 
     @param mensagens mensagens do template (`content` texto ou lista de itens `text`/`image`).
     @param marca função do índice da imagem → texto marcador.
     @return tuple (mensagens novas, imagens na ordem dos marcadores).
     @throws ValueError item `image` sem `ImagemPreparada` em `imagem`.
-    @llmdoc O marcador fica colado ao trio que o template emite para o item, então a imagem de cada trio se acha
-            pelo marcador, qualquer que seja a ordem em que o template renderiza as mensagens.
+    @llmdoc O marcador vai imediatamente após `{"type": "image"}`, colado a `<|vision_end|>` do trio emitido pelo
+            template: assim um prefixo emitido antes de `<|vision_start|>` (como `Picture 1: ` quando
+            `add_vision_id=True` no `Qwen3.8-Flash-Next`) permanece íntegro no trecho de texto que antecede a imagem,
+            qualquer que seja a ordem em que o template renderize as mensagens.
     """
     imagens: list[ImagemPreparada] = []
     saida = []
@@ -1438,8 +1802,8 @@ def _marcar_imagens(mensagens: list[dict], marca: Callable[[int], str]) -> tuple
                 imagem = item.get("imagem")
                 if not isinstance(imagem, ImagemPreparada):
                     raise ValueError("image item without ImagemPreparada")
-                itens.append({"type": "text", "text": marca(len(imagens))})
                 itens.append({"type": "image"})
+                itens.append({"type": "text", "text": marca(len(imagens))})
                 imagens.append(imagem)
             else:
                 itens.append(item)
@@ -1467,12 +1831,14 @@ def montar_ids_prompt(mensagens: list[dict], renderizar: Callable[[list[dict], l
     @llmdoc Sem imagens e sem token de visão escrito em lugar nenhum, o caminho é o de sempre (`codificar` do texto
             inteiro): os IDs do texto puro não mudam. Senão: um código aleatório de 128 bits por chamada; cada token de
             visão escrito pelo cliente vira um código de escape alfanumérico antes do template, e cada imagem ganha um
-            marcador antes do item dela. O texto renderizado é cortado em cada marcador seguido do trio
-            `<|vision_start|><|image_pad|><|vision_end|>`; em cada trecho os escapes voltam ao texto original e o
-            trecho é tokenizado pelo `codificar_texto_comum` (os tokens de visão escritos viram texto, os demais tokens
-            adicionados continuam reconhecidos). Cortar no trio dá os mesmos IDs que tokenizar o texto inteiro, porque
-            o tokenizador já separa o texto em cada token adicionado antes da BPE. Entre os trechos entra
-            `<|vision_start|>` + tokens × `<|image_pad|>` + `<|vision_end|>`, a expansão do processador oficial.
+            marcador logo depois do item dela. O texto renderizado é cortado em cada trio
+            `<|vision_start|><|image_pad|><|vision_end|>` seguido do seu marcador (preservando no trecho anterior
+            qualquer prefixo `Picture <N>: ` emitido por `add_vision_id=True`); em cada trecho os escapes voltam ao
+            texto original e o trecho é tokenizado pelo `codificar_texto_comum` (os tokens de visão escritos viram
+            texto, os demais tokens adicionados continuam reconhecidos). Cortar no trio dá os mesmos IDs que tokenizar
+            o texto inteiro, porque o tokenizador já separa o texto em cada token adicionado antes da BPE. Entre os
+            trechos entra `<|vision_start|>` + tokens × `<|image_pad|>` + `<|vision_end|>`, a expansão do processador
+            oficial.
     """
     tem_lista_conteudo = any(isinstance(m.get("content"), list) for m in mensagens)
     imagens_encontradas = _marcar_imagens(mensagens, lambda indice: "")[1] if tem_lista_conteudo else []
@@ -1482,7 +1848,7 @@ def montar_ids_prompt(mensagens: list[dict], renderizar: Callable[[list[dict], l
     escapes = {token: "%se%dz" % (nonce, indice) for indice, token in enumerate(TOKENS_ESPECIAIS_VISAO)}
     marcadas, imagens = _marcar_imagens(mensagens, lambda indice: "%si%dz" % (nonce, indice))
     texto = renderizar(_escapar(marcadas, escapes), _escapar(ferramentas, escapes)) + prefixo_resposta
-    cortes = re.split("%si(\\d+)z%s" % (nonce, re.escape(TRIO_IMAGEM)), texto)
+    cortes = re.split("%s%si(\\d+)z" % (re.escape(TRIO_IMAGEM), nonce), texto)
     trechos, ordem = cortes[0::2], [int(indice) for indice in cortes[1::2]]
     if sorted(ordem) != list(range(len(imagens))):
         raise ValueError("chat template emitted image placeholders %r for %d images" % (ordem, len(imagens)))

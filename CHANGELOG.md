@@ -2,6 +2,174 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
+## 3.0.0 (2027-01-01)
+
+Unified Host Memory Mode (`2 GB <= UMA <= 4 GB`, target **`2 GB`** + **`90%`** WDDM / Linux `GTT` shared pool across all four models,
+reserving only `~1.6%` of RAM for static UMA and leaving `~105–108 GiB` of host RAM free on `128 GB` Windows 11 when idle), **`Muse Glimmer 1.5` (`30B` dense hybrid SWA/Global, Meta QAT `INT4` + `DFlash2 T = 16`)**
+in production on `48–128 GB` APUs, wide MemTile-resident **`K = 3,072` XDNA 2 NPU** contracts & Zen 5 **`AVX-512`** bridges, native
+multi-model co-residency in every `napkin serve`, **Lemonade Server** integration (`napkin lemonade` / `--lemonade`), read-only `--eco-mode` (`<= 40 W`, with opt-in `--apply-system-power` automatic OS profile switching & restoration), automatic Linux `FCLK = 2,000 MHz` pinning + `--no-npu` firmware safety guard, and full HTTP engine-contract parity (`thinking_history`, official
+`sampling_defaults`, `chat_logprobs`, `add_vision_id`, and per-media pixel options).
+
+### Before you update
+
+- **Unified Host Memory Mode (`UMA = 2 GB`), Windows 11 HAGS disabled (`HwSchMode = 1`), and `llm-http-server >= 1.5.0` are now required at startup:** stop `napkin serve` and
+  `napkin resident --stop`, run `git pull` (or `napkin update`), and run the installer (`.\installer\install.ps1` on Windows 11 — which
+  also sets `HwSchMode = 1` under `GraphicsDrivers` — or `./installer/install.sh --configure-unified-memory` — without leading `sudo`, so
+  `.venv` stays owned by your user while the script prompts `sudo` only for `/etc/modprobe.d`, `/etc/security/limits.d`, and
+  `/etc/udev/rules.d/99-napkin-fclk.rules` — plus BIOS `UMA Frame Buffer Size = 2 GB` on native Linux) followed by **one system reboot**
+  so `2 GB <= UMA <= 4 GB`, `HwSchMode = 1`, the `90%` WDDM / `amdgpu` `GTT` commit limit, and `llm-http-server >= 1.5.0` take effect. Then run `napkin update` (or `napkin pull <model-id>` for each model you already have installed; note that `napkin pull all` downloads and updates every catalog model compatible with your machine's memory).
+- **`--eco-mode` is read-only by default (opt-in OS switch via `--apply-system-power`):** without `--apply-system-power`, NAPKIN never
+  modifies G-Helper `config.json`, Windows power plans, or Linux `power1_cap` (set your system power limit to `<= 40 W` first, or pass
+  `--eco-mode --apply-system-power` to switch your Windows 11 / Linux power profile automatically and restore the previous mode on unload).
+
+### Features & engine evolution
+
+- **Unified Host Memory Mode (`100%` Host pool, `2 GB <= UMA <= 4 GB` target `2 GB`, `90%` WDDM / Linux `GTT` commit limit & `SuperSlabPoolHostUnificado`):**
+  - Added `installer/windows-unified-memory.reg` (automatically imported by `installer/install.ps1` and `installer/install.ps1 -ConfigureMemoryOnly`),
+    automatic Windows AMD Variable Graphics Memory / UMA Carveout switching to `2 GB` via native `atiadlxx.dll`
+    (`ADL2_Adapter_GPUUMACarveoutX2_Set`, requiring no BIOS visit on VGM-capable APUs and falling back to BIOS `UMA = 2 GB` only if
+    unsupported), `installer/install.sh --configure-unified-memory`, and `napkin/memoria_unificada.py`: configures Windows 11
+    `GraphicsDrivers` (`HwSchMode = 1`, disabling Windows Hardware-Accelerated GPU Scheduling for concurrent RDNA 3.5 GPU + XDNA 2 NPU
+    command submission stability) and `GraphicsDrivers\MemoryManager` (`SystemPartitionCommitLimitPercentage = 90`,
+    `SystemPartitionCommitLimitPercentageMax = 90`, `SystemPartitionCpuOnlyMemory = 8192`, clearing `PinnedBackingStoreLimit`) and Linux
+    `amdgpu` `gttsize` / `ttm` `pages_limit` (`90%` of RAM) + `memlock unlimited` with `UMA = 2 GB` (comfortably housing `4 MiB/GiB`
+    non-evictable GPUVM page tables in dedicated `Segment 0` while reserving only `~1.6%` of RAM for static UMA and leaving `~105–108 GiB` of host RAM free on `128 GB` Windows 11 when idle).
+  - `napkin resident`, `napkin serve`, and `napkin doctor` enforce Unified Host Memory Mode (and Windows 11 `HwSchMode = 1` HAGS
+    disabled) at startup, rejecting missing registry/GTT limits, `HwSchMode != 1`, `UMA < 2 GB` or `UMA > 4 GB` carveouts, and pending
+    Windows reboots after registry import.
+  - Added `kernels/host_win/pool_host_unificado.h` across all four engines: `512 MiB` `SuperSlabPoolHostUnificado` slabs aligned to `2 MiB`
+    huge-page boundaries in `Segment 3`, deterministic `Segment 0` pre-reservation (`<= 64 MiB` WDDM local-heap chunks) for hot per-token
+    norms, routers, `Int8-6b-Patch` projections, MTP dense layers, and small KV/attention banks, zero-pin NPU `B` weight formatting via
+    `RegistroEfemeroCoarseNPU` (`0 B` permanently committed in `DXCore` / `Segment 0`), and automatic post-weights free-RAM step-down for
+    XRT NPU buffer rings across all four engines (`0 B/lane` scratch and `0` VGPR spills across every Windows COFF and Linux ELF
+    embedded kernel instance).
+
+- **Unified `B = 4` concurrent multi-slot speculative execution & `bloco_lote` batched short prefill (`Muse Glimmer 1.5` & `Mistral 5 Nano`):**
+  - **`Muse Glimmer 1.5`:** replaced per-slot serial `mtp_lote` loops with a single unified multi-slot speculative pass
+    (`executar_passo_conjunto_sublote_`, `M_total <= 64` across `B = 2..4` slots, reading the `13.67 GB` QAT `INT4` target weights,
+    `DFlash2`, and `lm_head` `1.0×` per batch step with a single CPU-GPU sync and batch-aware `T = 8 / T = 16` roofline selection),
+    expanded the `Segment 0` hot decode arena to `M <= 64` (`13.9 MiB`), added register-`B` `permlanex16` QAT `INT4w × INT8a` WMMA kernels
+    for `BM ∈ {32, 64}` (`0 B` `lds_b`) and single-pass `M <= 64` WMMA `lm_head` argmax/Top-16, and added `bloco_lote` coalesced short
+    prefill (`executar_prefill_lote_curto`, `2 <= K <= 4`, `0 ULP`).
+  - **`Mistral 5 Nano`:** expanded multi-slot verification capacity from `LINHAS = 4` to `LINHAS = 16` over a single shared step arena
+    (`ArenaPassoMistral5HIP`, unlocking `MTP depth = 1..3` and `Prompt Lookup` across all `4` concurrent slots), extended
+    `moe_latente_w1_m5<4>` (`16` waves/SIMD, `5`-word ballot deduplication up to `160` `(token, slot)` pairs) and
+    `moe_latente_w2_esparso_m5<true>` (`10` waves/SIMD) plus L2-cached `GEMV <4, true>` (`0 ULP` across `2 <= M <= 16`), and calibrated
+    batch-aware `EscolhaProfundidadeMTP` cost curves with synchronized `M = 2` probing.
+  - **Batch scheduler (`condutor_lote.py`) & Pure code benchmark methodology:** enabled reactive burst coalescing of concurrent short
+    prefills (`<= 512` tokens) before the first `mtp_lote` step, aligned `Mistral 5 Nano` chunked prefill slicing to `2,048` tokens, and
+    updated the short `Code` decode benchmark workload (**Pure code**) to natural algorithmic code generation without meta-instructions
+    requesting or forbidding documentation.
+
+- **Muse Glimmer 1.5 (`muse-glimmer-1.5`, `30B` dense hybrid SWA/Global) enabled in production:**
+  - Tri-arch RDNA 3.5 fatbin (`gfx1150`, `gfx1151`, `gfx1152`, `48–128 GB` APUs, `0 B/lane` scratch and `0` VGPR spills) + full-layer
+    zero-drain XDNA 2 NPU E3 co-processing using `7` universal MemTile-resident `_lr_urtp` contracts (`K = 3,072` with `N = 16,384 / 8,192 / 4,096`
+    cutting ERT dispatches from `21` to `8` runs/layer in Normal & `--fast`, plus `K = 2,048 / 512` and `100%` `o_proj` offload in `< 40 W`
+    `--eco-mode` over a single universal 8-column `.xclbin`), single-pass fused `RMSNorm + QAT INT8` / `SwiGLU + QAT INT8` / attention-gate
+    quantization, `GQA 16:1` WMMA prefill/verify attention, and direct `Top-16` WMMA QAT `lm_head` selection over raw logits (`z_raw`, `0 ULP`)
+    for the `DFlash2` drafter.
+  - Native `1,048,576` (`1M`) context (`6.50 KiB/token` FP8 KV across the 13 Global NoPE layers + fixed `156 MiB` BF16 ring across the 39 Local
+    SWA-2048 layers), 50-layer `ViT-G/14` WMMA vision (`4,096` image tokens), official 5-layer `DFlash2 T = 16` drafter, pure-Python `202,048`-token
+    BPE + ATEM tool-call tokenizer (`tokenizer_glimmer15.py`), and direct download of Meta's official quantization-aware-trained `INT4` checkpoint
+    (`meta-models/Muse-Glimmer-1.5-30B-INT4` + `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`, `18 GB` total on disk, zero conversion).
+
+- **Wide `K = 3,072` XDNA 2 NPU contracts, GPU→NPU desaturation & Zen 5 `AVX-512` bridges on Qwen & Mistral 5 Nano:**
+  - **`Qwen3.8-Flash-Next`:** unified the 36-layer GDN `out_proj` / QSA `o_proj` NPU contracts from `3 × K = 2,048` to `2 × K = 3,072`
+    (`densa_M2048_K3072_N3072_lr_urtp` and `N1024_lr_urtp`, `0 ULP`), cutting session startup time by `-29.0%` (`22.19 s -> 15.75 s`) and
+    reducing pinned session memory while preserving exact greedy output.
+  - **`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next`:** promoted `PonteSwiGLUCPUAVX2E3` to native 512-bit Zen 5 `AVX-512` (`2` rows/iteration +
+    `9 × _mm512_stream_si512` non-temporal stores with runtime CPUID+XGETBV detection and automatic AVX2 fallback, `0 ULP`), added
+    asynchronous Layer-0 Engram pre-warming in `M8B`, and added per-wave WDDM stream flushing (`enviar_fluxo_sem_espera`).
+  - **`Mistral 5 Nano`:** expanded XDNA 2 NPU offload over its universal `K = 3,072` `.xclbin` across all 44 physical blocks — `100%` of
+    `GDP_MOE w_in_proj` (`18,432` channels), `100%` of `MoE shared_w1` + `MoE shared_w2` via a 4-thread Zen 5 `AVX-512` `SqReLU` bridge
+    (`PonteSqReLUCPUAVX512M5E3`, `0 ULP` BF16, zero GPU bridge launches), `100%` of `DSA wq` (`4,096` channels) and `DSA wo`, `8,192 / 9,216`
+    channels of `GDP_PURO w_in_proj`, and `50%` of `DENSA_PURA w1` + `1,024` channels of `DENSA_PURA w2` (`4 × K = 3,072` FP32 accumulation =
+    `0 ULP`) — alongside bank-conflict-free WMMA `moe_latente_w2_prefill_m5`, register-epilogue `2×4` WMMA `moe_latente_w1_wmma_m5`, and
+    calibrated MTP depth hysteresis (`0 ULP`).
+
+- **Fused LDS QSA prefill indexer (`δ = 0` up to `64k`, automatic 4-slice `WMMA BF16` above `64k`) & `--kv-cache fp8` paired sparse attention:**
+  - Replaced the global `M × G` DRAM score matrix in `selecao_QSA_ladrilhos.h` with tile-fused scoring + 3-team parallel LDS top-512 radix selection
+    and streaming 4-slice LDS candidate merging (`janela = 2,048` without sub-window slicing up to `1,048,576` tokens, `0` DRAM fallback, `0 B/lane` scratch).
+  - Adopted a hybrid precision policy framed around bounded perplexity: exact `FP32` VOPD scoring (`δ = 0`) up to `65,536` tokens
+    (`grupos_contrato <= 16,384`) and automatic 4-slice `WMMA BF16` scoring above `65,536` tokens (`+57.4%` prefill throughput at `700k` tokens:
+    `1,553 → 2,445 tok/s` instantaneous, `3,086 tok/s` at `256k`, and `318.8 s → 244.8 s` = `2,878 tok/s` cumulative `0 → 700k` at `93 W`,
+    `KL ≈ 0.0041–0.0046` nats, `100%` needle retrieval at `36k`, `64k`, and `700k`; strict `NAPKIN_QSA_INDEXER_WMMA=0|1` override).
+  - Extended `atender_QSA_par_prefill<true>` (`LINHAS = 2` ordered top-512 union) to `--kv-cache fp8` above `2,048` tokens on `Qwen4-35B-A3B`
+    and batched `Delta-E8M0` SMEM outlier loads in MoE decode (`mxfp4_delta_e8m0.h`).
+
+- **Lemonade Server integration (`napkin/lemonade.py`, `integrations/lemonade/`):**
+  - Added `napkin doctor --json`, `napkin lemonade status [--json]`, `napkin lemonade models-json [--output]`, and
+    `napkin lemonade install-user-models [--lemonade-cache]` (merging `user.NAPKIN-*` hybrid GPU+NPU entries into Lemonade's
+    `user_models.json` without overwriting existing user models).
+  - Added `napkin serve --lemonade`, `--auto-pull`, and `--stop-resident-on-exit` (clean `SIGTERM`/`SIGINT` teardown unloading only the
+    managed residents, propagating non-zero exit codes on teardown failure, preserving live residents across `napkin update`, and recording
+    `--lemonade` / `--auto-pull` / `--stop-resident-on-exit` in `napkin update` server state), plus upstream-ready C++ `NapkinServer`
+    connector files in `integrations/lemonade/`.
+
+- **Automatic Linux `FCLK = 2,000 MHz` forcing on defective firmware, GPU-only `--no-npu` mode (`--no-npu` / `--force-npu`), firmware guard (`ROCm/TheRock #8709`) & Windows CPU throttle diagnostics:**
+  - On native Linux (`gfx1151`), **only** when defective Strix Halo firmware is detected (`smc_fw_version < 10.100.8.0`, or DMI
+    `AGESA StrixHaloPI-FP11 <= 1.0.0.2` when `smc_fw_version` is unavailable; fixed `PMFW >= 10.100.8.0` skips `FCLK` pinning and prints no
+    warning), `napkin resident` and `napkin serve` (with the NPU active) print a prominent startup `WARNING` banner on `stderr`, atomically
+    record the previous DPM state in `dados/fclk-npu-linux.json` (with co-resident `(PID, FILETIME)` lease tracking, `boot_id` / PCI-slot
+    safety, and external-pin preservation), **force `FCLK = 2,000 MHz`** (`power_dpm_force_performance_level = manual` and top
+    `pp_dpm_fclk` index via direct `sysfs` write or automatic `sudo -n tee` / interactive `sudo tee` elevation), wait for the active `*`
+    clock marker to settle, refuse unsafe unpinned NPU startup rather than risking a whole-PC freeze or silently disabling the NPU if
+    elevation still fails, and restore the saved DPM state when the last NPU resident unloads.
+  - `installer/install.sh --configure-unified-memory` now configures `memlock unlimited` for both `*` and `root`, installs
+    `/etc/udev/rules.d/99-napkin-fclk.rules` so users in the `render` group can pin/restore `FCLK` without `sudo` (while dropping
+    privileges to `$SUDO_USER` for `.venv` and ROCm wheels if invoked via `sudo`, and locating `~SUDO_USER/.local/share/napkin` ROCm
+    wheels when `napkin` runs under `sudo`), matches the integrated RDNA 3.5 APU PCI address via KFD topology so discrete AMD GPUs do
+    not skew `amdgpu.gttsize`, computes `amdgpu.gttsize` / `ttm.pages_limit` identically to `napkin doctor`, and handles pre-reboot
+    `napkin doctor` validation cleanly.
+  - Added 100% GPU execution (`--no-npu`, `sem_npu=1` / `prefill_NPU=nao`) across all four engines, completely skipping XRT / `amdxdna`
+    initialization, plus boot-time and `napkin doctor` SMBIOS firmware inspection (`napkin/seguranca_npu.py`) for affected Windows Strix
+    Halo BIOS (`AGESA StrixHaloPI-FP11 <= 1.0.0.2`, `--force-npu` overrides).
+  - `napkin doctor` on Windows now inspects active power-plan `PROCTHROTTLEMIN`, `PROCTHROTTLEMAX`, and `PROCFREQMAX` (warning with exact
+    `powercfg` commands when `100%/100%` High Performance minimum CPU state wastes APU package watts on idle Zen 5 cores) and matches OEM
+    RDNA 3.5 / XDNA 2 devices by PCI ID.
+
+- **Read-only `--eco-mode` (`<= 40 W` verification) & opt-in `--apply-system-power` automatic OS switching:**
+  - By default, `--eco-mode` in `napkin/energia.py` never edits G-Helper `config.json`, never restarts `GHelper.exe`, and never writes
+    `power1_cap`, verifying in read-only mode at startup that the active power limit is `<= 40 W` (or that the OS is in `Best power
+    efficiency` / `Power saver` / `low-power` mode) and cancelling startup if `> 40 W`.
+  - Added `--apply-system-power` (valid only with `--eco-mode` on `napkin resident` and `napkin serve`): atomically records the host's
+    previous power mode in `dados/energia-eco-sistema.json`, switches any Windows 11 PC (via native `powrprof.dll` `Best power efficiency`
+    overlay / `Power saver` scheme without needing G-Helper or Administrator rights) or any Linux machine (via `powerprofilesctl`,
+    `/sys/firmware/acpi/platform_profile`, and writable `amdgpu` `power1_cap`) to power-saving mode, and restores the previous OS power
+    profile when the last `--eco-mode` resident unloads.
+
+- **Several models in every `napkin serve` (`--auto-load-lru` removed) & full HTTP engine-contract parity:**
+  - The dashboard and the chat load a model next to the loaded ones, replace one, change its slots and context, or unload it (`POST /api/model/load`
+    and `POST /api/model/unload`), without restarting the server; `GET /v1/models` lists only loaded models, and requests naming an unloaded
+    catalog model return HTTP 404.
+  - Enabled multi-turn reasoning preservation (`thinking_history=True` + chronological `thinking -> reasoning_content` mapping in
+    `mensagens_chatml`, respecting `preserve_thinking=False` and `thinking_budget=0`), aligned `sampling_defaults` to official model
+    `generation_config.json` files (`Qwen 1.0/0.95/20`, `Glimmer 1.0/0.95/64`, `Mistral 1.0/1.0`) with deterministic greedy collapse at
+    `top_p = 0`, added `chat_logprobs` (`texto_token`) across Qwen and Glimmer 1.5, neutralized literal `<|im_end|>` and added-token strings
+    in user/tool data (`_ProtecaoTokensEspeciais`), fixed `add_vision_id` placement on `Qwen3.8-Flash-Next`, added per-item `min_pixels` /
+    `max_pixels` (`Media.options`) across images and scanned PDFs, and fixed `napkin update` on Windows when old server PIDs were recycled
+    by system services.
+
+### Measured `3.0.0` performance (`UMA = 2 GB` Unified Host Memory Mode, HTTP server)
+
+**Native Linux** (`Ubuntu 24.04.5 LTS`, kernel `7.4`, ROCm `10.3`, `amdxdna` fw `1.1.2.65`, `FCLK = 2,000 MHz`, `93 W` & `36 W` Eco, `tok/s`):
+
+| Native Linux (`Normal` / **`--fast`**) | Qwen3.8-Flash-Next | Qwen4-35B-A3B (`v2`) | Mistral 5 Nano | Muse Glimmer 1.5 |
+| :--- | :---: | :---: | :---: | :---: |
+| **Prefill Hot `8k / 32k` (`93 W`)** | **`2,259 / 2,205`** · `2,212 / 1,972` | **`4,568`** `/ 4,365` · `4,553 /` **`4,371`** | `2,658 / 2,615` · **`2,703 / 2,635`** | `748 / 685` · **`748 / 686`** |
+| **`B = 1` Decode JSON / Code (`93 W`)** | `105.9 / 73.8` · **`116.6 / 87.0`** | `169.5 / 156.6` · **`180.1 / 171.7`** | `107.8 / 83.7` · **`137.1 / 106.5`** | `105.0 / 45.4` · **`105.3 / 45.5`** |
+| **`B = 4` Total 4×JSON / 4×Code (`93 W`)** | `153.4 / 123.4` · **`182.6 / 140.3`** | `338.8 / 304.1` · **`359.4 / 314.6`** | `134.8 / 129.8` · **`168.2 / 165.9`** | `92.0 / 42.3` · **`92.1 / 42.3`** |
+| **Eco `36 W` (`8k` Prefill / `B=1` Code, `--fast`)** | `969` / `63.2` (`54 °C`) | **`2,000` / `137.6`** (`53 °C`) | `1,403` / `73.8` (`54 °C`) | `315` / `30.2` (`55 °C`) |
+
+**Windows 11** (`ROCm 10.3`, XRT `32.0.20102.4480`, `HwSchMode = 1` HAGS disabled, `93 W`, single pass per point, `tok/s`; **Pure code** uses natural algorithmic code generation without requesting or forbidding documentation):
+
+| Windows 11 (`Normal` / **`--fast`**) | Qwen3.8-Flash-Next | Qwen4-35B-A3B (`v2`) | Mistral 5 Nano | Muse Glimmer 1.5 |
+| :--- | :---: | :---: | :---: | :---: |
+| **Prefill Hot `8k / 32k` (`93 W`)** | **`1,892`** `/ 1,821` · `1,884 /` **`1,856`** | `4,151 / 4,043` · **`4,296 / 4,099`** | `2,508 /` **`2,468`** · **`2,516`** `/ 2,438` | `736 / 662` · **`740 / 666`** |
+| **`B = 1` Decode JSON / Pure code (`93 W`)** | `97.0 / 90.5` · **`113.5 / 104.9`** | `165.7 /` **`179.8`** · **`168.5`** `/ 173.7` | `96.6 / 97.4` · **`119.2 / 122.8`** | **`108.9`** `/ 58.9` · `108.8 /` **`59.6`** |
+| **`B = 4` Total 4×JSON / 4×Pure code (`93 W`)** | `124.6 / 148.5` · **`170.1 / 193.9`** | `299.5 / 330.8` · **`329.9 / 375.4`** | `182.2 / 182.1` · **`221.5 / 221.2`** | `176.7 /` **`126.4`** · `176.7 / 124.6` |
+| **`B = 4` Total Mixed / 4×Prose (`93 W`)** | `92.5 / 76.1` · **`110.3 / 97.8`** | **`225.6`** `/ 180.5` · `212.4 /` **`194.6`** | `124.1 / 112.3` · **`139.0 / 151.0`** | **`62.1 / 62.1`** · `61.8 / 62.0` |
+
 ## 2.10.0 (2026-12-30)
 
 Multi-arch RDNA 3.5 + XDNA 2 APU support (`gfx1150` Strix Point, `gfx1151` Strix Halo, `gfx1152` Krackan Point, `48–128 GB`),
@@ -142,7 +310,7 @@ to convert fine-tunes, merges and LoRAs of the three models. The three engine pa
 ### Before you update
 
 - **Stop the resident, then run `git pull`, the installer and `napkin pull all`, and load the weights again.** The installer adds one
-  Python package, `gguf`. The weights are not downloaded again. See [Updating](README.md#updating).
+  Python package, `gguf`. The weights are not downloaded again. See [Install](README.md#install).
 - **Every model requires the XDNA 2 NPU**, including imported variants. Windows needs the AMD NPU driver (tested with `32.0.20102.4480`).
   Native Linux needs kernel `7.0+`, `amdxdna`, access to `/dev/accel/accel0`, IOMMU enabled, and **NPU firmware `1.1.2.65` or later**
   ([installation steps](docs/GUIDE.md#npu-firmware-on-linux)). Run `napkin doctor` before loading a model. There is no GPU-only mode.
@@ -276,7 +444,7 @@ speed.
 
 - **Stop the resident, then run `git pull`, the installer and `napkin pull all`, and load the weights again.** Qwen4-35B-A3B
   has a new order of the expert weights in GPU memory, and the new engine refuses weights loaded by an older resident. The
-  weights are not downloaded again. See [Updating](README.md#updating).
+  weights are not downloaded again. See [Install](README.md#install).
 
 ### Speed
 
@@ -339,7 +507,7 @@ engine packages are new: `engine-mistral-5-nano-v8`, `engine-qwen4-35b-a3b-v7` a
 
 - **Stop the resident, run the installer after `git pull`, then `napkin pull all`, and load the weights again.** This version
   needs `llm-http-server` 1.3.0, which the installer adds. On the Qwen models the weights have a new layout in GPU memory,
-  and the new engine refuses weights loaded by the 2.5.0 resident with an error. See [Updating](README.md#updating).
+  and the new engine refuses weights loaded by the 2.5.0 resident with an error. See [Install](README.md#install).
 - `napkin serve --model` writes the engine configuration again. A configuration file that you keep by hand needs the new
   template of `models/engines/`, which has fewer keys.
 
@@ -418,7 +586,7 @@ Qwen models now fail with a clear error on logits that are not finite. All three
 
 - **Run `napkin pull all` after `git pull`**, with the resident stopped. The server and the Mistral 5 Nano engine changed
   together: do not keep the 2.4.0 engine with this version. If you compile the engine yourself, run `napkin build`
-  again. See [Updating](README.md#updating).
+  again. See [Install](README.md#install).
 - Coming from 2.4.0, there are no new Python packages and no new ROCm.
 
 ### Mistral 5 Nano
@@ -460,7 +628,7 @@ ROCm 10.3 installed once per user. All three engine packages are new: `engine-qw
 ### Before you update
 
 - **Run the installer again after `git pull`, then `napkin pull all`.** This version needs `llm-http-server` 1.2.0 and,
-  on Windows, ROCm 10.3, which the installer adds. See [Updating](README.md#updating).
+  on Windows, ROCm 10.3, which the installer adds. See [Install](README.md#install).
 
 ### ROCm and builds
 
@@ -521,7 +689,7 @@ The HTTP server, the dashboard and the web chat now come from the `llm-http-serv
 #### Before you update
 
 - **Run the installer again after `git pull`.** It adds the new package to `.venv`; without it, `napkin serve` stops and
-  says what to run. See [Updating](README.md#updating).
+  says what to run. See [Install](README.md#install).
 - **Network access now needs a token.** If you start the server with `--host 0.0.0.0`, or any address outside
   `127.0.0.1`, it is refused until you also pass `--allow-external`, `--allowed-hosts` with the names or addresses the
   clients use, and a token in `--token-file` or `NAPKIN_API_TOKEN`. On an isolated machine, `--allow-no-token` replaces

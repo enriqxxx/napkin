@@ -818,26 +818,61 @@ inline uint32_t qsa_blocos_pontuacao_atual_m16() {
 typedef float oito_f32_m16 __attribute__((ext_vector_type(8)));
 
 /**
- * Pede por `s_load` as 8 posições seguidas de IQ de cada cabeça que casam com um pedaço da chave.
+ * Lê um bloco uniforme de 8 floats do IQ F32 `[NT][4][128]` de uma única cabeça `h` via cache escalar `s_load` (`address_space(4)`).
  *
- * @param iq IQ F32 [NT][4][128] em memória global, igual para o grupo todo
- * @param pedaco pedaço contado ao longo das linhas (linha · 16 + c)
- * @param q destino em registradores escalares
- * @return void
- * @llmdoc O endereço passa por um `asm` opaco a cada pedido: sem isso o compilador iça todas as leituras para fora do laço
- *   de grupos e derrama os escalares.
+ * @param iq ponteiro base F32 `[NT][CAB_IDX][DIM_IDX]` em memória global uniforme entre todas as lanes
+ * @param t índice do token local (`0 .. NT - 1`)
+ * @param h índice da cabeça do indexador QSA (`0 .. CAB_IDX - 1`)
+ * @param c índice do pedaço de 8 colunas (`0 .. DIM_IDX / 8 - 1`)
+ * @param dep_prod acumulador FMA do pedaço anterior, ancorando a dependência SSA sem emitir instrução extra
+ * @param dep_par acumulador do par de cabeças anterior na mesma fatia `c`, impedindo sobreposição de `32` SGPRs simultâneos
+ * @return oito_f32_m16 vetor uniforme de 8 floats em SGPRs
+ * @llmdoc Carregar estritamente um par de cabeças por vez (`16` SGPRs vivos em vez de `32..280`) elimina `100%` dos spills
+ *   de SGPR (`v_writelane_b32`/`v_readlane_b32`) em `qsa_pontuar_adaptativo_b1`, `qsa_pontuar_lote_m16` (inclusive `NT = 1`)
+ *   e `draft_qsa_pontuar_lote_m16` nas três ISAs (`gfx1150`/`1151`/`1152`), mantendo `iq` quente na `K$` escalar e `0 ULP`.
  */
-__device__ __forceinline__ void qsa_pedir_iq_m16(const float* iq, int pedaco, oito_f32_m16 (&q)[f3_qsahc::CAB_IDX]) {
-    constexpr int PEDACOS = f3_qsahc::DIM_IDX / 8;
-    const float* base = iq + (pedaco / PEDACOS) * (f3_qsahc::CAB_IDX * f3_qsahc::DIM_IDX) + (pedaco % PEDACOS) * 8;
-    asm volatile("" : "+s"(base));
-    const auto* p = (const __attribute__((address_space(4))) oito_f32_m16*)(uintptr_t)base;
-#pragma unroll
-    for (int h = 0; h < f3_qsahc::CAB_IDX; ++h) q[h] = p[h * PEDACOS];
+__device__ __forceinline__ oito_f32_m16 qsa_pedir_iq_cabeca_m16(const float* iq, int t, int h, int c,
+                                                                float& dep_prod, float dep_par = 0.0f) {
+    const float* iq_t = iq + t * (f3_qsahc::CAB_IDX * f3_qsahc::DIM_IDX);
+    asm volatile("" : "+s"(iq_t), "+v"(dep_prod) : "v"(dep_par));
+    const auto* p = (const __attribute__((address_space(4))) oito_f32_m16*)(
+        uintptr_t)(iq_t + h * f3_qsahc::DIM_IDX + c * 8);
+    return *p;
 }
 
 /**
- * Escores do indexador QSA de um grupo de tokens para NT linhas de IQ, com a chave comprimida inteira em voo.
+ * Acumula os 8 elementos de um pedaço `c` da chave QSA sobre os 4 acumuladores de cabeça de um token `t` (`0 ULP`, `0` spill).
+ *
+ * @param iq ponteiro base F32 `[NT][CAB_IDX][DIM_IDX]`
+ * @param t índice do token local (`0 .. NT - 1`)
+ * @param c índice do pedaço de 8 colunas (`0 .. 15`)
+ * @param chave_c vetor `uint4` com 8 `bf16` da chave comprimida
+ * @param prod acumuladores F32 `[CAB_IDX]` atualizados in-place na mesma ordem FMA de referência
+ * @return void
+ * @llmdoc Serializa os dois pares `(0,1)` e `(2,3)` pela dependência SSA vazia `dep_par` e dobra o deslocamento de `h`/`c`
+ *   no imediato de `s_load_b256` (`2` SGPRs de endereço em vez de `128`), limitando o pico escalar a `16` SGPRs com `0` scratch.
+ */
+__device__ __forceinline__ void qsa_acumular_pedaco_grupo_m16(const float* iq, int t, int c, uint4 chave_c,
+                                                              float (&prod)[::megakernel::f3_qsahc::CAB_IDX]) {
+    namespace q3 = ::megakernel::f3_qsahc;
+    float k[8];
+    q3::bf16x8_para_f32(chave_c, k);
+#pragma unroll
+    for (int h = 0; h < q3::CAB_IDX; h += 2) {
+        const float dep0 = (h > 0) ? prod[h - 2] : 0.0f;
+        const float dep1 = (h > 0) ? prod[h - 1] : 0.0f;
+        const oito_f32_m16 q0 = qsa_pedir_iq_cabeca_m16(iq, t, h, c, prod[h], dep0);
+        const oito_f32_m16 q1 = qsa_pedir_iq_cabeca_m16(iq, t, h + 1, c, prod[h + 1], dep1);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            prod[h] = fmaf(q0[e], k[e], prod[h]);
+            prod[h + 1] = fmaf(q1[e], k[e], prod[h + 1]);
+        }
+    }
+}
+
+/**
+ * Escores do indexador QSA de um grupo de tokens para NT linhas de IQ, com a chave comprimida inteira em voo e `0` spill de SGPR.
  *
  * @tparam NT linhas de IQ
  * @tparam MARCADOR verdadeiro devolve -infinito quando a chave traz o par NaN que o rascunho grava em grupo incompleto
@@ -847,15 +882,17 @@ __device__ __forceinline__ void qsa_pedir_iq_m16(const float* iq, int pedaco, oi
  * @param g grupo da via
  * @param escore saída F32 por linha
  * @return void
- * @llmdoc Os 16 pedaços da chave são pedidos de uma vez: há no máximo um grupo por via até 40 mil tokens, e o tempo é o da
- *   corrente de idas à memória. O IQ é uniforme e vem por `s_load`, sem passar pela LDS. Mesmas FMAs, na mesma ordem
- *   (c = 0..15, e = 0..7 por cabeça), de f3_qsahc::calcular_escores_grupo_QSA.
+ * @llmdoc Os 16 pedaços da chave ficam inteiros em VGPRs (`#pragma unroll`, `0 B/lane` de scratch), enquanto `iq_t` usa
+ *   apenas um par SGPR com deslocamentos imediatos em `s_load_b256` (`0` SGPR spill tanto em `NT = 1` quanto em `NT = 4`).
+ *   Executa exatamente as mesmas FMAs na mesma ordem (`c = 0..15`, `e = 0..7` por cabeça `h = 0..3`) de
+ *   `f3_qsahc::calcular_escores_grupo_QSA` (`0 ULP`, `δ = 0`).
  */
 template <int NT, bool MARCADOR>
 __device__ __forceinline__ void qsa_escores_grupo_m16(const int* tabela, const uint16_t* cache_comp, const float* iq, int g,
                                                       float (&escore)[NT]) {
     namespace q3 = ::megakernel::f3_qsahc;
     constexpr int PEDACOS = q3::DIM_IDX / 8;
+    static_assert((q3::CAB_IDX % 2) == 0, "QSA indexer head count must be even for paired scalar loads");
     const int pagina = tabela[(g * q3::COMPRESSAO) / q3::PAGINA];
     const int desl = ((g * q3::COMPRESSAO) % q3::PAGINA) / q3::COMPRESSAO;
     const uint4* comprimida = reinterpret_cast<const uint4*>(
@@ -863,31 +900,22 @@ __device__ __forceinline__ void qsa_escores_grupo_m16(const int* tabela, const u
     uint4 chave[PEDACOS];
 #pragma unroll
     for (int c = 0; c < PEDACOS; ++c) chave[c] = comprimida[c];
-    oito_f32_m16 q_prox[q3::CAB_IDX];
-    qsa_pedir_iq_m16(iq, 0, q_prox);
     __builtin_amdgcn_sched_barrier(0);
 #pragma unroll 1
     for (int t = 0; t < NT; ++t) {
         float prod[q3::CAB_IDX] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (int c = 0; c < PEDACOS; ++c) {
-            oito_f32_m16 q[q3::CAB_IDX];
-#pragma unroll
-            for (int h = 0; h < q3::CAB_IDX; ++h) q[h] = q_prox[h];
-            const int seguinte = t * PEDACOS + c + 1;
-            qsa_pedir_iq_m16(iq, seguinte < NT * PEDACOS ? seguinte : 0, q_prox);
-            __builtin_amdgcn_sched_barrier(0);
-            float k[8];
-            q3::bf16x8_para_f32(chave[c], k);
-#pragma unroll
-            for (int h = 0; h < q3::CAB_IDX; ++h)
-#pragma unroll
-                for (int e = 0; e < 8; ++e) prod[h] = fmaf(q[h][e], k[e], prod[h]);
+            qsa_acumular_pedaco_grupo_m16(iq, t, c, chave[c], prod);
         }
         float soma = 0.0f;
 #pragma unroll
         for (int h = 0; h < q3::CAB_IDX; ++h) soma += fmaxf(prod[h], 0.0f);
-        escore[t] = (MARCADOR && chave[0].x == 0x7fc07fc0u) ? -INFINITY : soma;
+        const float val_esc = (MARCADOR && chave[0].x == 0x7fc07fc0u) ? -INFINITY : soma;
+#pragma unroll
+        for (int ti = 0; ti < NT; ++ti) {
+            if (ti == t) escore[ti] = val_esc;
+        }
     }
 }
 

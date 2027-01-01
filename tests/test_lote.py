@@ -37,12 +37,15 @@ from pathlib import Path
 
 from apoio_servidor import montar_servidor
 from napkin.server.motor import criar_motor
-from napkin.server.motor.condutor_lote import CondutorLote
+from napkin.server.motor.condutor_lote import CondutorLote, ErroLote, conduzir_sequencia
 from napkin.server.motor.lote_simulado import (EOS_SIMULADO, MotorLoteSimulado, ResidenteLoteSimulado,
-                                                TokenizadorSimuladoLote, resposta_da_sequencia)
+                                                TokenizadorSimuladoLote, _RecusaLinhaInteira, _RecusaVaga,
+                                                resposta_da_sequencia)
+from napkin.server.motor.prefixo_kv import fnv1a64_prefixo, guardas_no_bloco, plano_prefill_reaproveitado
 from napkin.server.motor.protocolo_lote import (ROTA_LOTE_NPU, ErroProtocoloLote, RecusaLinha,
                                                  RecusaSequencia, argv_troca_lote, conferir_prontidao_lote,
-                                                 ler_aceitos_lote, ler_argmax, ler_entrada, ler_fim, linha_mtp_lote)
+                                                 ler_aceitos_e_propostos_lote, ler_aceitos_lote, ler_argmax,
+                                                 ler_entrada, ler_fim, linha_mtp_lote)
 from napkin.server.motor.real import MotorReal, extrair_metricas_stderr
 from llm_http_server.mock import serialize_prompt
 from llm_http_server.core.queue import MultiplexedQueue
@@ -198,6 +201,163 @@ def esperar(condicao, prazo: float = PRAZO_S, mensagem: str = "condition not met
         time.sleep(0.005)
 
 
+class ResidenteLoteSimuladoBlocoLote(ResidenteLoteSimulado):
+    """Dublê de `ResidenteLoteSimulado` que anuncia `bloco_lote=1` e atende `bloco_lote` -> `argmax_lote`.
+
+    @llmdoc Reaproveita `_prefill` de cada vaga para garantir paridade determinística de tokens e guardas de prefixo
+            frente ao caminho unitário `bloco`, validando estritamente o cabeçalho e o separador `:` antes de mutar
+            qualquer vaga.
+    """
+
+    def __init__(self, capacidade: int, tokens_resposta: tuple[int, int] = (40, 220), *,
+                 guarda_no_bloco: bool = False, **opcoes) -> None:
+        """Inicializa o motor simulado com suporte a `bloco_lote=1`.
+
+        @param capacidade número de vagas do lote.
+        @param tokens_resposta faixa `(min, max)` da resposta simulada.
+        @param guarda_no_bloco verdadeiro para salvar a guarda fina `total - 16` em prompts `>= 32` tokens (Glimmer 1.5).
+        @param opcoes demais opções repassadas a `ResidenteLoteSimulado`.
+        @return None
+        @llmdoc Não altera o comportamento padrão de `ResidenteLoteSimulado` nos testes sem `bloco_lote=1`.
+        """
+        super().__init__(capacidade, tokens_resposta, **opcoes)
+        self.guarda_no_bloco = bool(guarda_no_bloco)
+
+    def linha_prontidao(self) -> str:
+        """Linha de prontidão idêntica à do Muse Glimmer 1.5 com `bloco_lote=1` antes de `lote=<N> prefixo=vaga`.
+
+        @return str linha de prontidão compatível com `conferir_prontidao_lote`.
+        @llmdoc Mantém `lote=<N> prefixo=vaga` nos dois últimos campos exigidos pelo contrato `LOTE-MUX v1`.
+        """
+        return (
+            "serve MTP pronto k=3 drf_k=15 modelo=muse-glimmer-1.5 fronteira_mensagem=1 bloco_lote=1 "
+            "contexto=%d kv_cache=fp8 delta_e8m0=1 kv_pool_paginas=8192 lote=%d prefixo=vaga"
+            % (self.contexto, self.capacidade)
+        )
+
+    def _entrar(self, partes: list[str]) -> str:
+        """Aceita `reaproveitar=<G>` na guarda fina (`total - 16`) quando `self.guarda_no_bloco` está habilitado.
+
+        @param partes campos da linha `entrar`.
+        @return str `entrou <vaga>`.
+        @throws _RecusaLinhaInteira ou _RecusaVaga nas recusas do protocolo.
+        @llmdoc Com `guarda_no_bloco=True` e `reaproveitar=<G>`, monta o plano via
+                `plano_prefill_reaproveitado(..., guarda_no_bloco=True)` como no HOST do Glimmer 1.5.
+        """
+        if not self.guarda_no_bloco or not any(p.startswith("reaproveitar=") for p in partes[4:]):
+            return super()._entrar(partes)
+        vaga = self._vaga_legivel(partes)
+        if self._vagas[vaga] is not None:
+            raise _RecusaVaga(vaga, "slot occupied")
+        if len(partes) != 6 or not partes[2].isdecimal() or not partes[3].isdecimal():
+            raise _RecusaVaga(vaga, "malformed entrar")
+        total, maximo = int(partes[2]), int(partes[3])
+        if total < 1 or maximo < 1 or total + maximo > self.contexto:
+            raise _RecusaVaga(vaga, "invalid parameters in entrar")
+        if not partes[4].startswith("reaproveitar=") or not partes[4][13:].isdecimal() or not partes[5].startswith("fnv="):
+            raise _RecusaVaga(vaga, "invalid prefix reuse arguments in entrar")
+        base, fnv = int(partes[4][13:]), partes[5][4:]
+        guardados = self.prefixos[vaga]
+        if base <= 0 or base >= total or base != len(guardados):
+            raise _RecusaVaga(vaga, "reaproveitar outside the saved prefix")
+        if fnv != "%016x" % fnv1a64_prefixo(guardados):
+            raise _RecusaVaga(vaga, "fnv differs from the saved prefix")
+        plano = [n for _pos, n in plano_prefill_reaproveitado(total, base, self.pedaco, True)]
+        self._vagas[vaga] = {
+            "total": total, "maximo": maximo, "prompt": list(guardados[:base]),
+            "resposta": None, "linha": 0, "consumidos_linha": 0, "plano": plano, "base": base,
+            "guarda": max(guardas_no_bloco(total)), "imagens": [], "logprobs": 0,
+        }
+        return "entrou %d" % vaga
+
+    def _prefill_vaga_com_guarda_fina(self, vaga: int, tokens_str: list[str]) -> int:
+        """Executa o bloco único da vaga delegando a `_prefill` e salvando a guarda fina `total - 16` quando ativa.
+
+        @param vaga índice da vaga aberta.
+        @param tokens_str fatia de IDs decimais da vaga.
+        @return int primeiro token amostrado (`argmax`).
+        @throws ValueError se `_prefill` devolver formato inesperado.
+        @llmdoc Espelha `atualizar_fnv_e_guardas_bloco_g15` de `servir_glimmer15.h` para `total >= 32` e `m >= 16`.
+        """
+        estado = self._vagas[vaga]
+        pos_antes = len(estado["prompt"])
+        resp = self._prefill(["bloco", str(vaga), str(pos_antes), *tokens_str])
+        partes_resp = resp.split()
+        if len(partes_resp) != 3 or partes_resp[0] != "argmax" or int(partes_resp[1]) != vaga:
+            raise ValueError("unexpected _prefill response: %r" % (resp,))
+        if self.guarda_no_bloco and len(tokens_str) >= 16 and estado["total"] >= 32:
+            fina = estado["total"] - 16
+            if pos_antes < fina <= estado["total"]:
+                self.prefixos[vaga] = self._chave_da_vaga(estado, fina)
+        return int(partes_resp[2])
+
+    def _bloco_lote(self, partes: list[str]) -> str:
+        """Atende `bloco_lote <K> <vaga_0> <n_0> ... : <toks...>` -> `argmax_lote <K> <vaga_0> <tok_0> ...`.
+
+        @param partes campos separados por espaço da linha recebida.
+        @return str linha única `argmax_lote ...`.
+        @throws _RecusaLinhaInteira cabeçalho inválido, separador `:` ausente, vaga livre/repetida ou contagem divergente.
+        @llmdoc Valida todas as `K` vagas antes de executar qualquer fatia (`estado=sem_mudanca` nas recusas).
+        """
+        if len(partes) < 7 or not partes[1].isdecimal():
+            raise _RecusaLinhaInteira("invalid slot count in bloco_lote")
+        k = int(partes[1])
+        if not (2 <= k <= 4 and k <= self.capacidade):
+            raise _RecusaLinhaInteira("invalid slot count in bloco_lote")
+        idx_sep = 2 + 2 * k
+        if len(partes) <= idx_sep or partes[idx_sep] != ":":
+            raise _RecusaLinhaInteira("missing colon separator in bloco_lote")
+        cabecalho = partes[2:idx_sep]
+        if not all(c.isdecimal() for c in cabecalho):
+            raise _RecusaLinhaInteira("invalid header in bloco_lote")
+        entradas: list[tuple[int, int]] = []
+        vistas: set[int] = set()
+        soma_n = 0
+        for i in range(k):
+            vaga = int(cabecalho[2 * i])
+            n_tok = int(cabecalho[2 * i + 1])
+            if vaga >= self.capacidade or vaga in vistas or not (1 <= n_tok <= 2048) or soma_n + n_tok > 2048:
+                raise _RecusaLinhaInteira("invalid header or slot state in bloco_lote")
+            estado = self._vagas[vaga]
+            if (estado is None or estado["imagens"] or estado["logprobs"]
+                    or len(estado["prompt"]) + n_tok != estado["total"]):
+                raise _RecusaLinhaInteira("invalid header or slot state in bloco_lote")
+            vistas.add(vaga)
+            entradas.append((vaga, n_tok))
+            soma_n += n_tok
+        corpo = partes[idx_sep + 1:]
+        if len(corpo) != soma_n or not all(t.isdecimal() for t in corpo):
+            raise _RecusaLinhaInteira("invalid tokens in bloco_lote")
+        pares_saida: list[str] = []
+        cursor = 0
+        for vaga, n_tok in entradas:
+            tok = self._prefill_vaga_com_guarda_fina(vaga, corpo[cursor:cursor + n_tok])
+            cursor += n_tok
+            pares_saida.append("%d %d" % (vaga, tok))
+        return "argmax_lote %d %s" % (k, " ".join(pares_saida))
+
+    def _responder(self, partes: list[str]) -> str:
+        """Despacha `bloco_lote` ou delega os demais comandos do protocolo ao `ResidenteLoteSimulado`.
+
+        @param partes campos da linha recebida.
+        @return str resposta textual do protocolo.
+        @llmdoc Inclui suporte a `guarda_no_bloco` também em comandos `bloco` unitários para fallback `B = 1`.
+        """
+        if partes and partes[0] == "bloco_lote":
+            return self._bloco_lote(partes)
+        if partes and partes[0] == "bloco" and self.guarda_no_bloco:
+            vaga, estado = self._vaga_aberta(partes)
+            pos_antes = len(estado["prompt"])
+            resp = super()._responder(partes)
+            n_tok = len(partes) - 3
+            if n_tok >= 16 and estado["total"] >= 32:
+                fina = estado["total"] - 16
+                if pos_antes < fina <= len(estado["prompt"]):
+                    self.prefixos[vaga] = self._chave_da_vaga(estado, fina)
+            return resp
+        return super()._responder(partes)
+
+
 class TestesProtocolo(unittest.TestCase):
     """Texto e leitura do protocolo LOTE-MUX v1.
 
@@ -209,6 +369,40 @@ class TestesProtocolo(unittest.TestCase):
         entradas = [(1, 50, 100, 4), (0, 60, 200, 2)]
         self.assertEqual(linha_mtp_lote(entradas), "mtp_lote 1 50 100 4 0 60 200 2")
         self.assertEqual(ler_aceitos_lote("aceitos_lote 1 3 7 8 9 0 1 5", entradas), [[7, 8, 9], [5]])
+        self.assertEqual(
+            ler_aceitos_e_propostos_lote("aceitos_lote 1 3 7 8 9 0 1 5", entradas),
+            ([[7, 8, 9], [5]], None),
+        )
+
+    def test_aceitos_lote_com_propostos_opcional(self):
+        """Sufixo `propostos=<p0>,<p1>,...` do Glimmer valida faixa `[aceitos, max(0, limite - 1)]` e retrocompatibilidade."""
+        entradas = [(0, 50, 100, 16), (1, 60, 200, 16)]
+        resposta_ok = "aceitos_lote 0 3 11 12 13 1 1 99 propostos=7,0"
+        self.assertEqual(
+            ler_aceitos_e_propostos_lote(resposta_ok, entradas),
+            ([[11, 12, 13], [99]], [7, 0]),
+        )
+        self.assertEqual(ler_aceitos_lote(resposta_ok, entradas), [[11, 12, 13], [99]])
+        # Limite unitário (`limite=1`) exige `propostos=0`.
+        self.assertEqual(
+            ler_aceitos_e_propostos_lote("aceitos_lote 0 1 42 propostos=0", [(0, 10, 20, 1)]),
+            ([[42]], [0]),
+        )
+        respostas_invalidas = (
+            "aceitos_lote 0 3 11 12 13 1 1 99 propostos=",
+            "aceitos_lote 0 3 11 12 13 1 1 99 propostos=7",
+            "aceitos_lote 0 3 11 12 13 1 1 99 propostos=7,0,0",
+            "aceitos_lote 0 3 11 12 13 1 1 99 propostos=7,-1",
+            "aceitos_lote 0 3 11 12 13 1 1 99 propostos=7,abc",
+            "aceitos_lote 0 3 11 12 13 1 1 99 propostos=7, 0",
+            "aceitos_lote 0 3 11 12 13 1 1 99 propostos=1,0",   # menor que `aceitos = 2` na vaga 0
+            "aceitos_lote 0 3 11 12 13 1 1 99 propostos=16,0",  # acima de `limite - 1 = 15`
+        )
+        for ruim in respostas_invalidas:
+            with self.subTest(resposta=ruim), self.assertRaises(ErroProtocoloLote):
+                ler_aceitos_e_propostos_lote(ruim, entradas)
+        with self.assertRaises(ErroProtocoloLote):
+            ler_aceitos_e_propostos_lote("aceitos_lote 0 1 42 propostos=1", [(0, 10, 20, 1)])
 
     def test_aceitos_lote_fora_do_contrato(self):
         """Ordem trocada, contagem acima do limite, campo sobrando e vaga repetida são recusados."""
@@ -246,6 +440,9 @@ class TestesProtocolo(unittest.TestCase):
         with self.assertRaises(ValueError):
             argv_troca_lote(argv, 0, ROTA_LOTE_NPU)
         conferir_prontidao_lote("serve MTP pronto k=3 prefill_formas=0 cap=16 lote=2 prefixo=vaga", 2)
+        prontidao_g15 = ResidenteLoteSimuladoBlocoLote(4).linha_prontidao()
+        conferir_prontidao_lote(prontidao_g15, 4)
+        self.assertIn("bloco_lote=1", frozenset(prontidao_g15.split()))
         for linha in ("serve MTP pronto k=3 prefill_formas=0 cap=16", "serve MTP pronto k=3 lote=4 prefixo=vaga",
                       "serve MTP pronto k=3 cap=16 lote=2", "serve MTP pronto k=3 cap=16 prefixo=vaga lote=2",
                       "serve MTP pronto k=3 cap=16 lote=2 prefixo=sessao",
@@ -490,6 +687,89 @@ class TestesLoteSimulado(unittest.TestCase):
             self.assertIn(registro.por_id(chave)["slot"], (0, 1))
         self.assertEqual(fila.state()["sequences"], [])
 
+    def test_condutor_mtp_acceptance_com_propostos_dinamicos_glimmer(self):
+        """`CondutorLote` soma `propostos=7,0` por vaga no retrato (`acceptance`) e no evento `end` (`mtp_acceptance`)."""
+        ambos_admitidos = threading.Event()
+        passo1_concluido = threading.Event()
+        liberar_passo2 = threading.Event()
+        contagem_mtp = {"n": 0}
+
+        def canal_glimmer(linha: str) -> str:
+            """Simula 2 vagas com `limite_mtp_lote=16` alternando `T = 8` (`propostos=7`) e cooldown `T = 1` (`propostos=0`)."""
+            partes = linha.split()
+            if partes[0] == "entrar":
+                assert ambos_admitidos.wait(timeout=PRAZO_S)
+                return f"entrou {partes[1]}"
+            if partes[0] == "bloco_lote":
+                return "argmax_lote 2 0 10 1 10"
+            if partes[0] in ("bloco", "passo"):
+                return f"argmax {partes[1]} 10"
+            if partes[0] == "mtp_lote":
+                contagem_mtp["n"] += 1
+                if contagem_mtp["n"] == 1:
+                    return "aceitos_lote 0 3 11 12 13 1 1 99 propostos=7,0"
+                passo1_concluido.set()
+                assert liberar_passo2.wait(timeout=PRAZO_S)
+                return f"aceitos_lote 0 1 {EOS_SIMULADO} 1 4 21 22 23 {EOS_SIMULADO} propostos=0,7"
+            if partes[0] == "fim":
+                return f"fim {partes[1]}"
+            raise AssertionError(f"unexpected command: {linha}")
+
+        condutor = CondutorLote(
+            canal_glimmer, 2, {EOS_SIMULADO},
+            capacidade_linha=8192, lugares_radix=0,
+            limite_mtp_lote=16,
+            recursos_prontidao=frozenset({"bloco_lote=1"}),
+        )
+        try:
+            s0 = condutor.admitir("g0", list(range(10, 26)), 32)
+            s1 = condutor.admitir("g1", list(range(30, 46)), 32)
+            ambos_admitidos.set()
+            resultados: dict[str, list[dict]] = {}
+            f0 = consumir_em_thread(conduzir_sequencia(condutor, s0, TokenizadorSimuladoLote, []), resultados, "g0")
+            f1 = consumir_em_thread(conduzir_sequencia(condutor, s1, TokenizadorSimuladoLote, []), resultados, "g1")
+
+            self.assertTrue(passo1_concluido.wait(timeout=PRAZO_S))
+            retrato = {seq["slot"]: seq for seq in condutor.telemetria()["sequences"]}
+            self.assertEqual(retrato[0]["accepted_drafts"], 2)
+            self.assertAlmostEqual(retrato[0]["acceptance"], 2.0 / 7.0)
+            self.assertEqual(retrato[1]["accepted_drafts"], 0)
+            self.assertIsNone(retrato[1]["acceptance"])
+
+            liberar_passo2.set()
+            f0.join(PRAZO_S)
+            f1.join(PRAZO_S)
+            self.assertEqual(resultados["g0"][-1]["type"], "end")
+            self.assertEqual(resultados["g1"][-1]["type"], "end")
+            self.assertAlmostEqual(resultados["g0"][-1]["metrics"]["mtp_acceptance"], 2.0 / 7.0)
+            self.assertAlmostEqual(resultados["g1"][-1]["metrics"]["mtp_acceptance"], 3.0 / 7.0)
+            esperar(lambda: condutor.ocupadas() == 0)
+        finally:
+            ambos_admitidos.set()
+            liberar_passo2.set()
+            condutor.parar(PRAZO_S)
+
+        # `propostos=` menor que `aceitos` durante `mtp_lote` derruba o condutor com `ErroProtocoloLote`:
+        def canal_propostos_invalido(linha: str) -> str:
+            """Devolve `propostos=1` para 2 drafts aceitos (`3` tokens)."""
+            partes = linha.split()
+            if partes[0] == "entrar":
+                return f"entrou {partes[1]}"
+            if partes[0] in ("bloco", "passo"):
+                return f"argmax {partes[1]} 10"
+            if partes[0] == "mtp_lote":
+                return "aceitos_lote 0 3 11 12 13 propostos=1"
+            return f"fim {partes[1]}"
+
+        cond_ruim = CondutorLote(canal_propostos_invalido, 1, {EOS_SIMULADO}, capacidade_linha=8192, lugares_radix=0)
+        try:
+            seq_ruim = cond_ruim.admitir("ruim", [5, 6, 7], 16)
+            with self.assertRaises(ErroLote):
+                list(conduzir_sequencia(cond_ruim, seq_ruim, TokenizadorSimuladoLote, []))
+            self.assertIsInstance(cond_ruim.falha, ErroProtocoloLote)
+        finally:
+            cond_ruim.parar(PRAZO_S)
+
 
 class TestesHTTPLote(unittest.TestCase):
     """Servidor HTTP inteiro com o motor simulado em lote e três clientes ao mesmo tempo.
@@ -687,6 +967,201 @@ class TestesCondutorDireto(unittest.TestCase):
         esperar(lambda: condutor.ocupadas() == 0)
         self.assertEqual(motor.linhas[-1], "fim 0")
         condutor.parar(PRAZO_S)
+
+    def test_quatro_prompts_curtos_coalescem_antes_do_primeiro_mtp_lote(self):
+        """Rajada de 4 prompts curtos (`<= 512` tokens): os 4 concluem o prefill de linha única antes do 1º `mtp_lote`."""
+        motor = ResidenteLoteSimulado(4, (40, 40))
+        liberar = threading.Event()
+        linhas = []
+
+        def canal(linha: str) -> str:
+            """Aguarda a admissão das 4 requisições curtas e registra todas as linhas enviadas ao HOST."""
+            if not liberar.wait(PRAZO_S):
+                raise AssertionError("the four short sequences were not admitted in time")
+            linhas.append(linha)
+            return motor.comando(linha)
+
+        condutor = CondutorLote(canal, 4, {EOS_SIMULADO}, capacidade_linha=8192, lugares_radix=6)
+        seqs = [
+            condutor.admitir(f"s{i}", TokenizadorSimuladoLote.ids_prompt(f"prompt curto {i} " * 8), 32)
+            for i in range(4)
+        ]
+        liberar.set()
+        for seq in seqs:
+            self.assertEqual(self._ate_o_fim(seq)[-1][0], "concluida")
+        esperar(lambda: condutor.ocupadas() == 0)
+        self.assertIsNone(condutor.falha)
+        condutor.parar(PRAZO_S)
+        primeira_mtp = next(l for l in linhas if l.startswith("mtp_lote "))
+        # `mtp_lote <s0> <a0> <p0> <l0> <s1> ...` -> 1 + 4 * 4 = 17 campos na 1ª chamada `mtp_lote`!
+        self.assertEqual(len(primeira_mtp.split()), 17, primeira_mtp)
+
+    def test_quatro_threads_concorrentes_coalescem_em_unico_bloco_lote(self):
+        """Com `bloco_lote=1`, 4 threads HTTP em micro-rajada coalescem em 1 único `bloco_lote 4` com paridade exata a `B = 1`."""
+        faixa = (24, 36)
+        motor_lote = ResidenteLoteSimuladoBlocoLote(4, faixa)
+        recursos = frozenset(motor_lote.linha_prontidao().split())
+        condutor = CondutorLote(
+            motor_lote.comando, 4, {EOS_SIMULADO},
+            capacidade_linha=8192, lugares_radix=0, guarda_no_bloco=True,
+            recursos_prontidao=recursos,
+        )
+        textos_prompt = [f"Pergunta curta Glimmer {i}: " + ("abc " * (35 + 4 * i)) for i in range(4)]
+        ids_prompts = [TokenizadorSimuladoLote.ids_prompt(t) for t in textos_prompt]
+        barreira = threading.Barrier(4)
+        saidas_lote: dict[int, str] = {}
+        erros_lote: list[BaseException] = []
+
+        def cliente(idx: int) -> None:
+            """Submete um pedido curto com escalonamento sub-milissegundo para exercitar a janela de coalescência."""
+            try:
+                barreira.wait(PRAZO_S)
+                if idx > 0:
+                    time.sleep(0.0002 * idx)
+                seq = condutor.admitir(f"req-{idx}", ids_prompts[idx], 32)
+                eventos = list(conduzir_sequencia(condutor, seq, TokenizadorSimuladoLote, []))
+                assert eventos[-1]["type"] == "end", eventos[-1]
+                saidas_lote[idx] = texto_de(eventos)
+            except BaseException as exc:
+                erros_lote.append(exc)
+
+        fios = [threading.Thread(target=cliente, args=(i,), daemon=True) for i in range(4)]
+        for fio in fios:
+            fio.start()
+        for fio in fios:
+            fio.join(PRAZO_S)
+        self.assertEqual(erros_lote, [])
+        esperar(lambda: condutor.ocupadas() == 0)
+        self.assertIsNone(condutor.falha)
+        condutor.parar(PRAZO_S)
+
+        linhas_bloco_lote = [l for l in motor_lote.linhas if l.startswith("bloco_lote ")]
+        linhas_bloco_unit = [l for l in motor_lote.linhas if l.startswith("bloco ")]
+        self.assertEqual(len(linhas_bloco_lote), 1, motor_lote.linhas)
+        self.assertEqual(linhas_bloco_unit, [], motor_lote.linhas)
+        self.assertTrue(linhas_bloco_lote[0].startswith("bloco_lote 4 "), linhas_bloco_lote[0])
+        primeira_mtp = next(l for l in motor_lote.linhas if l.startswith("mtp_lote "))
+        self.assertEqual(len(primeira_mtp.split()), 17, primeira_mtp)
+
+        # Paridade bit a bit contra execução isolada B = 1 sem bloco_lote
+        motor_b1 = ResidenteLoteSimulado(1, faixa)
+        condutor_b1 = CondutorLote(motor_b1.comando, 1, {EOS_SIMULADO}, capacidade_linha=8192, lugares_radix=0)
+        for idx in range(4):
+            seq_b1 = condutor_b1.admitir(f"solo-{idx}", ids_prompts[idx], 32)
+            ev_b1 = list(conduzir_sequencia(condutor_b1, seq_b1, TokenizadorSimuladoLote, []))
+            self.assertEqual(ev_b1[-1]["type"], "end")
+            self.assertEqual(saidas_lote[idx], texto_de(ev_b1))
+        condutor_b1.parar(PRAZO_S)
+
+    def test_bloco_lote_preserva_guardas_e_reaproveitamento_de_prefixo(self):
+        """`bloco_lote` grava a guarda fina por vaga (`total - 16`) e permite `reaproveitar=<G>` num `bloco_lote` seguinte."""
+        faixa = (16, 20)
+        motor = ResidenteLoteSimuladoBlocoLote(2, faixa, guarda_no_bloco=True)
+        recursos = frozenset(motor.linha_prontidao().split())
+        condutor = CondutorLote(
+            motor.comando, 2, {EOS_SIMULADO},
+            capacidade_linha=8192, lugares_radix=0, guarda_no_bloco=True,
+            recursos_prontidao=recursos,
+        )
+        # Prompts de 80 tokens -> guarda fina em 64 tokens (múltiplo de 16)
+        base_a = TokenizadorSimuladoLote.ids_prompt("A" * 80)
+        base_b = TokenizadorSimuladoLote.ids_prompt("B" * 80)
+
+        def rodar_par(ids_0: list[int], ids_1: list[int], sufixo: str) -> dict[int, str]:
+            """Executa 2 sequências simultâneas até o fim."""
+            barreira = threading.Barrier(2)
+            out: dict[int, str] = {}
+
+            def _rodar(i: int, ids_p: list[int]) -> None:
+                barreira.wait(PRAZO_S)
+                seq_p = condutor.admitir(f"{sufixo}-{i}", ids_p, 24)
+                ev = list(conduzir_sequencia(condutor, seq_p, TokenizadorSimuladoLote, []))
+                assert ev[-1]["type"] == "end", ev[-1]
+                out[i] = texto_de(ev)
+
+            ts = [
+                threading.Thread(target=_rodar, args=(0, ids_0), daemon=True),
+                threading.Thread(target=_rodar, args=(1, ids_1), daemon=True),
+            ]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(PRAZO_S)
+            return out
+
+        rodar_par(base_a, base_b, "turno1")
+        # Turno 2 compartilha os primeiros 64 tokens de cada vaga e acrescenta 32 tokens novos (total = 96, m = 32)
+        turno2_a = base_a[:64] + TokenizadorSimuladoLote.ids_prompt("x" * 32)
+        turno2_b = base_b[:64] + TokenizadorSimuladoLote.ids_prompt("y" * 32)
+        saidas_t2 = rodar_par(turno2_a, turno2_b, "turno2")
+        esperar(lambda: condutor.ocupadas() == 0)
+        tele = condutor.telemetria_prefixo()
+        self.assertEqual(tele["reuses"], 2, motor.linhas)
+        self.assertEqual(tele["reused_tokens"], 128, motor.linhas)
+        condutor.parar(PRAZO_S)
+
+        blocos_lote = [l for l in motor.linhas if l.startswith("bloco_lote ")]
+        self.assertEqual(len(blocos_lote), 2, motor.linhas)
+        # No 2º bloco_lote cada vaga envia apenas os 32 tokens pós-prefixo: `bloco_lote 2 <s0> 32 <s1> 32 : ...`
+        cab_t2 = blocos_lote[1].split(":")[0].split()
+        self.assertEqual((cab_t2[0], cab_t2[1], cab_t2[3], cab_t2[5]), ("bloco_lote", "2", "32", "32"), blocos_lote[1])
+
+        # Confere paridade de saída do turno 2 com prefixo reaproveitado contra B = 1 frio
+        motor_solo = ResidenteLoteSimulado(1, faixa)
+        cond_solo = CondutorLote(motor_solo.comando, 1, {EOS_SIMULADO}, capacidade_linha=8192, lugares_radix=0)
+        for idx, ids_t2 in ((0, turno2_a), (1, turno2_b)):
+            seq_s = cond_solo.admitir(f"s-{idx}", ids_t2, 24)
+            ev_s = list(conduzir_sequencia(cond_solo, seq_s, TokenizadorSimuladoLote, []))
+            self.assertEqual(saidas_t2[idx], texto_de(ev_s))
+        cond_solo.parar(PRAZO_S)
+
+    def test_bloco_lote_fallback_b1_logprobs_prompt_longo_e_erro_protocolo(self):
+        """Com `bloco_lote=1`, pedido isolado `B = 1`, `logprobs > 0` e prompts `> 512` caem em `bloco`; `argmax_lote` inválido é fatal."""
+        motor = ResidenteLoteSimuladoBlocoLote(2, (12, 16))
+        recursos = frozenset(motor.linha_prontidao().split())
+        condutor = CondutorLote(
+            motor.comando, 2, {EOS_SIMULADO},
+            capacidade_linha=8192, lugares_radix=0, guarda_no_bloco=True,
+            recursos_prontidao=recursos,
+        )
+        # 1) B = 1 isolado -> `bloco`
+        seq_um = condutor.admitir("um", TokenizadorSimuladoLote.ids_prompt("solo " * 10), 16)
+        ev_um = list(conduzir_sequencia(condutor, seq_um, TokenizadorSimuladoLote, []))
+        self.assertEqual(ev_um[-1]["type"], "end")
+        # 2) 2 pedidos concorrentes com logprobs=2 -> `bloco` + `passo`, nunca `bloco_lote`
+        s_lp0 = condutor.admitir("lp0", TokenizadorSimuladoLote.ids_prompt("lp zero " * 8), 8, logprobs=2)
+        s_lp1 = condutor.admitir("lp1", TokenizadorSimuladoLote.ids_prompt("lp um " * 8), 8, logprobs=2)
+        self.assertEqual(self._ate_o_fim(s_lp0)[-1][0], "concluida")
+        self.assertEqual(self._ate_o_fim(s_lp1)[-1][0], "concluida")
+        # 3) 2 pedidos concorrentes > 512 tokens -> `bloco`, nunca `bloco_lote`
+        s_lg0 = condutor.admitir("lg0", TokenizadorSimuladoLote.ids_prompt("L" * 600), 8)
+        s_lg1 = condutor.admitir("lg1", TokenizadorSimuladoLote.ids_prompt("M" * 600), 8)
+        self.assertEqual(self._ate_o_fim(s_lg0)[-1][0], "concluida")
+        self.assertEqual(self._ate_o_fim(s_lg1)[-1][0], "concluida")
+        esperar(lambda: condutor.ocupadas() == 0)
+        self.assertEqual([l for l in motor.linhas if l.startswith("bloco_lote ")], [])
+        condutor.parar(PRAZO_S)
+
+        # 4) Resposta `argmax_lote` fora do contrato derruba o condutor de forma fail-loud
+        motor_ruim = ResidenteLoteSimuladoBlocoLote(2, (12, 16))
+
+        def canal_corrompido(linha: str) -> str:
+            """Corrompe `argmax_lote` devolvendo contagem errada."""
+            if linha.startswith("bloco_lote "):
+                return "argmax_lote 1 0 5"
+            return motor_ruim.comando(linha)
+
+        cond_ruim = CondutorLote(
+            canal_corrompido, 2, {EOS_SIMULADO},
+            capacidade_linha=8192, lugares_radix=0,
+            recursos_prontidao=recursos,
+        )
+        r0 = cond_ruim.admitir("r0", TokenizadorSimuladoLote.ids_prompt("curto a " * 6), 8)
+        r1 = cond_ruim.admitir("r1", TokenizadorSimuladoLote.ids_prompt("curto b " * 6), 8)
+        self.assertEqual(self._ate_o_fim(r0)[-1][0], "erro")
+        self.assertEqual(self._ate_o_fim(r1)[-1][0], "erro")
+        self.assertIsInstance(cond_ruim.falha, ErroProtocoloLote)
+        cond_ruim.parar(PRAZO_S)
 
 
 def _carregar_motor_real():

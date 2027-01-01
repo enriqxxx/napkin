@@ -2,15 +2,16 @@
  * Kernels nativos `gfx1151` de prefill ladrilhado por WMMA `16×16×16` para o Mistral 5 Nano (`0 B/lane` spill):
  * - GEMM `MXFP4` e `INT8` ladrilhado `128×256×64` em LDS (`64×128×64` no `INT8` de até 256 linhas) com desquantização
  *   inline para BF16 (cobrindo todas as projeções densas de GDP, DSA, Dense FFN, Shared Experts, MoE gate/down/up e MTP);
- * - Latent MoE agrupado por expert em GPU (`agrupar` + `w1` em WMMA + `w2` esparso + `moe_latente_reduzir_norma_m5`
- *   determinístico), lendo cada expert MXFP4 uma vez a cada 64 tokens roteados a ele no bloco;
+ * - Latent MoE agrupado por expert em GPU (`agrupar` + `w1` em WMMA de `1` passada `30 KiB` LDS + `w2` esparso fundindo
+ *   até `2` passadas de `64` tokens por CTA + `moe_latente_reduzir_norma_m5` determinístico);
  * - Lightning Indexer em lote (`16×` reuso de `idx_k` FP8) e atenção MQA `16:1` FP8 em WMMA `16×16×16` (`32×` reuso
  *   de K/V no causal denso `<= 2048` e `16×` no esparso top-2048);
  * - atenção do decode/verify/draft dividida em 32 grupos por token (`parcial` + `reduzir`), igual em qualquer `M`.
  *
  * @package megakernel.native.gfx1151.mistral5
  * @llmdoc Elimina o gargalo de prefill GEMV token-a-token no `ExecutorMistral5HIP` usando blocos de até 4.096
- *   tokens numa arena compartilhada única (~1.059 MiB, zero aumento de memória por vaga) e preservando `0 B/lane` de spill.
+ *   tokens numa arena compartilhada única (~1.059 MiB, zero aumento de memória por vaga) e preservando `0 B/lane` de
+ *   scratch e `0` spill nas 3 ISAs (`gfx1150`, `gfx1151` e `gfx1152`).
  */
 #pragma once
 
@@ -478,8 +479,9 @@ void mistral5_gemm_mxfp4_wmma_m5(
         for (int i = 0; i < BLOCOS_A; ++i) a[i] = xa[(k0 >> 3) + uint32_t(i)];
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
+            const uint64_t ie = uint64_t(lw[h]) * grupos_k + (k0 >> 5) + meia;
             pk[h] = *reinterpret_cast<const v4u32*>(w_pk + uint64_t(lw[h]) * (k >> 1) + (k0 >> 1) + meia * 16u);
-            e[h] = uint32_t(w_esc[uint64_t(lw[h]) * grupos_k + (k0 >> 5) + meia]);
+            e[h] = reinterpret_cast<const uint32_t*>(w_esc)[ie >> 2];
         }
     };
 
@@ -489,13 +491,15 @@ void mistral5_gemm_mxfp4_wmma_m5(
         for (int i = 0; i < BLOCOS_A; ++i) dst_a[i] = a[i];
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
+            const uint32_t byte_e = uint32_t((uint64_t(lw[h]) * grupos_k + (k0 >> 5) + meia) & 3ull);
+            const uint32_t eh = (e[h] >> (byte_e * 8u)) & 0xFFu;
             uint4 w_bf16[4];
-            decodificar_grupo_mxfp4_bf16_m5(make_uint4(pk[h].x, pk[h].y, pk[h].z, pk[h].w), e[h], w_bf16);
+            decodificar_grupo_mxfp4_bf16_m5(make_uint4(pk[h].x, pk[h].y, pk[h].z, pk[h].w), eh, w_bf16);
             uint4* dst_w = reinterpret_cast<uint4*>(lds_w + row_w[h] * uint32_t(PASSO) + meia * 32u);
             #pragma unroll
             for (int d = 0; d < 4; ++d) dst_w[d] = w_bf16[d];
         }
-        if (k0 + KT < k) ler(k0 + KT);
+        ler((k0 + KT < k) ? (k0 + KT) : k0);
         barreira_lds_m5();
 
         if (ativa) {
@@ -541,8 +545,11 @@ constexpr uint32_t threads_gemm_int8_m5(int f, uint32_t nt) { return 2u * (nt / 
  * @return void
  * @llmdoc Grid: `((M + 32F - 1) / 32F, (N + NT - 1) / NT)`, Block: `(4 NT / F)` (`2` faixas de tokens × `NT / 16F` de linhas, uma por
  *   onda). Com `F = 4` cada leitura de fragmento da LDS e cada peso convertido servem o dobro de WMMAs; `F = 2` rende mais em
- *   matrizes estreitas, onde os grupos grandes não ocupariam a GPU. Como `|int8| <= 127` cabe exato nos 7 bits de mantissa do
- *   BF16, a conversão é sem perda. Linhas além de `m` ou `n` repetem a última válida e não são gravadas.
+ *   matrizes estreitas, onde os grupos grandes não ocupariam a GPU. Todos os 256 valores `int8_t` (`[-128, 127]`) cabem exatos
+ *   em BF16 (`0 ULP`). Mantém prefetch duplo `a[BLOCOS_A] + w[BLOCOS_W]` em registradores através de `barreira_lds_m5()` para
+ *   sobrepor leituras globais às 64 WMMAs sem drenar `vmcnt`, limitando a janela de fragmentos `fb` em `<4, 128>` para garantir
+ *   `<= 236` VGPRs e `0 B/lane` scratch em `gfx1150`, `gfx1151` e `gfx1152`. Linhas além de `m` ou `n` repetem a última válida e
+ *   não são gravadas.
  */
 template <int F, uint32_t NT, SaidaGemmM5 SAIDA>
 __global__ __launch_bounds__(threads_gemm_int8_m5(F, NT), 2)
@@ -599,6 +606,8 @@ void mistral5_gemm_int8_wmma_m5(
 
     // `K` é múltiplo de 32: o último pedaço pode ter só metade, e os blocos de 16 B além dela viram zero.
     uint4 a[BLOCOS_A], w[BLOCOS_W];
+    uint4* const dst_a = reinterpret_cast<uint4*>(lds_a + row_a * uint32_t(PASSO) + col_a);
+    uint4* const dst_w = reinterpret_cast<uint4*>(lds_w + row_w * uint32_t(PASSO) + col_w);
     auto dentro_a = [&](uint32_t k0, int i) __attribute__((always_inline)) { return k0 + col_a + uint32_t(i) * 8u < k; };
     auto dentro_w = [&](uint32_t k0, int i) __attribute__((always_inline)) { return k0 + col_w + uint32_t(i) * 16u < k; };
     auto ler = [&](uint32_t k0) __attribute__((always_inline)) {
@@ -614,9 +623,7 @@ void mistral5_gemm_int8_wmma_m5(
 
     ler(0u);
     for (uint32_t k0 = 0u; k0 < k; k0 += KT) {
-        // Grava em LDS o ladrilho já lido e pede o próximo antes do WMMA, para a leitura correr junto com a conta.
-        uint4* dst_a = reinterpret_cast<uint4*>(lds_a + row_a * uint32_t(PASSO) + col_a);
-        uint4* dst_w = reinterpret_cast<uint4*>(lds_w + row_w * uint32_t(PASSO) + col_w);
+        // Grava em LDS o ladrilho já lido e pede o próximo antes do WMMA, para `a` e `w` voarem junto com as WMMAs.
         #pragma unroll
         for (int i = 0; i < BLOCOS_A; ++i) dst_a[i] = dentro_a(k0, i) ? a[i] : make_uint4(0u, 0u, 0u, 0u);
         #pragma unroll
@@ -637,7 +644,7 @@ void mistral5_gemm_int8_wmma_m5(
             dst_w[2 * i] = make_uint4(pares[0], pares[1], pares[2], pares[3]);
             dst_w[2 * i + 1] = make_uint4(pares[4], pares[5], pares[6], pares[7]);
         }
-        if (k0 + KT < k) ler(k0 + KT);
+        ler((k0 + KT < k) ? (k0 + KT) : k0);
         barreira_lds_m5();
 
         if (ativa) {
@@ -648,6 +655,11 @@ void mistral5_gemm_int8_wmma_m5(
                 for (int f = 0; f < F; ++f) fa[f] = fragmento_lds_m5(lds_a, int(linha_m + uint32_t(f * 16) + l16), sub * 16, PASSO);
                 #pragma unroll
                 for (int s = 0; s < F; ++s) {
+#if !defined(__gfx1151__)
+                    if constexpr (BLOCOS_A > 4) {
+                        if (s == 2) asm volatile("" ::: "memory");
+                    }
+#endif
                     const v16i16_m5 fb = fragmento_lds_m5(lds_w, int(linha_n + uint32_t(s * 16) + l16), sub * 16, PASSO);
                     #pragma unroll
                     for (int f = 0; f < F; ++f) acc[f][s] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa[f], fb, acc[f][s]);
@@ -667,8 +679,26 @@ void mistral5_gemm_int8_wmma_m5(
 }
 
 /**
- * Agrupa os `tokens * 10` pares de roteamento MoE por `expert_id` (`0..511`) em 1 CTA (`256` threads) na GPU e monta a
- * lista compacta de passadas paralelas de até `64` tokens por expert, ordenada do expert mais ao menos carregado.
+ * Soma prefixa inclusiva das 32 vias da onda, da via 0 para a 31.
+ *
+ * @param v parcela da via
+ * @return uint32_t soma das vias 0 até a própria
+ * @llmdoc DPP `row_shr` 1, 2, 4 e 8 dentro de cada fileira de 16 (via sem fonte recebe 0) e a via 15 somada à segunda
+ *   fileira. Exige a onda inteira ativa. Não usa LDS.
+ */
+__device__ __forceinline__ uint32_t prefixo_onda_m5(uint32_t v) {
+    v += uint32_t(__builtin_amdgcn_update_dpp(0, int(v), 0x111, 0xf, 0xf, false));
+    v += uint32_t(__builtin_amdgcn_update_dpp(0, int(v), 0x112, 0xf, 0xf, false));
+    v += uint32_t(__builtin_amdgcn_update_dpp(0, int(v), 0x114, 0xf, 0xf, false));
+    v += uint32_t(__builtin_amdgcn_update_dpp(0, int(v), 0x118, 0xf, 0xf, false));
+    const uint32_t fileira0 = __builtin_amdgcn_readlane(v, 15);
+    return (threadIdx.x & 16u) ? v + fileira0 : v;
+}
+
+/**
+ * Agrupa os `tokens * 10` pares de roteamento MoE por `expert_id` (`0..511`) em 1 CTA (`256` threads) 100% paralelo na
+ * GPU e monta a lista compacta de passadas paralelas de até `64` tokens por expert, ordenada do expert mais ao menos
+ * carregado (`δ = 0`).
  *
  * @param ids_experts [tokens, 10] int32 experts escolhidos pelo roteador
  * @param cnt_exp [512] uint32 saída contagem de tokens por expert
@@ -681,7 +711,9 @@ void mistral5_gemm_int8_wmma_m5(
  * @param pares_slot [tokens * 10] uint8 índice do slot (`0..9`) de cada par agrupado
  * @param tokens quantidade M de tokens (`<= 4096`)
  * @return void
- * @llmdoc Grid: `(1)`, Block: `(256)`, `0 B/lane` spill.
+ * @llmdoc Grid: `(1)`, Block: `(256)`, `0 B/lane` spill. Lê `ids_experts` em rajadas de 128 bits (`int4`), ranqueia 2
+ *   experts simultâneos numa única varredura LDS e executa prefix sum + expansão de passadas em paralelo nas 8 ondas
+ *   via `prefixo_onda_m5` (zero seção serial `tid == 0`, saída `cnt_exp`/`off_exp`/`passa_*`/`num_passas` bit-idêntica).
  */
 __global__ __launch_bounds__(256, 4)
 void moe_latente_agrupar_m5(
@@ -696,64 +728,110 @@ void moe_latente_agrupar_m5(
     uint32_t tokens
 ) {
     const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t onda = tid >> 5;
     __shared__ uint32_t lds_cnt[512];
     __shared__ uint32_t lds_cur[512];
     __shared__ uint16_t lds_ordem[512];
+    __shared__ uint32_t lds_ondas[8];
 
     lds_cnt[tid] = 0u;
     lds_cnt[tid + 256u] = 0u;
-    __syncthreads();
+    barreira_lds_m5();
 
     const uint32_t total = tokens * uint32_t(dimensoes_mistral5::TOPK);
-    for (uint32_t i = tid; i < total; i += 256u) {
+    const uint32_t total4 = total >> 2;
+    const int4* ids4 = reinterpret_cast<const int4*>(ids_experts);
+    for (uint32_t i4 = tid; i4 < total4; i4 += 256u) {
+        const int4 v = ids4[i4];
+        const uint32_t e0 = uint32_t(v.x), e1 = uint32_t(v.y), e2 = uint32_t(v.z), e3 = uint32_t(v.w);
+        if (e0 < 512u) atomicAdd(&lds_cnt[e0], 1u);
+        if (e1 < 512u) atomicAdd(&lds_cnt[e1], 1u);
+        if (e2 < 512u) atomicAdd(&lds_cnt[e2], 1u);
+        if (e3 < 512u) atomicAdd(&lds_cnt[e3], 1u);
+    }
+    for (uint32_t i = (total4 << 2) + tid; i < total; i += 256u) {
         const uint32_t e = uint32_t(ids_experts[i]);
         if (e < 512u) atomicAdd(&lds_cnt[e], 1u);
     }
-    __syncthreads();
+    barreira_lds_m5();
 
-    #pragma unroll
-    for (uint32_t e = tid; e < 512u; e += 256u) {
-        const uint32_t c = lds_cnt[e];
-        uint32_t posto = 0u;
+    // Ranqueia `e0 = tid` e `e1 = tid + 256` simultaneamente numa única varredura uniforme de `lds_cnt[0..511]`.
+    {
+        const uint32_t e0 = tid;
+        const uint32_t e1 = tid + 256u;
+        const uint32_t c0 = lds_cnt[e0];
+        const uint32_t c1 = lds_cnt[e1];
+        uint32_t posto0 = 0u;
+        uint32_t posto1 = 0u;
         for (uint32_t j = 0u; j < 512u; ++j) {
             const uint32_t cj = lds_cnt[j];
-            posto += (cj > c || (cj == c && j < e)) ? 1u : 0u;
+            posto0 += (cj > c0 || (cj == c0 && j < e0)) ? 1u : 0u;
+            posto1 += (cj > c1 || (cj == c1 && j < e1)) ? 1u : 0u;
         }
-        lds_ordem[posto] = uint16_t(e);
+        lds_ordem[posto0] = uint16_t(e0);
+        lds_ordem[posto1] = uint16_t(e1);
     }
-    __syncthreads();
 
-    if (tid == 0u) {
-        uint32_t acum = 0u;
-        for (uint32_t e = 0u; e < 512u; ++e) {
-            const uint32_t c = lds_cnt[e];
-            cnt_exp[e] = c;
-            off_exp[e] = acum;
-            lds_cur[e] = acum;
-            acum += c;
-        }
-        uint32_t np = 0u;
-        for (uint32_t r = 0u; r < 512u; ++r) {
-            const uint32_t e = uint32_t(lds_ordem[r]);
-            const uint32_t c = lds_cnt[e];
-            if (c == 0u) break;
-            for (uint32_t p0 = 0u; p0 < c; p0 += 64u) {
-                passa_exp[np] = uint16_t(e);
-                passa_p0[np] = uint16_t(p0);
-                ++np;
-            }
-        }
-        num_passas[0] = np;
+    // Prefix sum paralelo sobre `lds_cnt[0..511]` (2 experts consecutivos por thread) para `cnt_exp`, `off_exp` e `lds_cur`.
+    {
+        const uint32_t ca = lds_cnt[2u * tid];
+        const uint32_t cb = lds_cnt[2u * tid + 1u];
+        const uint32_t par_c = ca + cb;
+        const uint32_t pref_l = prefixo_onda_m5(par_c);
+        if (lane == 31u) lds_ondas[onda] = pref_l;
+        barreira_lds_m5();
+        const uint32_t soma_ant = prefixo_onda_m5((lane < onda) ? lds_ondas[lane] : 0u);
+        const uint32_t base_c = (pref_l - par_c) + __builtin_amdgcn_readlane(soma_ant, 31);
+        reinterpret_cast<uint2*>(cnt_exp)[tid] = make_uint2(ca, cb);
+        reinterpret_cast<uint2*>(off_exp)[tid] = make_uint2(base_c, base_c + ca);
+        lds_cur[2u * tid] = base_c;
+        lds_cur[2u * tid + 1u] = base_c + ca;
     }
-    __syncthreads();
+    barreira_lds_m5();
 
-    for (uint32_t i = tid; i < total; i += 256u) {
-        const uint32_t e = uint32_t(ids_experts[i]);
+    // Prefix sum paralelo de passadas de 64 tokens na ordem `lds_ordem[0..511]` e gravação paralela de `passa_exp`/`passa_p0`.
+    {
+        const uint32_t ea = uint32_t(lds_ordem[2u * tid]);
+        const uint32_t eb = uint32_t(lds_ordem[2u * tid + 1u]);
+        const uint32_t np_a = (lds_cnt[ea] + 63u) >> 6;
+        const uint32_t np_b = (lds_cnt[eb] + 63u) >> 6;
+        const uint32_t par_np = np_a + np_b;
+        const uint32_t pref_np = prefixo_onda_m5(par_np);
+        if (lane == 31u) lds_ondas[onda] = pref_np;
+        barreira_lds_m5();
+        const uint32_t soma_ant = prefixo_onda_m5((lane < onda) ? lds_ondas[lane] : 0u);
+        const uint32_t base_np = (pref_np - par_np) + __builtin_amdgcn_readlane(soma_ant, 31);
+        for (uint32_t k = 0u; k < np_a; ++k) {
+            passa_exp[base_np + k] = uint16_t(ea);
+            passa_p0[base_np + k] = uint16_t(k << 6);
+        }
+        const uint32_t base_b = base_np + np_a;
+        for (uint32_t k = 0u; k < np_b; ++k) {
+            passa_exp[base_b + k] = uint16_t(eb);
+            passa_p0[base_b + k] = uint16_t(k << 6);
+        }
+        if (tid == 255u) num_passas[0] = base_b + np_b;
+    }
+
+    auto espalhar_um = [&](uint32_t idx, uint32_t e) __attribute__((always_inline)) {
         if (e < 512u) {
             const uint32_t pos = atomicAdd(&lds_cur[e], 1u);
-            pares_tok[pos] = uint16_t(i / uint32_t(dimensoes_mistral5::TOPK));
-            pares_slot[pos] = uint8_t(i % uint32_t(dimensoes_mistral5::TOPK));
+            const uint32_t tok = uint32_t((uint64_t(idx) * 0xCCCCCCCDull) >> 35);
+            pares_tok[pos] = uint16_t(tok);
+            pares_slot[pos] = uint8_t(idx - tok * uint32_t(dimensoes_mistral5::TOPK));
         }
+    };
+    for (uint32_t i4 = tid; i4 < total4; i4 += 256u) {
+        const int4 v = ids4[i4];
+        const uint32_t b = i4 << 2;
+        espalhar_um(b + 0u, uint32_t(v.x));
+        espalhar_um(b + 1u, uint32_t(v.y));
+        espalhar_um(b + 2u, uint32_t(v.z));
+        espalhar_um(b + 3u, uint32_t(v.w));
+    }
+    for (uint32_t i = (total4 << 2) + tid; i < total; i += 256u) {
+        espalhar_um(i, uint32_t(ids_experts[i]));
     }
 }
 
@@ -788,8 +866,11 @@ constexpr uint32_t MOE_W1_BYTES_LDS = 30720u;  ///< bytes de LDS de `corpo_moe_w
  * @param lds `MOE_W1_BYTES_LDS` bytes de LDS, alinhados a 16
  * @param usadas [4096 / 16] uint16 da passada: um bit por linha de saída com ativação diferente de zero em algum token
  * @return void
- * @llmdoc Mantém exatamente a ordem de redução `K` (`KT = 64`) e o layout `pos_moe_h_m5` da versão serial (`δ = 0`),
- *   com zero desvio no laço quente e `0 B/lane` de spill.
+ * @llmdoc Mantém exatamente a ordem de redução `K` (`KT = 64`) e o layout `pos_moe_h_m5` da versão serial (`0 ULP` / `δ = 0`),
+ *   particionando as 8 ondas em `2 × 4` (balanceamento igual dos ladrilhos `M` entre as duas metades de ondas + `32` linhas
+ *   `N` por onda para reuso `2×2` em registradores e `-20%` leituras LDS) e gravando `h_out` diretamente dos registradores
+ *   em pares `uint32_t` via `v_mov_b32_dpp` (`32 × global_store_b32` = `2` cachelines cheias de `64 B` por instrução,
+ *   `0` escritas/leituras de staging LDS, `0` barreiras extras quando `nt <= 16` e `0 B/lane` de spill).
  */
 template <bool CACHEAR_W>
 __device__ __forceinline__ void corpo_moe_w1_passa_m5(
@@ -816,6 +897,13 @@ __device__ __forceinline__ void corpo_moe_w1_passa_m5(
     constexpr int PASSO = 72;                              // 64 + 8 BF16 de folga contra conflito de bancos LDS
     constexpr uint32_t KB = 2u * KT;                       // colunas por leva de leituras de pesos
     static_assert(N % NT == 0u && K % (2u * KB) == 0u, "expert tiles must divide N and K");
+    static_assert(8u * sizeof(uint32_t) <= MOE_W1_BYTES_LDS, "active row mask reduction must fit in expert LDS");
+
+    bloco_n = __builtin_amdgcn_readfirstlane(bloco_n);
+    exp_id = __builtin_amdgcn_readfirstlane(exp_id);
+    p0 = __builtin_amdgcn_readfirstlane(p0);
+    cnt = __builtin_amdgcn_readfirstlane(cnt);
+    base_par = __builtin_amdgcn_readfirstlane(base_par);
 
     uint16_t* lds_a = static_cast<uint16_t*>(lds);         // 9 KiB
     uint16_t* lds_w = lds_a + MT * PASSO;                  // 18 KiB
@@ -823,7 +911,7 @@ __device__ __forceinline__ void corpo_moe_w1_passa_m5(
     static_assert((MT + NT) * PASSO * 2u + NT * GRUPOS_K == MOE_W1_BYTES_LDS, "expert LDS layout");
 
     const uint32_t tid = threadIdx.x;
-    const uint32_t onda = tid >> 5;
+    const uint32_t onda = __builtin_amdgcn_readfirstlane(tid >> 5);
     const uint32_t lane = tid & 31u;
     const uint32_t l16 = lane & 15u;
     const uint32_t metade = lane >> 4;
@@ -838,7 +926,18 @@ __device__ __forceinline__ void corpo_moe_w1_passa_m5(
     const uint8_t* w_lin = dados + (linha_abs0 + row_w) * uint64_t(K / 2u) + half_k * 16u;
 
     const uint32_t nt = (cnt - p0 < MT) ? (cnt - p0) : MT;
-    const uint32_t nf = (nt + 15u) >> 4;
+    // Partição balanceada dos `nf_tot` ladrilhos de 16 tokens entre `metade_m = 0` (`ondas 0..3`) e `metade_m = 1` (`ondas 4..7`).
+    const uint32_t metade_m = onda >> 2;
+    const uint32_t quarto_n = onda & 3u;
+    const uint32_t nf_tot = (nt + 15u) >> 4;
+    const uint32_t nf0 = (nf_tot + 1u) >> 1;
+    const uint32_t passo_m_onda = nf0 << 4;
+    const uint32_t tok_onda = metade_m * passo_m_onda;
+    const uint32_t nt_onda = (nt > tok_onda) ? ((nt - tok_onda < passo_m_onda) ? (nt - tok_onda) : passo_m_onda) : 0u;
+    const uint32_t nf_onda = (nt_onda + 15u) >> 4;
+    const uint16_t* const base_lds_w = lds_w + quarto_n * 32u * uint32_t(PASSO);
+    const uint16_t* const base_lds_a = lds_a + tok_onda * uint32_t(PASSO);
+
     // Linha sem token repete a última válida: o resultado dela não é gravado, e a leitura sem desvio deixa o compilador
     // saber quantas leituras mais novas estão em voo (com desvio, ele espera todas a cada pedaço).
     const uint32_t lin_a = (row_a < nt) ? row_a : (nt - 1u);
@@ -849,9 +948,12 @@ __device__ __forceinline__ void corpo_moe_w1_passa_m5(
         b = src[1];
     };
 
-    v8f32_m5 acc[4];
+    v8f32_m5 acc[2][2];
     #pragma unroll
-    for (int f = 0; f < 4; ++f) acc[f] = v8f32_m5{0, 0, 0, 0, 0, 0, 0, 0};
+    for (int f = 0; f < 2; ++f) {
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) acc[f][s] = v8f32_m5{0, 0, 0, 0, 0, 0, 0, 0};
+    }
 
     // Uma leva de pesos: cacheável L2/MALL quando há múltiplas passadas do mesmo expert; NT em passada única.
     auto ler_w = [&](uint32_t k0, uint4& w0, uint4& w1) __attribute__((always_inline)) {
@@ -903,14 +1005,18 @@ __device__ __forceinline__ void corpo_moe_w1_passa_m5(
         ler_a(adiante(k0 + 2u * KT, K - KT), a0, a1);
         barreira_lds_m5();
 
-        #pragma unroll
-        for (int sub = 0; sub < 4; ++sub) {
-            const v16i16_m5 b = fragmento_lds_m5(lds_w, int(onda * 16u + l16), sub * 16, PASSO);
+        if (nf_onda > 0u) {
             #pragma unroll
-            for (uint32_t f = 0u; f < 4u; ++f) {
-                if (f < nf) {
-                    const v16i16_m5 a = fragmento_lds_m5(lds_a, int(f * 16u + l16), sub * 16, PASSO);
-                    acc[f] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[f]);
+            for (int sub = 0; sub < 4; ++sub) {
+                const v16i16_m5 b0 = fragmento_lds_m5(base_lds_w, int(l16), sub * 16, PASSO);
+                const v16i16_m5 b1 = fragmento_lds_m5(base_lds_w, int(16u + l16), sub * 16, PASSO);
+                const v16i16_m5 a_frag0 = fragmento_lds_m5(base_lds_a, int(l16), sub * 16, PASSO);
+                acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag0, b0, acc[0][0]);
+                acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag0, b1, acc[0][1]);
+                if (nf_onda > 1u) {
+                    const v16i16_m5 a_frag1 = fragmento_lds_m5(base_lds_a, int(16u + l16), sub * 16, PASSO);
+                    acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag1, b0, acc[1][0]);
+                    acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag1, b1, acc[1][1]);
                 }
             }
         }
@@ -929,29 +1035,64 @@ __device__ __forceinline__ void corpo_moe_w1_passa_m5(
         bloco(k0 + KB, wi0, wi1);
     }
 
-    // Os tokens da via ficam a 128 BF16 um do outro no ladrilho: um endereço só serve a todos.
-    uint16_t* h_via = h_out + pos_moe_h_m5(base_par + p0, nt, metade, linha0 + onda * 16u + l16);
-    uint32_t algum = 0u;
+    // Epílogo coalescido em registrador (`0` escritas/leituras de staging LDS e `0` barreiras quando `nt <= 16`):
+    // cada onda detém `s = 0` (`col 0..15`) e `s = 1` (`col 16..31`) da mesma linha `lin` por metade de 16 lanes;
+    // `v_mov_b32_dpp` (`0xB1`, `quad_perm:[1,0,3,2]`) emparelha `(col 2j, col 2j+1)` nas lanes pares e
+    // `(col 16+2j, col 16+2j+1)` nas lanes ímpares, emitindo `32 × global_store_b32` = `2` cachelines cheias de `64 B`
+    // contíguas em `pos_moe_h_m5` (`0 ULP` / `δ = 0`).
+    const uint32_t col_onda_64 = (quarto_n & 1u) * 32u;
+    const uint32_t impar = lane & 1u;
+    uint16_t* const dst_onda_lane =
+        h_out + uint64_t(base_par + p0) * N +
+        uint64_t(2u * bloco_n + (quarto_n >> 1)) * uint64_t(nt * 64u) +
+        col_onda_64 + impar * 16u + (lane & 14u);
+    uint32_t algum0 = 0u;
+    uint32_t algum1 = 0u;
     #pragma unroll
-    for (uint32_t f = 0u; f < 4u; ++f) {
-        #pragma unroll
-        for (uint32_t v = 0u; v < 8u; ++v) {
-            const uint32_t par = f * 8u + v;
-            if (2u * par + metade >= nt) continue;
-            const uint16_t valor = f32_para_bf16(sqrelu_clamp_seguro_m5(acc[f][v]));
-            h_via[par * 128u] = valor;
-            algum |= valor;
+    for (uint32_t f = 0u; f < 2u; ++f) {
+        if (f < nf_onda) {
+            #pragma unroll
+            for (uint32_t v = 0u; v < 8u; ++v) {
+                const uint32_t lin = tok_onda + f * 16u + 2u * v + metade;
+                const bool tok_valido = (lin < tok_onda + nt_onda);
+                const uint16_t v0 = tok_valido ? f32_para_bf16(sqrelu_clamp_seguro_m5(acc[f][0][v])) : 0u;
+                const uint16_t v1 = tok_valido ? f32_para_bf16(sqrelu_clamp_seguro_m5(acc[f][1][v])) : 0u;
+                algum0 |= v0;
+                algum1 |= v1;
+                const uint32_t enviar = impar ? uint32_t(v0) : uint32_t(v1);
+                const uint32_t viz = uint32_t(__builtin_amdgcn_mov_dpp(int(enviar), 0xB1, 0xF, 0xF, false)) & 0xFFFFu;
+                const uint32_t par_bf16 = impar ? (viz | (uint32_t(v1) << 16))
+                                                : (uint32_t(v0) | (viz << 16));
+                if (tok_valido) {
+                    *reinterpret_cast<uint32_t*>(dst_onda_lane + lin * 64u) = par_bf16;
+                }
+            }
         }
     }
-    const uint32_t linhas = __builtin_amdgcn_ballot_w32(algum != 0u);
-    if (lane == 0u) usadas[linha0 / 16u + onda] = uint16_t(linhas | (linhas >> 16));
+    const uint32_t m_u0 = __builtin_amdgcn_ballot_w32(algum0 != 0u);
+    const uint32_t m_u1 = __builtin_amdgcn_ballot_w32(algum1 != 0u);
+    const uint32_t masc_onda = ((m_u0 | (m_u0 >> 16)) & 0xFFFFu) | ((m_u1 | (m_u1 >> 16)) << 16);
+    if (nt <= 16u) {
+        if (onda < 4u && lane == 0u) {
+            reinterpret_cast<uint32_t*>(usadas)[(linha0 >> 5) + onda] = masc_onda;
+        }
+    } else {
+        uint32_t* const lds_u = static_cast<uint32_t*>(lds);
+        if (lane == 0u) {
+            lds_u[onda] = masc_onda;
+        }
+        barreira_lds_m5();
+        if (onda == 0u && lane < 4u) {
+            reinterpret_cast<uint32_t*>(usadas)[(linha0 >> 5) + lane] = lds_u[lane] | lds_u[lane + 4u];
+        }
+    }
 }
 
 /**
  * Projeção `w1` (`768 -> 4096`, com `sqReLU` clamp) dos experts do Latent MoE em WMMA `16×16×16`, em passadas paralelas de até
- * `64` tokens.
+ * `64` tokens (`30 KiB` LDS -> `4` CTAs/WGP = `32` ondas/WGP em `gfx1151`, `0 B/lane` spill nas 3 ISAs).
  *
- * @tparam CACHEAR_W verdadeiro para leituras cacheáveis L2/MALL (blocos grandes com múltiplas passadas por expert);
+ * @tparam CACHEAR_W verdadeiro para leituras cacheáveis L2/MALL (blocos grandes `> 512` tokens com múltiplas passadas por expert);
  *   falso para non-temporal (blocos pequenos `<= 512` tokens)
  * @param x [M, 768] BF16 latente de entrada
  * @param dados `[512, 4096, 384]` U8 pesos MXFP4 por linha
@@ -965,9 +1106,10 @@ __device__ __forceinline__ void corpo_moe_w1_passa_m5(
  * @param num_passas [1] uint32 quantidade efetiva de passadas ativas
  * @param usadas [passas_max, 4096 / 16] uint16 saída: linhas com alguma ativação diferente de zero, por passada
  * @return void
- * @llmdoc Grid: `(4096 / 128, passas_max)`, Block: `(256)` (`8` waves32 × `16` linhas de saída), `0 B/lane` spill. `blockIdx.x`
- *   percorre `bloco_n` (reuso `32×` de `x` na L2), enquanto `blockIdx.y` agrupa passadas contíguas do mesmo expert lado a lado
- *   para compartilhar pesos na L2/MALL (`δ = 0`).
+ * @llmdoc Grid: `(4096 / 128, passas_max)`, Block: `(256)` (`8` waves32 em `2 × 4`: `2` metades balanceadas de `M` × `32`
+ *   linhas de saída `N`), `0 B/lane` spill nas 3 ISAs (`gfx1150`, `gfx1151`, `gfx1152`). `blockIdx.x` percorre `bloco_n`
+ *   (reuso `32×` de `x` na L2), enquanto `blockIdx.y` agrupa passadas contíguas do mesmo expert lado a lado para
+ *   compartilhar pesos na L2/MALL (`0 ULP` / `δ = 0`).
  */
 template <bool CACHEAR_W>
 __global__ __launch_bounds__(256, 2)
@@ -992,33 +1134,38 @@ void moe_latente_w1_wmma_m5(
     if (p0 >= cnt) return;
     __shared__ uint4 lds[MOE_W1_BYTES_LDS / 16u];
     corpo_moe_w1_passa_m5<CACHEAR_W>(blockIdx.x, exp_id, p0, cnt, off_exp[exp_id], lds, x, dados, delta_smem, pares_tok, h_out,
-                                         usadas + passa_idx * (uint32_t(dimensoes_mistral5::MOE_INTERMEDIARIO) / 16u));
+                                     usadas + passa_idx * (uint32_t(dimensoes_mistral5::MOE_INTERMEDIARIO) / 16u));
 }
 
+/** Threads por grupo de `moe_latente_w2_prefill_m5` (`8` waves32, `30,125 KiB` LDS -> `4` CTAs/WGP em `gfx1151`, `>= 2` nas 3 ISAs). */
+constexpr uint32_t MOE_W2_PREFILL_THREADS = 256u;
+
 /**
- * Projeção `w2` (`4096 -> 768`) dos experts do Latent MoE no prefill, somando só as ativações que não são zero (~12% delas).
+ * Projeção `w2` (`4096 -> 768`) dos experts do Latent MoE no prefill em WMMA `16×16×16` BF16 exato (`30,125 KiB` LDS,
+ * `0 B/lane` spill nas 3 ISAs), fundindo até `2` passadas contíguas (`MT = 128` tokens) do mesmo expert num único CTA,
+ * balanceando os ladrilhos de `16` tokens igualmente entre os dois grupos de ondas e pulando blocos de `32`, sub-blocos
+ * de `16` e colunas individuais sem ativação (`usadas`).
  *
  * @param h `[M * 10, 4096]` BF16 saída de `w1`, em ladrilhos por passada (`pos_moe_h_m5`)
- * @param dados `[512, 4096, 384]` U8 pesos MXFP4 por coluna
- * @param escalas `[512, 128, 384]` U8 expoentes de 4 bits por coluna, seguidos de `[512, 128]` U8 bases por bloco
+ * @param dados `[512, 4096, 384]` U8 pesos MXFP4 transpostos por coluna
+ * @param escalas `[512, 128, 384]` U8 deltas de expoente de 4 bits por coluna, seguidos de `[512, 128]` U8 bases por bloco
  * @param cnt_exp [512] uint32 pares por expert
  * @param off_exp [512] uint32 primeiro par de cada expert
  * @param pares_tok [M * 10] uint16 token de cada par
  * @param pares_slot [M * 10] uint8 slot (`0..9`) de cada par
- * @param y_parcial_f32 [M, 10, 768] FP32 saída, pronta para `moe_latente_reduzir_norma_m5`
+ * @param y_parcial_f32 [M, 10, 768] FP32 saída determinística, pronta para `moe_latente_reduzir_norma_m5`
  * @param passa_exp [passas_max] uint16 `expert_id` de cada passada
  * @param passa_p0 [passas_max] uint16 deslocamento inicial (`0, 64, ...`) de cada passada
  * @param num_passas [1] uint32 quantidade efetiva de passadas ativas
  * @param usadas [passas_max, 4096 / 16] uint16 colunas com alguma ativação diferente de zero, por passada de `w1`
  * @return void
- * @llmdoc Grid: `(768 / 256, passas_max)`, Block: `(512)`, `0 B/lane` spill. O grupo atende duas passadas vizinhas do mesmo expert
- *   (até 128 tokens), para ler os pesos uma vez só; o da segunda passada não faz nada. Com poucos tokens, muitas colunas não têm
- *   ativação: a via delas relê os expoentes, já em cache, no lugar dos pesos, sem desvio no laço. Decodifica 64 colunas x 256 linhas por
- *   passo na LDS, uma adiante da conta. Cada onda atende os tokens `onda + 16 j` e, em cada um, soma as colunas que contam duas
- *   a duas com `v_dot2_f32_f16`, 8 linhas por via. O peso `E2M1 * 2^(nibble - 13)` cabe exato no byte alto do FP16. A
- *   ativação vai a FP16 com a maior base do expert em `2^7`: o que se perde ali fica abaixo do arredondamento da soma FP32.
+ * @llmdoc Grid: `(768 / 256, passas_max)`, Block: `(256)` (`8` waves32), `0 B/lane` spill em `gfx1150`, `gfx1151` e
+ *   `gfx1152`. Lê apenas as colunas individuais ativas de `w2_dados` (`1,0×` da DRAM com carga não-temporal quando
+ *   `cnt <= 128`, preservando os `32 MiB` do MALL), mantém `w2_escalas` cacheável na L0/L1 (`31/32` hits intra-CTA) e
+ *   transpõe via `permlane16` + `permlanex16` com folga de `+8` BF16 (`16 B`) por fatia de `32` linhas em `lds_w` para
+ *   eliminar conflito 8-way de bancos LDS nas escritas `ds_write_b64` (`0 ULP` / `δ = 0`).
  */
-__global__ __launch_bounds__(512, 1)
+__global__ __launch_bounds__(MOE_W2_PREFILL_THREADS, 2)
 void moe_latente_w2_prefill_m5(
     const uint16_t* __restrict__ h,
     const uint8_t* __restrict__ dados,
@@ -1034,196 +1181,266 @@ void moe_latente_w2_prefill_m5(
     const uint16_t* __restrict__ usadas
 ) {
     using namespace dimensoes_mistral5;
-    constexpr uint32_t K = uint32_t(MOE_INTERMEDIARIO);
-    constexpr uint32_t LINHAS = 256u;                      // linhas de saída por grupo, 8 por via
-    constexpr uint32_t KT = 64u;                           // colunas por passo
-    constexpr uint32_t PASSOS = K / KT;
-    constexpr uint32_t K_ESC = 1024u;                      // colunas cobertas por cada leitura de expoentes
-    constexpr uint32_t PASSOS_ESC = K_ESC / KT;
+    constexpr uint32_t K = uint32_t(MOE_INTERMEDIARIO);    // 4096
+    constexpr uint32_t LINHAS = 256u;                      // 256 linhas de saída por CTA (3 CTAs = 768)
     constexpr uint32_t PASSADA = 64u;                      // tokens por passada de `w1`
-    constexpr uint32_t ONDAS = 16u;
-    constexpr uint32_t TOKENS_ONDA = 2u * PASSADA / ONDAS;
+    constexpr uint32_t MT = 2u * PASSADA;                  // até 128 tokens (2 passadas do mesmo expert) por CTA
+    constexpr uint32_t KT = 32u;                           // 1 bloco de escala MXFP4 (32 colunas) por passo
+    constexpr int PASSO = 40;                              // 32 + 8 BF16 (80 B) de folga contra conflito de bancos LDS
+    constexpr uint32_t FATIAS_N_W = 8u;                    // 8 fatias de 32 linhas = 256 linhas em `lds_w`
+    constexpr uint32_t PASSO_FATIA_W = 32u * uint32_t(PASSO) + 8u;  // +16 B por fatia: espalha `fatia_n = 0..7` nos 32 bancos
     static_assert(uint32_t(MOE_LATENTE) % LINHAS == 0u, "row groups must divide the latent size");
-    alignas(16) __shared__ uint4 lds_e[256];               // 32 blocos x 256 linhas de 4 bits
-    alignas(16) __shared__ uint8_t lds_w[2][KT][LINHAS];   // byte alto dos pesos FP16
+    static_assert((MT * uint32_t(PASSO) + FATIAS_N_W * PASSO_FATIA_W) * sizeof(uint16_t) <= 32768u,
+                  "<= 32 KiB LDS budget for 4 CTAs per WGP occupancy on gfx1151");
 
     const uint32_t passa_idx = blockIdx.y;
     if (passa_idx >= num_passas[0]) return;
     const uint32_t exp_id = __builtin_amdgcn_readfirstlane(uint32_t(passa_exp[passa_idx]));
     const uint32_t p0 = __builtin_amdgcn_readfirstlane(uint32_t(passa_p0[passa_idx]));
     const uint32_t cnt = __builtin_amdgcn_readfirstlane(cnt_exp[exp_id]);
-    if (p0 >= cnt || p0 % (2u * PASSADA) != 0u) return;
+    if (p0 >= cnt || (p0 % MT) != 0u) return;
+
+    alignas(16) __shared__ uint16_t lds_h[MT * PASSO];                  // 10.240 B
+    alignas(16) __shared__ uint16_t lds_w[FATIAS_N_W * PASSO_FATIA_W];  // 20.608 B
+
     const uint32_t par0 = __builtin_amdgcn_readfirstlane(off_exp[exp_id]) + p0;
-    const uint32_t nt = (cnt - p0 < 2u * PASSADA) ? (cnt - p0) : (2u * PASSADA);
+    const uint32_t nt = (cnt - p0 < MT) ? (cnt - p0) : MT;
+    const bool duas_passas = (nt > PASSADA);
+    const bool cachear_w = (cnt > MT);
+    const uint32_t n_pas0 = duas_passas ? PASSADA : nt;
+    const uint32_t n_pas1 = duas_passas ? (nt - PASSADA) : 0u;
+
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t onda = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const uint32_t l16 = lane & 15u;
+    const uint32_t metade = lane >> 4;
     const uint32_t bloco_n = blockIdx.x;
 
-    // Grupos vizinhos começam em colunas diferentes, para não disputar os mesmos canais de memória.
-    const uint32_t giro = ((bloco_n + exp_id) & 3u) * K_ESC;
-    auto coluna = [&](uint32_t passo) __attribute__((always_inline)) { return (passo * KT + giro) & (K - 1u); };
+    // Bases uniformes do expert em SGPRs + deslocamentos 32-bit por via (economiza 9 VGPRs vivos -> <= 192 VGPRs).
+    const uint8_t* const dados_exp = dados + uint64_t(exp_id) * K * MOE_W2_BYTES_COLUNA + bloco_n * (LINHAS / 2u);
+    const uint8_t* const escalas_exp = escalas + uint64_t(exp_id) * MOE_W2_BYTES_ESC_EXPERT + bloco_n * (LINHAS / 2u);
+    const uint8_t* const bases_exp = escalas + uint64_t(EXPERTS) * MOE_W2_BYTES_ESC_EXPERT + exp_id * uint32_t(MOE_W2_GRUPOS_K);
+    const uint16_t* const h0_exp = h + uint64_t(par0) * K;
+    const uint16_t* const h1_exp = h + uint64_t(par0 + PASSADA) * K;
 
-    // Bases dos 128 blocos de 32 colunas, 4 por via, e a maior delas.
-    const uint32_t bases = reinterpret_cast<const uint32_t*>(escalas + uint64_t(EXPERTS) * MOE_W2_BYTES_ESC_EXPERT +
-                                                             exp_id * uint32_t(MOE_W2_GRUPOS_K))[lane];
+    const uint32_t off_e_col = (tid & 7u) * 16u;
+    const uint32_t off_w_col = (tid >> 3) * MOE_W2_BYTES_COLUNA + off_e_col;
+    const uint32_t tok_rel = tid >> 2;
+    const uint32_t col_h = (tid & 3u) * 8u;
+    const uint32_t off_h0 = ((tok_rel < n_pas0) ? tok_rel : (n_pas0 - 1u)) * 64u + col_h;
+    const uint32_t off_h1 = ((duas_passas && tok_rel < n_pas1) ? tok_rel : (duas_passas ? (n_pas1 - 1u) : 0u)) * 64u + col_h;
 
-    // A via lê 32 linhas de uma coluna do passo e o par de colunas `2 lane` de cada token.
-    const uint32_t trecho = tid & 7u;
-    const uint8_t* w_col = dados + (uint64_t(exp_id) * K + (tid >> 3)) * MOE_W2_BYTES_COLUNA + bloco_n * (LINHAS / 2u) + trecho * 16u;
-    // Colunas em uso das 4 desta onda: a via `v` guarda as dos ladrilhos `2 v` e `2 v + 1`, 4 bits cada.
-    const uint16_t* usadas_a = usadas + passa_idx * (K / 16u) + lane * 8u + (onda >> 2);
-    const uint16_t* usadas_b = usadas_a + ((nt > PASSADA) ? (K / 16u) : 0u);
-    const uint32_t em_uso = (((uint32_t(usadas_a[0]) | usadas_b[0]) >> ((onda & 3u) * 4u)) & 15u) |
-                            ((((uint32_t(usadas_a[4]) | usadas_b[4]) >> ((onda & 3u) * 4u)) & 15u) << 4);
-    const uint8_t* e_col = escalas + uint64_t(exp_id) * MOE_W2_BYTES_ESC_EXPERT + ((tid >> 3) & 31u) * MOE_W2_BYTES_COLUNA +
-                           bloco_n * (LINHAS / 2u) + trecho * 16u;
-    auto ler_e = [&](uint32_t q) __attribute__((always_inline)) {
-        return *reinterpret_cast<const uint4*>(e_col + (coluna(q * PASSOS_ESC) / 32u) * MOE_W2_BYTES_COLUNA);
+    // Máscara uniforme em SGPRs dos blocos de 32 colunas com alguma ativação não-zero nas passadas atendidas.
+    const uint32_t* ua32 = reinterpret_cast<const uint32_t*>(usadas + passa_idx * (K / 16u));
+    const uint32_t* ub32 = duas_passas ? (ua32 + (K / 32u)) : ua32;
+    const uint32_t giro_q = exp_id & 3u;
+    auto masc_q = [&](uint32_t qr) __attribute__((always_inline)) -> uint32_t {
+        const uint32_t g0 = qr * 32u + lane;
+        const uint32_t va = ua32[g0];
+        const uint32_t vb = duas_passas ? ub32[g0] : 0u;
+        return __builtin_amdgcn_ballot_w32((va | vb) != 0u);
     };
-    auto ler_w = [&](uint32_t passo) __attribute__((always_inline)) {
-        const uint32_t col0 = coluna((passo < PASSOS) ? passo : (PASSOS - 1u));
-        const uint32_t bits = __builtin_amdgcn_readlane(em_uso, col0 / (2u * KT)) >> ((col0 / KT & 1u) * 4u);
-        const bool usa = ((bits >> ((tid >> 3) & 3u)) & 1u) != 0u;
-        return *reinterpret_cast<const uint4*>(usa ? (w_col + col0 * MOE_W2_BYTES_COLUNA) : e_col);
+    uint32_t fm0 = masc_q((0u + giro_q) & 3u);
+    uint32_t fm1 = masc_q((1u + giro_q) & 3u);
+    uint32_t fm2 = masc_q((2u + giro_q) & 3u);
+    uint32_t fm3 = masc_q((3u + giro_q) & 3u);
+    auto extrair_proximo_g = [&]() __attribute__((always_inline)) -> int32_t {
+        if (fm0 != 0u) {
+            const uint32_t bit = uint32_t(__builtin_ctz(fm0));
+            fm0 &= fm0 - 1u;
+            return int32_t(((0u + giro_q) & 3u) * 32u + bit);
+        }
+        if (fm1 != 0u) {
+            const uint32_t bit = uint32_t(__builtin_ctz(fm1));
+            fm1 &= fm1 - 1u;
+            return int32_t(((1u + giro_q) & 3u) * 32u + bit);
+        }
+        if (fm2 != 0u) {
+            const uint32_t bit = uint32_t(__builtin_ctz(fm2));
+            fm2 &= fm2 - 1u;
+            return int32_t(((2u + giro_q) & 3u) * 32u + bit);
+        }
+        if (fm3 != 0u) {
+            const uint32_t bit = uint32_t(__builtin_ctz(fm3));
+            fm3 &= fm3 - 1u;
+            return int32_t(((3u + giro_q) & 3u) * 32u + bit);
+        }
+        return -1;
     };
-    const uint32_t* h_par = reinterpret_cast<const uint32_t*>(h + uint64_t(par0) * K) + lane;
-    auto ler_h = [&](uint32_t passo, uint32_t (&v)[TOKENS_ONDA]) __attribute__((always_inline)) {
-        const uint32_t ladrilho = coluna((passo < PASSOS) ? passo : (PASSOS - 1u)) / KT;
+
+    // Partição balanceada dos `nf_tot` ladrilhos de 16 tokens entre `metade_m = 0` (` ondas 0..3`) e `metade_m = 1` (`ondas 4..7`).
+    const uint32_t metade_m = onda >> 2;
+    const uint32_t quarto_n = onda & 3u;
+    const uint32_t nf_tot = (nt + 15u) >> 4;
+    const uint32_t nf0 = (nf_tot + 1u) >> 1;
+    const uint32_t passo_m_onda = nf0 << 4;
+    const uint32_t tok_onda = metade_m * passo_m_onda;
+    const uint32_t nt_onda = (nt > tok_onda) ? ((nt - tok_onda < passo_m_onda) ? (nt - tok_onda) : passo_m_onda) : 0u;
+    const uint32_t nf_onda = (nt_onda + 15u) >> 4;
+    const bool le_pas0 = (nf_onda > 0u) && (tok_onda < PASSADA);
+    const bool le_pas1 = (nf_onda > 0u) && duas_passas && (tok_onda + nt_onda > PASSADA);
+    const uint32_t lin_n_onda = quarto_n * 64u;
+    const uint16_t* const base_lds_w0 = lds_w + (quarto_n << 1) * PASSO_FATIA_W;
+    const uint16_t* const base_lds_w1 = base_lds_w0 + PASSO_FATIA_W;
+
+    v8f32_m5 acc[4][4];
+    #pragma unroll
+    for (int f = 0; f < 4; ++f) {
         #pragma unroll
-        for (uint32_t j = 0u; j < TOKENS_ONDA; ++j) {
-            const uint32_t lin_j = onda + ONDAS * j;
-            const uint32_t lin = (lin_j < nt) ? lin_j : (nt - 1u);
-            const uint32_t ini = lin & ~(PASSADA - 1u);     // primeiro token da passada dele, cujos ladrilhos têm `n_pas` linhas
-            const uint32_t n_pas = (nt - ini < PASSADA) ? (nt - ini) : PASSADA;
-            v[j] = h_par[ini * (K / 2u) + (ladrilho * n_pas + (lin - ini)) * (KT / 2u)];
+        for (int s = 0; s < 4; ++s) acc[f][s] = v8f32_m5{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    auto pedir_bloco = [&](uint32_t g, uint4& w_reg, uint4& e_reg, uint4& h0_reg, uint4& h1_reg)
+        __attribute__((always_inline)) {
+        const uint32_t m_col = __builtin_amdgcn_readfirstlane(ua32[g] | (duas_passas ? ub32[g] : 0u));
+        const bool col_ativa = ((m_col >> (tid >> 3)) & 1u) != 0u;
+        const uint8_t* const wp = dados_exp + g * (KT * MOE_W2_BYTES_COLUNA) + off_w_col;
+        w_reg = col_ativa ? (cachear_w ? *reinterpret_cast<const uint4*>(wp) : carregar_peso_nt(wp))
+                          : make_uint4(0u, 0u, 0u, 0u);
+        e_reg = *reinterpret_cast<const uint4*>(escalas_exp + g * MOE_W2_BYTES_COLUNA + off_e_col);
+        const uint32_t desl_col = (g & 1u) * KT;
+        h0_reg = *reinterpret_cast<const uint4*>(h0_exp + (g >> 1) * (n_pas0 * 64u) + off_h0 + desl_col);
+        if (duas_passas) {
+            h1_reg = *reinterpret_cast<const uint4*>(h1_exp + (g >> 1) * (n_pas1 * 64u) + off_h1 + desl_col);
         }
     };
 
-    uint4 wp, wi;                                          // pesos do próximo passo par e do próximo ímpar
-    uint32_t hp[TOKENS_ONDA], hi[TOKENS_ONDA];             // ativações do próximo passo par e do próximo ímpar
-    uint4 esc = ler_e(0u);
-    wp = ler_w(0u);
-    ler_h(0u, hp);
-    wi = ler_w(1u);
-    #pragma unroll
-    for (uint32_t j = 0u; j < TOKENS_ONDA; ++j) hi[j] = 0u;
-
-    uint32_t base_max = 0u;
-    #pragma unroll
-    for (uint32_t b = 0u; b < 4u; ++b) {
-        const uint32_t v = (bases >> (b * 8u)) & 0xFFu;
-        base_max = (v > base_max) ? v : base_max;
-    }
-    #pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) {
-        const uint32_t v = __shfl_xor(base_max, off, 32);
-        base_max = (v > base_max) ? v : base_max;
-    }
-    base_max = __builtin_amdgcn_readfirstlane(base_max);
-
-    float acc[TOKENS_ONDA][8];
-    #pragma unroll
-    for (uint32_t j = 0u; j < TOKENS_ONDA; ++j) {
-        #pragma unroll
-        for (uint32_t r = 0u; r < 8u; ++r) acc[j][r] = 0.0f;
-    }
-
-    // 32 pesos de uma coluna para a LDS: linhas pares numa palavra, ímpares na seguinte.
-    auto decodificar = [&](const uint4& w, const uint4& e, uint8_t* destino) __attribute__((always_inline)) {
-        const uint32_t ws[4] = {w.x, w.y, w.z, w.w};
-        const uint32_t es[4] = {e.x, e.y, e.z, e.w};
-        uint32_t r[8];
+    auto decodificar_transpor_w2 = [&](uint32_t g, const uint4& w_reg, const uint4& e_reg)
+        __attribute__((always_inline)) {
+        const uint32_t base = __builtin_amdgcn_readfirstlane(uint32_t(bases_exp[g]));
+        const uint32_t base_u32 = (base > 0u) ? (((base - 1u) << 7) * 0x00010001u) : 0u;
+        const uint32_t impar = (lane >> 3) & 1u;
+        const uint32_t sel_par_impar = impar ? 0x03020706u : 0x05040100u;
+        const uint32_t fatia_n = tid & 7u;
+        uint16_t* const dst_fatia_w = lds_w + fatia_n * PASSO_FATIA_W + onda * 4u;
+        const uint32_t ws[4] = {w_reg.x, w_reg.y, w_reg.z, w_reg.w};
+        const uint32_t es[4] = {e_reg.x, e_reg.y, e_reg.z, e_reg.w};
         #pragma unroll
         for (uint32_t d = 0u; d < 4u; ++d) {
+            const uint32_t mag_par = ws[d] & 0x07070707u;
+            const uint32_t mag_imp = (ws[d] >> 4) & 0x07070707u;
+            const uint32_t sgn_par = (ws[d] << 4) & 0x80808080u;
+            const uint32_t sgn_imp = ws[d] & 0x80808080u;
+            const uint32_t b_par = ((es[d] << 1) & 0x1E1E1E1Eu) + __builtin_amdgcn_perm(0x07060504u, 0x03020000u, mag_par);
+            const uint32_t b_imp = ((es[d] >> 3) & 0x1E1E1E1Eu) + __builtin_amdgcn_perm(0x07060504u, 0x03020000u, mag_imp);
+            const uint32_t nz_par = __builtin_amdgcn_perm(0xFFFFFFFFu, 0xFFFFFF00u, mag_par);
+            const uint32_t nz_imp = __builtin_amdgcn_perm(0xFFFFFFFFu, 0xFFFFFF00u, mag_imp);
+            constexpr uint32_t SEL_U[4] = {0x0C040C00u, 0x0C050C01u, 0x0C060C02u, 0x0C070C03u};
+            constexpr uint32_t SEL_M[4] = {0x04040000u, 0x05050101u, 0x06060202u, 0x07070303u};
+            constexpr uint32_t SEL_S[4] = {0x040C000Cu, 0x050C010Cu, 0x060C020Cu, 0x070C030Cu};
+            uint32_t cd[4];
+            if (__builtin_expect(base > 0u, 1)) {
+                #pragma unroll
+                for (uint32_t sq = 0u; sq < 4u; ++sq) {
+                    const uint32_t u = __builtin_amdgcn_perm(b_imp, b_par, SEL_U[sq]);
+                    const uint32_t mnz = __builtin_amdgcn_perm(nz_imp, nz_par, SEL_M[sq]);
+                    const uint32_t sgn = __builtin_amdgcn_perm(sgn_imp, sgn_par, SEL_S[sq]);
+                    const uint32_t p_val = (((u << 6) + base_u32) | sgn) & mnz;
+                    const uint32_t viz8 = __builtin_amdgcn_permlane16(p_val, p_val, 0xFEDCBA98u, 0x76543210u, false, false);
+                    cd[sq] = __builtin_amdgcn_perm(viz8, p_val, sel_par_impar);
+                }
+            } else {
+                #pragma unroll
+                for (uint32_t sq = 0u; sq < 4u; ++sq) {
+                    const uint32_t u = __builtin_amdgcn_perm(b_imp, b_par, SEL_U[sq]);
+                    const uint32_t mnz = __builtin_amdgcn_perm(nz_imp, nz_par, SEL_M[sq]);
+                    const uint32_t sgn = __builtin_amdgcn_perm(sgn_imp, sgn_par, SEL_S[sq]);
+                    const uint32_t lo = u & 0xFFFFu;
+                    const uint32_t hi = u >> 16;
+                    const uint32_t m_lo = (lo >= 2u) ? ((lo - 2u) << 6) : 0u;
+                    const uint32_t m_hi = (hi >= 2u) ? ((hi - 2u) << 6) : 0u;
+                    const uint32_t p_val = ((m_lo | (m_hi << 16)) | sgn) & mnz;
+                    const uint32_t viz8 = __builtin_amdgcn_permlane16(p_val, p_val, 0xFEDCBA98u, 0x76543210u, false, false);
+                    cd[sq] = __builtin_amdgcn_perm(viz8, p_val, sel_par_impar);
+                }
+            }
             #pragma unroll
-            for (uint32_t alto = 0u; alto < 2u; ++alto) {
-                const uint32_t mag = (alto ? (ws[d] >> 4) : ws[d]) & 0x07070707u;
-                const uint32_t sinal = (alto ? ws[d] : (ws[d] << 4)) & 0x80808080u;
-                const uint32_t valor = __builtin_amdgcn_perm(0x12100E0Cu, 0x0A080400u, mag);
-                const uint32_t vale = __builtin_amdgcn_perm(0x3C3C3C3Cu, 0x3C3C3C00u, mag);
-                r[2u * d + alto] = valor + ((alto ? (es[d] >> 2) : (es[d] << 2)) & vale) + sinal;
+            for (uint32_t k_sub = 0u; k_sub < 2u; ++k_sub) {
+                const uint32_t k = 2u * d + k_sub;
+                const uint32_t c_par = cd[2u * k_sub];
+                const uint32_t c_imp = cd[2u * k_sub + 1u];
+                const uint32_t enviar = metade ? c_par : c_imp;
+                const uint32_t rec = trocar_metades_m5(enviar);
+                const uint2 par4 = metade ? make_uint2(rec, c_imp) : make_uint2(c_par, rec);
+                const uint32_t row_fatia = (2u * k + metade) * 2u + impar;
+                *reinterpret_cast<uint2*>(dst_fatia_w + row_fatia * uint32_t(PASSO)) = par4;
             }
         }
-        uint4* dst = reinterpret_cast<uint4*>(destino);
-        dst[0] = make_uint4(r[0], r[1], r[2], r[3]);
-        dst[1] = make_uint4(r[4], r[5], r[6], r[7]);
     };
 
-    // Soma do passo `passo`, cujas ativações estão em `v` e cujos pesos estão em `lds_w[passo & 1]`.
-    auto somar = [&](uint32_t passo, const uint32_t (&v)[TOKENS_ONDA]) __attribute__((always_inline)) {
-        const uint32_t bloco = coluna(passo) / 32u;
-        const uint32_t base2 = __builtin_amdgcn_readlane(bases, bloco >> 2) >> ((bloco & 2u) * 8u);
-        const uint32_t b0 = base2 & 0xFFu, b1 = (base2 >> 8) & 0xFFu;
-        const float fator = __uint_as_float((((lane < 16u) ? b0 : b1) + 134u - base_max) << 23);
-        const uint8_t* w_via = &lds_w[passo & 1u][0][lane * 8u];
+    int32_t g_cur = extrair_proximo_g();
+    uint4 w_cur = make_uint4(0u, 0u, 0u, 0u), e_cur = make_uint4(0u, 0u, 0u, 0u);
+    uint4 h0_cur = make_uint4(0u, 0u, 0u, 0u), h1_cur = make_uint4(0u, 0u, 0u, 0u);
+    if (g_cur >= 0) {
+        pedir_bloco(uint32_t(g_cur), w_cur, e_cur, h0_cur, h1_cur);
+    }
+
+    while (g_cur >= 0) {
+        const uint32_t gu = uint32_t(g_cur);
+        const int32_t g_prox = extrair_proximo_g();
+
+        *reinterpret_cast<uint4*>(lds_h + tok_rel * uint32_t(PASSO) + col_h) = h0_cur;
+        if (duas_passas) {
+            *reinterpret_cast<uint4*>(lds_h + (PASSADA + tok_rel) * uint32_t(PASSO) + col_h) = h1_cur;
+        }
+        decodificar_transpor_w2(gu, w_cur, e_cur);
+
+        if (g_prox >= 0) {
+            pedir_bloco(uint32_t(g_prox), w_cur, e_cur, h0_cur, h1_cur);
+        }
+
+        const uint32_t ua_g = __builtin_amdgcn_readfirstlane(ua32[gu]);
+        const uint32_t ub_g = duas_passas ? __builtin_amdgcn_readfirstlane(ub32[gu]) : 0u;
+        barreira_lds_m5();
+
         #pragma unroll
-        for (uint32_t j = 0u; j < TOKENS_ONDA; ++j) {
-            const meio2_m5 hm = {static_cast<_Float16>(__uint_as_float(v[j] << 16) * fator),
-                                 static_cast<_Float16>(__uint_as_float(v[j] & 0xFFFF0000u) * fator)};
-            const uint32_t hb = __builtin_bit_cast(uint32_t, hm);
-            // Colunas pares na metade baixa de `hb`, ímpares na alta; cada paridade é somada duas a duas.
-            const bool ausente = onda + ONDAS * j >= nt;
-            auto somar_metade = [&](uint32_t resta, uint32_t impar) __attribute__((always_inline)) {
-                constexpr uint32_t SEL[4] = {0x040C000Cu, 0x050C010Cu, 0x060C020Cu, 0x070C030Cu};
-                while (resta != 0u) {
-                    const uint32_t i0 = uint32_t(__builtin_ctz(resta));
-                    resta &= resta - 1u;
-                    const uint32_t i1 = (resta != 0u) ? uint32_t(__builtin_ctz(resta)) : i0;
-                    const uint32_t h0 = __builtin_amdgcn_readlane(hb, i0);
-                    const uint32_t h1 = (resta != 0u) ? __builtin_amdgcn_readlane(hb, i1) : 0u;
-                    resta &= resta - 1u;
-                    const uint2 a = *reinterpret_cast<const uint2*>(w_via + impar * LINHAS + i0 * (2u * LINHAS));
-                    const uint2 b = *reinterpret_cast<const uint2*>(w_via + impar * LINHAS + i1 * (2u * LINHAS));
-                    const meio2_m5 hh = __builtin_bit_cast(meio2_m5, impar ? ((h0 >> 16) | (h1 & 0xFFFF0000u)) : ((h0 & 0xFFFFu) | (h1 << 16)));
-                    #pragma unroll
-                    for (uint32_t q = 0u; q < 4u; ++q) {
-                        const meio2_m5 pares = __builtin_bit_cast(meio2_m5, __builtin_amdgcn_perm(b.x, a.x, SEL[q]));
-                        const meio2_m5 impares = __builtin_bit_cast(meio2_m5, __builtin_amdgcn_perm(b.y, a.y, SEL[q]));
-                        acc[j][2u * q] = __builtin_amdgcn_fdot2(pares, hh, acc[j][2u * q], false);
-                        acc[j][2u * q + 1u] = __builtin_amdgcn_fdot2(impares, hh, acc[j][2u * q + 1u], false);
+        for (int sub = 0; sub < 2; ++sub) {
+            const uint32_t shift_sub = uint32_t(sub) * 16u;
+            const bool usa_a = ((ua_g >> shift_sub) & 0xFFFFu) != 0u;
+            const bool usa_b = ((ub_g >> shift_sub) & 0xFFFFu) != 0u;
+            const bool usa_onda = (le_pas0 && usa_a) || (le_pas1 && usa_b);
+            if (usa_onda) {
+                v16i16_m5 fb[4];
+                fb[0] = fragmento_lds_m5(base_lds_w0, int(l16), sub * 16, PASSO);
+                fb[1] = fragmento_lds_m5(base_lds_w0, int(16u + l16), sub * 16, PASSO);
+                fb[2] = fragmento_lds_m5(base_lds_w1, int(l16), sub * 16, PASSO);
+                fb[3] = fragmento_lds_m5(base_lds_w1, int(16u + l16), sub * 16, PASSO);
+                #pragma unroll
+                for (uint32_t f = 0u; f < 4u; ++f) {
+                    const uint32_t tok_f = tok_onda + f * 16u;
+                    const bool tile_usa = (tok_f < PASSADA) ? usa_a : usa_b;
+                    if (f < nf_onda && tile_usa) {
+                        const v16i16_m5 fa = fragmento_lds_m5(lds_h, int(tok_f + l16), sub * 16, PASSO);
+                        #pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            acc[f][s] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa, fb[s], acc[f][s]);
+                        }
                     }
                 }
-            };
-            const uint32_t m0 = __builtin_amdgcn_ballot_w32((hb & 0x00007FFFu) != 0u);
-            const uint32_t m1 = __builtin_amdgcn_ballot_w32((hb & 0x7FFF0000u) != 0u);
-            somar_metade(ausente ? 0u : m0, 0u);
-            somar_metade(ausente ? 0u : m1, 1u);
+            }
         }
-    };
-
-    // Passo `d`: decodifica as colunas dele, pede as de `d + 2` e soma o passo anterior, já na LDS desde a última barreira.
-    auto passo = [&](uint32_t d, uint4& w, uint32_t (&v)[TOKENS_ONDA]) __attribute__((always_inline)) {
-        const uint32_t s = d & (PASSOS_ESC - 1u);
-        const uint32_t col = tid >> 3;
-        decodificar(w, lds_e[(2u * s + (col >> 5)) * 8u + trecho], &lds_w[d & 1u][col][trecho * 32u]);
-        w = ler_w(d + 2u);
-        if (d > 0u) somar(d - 1u, v);
-        ler_h(d + 1u, v);
         barreira_lds_m5();
-    };
-    #pragma nounroll
-    for (uint32_t q = 0u; q < K / K_ESC; ++q) {
-        if (tid < 256u) lds_e[tid] = esc;
-        esc = ler_e((q + 1u) & (K / K_ESC - 1u));
-        barreira_lds_m5();
-        #pragma nounroll
-        for (uint32_t s = 0u; s < PASSOS_ESC; s += 2u) {
-            passo(q * PASSOS_ESC + s, wp, hi);
-            passo(q * PASSOS_ESC + s + 1u, wi, hp);
-        }
+        g_cur = g_prox;
     }
-    somar(PASSOS - 1u, hi);
 
-    const float volta = __uint_as_float((base_max + 6u) << 23);
+    const uint32_t col_out_base = bloco_n * LINHAS + lin_n_onda + l16;
     #pragma unroll
-    for (uint32_t j = 0u; j < TOKENS_ONDA; ++j) {
-        const uint32_t lin = onda + ONDAS * j;
-        if (lin >= nt) break;
-        const uint64_t slot_abs = uint64_t(pares_tok[par0 + lin]) * uint64_t(TOPK) + uint64_t(pares_slot[par0 + lin]);
-        float4* dst = reinterpret_cast<float4*>(y_parcial_f32 + slot_abs * uint32_t(MOE_LATENTE) + bloco_n * LINHAS + lane * 8u);
-        dst[0] = make_float4(acc[j][0] * volta, acc[j][1] * volta, acc[j][2] * volta, acc[j][3] * volta);
-        dst[1] = make_float4(acc[j][4] * volta, acc[j][5] * volta, acc[j][6] * volta, acc[j][7] * volta);
+    for (uint32_t f = 0u; f < 4u; ++f) {
+        if (f < nf_onda) {
+            #pragma unroll
+            for (uint32_t v = 0u; v < 8u; ++v) {
+                const uint32_t lin = tok_onda + f * 16u + 2u * v + metade;
+                if (lin < tok_onda + nt_onda) {
+                    const uint64_t slot_abs = uint64_t(pares_tok[par0 + lin]) * uint64_t(TOPK) + uint64_t(pares_slot[par0 + lin]);
+                    float* dst = y_parcial_f32 + slot_abs * uint32_t(MOE_LATENTE) + col_out_base;
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        dst[s * 16] = acc[f][s][v];
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1589,23 +1806,6 @@ void dsa_indexador_pontuar_lote_m5(
 }
 
 /**
- * Soma prefixa inclusiva das 32 vias da onda, da via 0 para a 31.
- *
- * @param v parcela da via
- * @return uint32_t soma das vias 0 até a própria
- * @llmdoc DPP `row_shr` 1, 2, 4 e 8 dentro de cada fileira de 16 (via sem fonte recebe 0) e a via 15 somada à segunda
- *   fileira. Exige a onda inteira ativa. Não usa LDS.
- */
-__device__ __forceinline__ uint32_t prefixo_onda_m5(uint32_t v) {
-    v += uint32_t(__builtin_amdgcn_update_dpp(0, int(v), 0x111, 0xf, 0xf, false));
-    v += uint32_t(__builtin_amdgcn_update_dpp(0, int(v), 0x112, 0xf, 0xf, false));
-    v += uint32_t(__builtin_amdgcn_update_dpp(0, int(v), 0x114, 0xf, 0xf, false));
-    v += uint32_t(__builtin_amdgcn_update_dpp(0, int(v), 0x118, 0xf, 0xf, false));
-    const uint32_t fileira0 = __builtin_amdgcn_readlane(v, 15);
-    return (threadIdx.x & 16u) ? v + fileira0 : v;
-}
-
-/**
  * Seleciona em paralelo (1 CTA por token do sub-lote) os `2048` maiores escores do Lightning Indexer DSA via Radix
  * Select determinístico `O(comprimento)`, gravando as posições em ordem crescente.
  *
@@ -1953,7 +2153,7 @@ static_assert(DSA_PEDACOS_DECODE * DSA_POSICOES_PEDACO == uint32_t(dimensoes_mis
  * @llmdoc Grid: `(32, M)`, Block: `(64)`, `29 KiB` LDS, `0 B/lane` spill. A divisão depende só do índice da posição,
  *   nunca de `M` nem do caminho (denso ou esparso), o que sustenta `δ = 0`. Grupo além do fim grava parcial nula.
  */
-__global__ __launch_bounds__(64, 4)
+__global__ __launch_bounds__(64, 2)
 void dsa_atender_parcial_m16(
     const uint16_t* __restrict__ q_in,
     const int32_t* __restrict__ tabela_paginas,
@@ -1982,11 +2182,16 @@ void dsa_atender_parcial_m16(
 
     const bool nao_finito = (indices_sel != nullptr && indices_sel[0] < 0);
     if (nao_finito || i_ini >= n_sel) {
-        const float v = nao_finito ? nanf("") : 0.0f;
-        for (uint32_t i = tid; i < 4096u; i += 64u) parc[i] = v;
-        if (tid < 16u) {
+        if (nao_finito) {
+            const float v = nanf("");
+            for (uint32_t i = tid; i < 4096u; i += 64u) parc[i] = v;
+            if (tid < 16u) {
+                parc_max[tid] = -1e30f;
+                parc_sum[tid] = v;
+            }
+        } else if (tid < 16u) {
             parc_max[tid] = -1e30f;
-            parc_sum[tid] = v;
+            parc_sum[tid] = 0.0f;
         }
         return;
     }
@@ -2039,12 +2244,15 @@ void dsa_atender_parcial_m16(
  * @param parciais [M, 32, 4128] FP32 parciais de `dsa_atender_parcial_m16`
  * @param saida [M, 16, 256] BF16 saída da atenção pronta para `wo`
  * @param tokens quantidade M de tokens
+ * @param n_pedacos quantidade de grupos lançados em `dsa_atender_parcial_m16` (`1..32`; os demais entram nulos em registrador)
  * @return void
- * @llmdoc Grid: `(16, M)`, Block: `(256)` (1 dimensão por thread), `0 B/lane` spill. Os máximos estão em log2; a parcial
- *   nula entra com peso zero, sem desvio. NaN em qualquer grupo chega à saída.
+ * @llmdoc Grid: `(16, M)`, Block: `(256)` (1 dimensão por thread), `0 B/lane` spill. Os máximos estão em log2; grupos
+ *   além de `n_pedacos` (ou vazios num lote `M > 1`) entram com `-1e30f / 0,0f / 0,0f` sem ler os `16 KiB` de `a[g]`,
+ *   executando exatamente a mesma cadeia de 32 `fmaxf` + `exp2f` + `fmaf` (`0 ULP` / `δ = 0`). NaN propaga intacto.
  */
 __global__ __launch_bounds__(256, 4)
-void dsa_atender_reduzir_m16(const float* __restrict__ parciais, uint16_t* __restrict__ saida, uint32_t tokens) {
+void dsa_atender_reduzir_m16(const float* __restrict__ parciais, uint16_t* __restrict__ saida, uint32_t tokens,
+                             uint32_t n_pedacos = DSA_PEDACOS_DECODE) {
     const uint32_t h = blockIdx.x;
     const uint32_t t = blockIdx.y;
     if (h >= uint32_t(dimensoes_mistral5::DSA_CABECAS_Q) || t >= tokens) return;
@@ -2056,10 +2264,18 @@ void dsa_atender_reduzir_m16(const float* __restrict__ parciais, uint16_t* __res
     float a[DSA_PEDACOS_DECODE];
     #pragma unroll
     for (uint32_t g = 0u; g < DSA_PEDACOS_DECODE; ++g) {
-        const float* pg = parc + g * DSA_FLOATS_PARCIAL;
-        a[g] = pg[h * 256u + d];
-        m[g] = pg[4096u + h];
-        l[g] = pg[4112u + h];
+        if (g < n_pedacos) {
+            const float* pg = parc + g * DSA_FLOATS_PARCIAL;
+            const float mg = pg[4096u + h];
+            const float lg = pg[4112u + h];
+            m[g] = mg;
+            l[g] = lg;
+            a[g] = (mg == -1e30f && lg == 0.0f) ? 0.0f : pg[h * 256u + d];
+        } else {
+            m[g] = -1e30f;
+            l[g] = 0.0f;
+            a[g] = 0.0f;
+        }
     }
     float m_tot = -1e30f;
     #pragma unroll

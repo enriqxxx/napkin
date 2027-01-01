@@ -8,12 +8,11 @@ Valida:
   (`Global\\MK395.RESIDENT.<modelo_id>` / lock POSIX por modelo, mantendo `NOME_PEDIDO` global e default
   retrocompatível), instanciação de `2+` objetos `MotorReal` reais no mesmo processo Python sem `BancadaOcupada` e
   repasse de `orcamento_gpu_mb`, `orcamento_ram_gb` e `multi_residente` ao `argv` da `SessaoTroca`;
-- `napkin/server/catalogo_modelos.py`: `openai_models` listando todos os modelos co-residentes com `active=True` e
-  `loaded=True` e `recusa_modelo_nao_servido` recusando com `404` modelos catalogados não carregados mesmo quando o
-  catálogo de troca existe em disco (com `--auto-load-lru` desligado);
+- `napkin/server/catalogo_modelos.py`: `openai_models` listando só os modelos carregados, com `active=True` e
+  `loaded=True`, e o `404` do roteador para um modelo catalogado que não está na memória;
 - `napkin/coordenador_multimodelo.py`: Boot em 2 Fases (degrau `64 GB` = `4,77 GiB` BOs XRT por modelo em host `128 GB`,
   partição determinística de `orcamento_gpu_mb`, `lote_kv_paginas` e `quente_linhas`), roteamento HTTP simultâneo via
-  `MultiEngineRouter`, hot-load / evicção LRU protegendo `in_flight > 0` e leases refcounted `(PID, criacao_FILETIME)`
+  `MultiEngineRouter`, carga e troca a pedido protegendo `in_flight > 0` e leases refcounted `(PID, criacao_FILETIME)`
   de energia `--eco-mode`;
 - `kernels/native/gfx1151/npu_e3/arbitro_npu_multiprocesso.h`: compilação C++20 limpa (`-Wall -Wextra -Werror`) e
   serialização multiprocesso real via `flock` para `M8B >= 2048` com custo zero para `m_tokens < 2048` / modelo único.
@@ -343,8 +342,8 @@ def test_dois_motores_reais_no_mesmo_processo_sem_bancada_ocupada(tmp_path: Path
         motor2.shut_down()
 
 
-def test_planejador_boot_duas_fases_128gb_coordenador_lru_e_leases_energia(tmp_path: Path, monkeypatch) -> None:
-    """Valida Boot em 2 Fases (degrau `64 GB` = `4,77 GiB` BOs XRT), catálogo co-residente, hot-load LRU e leases eco."""
+def test_planejador_boot_duas_fases_128gb_carga_a_pedido_e_leases_energia(tmp_path: Path, monkeypatch) -> None:
+    """Valida Boot em 2 Fases (degrau `64 GB` = `4,77 GiB` BOs XRT), catálogo co-residente, carga a pedido e leases eco."""
     rt_dir = tmp_path / "rt2"
     rt_dir.mkdir(parents=True)
     monkeypatch.setenv("NAPKIN_RUNTIME_DIR", str(rt_dir))
@@ -452,7 +451,6 @@ def test_planejador_boot_duas_fases_128gb_coordenador_lru_e_leases_energia(tmp_p
     roteador = coordenador.iniciar(
         ["Qwen4-35B-A3B-fast", "Mistral-5-Nano-fast"],
         modo_eco=True,
-        auto_load_lru=False,
         max_modelos_carregados=2,
     )
     try:
@@ -470,54 +468,21 @@ def test_planejador_boot_duas_fases_128gb_coordenador_lru_e_leases_energia(tmp_p
         assert p_mistral.kv_cache == "fp8"
         assert p_qwen.orcamento_gpu_mb + p_mistral.orcamento_gpu_mb <= (plano.livre_gpu_pos_pesos_bytes // cm.MIB)
 
-        # Leases refcounted (PID, FILETIME): 2 modelos eco subiram, mas o aplicador de 36 W só rodou 1 vez (0 -> 1)!
-        assert eventos_energia == [("aplicar", 36)]
+        # Leases refcounted em memória (PID, FILETIME): 2 modelos eco subiram, mas o verificador <= 40 W só rodou 1 vez (0 -> 1)!
+        assert eventos_energia == [("aplicar", 40)]
         assert len(ger_energia.leases_ativos()) == 2
 
-        # Valida `ControladorTrocaModelo.openai_models` e `recusa_modelo_nao_servido` com catálogo público no disco!
-        cat_troca = tmp_path / "catalogo-troca.json"
-        cat_troca.write_text(
-            json.dumps({
-                "formato": "napkin-troca-publica-1",
-                "producoes": {
-                    "qwen4-35b-a3b:fast:2x131072": {
-                        "familia": "qwen4-35b-a3b", "modo": "fast", "vagas": 2, "contexto": 131072,
-                        "motor_dll": "/k/q4/libnapkin-engine.so", "cabe": True, "motivo": None,
-                    },
-                    "mistral-5-nano:fast:1x65536": {
-                        "familia": "mistral-5-nano", "modo": "fast", "vagas": 1, "contexto": 65536,
-                        "motor_dll": "/k/m5/libnapkin-engine.so", "cabe": True, "motivo": None,
-                    },
-                    "qwen3.8-flash-next:fast:1x65536": {
-                        "familia": "qwen3.8-flash-next", "modo": "fast", "vagas": 1, "contexto": 65536,
-                        "motor_dll": "/k/q38/libnapkin-engine.so", "cabe": True, "motivo": None,
-                    },
-                },
-                "padroes": {
-                    "qwen4-35b-a3b:fast": "qwen4-35b-a3b:fast:2x131072",
-                    "mistral-5-nano:fast": "mistral-5-nano:fast:1x65536",
-                    "qwen3.8-flash-next:fast": "qwen3.8-flash-next:fast:1x65536",
-                },
-            }),
-            encoding="utf-8",
-        )
-        ctrl = catalogo_modelos.ControladorTrocaModelo(
-            caminho_catalogo=cat_troca,
-            caminho_estado=tmp_path / "troca-estado.json",
-            habilitar_troca=True,
-        )
+        # Só os carregados são listados, e quem recusa o que não está na memória é o roteador.
+        ctrl = catalogo_modelos.ControladorCatalogo(coordenador.perfis_catalogo)
         estado_rot = roteador.state()
         lista_oai = ctrl.openai_models(estado_rot)
         ativos_oai = [item for item in lista_oai if item["active"] and item["loaded"]]
         assert [item["id"] for item in ativos_oai] == ["Qwen4-35B-A3B-fast", "Mistral-5-Nano-fast"]
 
-        # Mesmo com `catalogo-troca.json` existente, modelo catalogado não carregado é recusado quando auto_load_lru=False!
-        assert catalogo_modelos.recusa_modelo_nao_servido("Qwen4-35B-A3B-fast", estado_rot, ctrl) is None
-        assert catalogo_modelos.recusa_modelo_nao_servido("Mistral-5-Nano-fast", estado_rot, ctrl) is None
-        recusa_q38 = catalogo_modelos.recusa_modelo_nao_servido("Qwen3.8-Flash-Next-fast", estado_rot, ctrl)
-        assert recusa_q38 is not None and "not currently loaded" in recusa_q38
+        assert len(lista_oai) == 2
+        assert catalogo_modelos.recusa_modelo_nao_servido("Qwen3.8-Flash-Next-fast", estado_rot) is None
 
-        # Sobe servidor HTTP real com `ControladorTrocaModelo` e testa count_tokens, 404 e depois auto_load_lru!
+        # Sobe servidor HTTP real com `ControladorCatalogo` e testa count_tokens, 404 e a carga a pedido!
         registry = Registry(str(tmp_path / "m.sqlite"), automatic_writes=False)
         marca = Brand(name="NAPKIN", letter="N", storage_prefix="mk395", extension_key="x_napkin")
         servidor = create_server("127.0.0.1", 0, engine=roteador, registry=registry, switch=ctrl,
@@ -543,7 +508,7 @@ def test_planejador_boot_duas_fases_128gb_coordenador_lru_e_leases_energia(tmp_p
             carregados_v1 = [m["id"] for m in v1_models["data"] if m["active"] and m["loaded"]]
             assert carregados_v1 == ["Qwen4-35B-A3B-fast", "Mistral-5-Nano-fast"]
 
-            # 404 com auto_load_lru=False para Qwen3.8-Flash-Next-fast.
+            # Um pedido nunca carrega um modelo: 404 para Qwen3.8-Flash-Next-fast.
             st_404, err_404 = _req(
                 "POST",
                 "/v1/messages/count_tokens",
@@ -552,7 +517,6 @@ def test_planejador_boot_duas_fases_128gb_coordenador_lru_e_leases_energia(tmp_p
             assert st_404 == 404
             assert "Qwen3.8-Flash-Next-fast" in err_404["error"]["message"]
 
-            # Toca Qwen4-35B-A3B-fast para que Mistral-5-Nano-fast vire o candidato LRU mais antigo (49,23 GiB).
             st_cnt, body_cnt = _req(
                 "POST",
                 "/v1/messages/count_tokens",
@@ -560,9 +524,12 @@ def test_planejador_boot_duas_fases_128gb_coordenador_lru_e_leases_energia(tmp_p
             )
             assert (st_cnt, body_cnt["input_tokens"]) == (200, 4)
 
-            # Liga `--auto-load-lru`: pedir Qwen3.8-Flash-Next-fast (63,24 GiB) evicta Mistral-5-Nano-fast (in_flight==0),
-            # mantém o lease eco ativo (transição 2 -> 1 -> 2 sem restaurar 36 W!) e carrega Qwen3.8-Flash-Next-fast!
-            roteador.set_auto_load_lru(True)
+            # Trocar o Mistral-5-Nano-fast pelo Qwen3.8-Flash-Next-fast (63,24 GiB) mantém o lease eco ativo (transição
+            # 2 -> 1 -> 2 sem restaurar 36 W!).
+            st_troca, body_troca = _req("POST", "/api/model/load",
+                                        {"model": "Qwen3.8-Flash-Next-fast", "replace": "Mistral-5-Nano-fast"},
+                                        {"X-Local-Request": "1"})
+            assert (st_troca, body_troca.get("replaced")) == (200, "Mistral-5-Nano-fast"), body_troca
             st_hot, body_hot = _req(
                 "POST",
                 "/v1/messages/count_tokens",
@@ -572,7 +539,7 @@ def test_planejador_boot_duas_fases_128gb_coordenador_lru_e_leases_energia(tmp_p
             assert roteador.loaded_models == ["Qwen4-35B-A3B-fast", "Qwen3.8-Flash-Next-fast"]
             assert "mistral-5-nano" not in residentes_vivos
             assert "qwen3.8-flash-next" in residentes_vivos
-            # Nenhum `restaurar` foi disparado durante a evicção LRU porque o lease eco de Qwen4 permaneceu vivo!
+            # Nenhum `restaurar` foi disparado durante a troca porque o lease eco de Qwen4 permaneceu vivo!
             assert ("restaurar", None) not in eventos_energia
             assert len(ger_energia.leases_ativos()) == 2
         finally:

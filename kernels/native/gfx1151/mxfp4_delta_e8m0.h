@@ -416,36 +416,74 @@ struct PrefetchOnda32DeltaE8M0 {
             }
         }
         if (__builtin_expect(mascara_q_exc != 0u, 0)) {
+            constexpr uint32_t DESL_CAB = 16u;
+            constexpr uint32_t DESL_FLUXO = DESL_CAB + NUM_SB * 40u;
             uint32_t lane_fria = lane;
             asm volatile("" : "+v"(lane_fria));
-            const VisaoDeltaE8M0 v = abrir_visao_delta_e8m0_fixo<NUM_SB>(banco);
-            const auto cab_u32 = __builtin_bit_cast(PtrConstU32DeltaE8M0, v.cabecalhos);
+            const auto cab_u32 = __builtin_bit_cast(PtrConstU32DeltaE8M0, banco + DESL_CAB);
+            const uint32_t off_sb0 = cab_u32[sb0 << 1];
+            const uint32_t off_sb1 = cab_u32[(sb0 + 1u) << 1];
+            uint32_t off_sb2 = 0u;
+            uint32_t hi2 = 0u;
+            if constexpr (T >= 9) {
+                if (((w32_0 + uint32_t(T - 1)) >> 3) - sb0 >= 2u) {
+                    off_sb2 = cab_u32[(sb0 + 2u) << 1];
+                    hi2 = cab_u32[((sb0 + 2u) << 1) | 1u];
+                }
+            }
+            __builtin_amdgcn_sched_barrier(0);
+
             const uint32_t metade = lane_fria >> 4;
             const uint32_t p16 = lane_fria & 15u;
+            uint32_t mask_g16_v = 0u;
+            uint32_t desc[T];
 #pragma unroll
             for (int q = 0; q < T; ++q) {
-                if ((mascara_q_exc >> uint32_t(q)) & 1u) {
-                    const uint32_t w32 = w32_0 + uint32_t(q);
-                    const uint32_t sb = w32 >> 3;
-                    const uint32_t d_sb = sb - sb0;
-                    uint32_t hi = (d_sb == 0u) ? hi0 : hi1;
-                    if constexpr (T >= 9) {
-                        if (d_sb >= 2u) hi = cab_u32[(sb << 1) | 1u];
-                    }
-                    const uint32_t mask16 = hi >> 16;
-                    const uint32_t g16 = ((w32 & 7u) << 1) | metade;
-                    if ((mask16 >> g16) & 1u) {
-                        const uint32_t off_exc = cab_u32[sb << 1];
-                        const PtrConstU8DeltaE8M0 fexc = v.fluxo_exc + off_exc;
-                        const uint32_t ord_g = popcount32_delta_e8m0(mask16 & ((1u << g16) - 1u));
-                        const uint32_t desc = __builtin_bit_cast(PtrConstU32DeltaE8M0, fexc)[ord_g];
-                        const uint32_t em16 = desc & 0xFFFFu;
-                        if ((em16 >> p16) & 1u) {
-                            const uint32_t ord_e = popcount32_delta_e8m0(em16 & ((1u << p16) - 1u));
-                            saida[q] = uint32_t(fexc[(desc >> 16) + ord_e]);
-                        }
+                const uint32_t w32 = w32_0 + uint32_t(q);
+                const uint32_t d_sb = (w32 >> 3) - sb0;
+                uint32_t hi = (d_sb == 0u) ? hi0 : hi1;
+                uint32_t off_exc = (d_sb == 0u) ? off_sb0 : off_sb1;
+                if constexpr (T >= 9) {
+                    if (d_sb >= 2u) {
+                        hi = hi2;
+                        off_exc = off_sb2;
                     }
                 }
+                const uint32_t mask16 = hi >> 16;
+                const uint32_t g16 = ((w32 & 7u) << 1) | metade;
+                const bool tg = (((mascara_q_exc >> uint32_t(q)) & 1u) != 0u) && (((mask16 >> g16) & 1u) != 0u);
+                if (tg) mask_g16_v |= (1u << uint32_t(q));
+                const uint32_t ord_g = popcount32_delta_e8m0(mask16 & ((1u << g16) - 1u));
+                desc[q] = *__builtin_bit_cast(
+                    PtrConstU32DeltaE8M0, banco + (tg ? (DESL_FLUXO + off_exc + ord_g * 4u) : 0u));
+            }
+            asm("" : "+v"(mask_g16_v));
+            __builtin_amdgcn_sched_barrier(0);
+
+            uint32_t mask_exc_v = 0u;
+            uint32_t bruto[T];
+#pragma unroll
+            for (int q = 0; q < T; ++q) {
+                const uint32_t w32 = w32_0 + uint32_t(q);
+                const uint32_t d_sb = (w32 >> 3) - sb0;
+                uint32_t off_exc = (d_sb == 0u) ? off_sb0 : off_sb1;
+                if constexpr (T >= 9) {
+                    if (d_sb >= 2u) off_exc = off_sb2;
+                }
+                const uint32_t em16 = desc[q] & 0xFFFFu;
+                const bool te = (((mask_g16_v >> uint32_t(q)) & 1u) != 0u) && (((em16 >> p16) & 1u) != 0u);
+                if (te) mask_exc_v |= (1u << uint32_t(q));
+                const uint32_t ord_e = popcount32_delta_e8m0(em16 & ((1u << p16) - 1u));
+                bruto[q] = uint32_t(*__builtin_bit_cast(
+                    PtrConstU8DeltaE8M0,
+                    banco + (te ? (DESL_FLUXO + off_exc + (desc[q] >> 16) + ord_e) : 0u)));
+            }
+            asm("" : "+v"(mask_exc_v));
+            __builtin_amdgcn_sched_barrier(0);
+
+#pragma unroll
+            for (int q = 0; q < T; ++q) {
+                if ((mask_exc_v >> uint32_t(q)) & 1u) saida[q] = bruto[q];
             }
         }
     }

@@ -1,0 +1,54 @@
+{
+  "Qwen4-35B-A3B-NAPKIN": {
+    "checkpoint": "amd/Qwen4-35B-A3B-Quark-MXFP4",
+    "recipe": "napkin",
+    "suggested": true,
+    "labels": [
+      "hot",
+      "hybrid",
+      "vision",
+      "reasoning",
+      "tool-calling"
+    ],
+    "size": 42.0
+  },
+  "Qwen3.8-Flash-Next-NAPKIN": {
+    "checkpoint": "amd/Qwen3.8-Flash-Next-Quark-MXFP4-PLEFP8",
+    "recipe": "napkin",
+    "suggested": true,
+    "labels": [
+      "hot",
+      "hybrid",
+      "vision",
+      "reasoning",
+      "tool-calling"
+    ],
+    "size": 123.0
+  },
+  "Mistral-5-Nano-NAPKIN": {
+    "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "recipe": "napkin",
+    "suggested": true,
+    "labels": [
+      "hot",
+      "hybrid",
+      "vision",
+      "reasoning",
+      "tool-calling"
+    ],
+    "size": 65.0
+  },
+  "Muse-Glimmer-1.5-30B-INT4-NAPKIN": {
+    "checkpoint": "meta-models/Muse-Glimmer-1.5-30B-INT4",
+    "recipe": "napkin",
+    "suggested": true,
+    "labels": [
+      "hot",
+      "hybrid",
+      "vision",
+      "reasoning",
+      "tool-calling"
+    ],
+    "size": 18.0
+  }
+}

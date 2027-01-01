@@ -1,23 +1,25 @@
 /**
  * Pipeline zero-drain na NPU XDNA 2 para as projeções densas de saída (`out_proj` GDN + `o_proj` QSA,
- * `[M=2048, K=SAIDA_MISTURADOR, N=2048]`) sobrepostas entre sub-blocos no prefill sobre o `xclbin` universal
- * MemTile-residente `_lr_urtp` (`26,05 TOPS`, `1×` leitura de DRAM, `0,00 ms` de troca de PDI).
+ * `[M=2048, K=SAIDA_MISTURADOR, N=OCULTO]`) sobrepostas entre sub-blocos no prefill sobre o `xclbin` universal
+ * MemTile-residente `_lr_urtp` (`26,47 TOPS`, `1×` leitura de DRAM, `0,00 ms` de troca de PDI).
  *
  * Responsabilidades:
- * - decompor `K = SAIDA_MISTURADOR` sem perda (`δ_W = 0`) em `METADES_K_SAIDA_DENSA_E3` fatias `K = 2048` residentes em
- *   MemTile (`2 × 2048` no `Qwen4-35B-A3B` e `3 × 2048` no `Qwen3.8-Flash-Next`), pré-formatando na montagem da sessão
- *   E3 BOs `host_only` `[2048, 2048]` (`4,5 MiB` cada, `0 B` de VRAM retida), cujo prefixo `[0, 2,25 MiB)` também
- *   alimenta diretamente a forma parcial de `1024` canais (`indice_B` tem `coluna / 128` como eixo externo);
- * - quantizar `atencao` (`[m_real, K_SAIDA_DENSA_E3]` BF16) num único lançamento 2D (`A_out[0..METADES-1][slot]`) logo
+ * - decompor `K = SAIDA_MISTURADOR` sem perda (`δ_W = 0`) em `METADES_K_SAIDA_DENSA_E3 = 2` fatias
+ *   `K = K_METADE_SAIDA_DENSA_E3` residentes em MemTile (`2 × 2048` no `Qwen4-35B-A3B` e `2 × 3072` no
+ *   `Qwen3.8-Flash-Next`), pré-formatando na montagem da sessão E3 BOs `BufferPesoSomenteNPUE3` (`host_only`) via
+ *   `RegistroEfemeroCoarseNPU` (`0 B` de VRAM e `0 B` de pin GPU permanente retido), cujo prefixo (`[0, 2,25 MiB)` no
+ *   `Qwen4` e `[0, 3,375 MiB)` no `Flash-Next`) também alimenta diretamente a forma parcial de `1024` canais
+ *   (`indice_B` tem `coluna / 128` como eixo externo);
+ * - quantizar `atencao` (`[m_real, K_SAIDA_DENSA_E3]` BF16) num único lançamento 2D (`A_out[0..1][slot]`) logo
  *   após a recorrência GDN/QSA do sub-bloco `k`, liberando `atencao` imediatamente para `k + 1` enquanto a NPU calcula
- *   as fatias `K = 2048` de `out_proj(k)` / `o_proj(k)` em pipeline contínuo 2-profundo;
- * - aguardar `seq_c_pronto` na GPU na Fase 2B (antes de `HCMoE(k)`), somar `C_out[0..METADES-1]` em registradores FP32
+ *   as `2` fatias `K = K_METADE_SAIDA_DENSA_E3` de `out_proj(k)` / `o_proj(k)` em pipeline contínuo 2-profundo;
+ * - aguardar `seq_c_pronto` na GPU na Fase 2B (antes de `HCMoE(k)`), somar `C_out[0..1]` em registradores FP32
  *   com leituras coalescidas de `512 B` por onda no Infinity Fabric e gravar linhas coalescidas de `128 B` em
  *   `saidaN[k]`.
  *
  * @package megakernel.gfx1151.NPU.E3
  * @llmdoc Compartilha o `.xclbin` universal MemTile-residente
- *   `_lr_urtp` de 8 colunas (`0,00 ms` de troca de PDI) com `in_proj` e `shared_gate_up`. Qualquer falha de
+ *   `_lr_urtp` de 8 colunas (`0,00 ms` de troca de PDI) com `in_proj`, `shared_expert` e `moe_G8`. Qualquer falha de
  *   quantização, `wait2`, `ERT` ou prazo sinaliza `moe_grande::SAIDA_DENSA_NPU_FALHOU` no latch de erro verificado em
  *   `moe_grande::concluir`.
  */
@@ -32,16 +34,20 @@
 
 namespace cadeia_NPU_E3 {
 
-/** @llmdoc Capacidade do anel coerente de saída (`16 × 2048 = 32768` tokens por chamada M8B sem reuso intra-camada). */
+/** @llmdoc Capacidade máxima de sub-blocos indexáveis por chamada M8B no host (`16 × 2048 = 32768` tokens; slots `>= slots_ativos` não alocam BOs XRT). */
 inline constexpr uint32_t SLOTS_ANEL_SAIDA_DENSA_E3 = 16u;
+
+/** @llmdoc Slots `A`/`C` efetivamente montados por padrão no anel coerente `saida_densa` (`16` no `Qwen4` e `12` no `Flash-Next` em `>= 112 GiB`, cobrindo integralmente janelas M8B de `16384` tokens sem colisão inter-camada e meias-ondas de `16384` tokens em `P = 32768` sem wrap-around). */
+inline constexpr uint32_t SLOTS_ATIVOS_ANEL_SAIDA_DENSA_E3 =
+    propriedades_modelo::FLASH_NEXT ? 12u : 16u;
 
 /** @llmdoc Redução `K` total de `out_proj` GDN e `o_proj` QSA (`4096` no `Qwen4-35B-A3B`, `6144` no `Qwen3.8-Flash-Next`). */
 inline constexpr int K_SAIDA_DENSA_E3 = int(dimensoes_modelo::SAIDA_MISTURADOR);
 
-/** @llmdoc Redução `K = 2048` fixa de cada fatia MemTile-residente (`288 KiB` em MemTile, compatível com `Qwen4` e `Flash-Next`). */
-inline constexpr int K_METADE_SAIDA_DENSA_E3 = 2048;
+/** @llmdoc Redução `K` de cada fatia MemTile-residente de saída (`3072` = `432 KiB` em MemTile no `Qwen3.8-Flash-Next`, `2048` = `288 KiB` no `Qwen4-35B-A3B`). */
+inline constexpr int K_METADE_SAIDA_DENSA_E3 = propriedades_modelo::FLASH_NEXT ? 3072 : 2048;
 
-/** @llmdoc Quantidade de fatias `K = 2048` que compõem `K_SAIDA_DENSA_E3` (`2` no `Qwen4-35B-A3B`, `3` no `Qwen3.8-Flash-Next`). */
+/** @llmdoc Quantidade de fatias `K = K_METADE_SAIDA_DENSA_E3` que compõem `K_SAIDA_DENSA_E3` (`2` tanto no `Qwen4-35B-A3B` quanto no `Qwen3.8-Flash-Next`). */
 inline constexpr uint32_t METADES_K_SAIDA_DENSA_E3 =
     (K_SAIDA_DENSA_E3 > 0 && (K_SAIDA_DENSA_E3 % K_METADE_SAIDA_DENSA_E3 == 0))
         ? uint32_t(K_SAIDA_DENSA_E3 / K_METADE_SAIDA_DENSA_E3)
@@ -80,19 +86,19 @@ inline std::string nome_metadados_entrada_urtp_E3() {
          "_N" + std::to_string(N_FAIXA_NPU_E3) + "_lr_urtp.e3";
 }
 
-/** Nome do artefato `.e3` universal MemTile-residente `_lr_urtp` da saída parcial (`M=2048, K=2048, N=1024`). */
+/** Nome do artefato `.e3` universal MemTile-residente `_lr_urtp` da saída parcial (`M=2048, K=K_METADE_SAIDA_DENSA_E3, N=1024`). */
 inline std::string nome_metadados_saida_metade_urtp_E3() {
   return "densa_M" + std::to_string(LINHAS_BLOCO_E3) + "_K" + std::to_string(K_METADE_SAIDA_DENSA_E3) +
          "_N" + std::to_string(N_SAIDA_METADE_E3) + "_lr_urtp.e3";
 }
 
-/** Nome do artefato `.e3` universal MemTile-residente `_lr_urtp` da saída integral (`M=2048, K=2048, N=2048`). */
+/** Nome do artefato `.e3` universal MemTile-residente `_lr_urtp` da saída integral (`M=2048, K=K_METADE_SAIDA_DENSA_E3, N=N_SAIDA_TOTAL_E3`). */
 inline std::string nome_metadados_saida_total_urtp_E3() {
   return "densa_M" + std::to_string(LINHAS_BLOCO_E3) + "_K" + std::to_string(K_METADE_SAIDA_DENSA_E3) +
          "_N" + std::to_string(N_SAIDA_TOTAL_E3) + "_lr_urtp.e3";
 }
 
-/** Confere a forma de uma metade MemTile-residente de saída densa contra `(LINHAS_BLOCO_E3, 2048, n_esp)`. */
+/** Confere a forma de uma metade MemTile-residente de saída densa contra `(LINHAS_BLOCO_E3, K_METADE_SAIDA_DENSA_E3, n_esp)`. */
 inline void exigir_forma_saida_E3(const Forma &forma, int n_esp, const std::string &nome) {
   if (forma.linhas == LINHAS_BLOCO_E3 && forma.reducao == K_METADE_SAIDA_DENSA_E3 && forma.colunas == n_esp) return;
   throw ErroIntegracao("mismatch between output E3 artifact and dimensoes_modelo: expected=" + nome +
@@ -141,13 +147,13 @@ constexpr uint32_t canais_saida_densa_E3(
   }
 }
 
-/** Bytes totais dos BOs XRT do pipeline de saída densa (`METADES_K × slots_anel` slots `A`/`C` e `40 × METADES_K` bancos `B`).
- * @param forma_metade_k_total forma validada da metade `K = 2048` integral de saída
- * @param slots_anel quantidade ativa de slots do anel coerente (`8` em 64/48 GB, `16` em 128 GB)
+/** Bytes totais dos BOs XRT do pipeline de saída densa (`METADES_K × slots_anel` slots `A`/`C` e `CAMADAS × METADES_K` bancos `B`).
+ * @param forma_metade_k_total forma validada da metade `K = K_METADE_SAIDA_DENSA_E3` integral de saída
+ * @param slots_anel quantidade ativa de slots do anel coerente (`16` no `Qwen4` e `12` no `Flash-Next` em `>= 112 GiB`; `8` em `48..128 GB M8B-8k`; `4` em `<= 36 GiB`)
  * @return size_t bytes arredondados a 64 KiB
  * @llmdoc Contabiliza apenas os `slots_anel` efetivamente montados no orçamento adaptativo da sessão. */
 inline size_t bytes_BO_saida_densa_E3(const Forma &forma_metade_k_total,
-                                      uint32_t slots_anel = SLOTS_ANEL_SAIDA_DENSA_E3) {
+                                      uint32_t slots_anel = SLOTS_ATIVOS_ANEL_SAIDA_DENSA_E3) {
   const auto arredondar = [](size_t bytes) { return ((bytes + 65535u) / 65536u) * 65536u; };
   const size_t cap_A =
       arredondar(static_cast<size_t>(forma_metade_k_total.linhas) * forma_metade_k_total.reducao / 8u * 9u);
@@ -159,13 +165,15 @@ inline size_t bytes_BO_saida_densa_E3(const Forma &forma_metade_k_total,
          (size_t(slots_anel) * (cap_A + cap_C) + size_t(dimensoes_modelo::CAMADAS) * cap_B);
 }
 
-/** Ponteiros GPU imutáveis de `gdn.out_proj` ou `qsa.o_proj` de uma camada para pré-formatação na montagem E3. */
+/** Ponteiros GPU imutáveis de `gdn.out_proj` ou `qsa.o_proj` de uma camada para pré-formatação zero-pin na montagem E3. */
 struct EntradaCamadaSaidaDensaMontagemE3 {
   uint32_t camada = 0;
   bool eh_qsa = false;
-  const uint8_t *peso_mxfp4 = nullptr;  ///< banco `U8_MXFP4_DENSA` (`[2048, 2048]`, nulo quando INT8)
-  const uint8_t *escala_e8m0 = nullptr; ///< banco `E8M0_DENSA` (`[2048, 128]`, nulo quando INT8)
-  const int8_t *peso_int8 = nullptr;    ///< banco `I8` (`[2048, 4096]`, nulo quando MXFP4)
+  const uint8_t *peso_mxfp4 = nullptr;  ///< banco `U8_MXFP4_DENSA` (`[OCULTO, K/2]`, nulo quando INT8)
+  const uint8_t *escala_e8m0 = nullptr; ///< banco `E8M0_DENSA` (`[OCULTO, K/32]`, nulo quando INT8)
+  const int8_t *peso_int8 = nullptr;    ///< banco `I8` bruto ou `Int8-6b-Patch` (`[OCULTO, K]`, nulo quando MXFP4)
+  uint64_t bytes_int8_p6b = 0;          ///< `> 0` quando `peso_int8` reside comprimido em `Int8-6b-Patch` (`0 ULP`)
+  uint32_t passo_linha_int8 = 0;        ///< passo em bytes por linha de `peso_int8` bruto (`0` = `leiaute_densas::passo_linha_int8(K)`)
 };
 
 /** Item de trabalho de saída densa enfileirado na fila FIFO zero-drain unificada do trabalhador NPU. */
@@ -177,21 +185,28 @@ struct ItemFilaSaidaDensaE3 {
 };
 
 /**
- * Formata sem perda (`δ_W = 0`) uma metade `K` (`[desl_k, desl_k + forma.reducao)`) de banco INT8 `[2048, k_fonte]`
- * em `bfp16ebs8` na ordem física `indice_B` da NPU E3.
+ * Formata sem perda (`δ_W = 0`, `0 ULP`) uma metade `K` (`[desl_k, desl_k + forma.reducao)`) de banco INT8
+ * `[OCULTO, k_fonte]` (`I8` bruto ou `Int8-6b-Patch`) em `bfp16ebs8` na ordem física `indice_B` da NPU E3.
  *
- * @param pesos banco INT8 de origem com passo `leiaute_densas::passo_linha_int8(k_fonte)`
+ * @param pesos banco INT8 de origem (`I8` bruto ou `CabecalhoBancoInt8Fixo6bPatch`)
  * @param B_out destino `bfp16ebs8` da metade `K`
- * @param desl_k coluna inicial `K` na matriz de origem (`0` ou `2048`)
- * @param k_fonte largura `K` total da matriz de origem (`4096`)
- * @param forma forma validada da metade (`M=2048, K=2048, N=2048`)
+ * @param desl_k coluna inicial `K` na matriz de origem (`0` ou `K_METADE_SAIDA_DENSA_E3`: `2048` no `Qwen4`, `3072` no `Flash-Next`)
+ * @param k_fonte largura `K` total da matriz de origem (`SAIDA_MISTURADOR`)
+ * @param forma forma validada da metade (`M=2048, K=K_METADE_SAIDA_DENSA_E3, N=N_SAIDA_TOTAL_E3`)
+ * @param bytes_int8_p6b bytes do banco comprimido `Int8-6b-Patch` quando `> 0` (`0` = autodetectar mágica / `I8` bruto)
+ * @param passo_linha_int8 passo em bytes por linha quando `I8` bruto (`0` = `leiaute_densas::passo_linha_int8(k_fonte)`)
+ * @return void
+ * @llmdoc Zera as colunas físicas `[OCULTO, forma.colunas)` quando `N_SAIDA_TOTAL_E3 > OCULTO` e mantém `0` spill.
  */
 __global__ __launch_bounds__(256) inline void preparar_B_saida_W8_metadeK_E3(
-    const int8_t *pesos, uint8_t *B_out, uint32_t desl_k, uint32_t k_fonte, Forma forma) {
+    const int8_t *pesos, uint8_t *B_out, uint32_t desl_k, uint32_t k_fonte, Forma forma,
+    uint64_t bytes_int8_p6b = 0ull, uint32_t passo_linha_int8 = 0u) {
   const size_t grupos_k8 = static_cast<size_t>(forma.reducao / 8);
   const size_t total = static_cast<size_t>(forma.colunas) * grupos_k8;
-  const size_t passo_peso = leiaute_densas::passo_linha_int8(static_cast<uint64_t>(k_fonte));
-  const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(pesos);
+  const size_t passo_peso = (passo_linha_int8 != 0u)
+      ? static_cast<size_t>(passo_linha_int8)
+      : static_cast<size_t>(leiaute_densas::passo_linha_int8(static_cast<uint64_t>(k_fonte)));
+  const bool eh_p6b = (bytes_int8_p6b != 0ull) || int8_6b_patch_lossless::eh_banco_int8_6b_patch(pesos);
   int8_6b_patch_lossless::VisaoInt8Fixo6bPatch visao_p6b{};
   if (eh_p6b) visao_p6b = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(pesos);
   for (size_t item = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -230,14 +245,16 @@ __global__ __launch_bounds__(256) inline void preparar_B_saida_W8_metadeK_E3(
 
 /**
  * Formata sem perda (`δ_W = 0`) uma metade `K` (`[desl_k, desl_k + forma.reducao)`) de banco `U8_MXFP4_DENSA` +
- * `E8M0_DENSA` (`[2048, k_fonte]` ladrilhado em blocos de 16 linhas) em `bfp16ebs8` na ordem física `indice_B`.
+ * `E8M0_DENSA` (`[OCULTO, k_fonte]` ladrilhado em blocos de 16 linhas) em `bfp16ebs8` na ordem física `indice_B`.
  *
- * @param peso_mxfp4 banco `U8_MXFP4_DENSA` de origem (`k_fonte = 4096`)
- * @param escala_e8m0 banco `E8M0_DENSA` de origem (`k_fonte / 32 = 128` grupos por linha)
+ * @param peso_mxfp4 banco `U8_MXFP4_DENSA` de origem (`k_fonte = SAIDA_MISTURADOR`)
+ * @param escala_e8m0 banco `E8M0_DENSA` de origem (`k_fonte / 32` grupos por linha)
  * @param B_out destino `bfp16ebs8` da metade `K`
- * @param desl_k coluna inicial `K` na matriz de origem (`0` ou `2048`, múltiplo de `32`)
- * @param k_fonte largura `K` total da matriz de origem (`4096`)
- * @param forma forma validada da metade (`M=2048, K=2048, N=2048`)
+ * @param desl_k coluna inicial `K` na matriz de origem (`0` ou `K_METADE_SAIDA_DENSA_E3`, múltiplo de `32`)
+ * @param k_fonte largura `K` total da matriz de origem (`SAIDA_MISTURADOR`)
+ * @param forma forma validada da metade (`M=2048, K=K_METADE_SAIDA_DENSA_E3, N=N_SAIDA_TOTAL_E3`)
+ * @return void
+ * @llmdoc Zera as colunas físicas `[OCULTO, forma.colunas)` quando `N_SAIDA_TOTAL_E3 > OCULTO` e preserva `δ_W = 0`.
  */
 __global__ __launch_bounds__(256) inline void preparar_B_saida_MXFP4_metadeK_E3(
     const uint8_t *peso_mxfp4, const uint8_t *escala_e8m0, uint8_t *B_out,
@@ -297,22 +314,24 @@ __global__ __launch_bounds__(256) inline void preparar_B_saida_MXFP4_metadeK_E3(
 }
 
 /**
- * Codifica num lançamento 2D (`gridDim.y = METADES_K_SAIDA_DENSA_E3`, `2` ou `3`) a faixa de ladrilhos `[b_ini, b_fim)`
- * (`16` linhas por ladrilho) das fatias `K = 2048` de `atencao` (`[m_real, K_SAIDA_DENSA_E3]` BF16) nos BOs mapeados
- * `A_dst0`, `A_dst1` e `A_dst2`, publicando `seq_a_pronto` quando todos os `ctas_esperados` CTAs do item concluem.
+ * Codifica num lançamento 2D (`gridDim.y = METADES_K_SAIDA_DENSA_E3 = 2`) a faixa de ladrilhos `[b_ini, b_fim)`
+ * (`16` linhas por ladrilho) das fatias `K = K_METADE_SAIDA_DENSA_E3` de `atencao` (`[m_real, K_SAIDA_DENSA_E3]` BF16)
+ * nos BOs mapeados `A_dst0` e `A_dst1`, publicando `seq_a_pronto` quando todos os `ctas_esperados` CTAs concluem.
  *
  * @param X ativação BF16 `[m_real, passo_x]` (`passo_x >= K_SAIDA_DENSA_E3`)
  * @param passo_x passo em elementos BF16 entre linhas de `X`
  * @param m_real linhas válidas do sub-bloco (`768 .. 2048`)
- * @param A_dst0 ponteiro GPU de `A_out[0][slot]` (`K in [0, 2048)`)
- * @param A_dst1 ponteiro GPU de `A_out[1][slot]` (`K in [2048, 4096)`)
- * @param A_dst2 ponteiro GPU de `A_out[2][slot]` (`K in [4096, 6144)` no `Flash-Next`, `nullptr` no `Qwen4`)
+ * @param A_dst0 ponteiro GPU de `A_out[0][slot]` (`K in [0, K_METADE_SAIDA_DENSA_E3)`)
+ * @param A_dst1 ponteiro GPU de `A_out[1][slot]` (`K in [K_METADE_SAIDA_DENSA_E3, 2 * K_METADE_SAIDA_DENSA_E3)`)
+ * @param A_dst2 reservado para compatibilidade ABI (`nullptr` quando `METADES_K_SAIDA_DENSA_E3 == 2`)
  * @param caixa caixa coerente do `slot`
  * @param seq sequência monotônica do item
- * @param forma forma validada de fatia `K = 2048`
+ * @param forma forma validada de fatia `K = K_METADE_SAIDA_DENSA_E3`
  * @param b_ini primeiro bloco de 16 linhas codificado por este lançamento (`0` no modo integral ou 1ª metade)
  * @param b_fim limite exclusivo de blocos de 16 linhas (`0` = `forma.linhas / 16`)
  * @param ctas_esperados total de CTAs que compõem o item completo (`0` = `gridDim.x * gridDim.y`)
+ * @return void
+ * @llmdoc Usa `codificar_faixa_X_onda576_E3` com escritas não-temporais alinhadas a `64 B` no Infinity Fabric.
  */
 __global__ __launch_bounds__(256) inline void preparar_X_saida_dupla_sinalizado_E3(
     const uint16_t *X, uint32_t passo_x, uint32_t m_real,
@@ -351,20 +370,23 @@ __global__ __launch_bounds__(256) inline void preparar_X_saida_dupla_sinalizado_
 
 /**
  * Aguarda `seq_c_pronto`, lê `C_0..C_{METADES-1}` (`[2048, canais_npu]` em ladrilhos `8×8` BF16) em transações
- * coalescidas de `512 B` por onda no Infinity Fabric, soma as fatias `K = 2048` em FP32, aplica escala opcional (`1,0`
- * no MXFP4) e publica `[0, canais_npu)` em linha maior coalescida (`128 B` por linha) em `saida_f32`, liberando o slot.
+ * coalescidas de `512 B` por onda no Infinity Fabric, soma as `2` fatias `K = K_METADE_SAIDA_DENSA_E3` em FP32, aplica
+ * escala opcional (`1,0` no MXFP4) e publica `[0, canais_npu)` em linha maior coalescida (`128 B` por linha) em
+ * `saida_f32`, liberando o slot.
  *
- * @param c_src0 ponteiro GPU de `C_out[0][slot]` (`K in [0, 2048)`)
- * @param c_src1 ponteiro GPU de `C_out[1][slot]` (`K in [2048, 4096)`)
- * @param c_src2 ponteiro GPU de `C_out[2][slot]` (`K in [4096, 6144)` no `Flash-Next`, `nullptr` no `Qwen4`)
+ * @param c_src0 ponteiro GPU de `C_out[0][slot]` (`K in [0, K_METADE_SAIDA_DENSA_E3)`)
+ * @param c_src1 ponteiro GPU de `C_out[1][slot]` (`K in [K_METADE_SAIDA_DENSA_E3, 2 * K_METADE_SAIDA_DENSA_E3)`)
+ * @param c_src2 reservado para compatibilidade ABI (`nullptr` quando `METADES_K_SAIDA_DENSA_E3 == 2`)
  * @param caixa caixa coerente do `slot`
  * @param seq sequência monotônica do item
  * @param m_real linhas válidas do sub-bloco (`1024 .. 2048`)
- * @param canais_npu colunas produzidas pela NPU (`1024` ou `2048`, múltiplo de `32`)
+ * @param canais_npu colunas produzidas pela NPU (`1024` ou `N_SAIDA_LOGICO_E3`, múltiplo de `32`)
  * @param escala_int8 escalas FP32 por canal quando o peso da camada é INT8, ou `nullptr` quando MXFP4
  * @param saida_f32 destino FP32 `saidaN + linha(k) * OCULTO`
  * @param erro_moe latch de erro `moe_grande`
  * @param prazo_ciclos limite de ciclos `__builtin_readsteadycounter` (`20 s`)
+ * @return void
+ * @llmdoc Com `METADES_K_SAIDA_DENSA_E3 == 2`, o ramo `c_src2` é eliminado estaticamente por `if constexpr`.
  */
 __global__ __launch_bounds__(256) inline void consumir_saida_densa_E3(
     const uint16_t *c_src0, const uint16_t *c_src1, const uint16_t *c_src2,
@@ -522,8 +544,11 @@ inline constexpr bool MODELO_SUPORTA_HC_BAIXO_E3 =
 /** Ponteiros GPU imutáveis dos bancos INT8 de `hc_attn.hc_down.peso` e `hc_mlp.hc_down.peso` (`[260, 8192]`) por camada. */
 struct EntradaCamadaHCBaixoMontagemE3 {
   uint32_t camada = 0;
-  const int8_t *peso_atn_int8 = nullptr; ///< `Lii.hc_attn.hc_down.peso`
-  const int8_t *peso_moe_int8 = nullptr; ///< `Lii.hc_mlp.hc_down.peso`
+  const int8_t *peso_atn_int8 = nullptr; ///< `Lii.hc_attn.hc_down.peso` (`I8` bruto ou `Int8-6b-Patch`)
+  const int8_t *peso_moe_int8 = nullptr; ///< `Lii.hc_mlp.hc_down.peso` (`I8` bruto ou `Int8-6b-Patch`)
+  uint64_t bytes_atn_int8_p6b = 0;       ///< `> 0` quando `peso_atn_int8` reside comprimido em `Int8-6b-Patch`
+  uint64_t bytes_moe_int8_p6b = 0;       ///< `> 0` quando `peso_moe_int8` reside comprimido em `Int8-6b-Patch`
+  uint32_t passo_linha_int8 = 0;         ///< passo em bytes por linha quando bruto (`0` = `leiaute_densas::passo_linha_int8(K)`)
 };
 
 /** Item enfileirado em `fila_hc_urgente_` (`banco = 2 * camada + (eh_moe ? 1 : 0)`). */
@@ -553,15 +578,28 @@ __device__ __forceinline__ uint16_t arredondar_bf16_hc_E3(float valor) {
 }
 
 /**
- * Formata sem perda (`δ_W = 0`) uma fatia `K = 2048` (`[desl_k, desl_k + 2048)`) de `hc_down.peso` (`[260, 8192]` INT8)
- * em `bfp16ebs8` (`N = 1024`, zerando `[260, 1024)`).
+ * Formata sem perda (`δ_W = 0`, `0 ULP`) uma fatia `K = 2048` (`[desl_k, desl_k + 2048)`) de `hc_down.peso`
+ * (`[260, 8192]` `I8` bruto ou `Int8-6b-Patch`) em `bfp16ebs8` (`N = 1024`, zerando `[260, 1024)`).
+ *
+ * @param pesos banco INT8 de origem (`I8` bruto ou `CabecalhoBancoInt8Fixo6bPatch`)
+ * @param B_out destino `bfp16ebs8` da fatia `K`
+ * @param desl_k coluna inicial `K` na matriz de origem (`0`, `2048`, `4096` ou `6144`)
+ * @param k_fonte largura `K` total da matriz de origem (`HC_LARGURA`)
+ * @param forma forma validada (`M=2048, K=2048, N=1024`)
+ * @param bytes_int8_p6b bytes do banco comprimido `Int8-6b-Patch` quando `> 0` (`0` = autodetectar mágica / `I8` bruto)
+ * @param passo_linha_int8 passo em bytes por linha quando `I8` bruto (`0` = `leiaute_densas::passo_linha_int8(k_fonte)`)
+ * @return void
+ * @llmdoc Executa uma única vez na montagem sobre `BufferPesoSomenteNPUE3` registrado efemeramente em `CoarseGrained`.
  */
 __global__ __launch_bounds__(256) inline void preparar_B_hc_baixo_W8_fatiaK_E3(
-    const int8_t *pesos, uint8_t *B_out, uint32_t desl_k, uint32_t k_fonte, Forma forma) {
+    const int8_t *pesos, uint8_t *B_out, uint32_t desl_k, uint32_t k_fonte, Forma forma,
+    uint64_t bytes_int8_p6b = 0ull, uint32_t passo_linha_int8 = 0u) {
   const size_t grupos_k8 = static_cast<size_t>(forma.reducao / 8);
   const size_t total = static_cast<size_t>(forma.colunas) * grupos_k8;
-  const size_t passo_peso = leiaute_densas::passo_linha_int8(static_cast<uint64_t>(k_fonte));
-  const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(pesos);
+  const size_t passo_peso = (passo_linha_int8 != 0u)
+      ? static_cast<size_t>(passo_linha_int8)
+      : static_cast<size_t>(leiaute_densas::passo_linha_int8(static_cast<uint64_t>(k_fonte)));
+  const bool eh_p6b = (bytes_int8_p6b != 0ull) || int8_6b_patch_lossless::eh_banco_int8_6b_patch(pesos);
   int8_6b_patch_lossless::VisaoInt8Fixo6bPatch visao_p6b{};
   if (eh_p6b) visao_p6b = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(pesos);
   for (size_t item = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;

@@ -21,14 +21,17 @@
 namespace megakernel::prefill_grande {
 
 /** Capacidades disjuntas reservadas na cauda da arena do prefill para materialização sem perda de `Int8-6b-Patch`:
- *  Slot A (`44 MiB`: `in_proj + pesoAB`, `PLE`, `shared_expert` ou `sorteio`), Slot B (`18 MiB`: `out_proj / o_proj`)
- *  e Slot C (`4 MiB`: `HC_baixo`), somando `66 MiB` totais na cauda da `ArenaPrefill` e da `ArenaM8B` com zero
- *  sobreposição entre faixas sobrepostas de GDN e misturadores HC. */
-inline constexpr uint64_t BYTES_SCRATCH_P6B_SLOT_A = 44ull << 20;
-inline constexpr uint64_t BYTES_SCRATCH_P6B_SLOT_B = 18ull << 20;
-inline constexpr uint64_t BYTES_SCRATCH_P6B_SLOT_C = 4ull << 20;
+ *  Slot A (`43 MiB`: `in_proj + pesoAB` até `40,24 MiB`, `PLE` até `31,25 MiB`, `shared_expert` na cauda `[32..43 MiB)`
+ *  sem invalidar `in_proj` `<= 32 MiB`, ou `sorteio`), Slot B (`15,5 MiB`: `out_proj / o_proj` até `15,00 MiB`) e
+ *  Slot C (`7,5 MiB` = `2 × 3,75 MiB`: sub-slots disjuntos e cacheados por camada para `HCAtencao.baixo` e `HCMoE.baixo`
+ *  até `3,17 MiB` cada), mantendo exatamente `66 MiB` totais na cauda da `ArenaPrefill` e da `ArenaM8B` (`0 B` extras). */
+inline constexpr uint64_t BYTES_SCRATCH_P6B_SLOT_A = 43ull << 20;
+inline constexpr uint64_t BYTES_SCRATCH_P6B_SLOT_B = (15ull << 20) + (512ull << 10);
+inline constexpr uint64_t BYTES_SCRATCH_P6B_SLOT_C_POR_MIXER = (3ull << 20) + (768ull << 10);
+inline constexpr uint64_t BYTES_SCRATCH_P6B_SLOT_C = 2ull * BYTES_SCRATCH_P6B_SLOT_C_POR_MIXER;
 inline constexpr uint64_t BYTES_SCRATCH_P6B_TOTAL =
     BYTES_SCRATCH_P6B_SLOT_A + BYTES_SCRATCH_P6B_SLOT_B + BYTES_SCRATCH_P6B_SLOT_C;
+static_assert(BYTES_SCRATCH_P6B_TOTAL == (66ull << 20), "BYTES_SCRATCH_P6B_TOTAL must remain 66 MiB");
 
 /**
  * Soma capacidades simultâneas com o alinhamento usado no ligador de bancos.

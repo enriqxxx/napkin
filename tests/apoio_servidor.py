@@ -3,7 +3,6 @@
 Responsabilidades:
 - Montar um servidor em porta efêmera de loopback com o motor, o registro e o controlador de troca do teste.
 - Montar o contexto que as rotas dos tradutores recebem, para chamá-las sem HTTP.
-- Dar ao controlador de troca um controle de servidor com o estado do motor fixo.
 
 @package tests.apoio_servidor
 @llmdoc Só usa a biblioteca padrão e o pacote; nada daqui toca GPU, residente ou processo do sistema.
@@ -53,42 +52,3 @@ def contexto_da_rota(corpo: dict, motor: Any, troca: Any = None) -> dict[str, An
     """
     return {"body": corpo, "headers": {}, "query": {}, "engine": motor, "registry": None,
             "switch": troca or NoSwitch(), "brand": MARCA, "client_disconnected": lambda: False}
-
-
-class ControleFixo:
-    """Controle do servidor com um estado de motor fixo, para chamar o controlador de troca sem servidor.
-
-    @llmdoc A reserva sempre é aceita; quem precisa da reserva de verdade vincula uma `MultiplexedQueue`.
-    """
-
-    def __init__(self, estado: dict[str, Any]) -> None:
-        """Guarda o estado.
-
-        @param estado estado do motor, no formato de `Motor.estado`.
-        @return None
-        @llmdoc Construtor.
-        """
-        self._estado = estado
-
-    def state(self) -> dict[str, Any]:
-        """Estado do motor.
-
-        @return dict cópia do estado dado.
-        @llmdoc Contrato `ServerControl`.
-        """
-        return dict(self._estado)
-
-    def reserve_switch(self) -> bool:
-        """Aceita a reserva.
-
-        @return bool True.
-        @llmdoc Contrato `ServerControl`.
-        """
-        return True
-
-    def release_switch(self) -> None:
-        """Nada a soltar.
-
-        @return None
-        @llmdoc Contrato `ServerControl`.
-        """

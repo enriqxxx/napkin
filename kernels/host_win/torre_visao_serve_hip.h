@@ -143,6 +143,7 @@ public:
         const auto inicio=std::chrono::steady_clock::now();
         executor_.reservar({{1u,uint32_t(torre_visao::JUNCAO),uint32_t(torre_visao::JUNCAO)*linhasMax}});
         if(const auto pior=grade_preenchimento_maximo(linhasMax); !pior.empty()) executor_.reservar(pior);
+        exigir_HIP_torre(hipDeviceSynchronize(),"synchronize tower upload and reservation");
         size_t livre=0,total=0;
         exigir_HIP_torre(hipMemGetInfo(&livre,&total),"free memory after the tower reservation");
         std::printf("serve torre_visao bank=%llu reserve_pixels=%llu reserve_work=%llu rows_image=%u "

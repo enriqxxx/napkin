@@ -355,6 +355,7 @@ private:
     ExecutorServe& alias_;
     ExecutorSequenciaLote* publicador_=nullptr;
     uint32_t bonus_=0;
+    bool modo_m1_prox_=false;
     megakernel::amostragem::ParamAmostragemDev amostragem_prox_{};
 };
 
@@ -372,6 +373,7 @@ public:
      */
     LoteSequenciaDecode(CoordenadorLote& coordenador,AreaFixadaDecodeMTP& area):c_(coordenador),area_(area) {}
     void iniciar() override;
+    void definir_contexto_previsao(int32_t posicao,bool cauda_assincrona) noexcept override;
     void concluir() override;
     void fechar() override;
     void marcar_fim() override;
@@ -545,10 +547,10 @@ public:
     std::vector<std::string> rodar(const std::vector<Tarefa>& tarefas) {
         if(contexto_.c) throw std::logic_error("batch round inside a task");
         std::set<uint32_t> vistas;
-        std::vector<std::shared_ptr<Resultado>> rs;
         for(const auto& t:tarefas)
             if(t.seq>=n_ || !vistas.insert(t.seq).second || !t.f) throw std::runtime_error("round with a repeated sequence or one outside the batch");
         rodadaSozinha_=tarefas.size()==1u;
+        std::vector<std::shared_ptr<Resultado>> rs;
         for(const auto& t:tarefas) rs.push_back(postar(t.seq,t.f));
         std::exception_ptr erro;
         try {
@@ -830,8 +832,12 @@ private:
             else it->push_back(f);
         }
         for(const auto& g:grupos) {
-            // Mistura do FNV-1a de 64 bits: a ordem dos grupos e o tamanho de cada um entram na assinatura.
-            trabalhoReal_=((trabalhoReal_^std::hash<std::string>{}(g[0]->pedido->origem->forma_))*1099511628211ull^g.size())*1099511628211ull;
+            // Mistura FNV-1a 64-bit incluindo `modo_m1_prox_` e `logits_inteiros` para que passos `M = 1` de cooldown/borda
+            // nunca contaminem a janela `PrevisaoEspera` dos passos `M = 4` (`alvo-verify-m4`).
+            uint64_t sigForma=std::hash<std::string>{}(g[0]->pedido->origem->forma_);
+            if(g[0]->pedido->origem->modo_m1_prox_) sigForma^=0x517cc1b727220a95ull;
+            if(g[0]->pedido->origem->amostragem_prox_.logits_inteiros!=0u) sigForma^=0x94d049bb133111ebull;
+            trabalhoReal_=((trabalhoReal_^sigForma)*1099511628211ull^g.size())*1099511628211ull;
             std::vector<std::pair<uint32_t,std::string>> chave;
             for(auto* f:g) chave.emplace_back(f->seq,f->pedido->origem->forma_);
             if(const auto it=conjuntos_.find(chave);it!=conjuntos_.end()) { lancar_conjunto(it->second,g);continue; }
@@ -847,6 +853,7 @@ private:
     void lancar_sozinho(Pedido& p) {
         try {
             auto& a=p.origem->alias_;
+            (void)std::exchange(p.origem->modo_m1_prox_,false);
             const auto am=std::exchange(p.origem->amostragem_prox_,{});
             a.definir_amostragem_proximo(&am,1u);
             if(p.comEntradas) a.enfileirar_execucao_com_entradas(p.escritas,p.copia);
@@ -869,6 +876,7 @@ private:
             std::vector<CopiaDispositivoMTP> copias;
             for(size_t i=0;i<pendentes.size();++i) {
                 const Pedido& q=*pendentes[i]->pedido;
+                (void)std::exchange(q.origem->modo_m1_prox_,false);
                 params_am.push_back(std::exchange(q.origem->amostragem_prox_,{}));
                 const auto& mapa=p.vistas.at(i).b1_para_lote;
                 for(const auto& w:q.escritas) if(w.dados || w.bytes) escritas.push_back({mapa.at(w.buffer),w.dados,w.bytes});
@@ -888,7 +896,8 @@ private:
      * @throws std::runtime_error: erro do lote real
      */
     void concluir_real() {
-        real_.definir_trabalho(std::exchange(trabalhoReal_,0u));
+        const uint64_t assinatura=std::exchange(trabalhoReal_,0u);
+        if(!real_fechado_) real_.definir_trabalho(assinatura);
         real_.concluir();
         real_aberto_=real_fechado_=false;
         for(auto& l:lotes_) l->no_real_=false;
@@ -1033,6 +1042,7 @@ inline bool ExecutorSequenciaLote::suporta_modo_m1_real() const noexcept {
  * @llmdoc Repassado ao executor B1 quando a vaga está sozinha na rodada.
  */
 inline void ExecutorSequenciaLote::definir_modo_m1_proximo(bool ativo) noexcept {
+    modo_m1_prox_=ativo && c_.rodada_sozinha();
     if(c_.rodada_sozinha()) alias_.definir_modo_m1_proximo(ativo);
 }
 /**
@@ -1054,6 +1064,9 @@ inline void LoteSequenciaDecode::iniciar() {
     if(!c_.real_aberto_) { c_.real_.iniciar();c_.real_aberto_=true; }
     aberto_=true;fechado_=false;no_real_=true;
 }
+inline void LoteSequenciaDecode::definir_contexto_previsao(int32_t posicao,bool cauda_assincrona) noexcept {
+    c_.real_.definir_contexto_previsao(posicao,cauda_assincrona);
+}
 /**
  * @copydoc LoteDecodeMTP::concluir
  * @llmdoc Com trabalho no lote real aberto, cede até a conclusão dele.
@@ -1066,13 +1079,15 @@ inline void LoteSequenciaDecode::concluir() {
 }
 /**
  * @copydoc LoteDecodeMTP::fechar
- * @llmdoc O lote real é fechado (enviado) quando todas as sequências com trabalho nele já fecharam o seu.
+ * @llmdoc O lote real é fechado (enviado) quando todas as sequências com trabalho nele já fecharam o seu, publicando
+ *   antes `trabalhoReal_` para que `marcaFechada_` use a mesma assinatura em `fechar()` e `concluir()`.
  */
 inline void LoteSequenciaDecode::fechar() {
     if(!aberto_ || fechado_ || !no_real_) throw std::runtime_error("decode batch close outside the open one in the sequence");
     fechado_=true;
     if(!c_.real_aberto_ || c_.real_fechado_) return;
     for(auto& l:c_.lotes_) if(l->no_real_ && !l->fechado_) return;
+    c_.real_.definir_trabalho(c_.trabalhoReal_);
     c_.real_.fechar();c_.real_fechado_=true;
 }
 /**

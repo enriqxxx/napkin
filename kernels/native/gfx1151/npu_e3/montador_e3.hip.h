@@ -1,10 +1,14 @@
 /**
- * Sessão persistente da cadeia NPU E3: montagem única, leases por camada e fila FIFO zero-drain.
+ * Sessão persistente da cadeia NPU E3: montagem única zero-pin, leases por camada e fila FIFO zero-drain.
  * Responsabilidades: carregar artefatos `.e3`, `.xclbin` universal (`_lr_urtp` ou base), contexto XRT, instruções e
- * BOs uma única vez na abertura da sessão; operar `ProgramaDensoE3` em ping-pong (`A[2]/C[2]`) para `1..CAMADAS_GDN_MODELO`
- * camadas GDN sob leases e eventos próprios; drenar em fila FIFO única por ordem de stream os pipelines zero-drain
- * (`lookahead_denso`, `saida_densa` e `shared_expert`) sobre o mesmo `xrt::hw_context` sem troca de PDI; fechar
- * explicitamente somente após quiescência GPU e XRT comprovada; exigir modo Turbo confirmado pelo `xrt-smi` no Windows.
+ * BOs uma única vez na abertura da sessão; pré-formatar diretamente na GPU todos os BOs imutáveis `B`
+ * (`ProgramaDensoE3`, `lookahead_denso`, `saida_densa`, `hc_baixo` e `shared_expert`) sobre `BufferPesoSomenteNPUE3`
+ * usando lotes efêmeros `RegistroEfemeroCoarseNPU` (`0 B` de pin GPU permanente e `0 B` de banco `U8_E3_B` duplicado,
+ * lendo nativamente `I8` bruto ou `Int8-6b-Patch`); operar `ProgramaDensoE3` em ping-pong (`A[2]/C[2]`) para
+ * `1..CAMADAS_GDN_MODELO` camadas GDN sob leases e eventos próprios; drenar em fila FIFO única por ordem de stream os
+ * pipelines zero-drain (`lookahead_denso`, `saida_densa`, `hc_baixo` e `shared_expert`) sobre o mesmo `xrt::hw_context`
+ * sem troca de PDI; fechar explicitamente somente após quiescência GPU e XRT comprovada; exigir modo Turbo confirmado
+ * pelo `xrt-smi` no Windows.
  * @package megakernel.gfx1151.NPU.E3
  * @llmdoc Admite somente assinaturas exatas ABI6/ABI8; slots extras ABI8 são aliases de A no mesmo grupo de memória.
  *   Não há cache externo, callback `run&` nem troca de `.xclbin` no meio da sessão. As capacidades de `ProgramaDensoE3`
@@ -152,14 +156,47 @@ inline size_t bytes_BO_E3(const Forma &forma, size_t num_camadas = 1) {
 }
 
 /** Descritor de pesos imutáveis `B` de uma camada GDN cedida à sessão E3 na montagem.
- * @llmdoc `peso_int8` é o ponteiro canônico verificado por `ControladorBUnicoE3` a cada bloco; quando
- *   `peso_b_preformatado` está presente (preparado na carga do residente), a montagem copia diretamente os bytes
- *   `bfp16ebs8` prontos para o BO XRT da camada sem reexecutar kernel de formatação na troca. */
+ * @llmdoc `peso_int8` é o ponteiro canônico verificado por `ControladorBUnicoE3` a cada bloco (`I8` bruto ou banco
+ *   comprimido sem perda `Int8-6b-Patch` quando `bytes_int8_p6b > 0` ou com assinatura mágica no cabeçalho). Quando
+ *   `peso_b_preformatado == nullptr`, `SessaoE3::montar()` formata `B` diretamente na GPU em `BufferPesoSomenteNPUE3`
+ *   via `RegistroEfemeroCoarseNPU` (`0 B` de pin GPU permanente e `0 B` de banco `U8_E3_B` duplicado). */
 struct EntradaCamadaBMontagemE3 {
   uint32_t camada = 0;
   const int8_t *peso_int8 = nullptr;
   const uint8_t *peso_b_preformatado = nullptr;
+  uint64_t bytes_int8_p6b = 0;
+  uint32_t passo_linha_int8 = 0;
 };
+
+/** Valida no host o ponteiro e os metadados opcionais `Int8-6b-Patch` / passo de linha de um banco INT8 na montagem E3.
+ * @param peso_int8 ponteiro device do banco de pesos (`I8` bruto ou `CabecalhoBancoInt8Fixo6bPatch`)
+ * @param bytes_int8_p6b tamanho declarado do banco `Int8-6b-Patch` (`0` quando bruto ou autodeteção por mágica)
+ * @param passo_linha_int8 passo explícito em bytes por linha quando bruto (`0` usa o passo padrão do leiaute)
+ * @param k_fonte_esperado largura `K` esperada da matriz de pesos de origem
+ * @param contexto rótulo do estágio E3 para diagnóstico fail-loud
+ * @return void
+ * @throws std::invalid_argument ponteiro nulo ou `passo_linha_int8` menor que `k_fonte_esperado`
+ * @throws ErroIntegracao `bytes_int8_p6b > 0` incompatível com o cabeçalho `CabecalhoBancoInt8Fixo6bPatch` no device
+ * @llmdoc Não realiza fallback silencioso caso `bytes_int8_p6b > 0` aponte para buffer truncado ou sem mágica `P6B`. */
+inline void validar_contrato_peso_int8_montagem_E3(
+    const int8_t *peso_int8, uint64_t bytes_int8_p6b, uint32_t passo_linha_int8,
+    int k_fonte_esperado, const char *contexto) {
+  if (!peso_int8) {
+    throw std::invalid_argument(std::string(contexto) + ": missing INT8 weight pointer in E3 assembly");
+  }
+  if (passo_linha_int8 != 0u && static_cast<int>(passo_linha_int8) < k_fonte_esperado) {
+    throw std::invalid_argument(std::string(contexto) + ": passo_linha_int8 smaller than source reduction K");
+  }
+  if (bytes_int8_p6b != 0ull) {
+    int8_6b_patch_lossless::CabecalhoBancoInt8Fixo6bPatch cab{};
+    if (bytes_int8_p6b < sizeof(cab) ||
+        !int8_6b_patch_lossless::inspecionar_ponteiro_device_int8_6b_patch_host(peso_int8, &cab) ||
+        cab.colunas != static_cast<uint32_t>(k_fonte_esperado) ||
+        bytes_int8_p6b < cab.bytes_totais) {
+      throw ErroIntegracao(std::string(contexto) + ": bytes_int8_p6b mismatch with device Int8-6b-Patch header");
+    }
+  }
+}
 
 /** Região usada pela operação, com indicação de escrita para conferir aliases.
  * @llmdoc Auxiliar host da montagem de leases; não é exposto a kernels. */
@@ -299,22 +336,20 @@ class SessaoE3 final : public ControleSessaoE3 {
     }
   };
 
-  /** Programa da entrada GDN: base, BOs ping-pong `A[2]` e `C[2]`, um BO `B` e dois runs pré-vinculados por camada cedida.
-   * @llmdoc Montado uma vez; fechado só no fechamento da sessão. */
+  /** Programa da entrada GDN: base, BOs ping-pong `A[2]` e `C[2]`, um BO `B` zero-pin e dois runs pré-vinculados por camada cedida.
+   * @llmdoc Montado uma vez; fechado só no fechamento da sessão. Os BOs `B` usam `BufferPesoSomenteNPUE3` (`0 B` de pin permanente). */
   struct ProgramaDensoE3 {
     std::unique_ptr<ProgramaCarregado> base;
     std::array<BufferCompartilhado, 2> A, C;
-    std::vector<std::unique_ptr<xrt::bo>> B_preformatados;
-    std::vector<std::unique_ptr<BufferCompartilhado>> B_fallback;
-    std::vector<xrt::bo *> B_por_slot;
+    std::vector<BufferPesoSomenteNPUE3> B;
     std::vector<std::array<std::unique_ptr<xrt::run>, 2>> comandos;
 
     /** Monta os recursos do programa já armazenado no owner, com a base já montada.
      * @param dispositivo pai estável
      * @param grafo controle que conserva a capacidade privada NORMAL
-     * @param entradas_camadas camadas GDN cedidas com ponteiros de pesos
+     * @param entradas_camadas camadas GDN cedidas com ponteiros de pesos (`I8` bruto ou `Int8-6b-Patch`)
      * @return void
-     * @throws std::exception falha HIP/XRT
+     * @throws std::exception falha HIP/XRT ou contrato de pesos inválido
      * @llmdoc Aquisição parcial mantém BOs e registro parcial no grafo. ABI8 vincula bo3/bo4 ao MESMO BO A[par] do par. */
     void montar(xrt::device &dispositivo, ControleSessaoE3 &grafo,
                 const std::vector<EntradaCamadaBMontagemE3> &entradas_camadas) {
@@ -325,31 +360,22 @@ class SessaoE3 final : public ControleSessaoE3 {
       const size_t bytes_A = static_cast<size_t>(f.linhas) * f.reducao / 8 * 9;
       const size_t bytes_B = static_cast<size_t>(f.colunas) * f.reducao / 8 * 9;
       const size_t bytes_C = static_cast<size_t>(f.linhas) * f.colunas * 2;
-      const size_t cap_B = ((bytes_B + 65535) / 65536) * 65536;
       for (size_t par = 0; par < 2; ++par) {
         A[par].montar(dispositivo, base->kernel->group_id(3), bytes_A, admissao);
         C[par].montar(dispositivo, base->kernel->group_id(5), bytes_C, admissao);
       }
       const int grupo_B = base->kernel->group_id(4);
-      B_preformatados.reserve(entradas_camadas.size());
-      B_fallback.reserve(entradas_camadas.size());
-      B_por_slot.reserve(entradas_camadas.size());
+      B.resize(entradas_camadas.size());
       comandos.reserve(entradas_camadas.size());
-      for (const auto &ent : entradas_camadas) {
-        if (!ent.peso_int8) throw std::invalid_argument("missing INT8 GDN weight pointer in E3 assembly");
-        xrt::bo *bo_b = nullptr;
-        if (ent.peso_b_preformatado) {
-          if (f.colunas_unidade != COLUNAS_UNIDADE_PADRAO_E3 || bytes_B != BYTES_B_NPU_E3)
-            throw ErroIntegracao("pre-formatted E3 B bank incompatible with artifact unit columns");
-          auto bo = std::make_unique<xrt::bo>(dispositivo, cap_B, xrt::bo::flags::host_only, grupo_B);
-          bo_b = bo.get();
-          B_preformatados.push_back(std::move(bo));
-        } else {
-          B_fallback.push_back(std::make_unique<BufferCompartilhado>());
-          B_fallback.back()->montar(dispositivo, grupo_B, bytes_B, admissao);
-          bo_b = B_fallback.back()->buffer.get();
+      for (size_t s = 0; s < entradas_camadas.size(); ++s) {
+        const auto &ent = entradas_camadas[s];
+        validar_contrato_peso_int8_montagem_E3(
+            ent.peso_int8, ent.bytes_int8_p6b, ent.passo_linha_int8, f.reducao, "ProgramaDensoE3");
+        if (ent.peso_b_preformatado != nullptr &&
+            (f.colunas_unidade != COLUNAS_UNIDADE_PADRAO_E3 || bytes_B != BYTES_B_NPU_E3)) {
+          throw ErroIntegracao("pre-formatted E3 B bank incompatible with artifact unit columns");
         }
-        B_por_slot.push_back(bo_b);
+        B[s].montar(dispositivo, grupo_B, bytes_B, admissao);
         std::array<std::unique_ptr<xrt::run>, 2> par_cmds{};
         for (size_t par = 0; par < 2; ++par) {
           auto cmd = std::make_unique<xrt::run>(*base->kernel);
@@ -357,7 +383,7 @@ class SessaoE3 final : public ControleSessaoE3 {
           cmd->set_arg(1, *base->instrucoes);
           cmd->set_arg(2, static_cast<uint32_t>(base->artefato.instrucoes.size() / 4));
           cmd->set_arg(3, *A[par].buffer);
-          cmd->set_arg(4, *bo_b);
+          cmd->set_arg(4, *B[s].buffer);
           cmd->set_arg(5, *C[par].buffer);
           if (base->quantidade_argumentos == 8) {
             cmd->set_arg(6, *A[par].buffer);
@@ -384,15 +410,13 @@ class SessaoE3 final : public ControleSessaoE3 {
 
     /** Fecha os runs, depois os BOs e por último a base.
      * @return void
-     * @throws std::exception erro de desregistro HIP
+     * @throws std::exception erro de desregistro HIP nos anéis `A`/`C`
      * @llmdoc Falha conserva o restante na sessão. */
     void fechar() {
       comandos.clear();
-      B_por_slot.clear();
       for (auto &c_buf : C) c_buf.fechar();
-      for (auto &buf : B_fallback) if (buf) buf->fechar();
-      B_fallback.clear();
-      B_preformatados.clear();
+      for (auto &b_buf : B) b_buf.fechar();
+      B.clear();
       for (auto &a_buf : A) a_buf.fechar();
       if (base) { base->fechar(); base.reset(); }
     }
@@ -420,8 +444,8 @@ class SessaoE3 final : public ControleSessaoE3 {
     std::array<BufferCacheavelHostE3, SLOTS_ANEL_SHARED_E3> A_dn;
     std::array<BufferCompartilhado, SLOTS_ANEL_SHARED_E3> C_dn;
     CaixaSinalSharedE3 *caixas = nullptr;
-    std::vector<std::unique_ptr<xrt::bo>> B_gu;
-    std::vector<std::unique_ptr<xrt::bo>> B_dn;
+    std::vector<BufferPesoSomenteNPUE3> B_gu;
+    std::vector<BufferPesoSomenteNPUE3> B_dn;
     std::vector<std::vector<float>> esc_sh_gate_host;
     std::vector<std::vector<float>> esc_sh_up_host;
     std::vector<const float *> esc_sh_down_gpu;
@@ -551,10 +575,6 @@ class SessaoE3 final : public ControleSessaoE3 {
         caixas = static_cast<CaixaSinalSharedE3 *>(mem_cx);
 
         const size_t num_cam = entradas_shared.size();
-        const size_t cap_B_gu = arredondar(bytes_B_gu);
-        const size_t cap_B_dn = arredondar(bytes_B_dn);
-        if (C_dn[0].capacidade < cap_B_gu + bytes_B_dn)
-          throw std::logic_error("MoE E3 C_dn buffer smaller than B_gu + B_dn staging footprint");
         B_gu.resize(num_cam);
         B_dn.resize(num_cam);
         esc_sh_gate_host.assign(num_cam, {});
@@ -574,10 +594,16 @@ class SessaoE3 final : public ControleSessaoE3 {
           }
         };
         for (size_t c = 0; c < num_cam; ++c) {
-          B_gu[c] = std::make_unique<xrt::bo>(dispositivo, cap_B_gu, xrt::bo::flags::host_only, grp_B);
-          B_dn[c] = std::make_unique<xrt::bo>(dispositivo, cap_B_dn, xrt::bo::flags::host_only, grp_B);
+          B_gu[c].montar(dispositivo, grp_B, bytes_B_gu, admissao);
+          B_dn[c].montar(dispositivo, grp_B, bytes_B_dn, admissao);
           const auto &e = entradas_shared[c];
           if (e.shared_gate_i8 != nullptr) {
+            validar_contrato_peso_int8_montagem_E3(
+                e.shared_gate_i8, e.bytes_shared_gate_p6b, e.passo_shared_gu_i8, K_SHARED_GU_E3, "shared_gate_i8");
+            validar_contrato_peso_int8_montagem_E3(
+                e.shared_up_i8, e.bytes_shared_up_p6b, e.passo_shared_gu_i8, K_SHARED_GU_E3, "shared_up_i8");
+            validar_contrato_peso_int8_montagem_E3(
+                e.shared_down_i8, e.bytes_shared_down_p6b, e.passo_shared_dn_i8, K_SHARED_DN_E3, "shared_down_i8");
             copiar_validar_escala_sh(e.shared_gate_esc, size_t(dimensoes_modelo::MOE_INTERMEDIARIO),
                                      esc_sh_gate_host[c], "gate", c);
             copiar_validar_escala_sh(e.shared_up_esc, size_t(dimensoes_modelo::MOE_INTERMEDIARIO),
@@ -588,30 +614,37 @@ class SessaoE3 final : public ControleSessaoE3 {
           }
         }
 
-        // Formata os bancos B_gu e B_dn reusando C_dn[0..slots_shared_ativos-1] já mapeados e pré-zerados (`0 B` de `hipMalloc`!).
-        const size_t lote_cam = size_t(slots_shared_ativos);
-        for (size_t ini = 0; ini < num_cam; ini += lote_cam) {
-          const size_t fim = std::min(num_cam, ini + lote_cam);
+        // Formata `B_gu` e `B_dn` diretamente na GPU em lotes `<= 8` camadas via `RegistroEfemeroCoarseNPU` (`0 B` pin permanente).
+        constexpr size_t LOTE_EFEMERO_SHARED_B = 8u;
+        for (size_t ini = 0; ini < num_cam; ini += LOTE_EFEMERO_SHARED_B) {
+          const size_t fim = std::min(num_cam, ini + LOTE_EFEMERO_SHARED_B);
+          std::array<megakernel::host_win::RegistroEfemeroCoarseNPU, LOTE_EFEMERO_SHARED_B> regs_gu{};
+          std::array<megakernel::host_win::RegistroEfemeroCoarseNPU, LOTE_EFEMERO_SHARED_B> regs_dn{};
+          for (size_t c = ini; c < fim; ++c) {
+            regs_gu[c - ini] = B_gu[c].registrar_coarse_efemero_gpu("ProgramaSharedExpertE3::B_gu");
+            regs_dn[c - ini] = B_dn[c].registrar_coarse_efemero_gpu("ProgramaSharedExpertE3::B_dn");
+          }
           grafo.iniciar_GPU(0);
           for (size_t c = ini; c < fim; ++c) {
             const auto &e = entradas_shared[c];
-            uint8_t *dst_gu = static_cast<uint8_t *>(C_dn[c - ini].GPU);
-            uint8_t *dst_dn = dst_gu + cap_B_gu;
+            uint8_t *dst_gu = static_cast<uint8_t *>(regs_gu[c - ini].ptr_gpu());
+            uint8_t *dst_dn = static_cast<uint8_t *>(regs_dn[c - ini].ptr_gpu());
             if (e.shared_gate_i8 != nullptr) {
               hipLaunchKernelGGL(preparar_B_shared_INT8_bruto_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
                                  e.shared_gate_i8, dst_gu,
                                  uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), uint32_t(K_SHARED_GU_E3), 0u,
-                                 forma_gu_2048.colunas_unidade);
+                                 forma_gu_2048.colunas_unidade, e.bytes_shared_gate_p6b, e.passo_shared_gu_i8);
               verificar_orquestracao_HIP(hipGetLastError());
               hipLaunchKernelGGL(preparar_B_shared_INT8_bruto_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
                                  e.shared_up_i8, dst_gu,
                                  uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), uint32_t(K_SHARED_GU_E3),
-                                 uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), forma_gu_2048.colunas_unidade);
+                                 uint32_t(dimensoes_modelo::MOE_INTERMEDIARIO), forma_gu_2048.colunas_unidade,
+                                 e.bytes_shared_up_p6b, e.passo_shared_gu_i8);
               verificar_orquestracao_HIP(hipGetLastError());
               hipLaunchKernelGGL(preparar_B_shared_INT8_bruto_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
                                  e.shared_down_i8, dst_dn,
                                  uint32_t(N_SHARED_DN_REAL_E3), uint32_t(K_SHARED_DN_E3), 0u,
-                                 forma_gu_2048.colunas_unidade);
+                                 forma_gu_2048.colunas_unidade, e.bytes_shared_down_p6b, e.passo_shared_dn_i8);
               verificar_orquestracao_HIP(hipGetLastError());
             } else {
               hipLaunchKernelGGL(preparar_B_shared_MXFP4_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
@@ -633,17 +666,11 @@ class SessaoE3 final : public ControleSessaoE3 {
           }
           grafo.comprovar_fluxo0_montagem();
           for (size_t c = ini; c < fim; ++c) {
-            const uint8_t *base_host = C_dn[c - ini].buffer->map<const uint8_t *>();
-            std::memcpy(B_gu[c]->map<void *>(), base_host, bytes_B_gu);
-            std::memcpy(B_dn[c]->map<void *>(), base_host + cap_B_gu, bytes_B_dn);
+            regs_gu[c - ini].desregistrar("ProgramaSharedExpertE3::B_gu");
+            regs_dn[c - ini].desregistrar("ProgramaSharedExpertE3::B_dn");
+            B_gu[c].sincronizar_para_npu(grafo);
+            B_dn[c].sincronizar_para_npu(grafo);
           }
-        }
-        for (size_t c = 0; c < num_cam; ++c) {
-          grafo.sincronizar(*B_gu[c], XCL_BO_SYNC_BO_TO_DEVICE, bytes_B_gu);
-          grafo.sincronizar(*B_dn[c], XCL_BO_SYNC_BO_TO_DEVICE, bytes_B_dn);
-        }
-        for (uint32_t s = 0; s < slots_shared_ativos; ++s) {
-          std::memset(C_dn[s].buffer->map<void *>(), 0, cap_B_gu + bytes_B_dn);
         }
         ativo_shared = true;
       }
@@ -845,7 +872,9 @@ class SessaoE3 final : public ControleSessaoE3 {
       for (auto &b : A_dn) b.fechar();
       for (auto &b : C_gu) b.fechar();
       for (auto &b : A_gu) b.fechar();
+      for (auto &b : B_dn) b.fechar();
       B_dn.clear();
+      for (auto &b : B_gu) b.fechar();
       B_gu.clear();
       bancos_moe_gpu.clear();
       for (auto &p : inst_sh_dn) p.reset();
@@ -885,8 +914,8 @@ class SessaoE3 final : public ControleSessaoE3 {
     std::array<BufferCompartilhado, SLOTS_ANEL_LOOKAHEAD_DENSO_E3> A;
     std::array<std::array<BufferCompartilhado, SLOTS_ANEL_LOOKAHEAD_DENSO_E3>, FATIAS_MAX_LOOKAHEAD_DENSO_E3> C;
     CaixaSinalLookaheadDensoE3 *caixas = nullptr;
-    uint32_t slots_ativos = SLOTS_ANEL_LOOKAHEAD_DENSO_E3;
-    std::vector<std::array<std::unique_ptr<xrt::bo>, FATIAS_MAX_LOOKAHEAD_DENSO_E3>> B;
+    uint32_t slots_ativos = TETO_SLOTS_ANEL_DENSO_E3;
+    std::vector<std::array<BufferPesoSomenteNPUE3, FATIAS_MAX_LOOKAHEAD_DENSO_E3>> B;
     std::vector<uint32_t> fatias_disponiveis;
     std::vector<uint8_t> eh_qsa_camada;
     std::vector<uint8_t> monolitico_int8_camada;
@@ -897,11 +926,14 @@ class SessaoE3 final : public ControleSessaoE3 {
     uint64_t prazo_ciclos = 0;
     hipEvent_t evento_uso_gpu = nullptr;
 
-    /** Monta o anel coerente (`slots_look_cfg` slots `A`/`C`) e formata os BOs `host_only` de `B` de todas as camadas. */
+    /** Monta o anel coerente (`slots_look_cfg` slots `A`/`C`) e formata os BOs `host_only` de `B` de todas as camadas,
+     * compartilhando `denso_pronto->B[s]` na fatia `0` das camadas GDN idênticas (`0 B` de duplicação de pesos `B`). */
     void montar(xrt::device &dispositivo, const std::filesystem::path &dir, ProgramaCarregado &base_denso,
                 SessaoE3 &grafo, int dev_hip, ModoLookaheadDensoE3 modo_cfg,
                 const std::vector<EntradaCamadaLookaheadDensoMontagemE3> &entradas,
-                uint32_t slots_look_cfg = SLOTS_ANEL_LOOKAHEAD_DENSO_E3) {
+                uint32_t slots_look_cfg = TETO_SLOTS_ANEL_DENSO_E3,
+                const ProgramaDensoE3 *denso_pronto = nullptr,
+                const std::vector<EntradaCamadaBMontagemE3> *camadas_denso = nullptr) {
       const auto *admissao = grafo.obter_admissao_normal();
       grafo.exigir_escopo();
       if constexpr (!MODELO_SUPORTA_LOOKAHEAD_DENSO_E3) {
@@ -923,22 +955,32 @@ class SessaoE3 final : public ControleSessaoE3 {
           const bool monolitico_i8 = (e.peso_int8 != nullptr && e.peso_mxfp4 == nullptr && e.escala_e8m0 == nullptr);
           ponteiros_ok = seletivo_mx || monolitico_i8;
         } else {
-          ponteiros_ok = (!e.eh_qsa && c == 0u)
-              ? (e.peso_int8 != nullptr && !e.peso_mxfp4 && !e.escala_e8m0)
-              : (!e.peso_int8 && e.peso_mxfp4 != nullptr && e.escala_e8m0 != nullptr &&
-                 (e.eh_qsa ? (e.peso_ab_int8 == nullptr) : (e.peso_ab_int8 != nullptr)));
+          const bool monolitico_i8 =
+              (e.peso_int8 != nullptr && !e.peso_mxfp4 && !e.escala_e8m0 && !e.peso_ab_int8);
+          const bool mxfp4_com_ab =
+              (!e.peso_int8 && e.peso_mxfp4 != nullptr && e.escala_e8m0 != nullptr &&
+               (e.eh_qsa ? (e.peso_ab_int8 == nullptr) : (e.peso_ab_int8 != nullptr)));
+          ponteiros_ok = monolitico_i8 || ((c > 0u || e.eh_qsa) && mxfp4_com_ab);
         }
         if (e.camada != uint32_t(c) || e.eh_qsa != qsa_esp || !ponteiros_ok)
           throw std::invalid_argument("lookahead dense E3 assembly received incomplete or unsorted layer pointers");
       }
 
       const auto &f = base_denso.artefato.forma;
+      for (size_t c = 0; c < entradas.size(); ++c) {
+        const auto &e = entradas[c];
+        if (e.peso_int8 != nullptr) {
+          validar_contrato_peso_int8_montagem_E3(
+              e.peso_int8, e.bytes_int8_p6b, e.passo_linha_int8, f.reducao, "ProgramaLookaheadDensoE3");
+        }
+        if (e.peso_ab_int8 != nullptr) {
+          validar_contrato_peso_int8_montagem_E3(
+              e.peso_ab_int8, 0ull, 0u, f.reducao, "ProgramaLookaheadDensoE3::ab");
+        }
+      }
       bytes_A = static_cast<size_t>(f.linhas) * f.reducao / 8u * 9u;
       bytes_B = static_cast<size_t>(f.colunas) * f.reducao / 8u * 9u;
       bytes_C = static_cast<size_t>(f.linhas) * f.colunas * 2u;
-      if (bytes_C < bytes_B)
-        throw std::logic_error("lookahead dense E3 C ring buffer smaller than B slice during zero-VRAM formatting");
-      const size_t cap_B = ((bytes_B + 65535u) / 65536u) * 65536u;
 
       auto &krn = *base_denso.kernel;
       quantidade_argumentos = base_denso.quantidade_argumentos;
@@ -977,8 +1019,6 @@ class SessaoE3 final : public ControleSessaoE3 {
         bytes_C_gdn3 = static_cast<size_t>(artefato_gdn3->forma.linhas) * artefato_gdn3->forma.colunas * 2u;
         bytes_C_qsa3 = static_cast<size_t>(artefato_qsa3->forma.linhas) * artefato_qsa3->forma.colunas * 2u;
         bytes_C_fat2 = std::max(bytes_C_gdn3, bytes_C_qsa3);
-        if (bytes_C_fat2 < std::max(bytes_B_gdn3, bytes_B_qsa3))
-          throw std::logic_error("lookahead dense E3 C[2] ring buffer smaller than 3rd B slice");
       } else if constexpr (TEM_FATIA3_QSA_SELETIVO_E3) {
         artefato_qsa3 = carregar_artefato_E3(dir / nome_metadados_lookahead_qsa3_urtp_E3());
         exigir_forma_lookahead_extra_E3(artefato_qsa3->forma, N_FATIA3_QSA_MX_E3,
@@ -994,8 +1034,6 @@ class SessaoE3 final : public ControleSessaoE3 {
         ninstr_qsa3 = static_cast<uint32_t>(artefato_qsa3->instrucoes.size() / 4u);
         bytes_B_qsa3 = static_cast<size_t>(artefato_qsa3->forma.colunas) * artefato_qsa3->forma.reducao / 8u * 9u;
         bytes_C_qsa3 = static_cast<size_t>(artefato_qsa3->forma.linhas) * artefato_qsa3->forma.colunas * 2u;
-        if (bytes_C_fat2 < bytes_B_qsa3)
-          throw std::logic_error("lookahead dense E3 C[2] ring buffer smaller than selective QSA 3rd B slice");
       }
 
       for (uint32_t s = 0; s < slots_ativos; ++s) {
@@ -1026,12 +1064,9 @@ class SessaoE3 final : public ControleSessaoE3 {
       fatias_disponiveis.resize(num_cam, 0u);
       eh_qsa_camada.resize(num_cam, 0u);
       monolitico_int8_camada.resize(num_cam, 0u);
-      const size_t cap_B_gdn3 = ((bytes_B_gdn3 + 65535u) / 65536u) * 65536u;
-      const size_t cap_B_qsa3 = ((bytes_B_qsa3 + 65535u) / 65536u) * 65536u;
       for (size_t c = 0; c < num_cam; ++c) {
         eh_qsa_camada[c] = entradas[c].eh_qsa ? 1u : 0u;
-        monolitico_int8_camada[c] =
-            (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && entradas[c].peso_mxfp4 == nullptr) ? 1u : 0u;
+        monolitico_int8_camada[c] = (entradas[c].peso_mxfp4 == nullptr) ? 1u : 0u;
         const uint32_t n_fat = entradas[c].eh_qsa
             ? (TEM_FATIA4_QSA_SELETIVO_E3
                    ? 4u
@@ -1039,21 +1074,53 @@ class SessaoE3 final : public ControleSessaoE3 {
             : 3u;
         fatias_disponiveis[c] = n_fat;
         for (uint32_t fat = 0; fat < n_fat; ++fat) {
-          size_t cap_fat = cap_B;
+          size_t bytes_fat = bytes_B;
           if constexpr (propriedades_modelo::ENTRADAS_MXFP4) {
-            if (fat == 2u) cap_fat = entradas[c].eh_qsa ? cap_B_qsa3 : cap_B_gdn3;
+            if (fat == 2u) bytes_fat = entradas[c].eh_qsa ? bytes_B_qsa3 : bytes_B_gdn3;
           } else if constexpr (TEM_FATIA3_QSA_SELETIVO_E3) {
-            if ((fat == 2u || fat == 3u) && entradas[c].eh_qsa) cap_fat = cap_B_qsa3;
+            if ((fat == 2u || fat == 3u) && entradas[c].eh_qsa) bytes_fat = bytes_B_qsa3;
           }
-          B[c][fat] = std::make_unique<xrt::bo>(dispositivo, cap_fat, xrt::bo::flags::host_only, grp_B);
+          bool compartilhou = false;
+          if constexpr (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO && DESL_CANAL_NPU_E3 == 0) {
+            if (fat == 0u && !entradas[c].eh_qsa && denso_pronto != nullptr && camadas_denso != nullptr) {
+              const size_t n_denso = std::min(camadas_denso->size(), denso_pronto->B.size());
+              for (size_t s = 0; s < n_denso; ++s) {
+                const auto &ent_d = (*camadas_denso)[s];
+                if (ent_d.camada == entradas[c].camada &&
+                    ent_d.peso_int8 == entradas[c].peso_int8 &&
+                    ent_d.peso_b_preformatado == entradas[c].peso_b_preformatado &&
+                    ent_d.bytes_int8_p6b == entradas[c].bytes_int8_p6b &&
+                    ent_d.passo_linha_int8 == entradas[c].passo_linha_int8) {
+                  B[c][0].compartilhar_de(denso_pronto->B[s]);
+                  compartilhou = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (!compartilhou) {
+            B[c][fat].montar(dispositivo, grp_B, bytes_fat, admissao);
+          }
         }
       }
 
-      // Formata todos os BOs B diretamente sobre os BOs mapeados já montados `C[fat][slot].GPU` (`0 B` de `hipMalloc`
-      // extra na abertura dedicada de 64 GiB, preservando os 62,74 GiB residentes do Qwen3.8-Flash-Next).
-      const size_t lote_camadas_tmp = size_t(slots_ativos);
-      for (size_t ini = 0; ini < num_cam; ini += lote_camadas_tmp) {
-        const size_t fim = std::min(num_cam, ini + lote_camadas_tmp);
+      // Formata todos os BOs B diretamente em `BufferPesoSomenteNPUE3` via lotes `RegistroEfemeroCoarseNPU` (`<= 8` camadas,
+      // `0 B` de `hipMalloc`, `0 B` de pin GPU permanente e suporte direto a `Int8-6b-Patch` sem `U8_E3_B`).
+      constexpr size_t LOTE_EFEMERO_LOOKAHEAD_B = 8u;
+      for (size_t ini = 0; ini < num_cam; ini += LOTE_EFEMERO_LOOKAHEAD_B) {
+        const size_t fim = std::min(num_cam, ini + LOTE_EFEMERO_LOOKAHEAD_B);
+        std::array<std::array<megakernel::host_win::RegistroEfemeroCoarseNPU, FATIAS_MAX_LOOKAHEAD_DENSO_E3>,
+                   LOTE_EFEMERO_LOOKAHEAD_B> regs_b{};
+        for (size_t c = ini; c < fim; ++c) {
+          const auto &e = entradas[c];
+          const size_t idx_local = c - ini;
+          const uint32_t n_fat = fatias_disponiveis[c];
+          for (uint32_t fat = 0; fat < n_fat; ++fat) {
+            if (B[c][fat].compartilhado) continue;
+            if (fat == 0u && e.peso_b_preformatado != nullptr) continue;
+            regs_b[idx_local][fat] = B[c][fat].registrar_coarse_efemero_gpu("ProgramaLookaheadDensoE3::B");
+          }
+        }
         grafo.iniciar_GPU(0);
         for (size_t c = ini; c < fim; ++c) {
           const auto &e = entradas[c];
@@ -1061,57 +1128,65 @@ class SessaoE3 final : public ControleSessaoE3 {
           if constexpr (propriedades_modelo::ENTRADAS_MXFP4_SELETIVO) {
             if (e.peso_mxfp4 == nullptr) {
               if (!e.eh_qsa) {
-                if (!e.peso_b_preformatado) {
+                if (!e.peso_b_preformatado && !B[c][0].compartilhado) {
                   hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                     e.peso_int8, static_cast<uint8_t *>(C[0][idx_local].GPU), 0u, f);
+                                     e.peso_int8, static_cast<uint8_t *>(regs_b[idx_local][0].ptr_gpu()), 0u, f,
+                                     0u, e.bytes_int8_p6b, e.passo_linha_int8);
                   verificar_orquestracao_HIP(hipGetLastError());
                 }
                 hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                   e.peso_int8, static_cast<uint8_t *>(C[1][idx_local].GPU),
-                                   uint32_t(N_FAIXA_NPU_E3), f);
+                                   e.peso_int8, static_cast<uint8_t *>(regs_b[idx_local][1].ptr_gpu()),
+                                   uint32_t(N_FAIXA_NPU_E3), f, 0u, e.bytes_int8_p6b, e.passo_linha_int8);
                 verificar_orquestracao_HIP(hipGetLastError());
                 hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                   e.peso_int8, static_cast<uint8_t *>(C[2][idx_local].GPU),
-                                   uint32_t(2 * N_FAIXA_NPU_E3), f);
+                                   e.peso_int8, static_cast<uint8_t *>(regs_b[idx_local][2].ptr_gpu()),
+                                   uint32_t(2 * N_FAIXA_NPU_E3), f, 0u, e.bytes_int8_p6b, e.passo_linha_int8);
                 verificar_orquestracao_HIP(hipGetLastError());
               } else {
                 hipLaunchKernelGGL(preparar_B_qsa_q_porta_int8_monolitico_E3, dim3(256), dim3(256), 0,
-                                   grafo.obter_fluxo(0), e.peso_int8, static_cast<uint8_t *>(C[0][idx_local].GPU),
-                                   false, f);
+                                   grafo.obter_fluxo(0), e.peso_int8,
+                                   static_cast<uint8_t *>(regs_b[idx_local][0].ptr_gpu()),
+                                   false, f, e.bytes_int8_p6b, e.passo_linha_int8);
                 verificar_orquestracao_HIP(hipGetLastError());
                 hipLaunchKernelGGL(preparar_B_qsa_q_porta_int8_monolitico_E3, dim3(256), dim3(256), 0,
-                                   grafo.obter_fluxo(0), e.peso_int8, static_cast<uint8_t *>(C[1][idx_local].GPU),
-                                   true, f);
+                                   grafo.obter_fluxo(0), e.peso_int8,
+                                   static_cast<uint8_t *>(regs_b[idx_local][1].ptr_gpu()),
+                                   true, f, e.bytes_int8_p6b, e.passo_linha_int8);
                 verificar_orquestracao_HIP(hipGetLastError());
                 if constexpr (TEM_FATIA3_QSA_SELETIVO_E3) {
-                  uint8_t *dst_qsa3 = static_cast<uint8_t *>(C[2][idx_local].GPU);
+                  uint8_t *dst_qsa3 = static_cast<uint8_t *>(regs_b[idx_local][2].ptr_gpu());
                   hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
                                      e.peso_int8, dst_qsa3,
-                                     uint32_t(dimensoes_modelo::ATENCAO_LINHAS_Q_PORTA), artefato_qsa3->forma);
+                                     uint32_t(dimensoes_modelo::ATENCAO_LINHAS_Q_PORTA), artefato_qsa3->forma,
+                                     0u, e.bytes_int8_p6b, e.passo_linha_int8);
                   verificar_orquestracao_HIP(hipGetLastError());
                   if constexpr (TEM_FATIA4_QSA_SELETIVO_E3) {
-                    uint8_t *dst_qsa4 = static_cast<uint8_t *>(C[3][idx_local].GPU);
+                    uint8_t *dst_qsa4 = static_cast<uint8_t *>(regs_b[idx_local][3].ptr_gpu());
                     hipLaunchKernelGGL(
                         preparar_B_denso_W8_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
                         e.peso_int8, dst_qsa4,
                         uint32_t(dimensoes_modelo::ATENCAO_DESLOCAMENTO_INDEXADOR),
-                        artefato_qsa3->forma, uint32_t(dimensoes_modelo::INDEXADOR_LINHAS));
+                        artefato_qsa3->forma, uint32_t(dimensoes_modelo::INDEXADOR_LINHAS),
+                        e.bytes_int8_p6b, e.passo_linha_int8);
                     verificar_orquestracao_HIP(hipGetLastError());
                   }
                 }
               }
             } else {
-              if (!e.peso_b_preformatado) {
+              if (!e.peso_b_preformatado && !B[c][0].compartilhado) {
                 hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                   e.peso_int8, static_cast<uint8_t *>(C[0][idx_local].GPU), 0u, f);
+                                   e.peso_int8, static_cast<uint8_t *>(regs_b[idx_local][0].ptr_gpu()), 0u, f,
+                                   0u, e.bytes_int8_p6b, e.passo_linha_int8);
                 verificar_orquestracao_HIP(hipGetLastError());
               }
               hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                 e.peso_mxfp4, e.escala_e8m0, static_cast<uint8_t *>(C[1][idx_local].GPU), 0u, f);
+                                 e.peso_mxfp4, e.escala_e8m0,
+                                 static_cast<uint8_t *>(regs_b[idx_local][1].ptr_gpu()), 0u, f);
               verificar_orquestracao_HIP(hipGetLastError());
               if (!e.eh_qsa) {
                 hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                   e.peso_mxfp4, e.escala_e8m0, static_cast<uint8_t *>(C[2][idx_local].GPU),
+                                   e.peso_mxfp4, e.escala_e8m0,
+                                   static_cast<uint8_t *>(regs_b[idx_local][2].ptr_gpu()),
                                    uint32_t(N_FAIXA_NPU_E3), f);
                 verificar_orquestracao_HIP(hipGetLastError());
               } else if constexpr (TEM_FATIA3_QSA_SELETIVO_E3) {
@@ -1119,21 +1194,23 @@ class SessaoE3 final : public ControleSessaoE3 {
                 f_qsa_meia.colunas = int(dimensoes_modelo::ATENCAO_DIM_KV);
                 const size_t off_v_b =
                     size_t(dimensoes_modelo::ATENCAO_DIM_KV) * size_t(f_qsa_meia.reducao / 8) * 9u;
-                uint8_t *dst_qsa3 = static_cast<uint8_t *>(C[2][idx_local].GPU);
+                uint8_t *dst_qsa3 = static_cast<uint8_t *>(regs_b[idx_local][2].ptr_gpu());
                 hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(64), dim3(256), 0, grafo.obter_fluxo(0),
-                                   e.peso_int8, dst_qsa3, uint32_t(dimensoes_modelo::ATENCAO_DIM), f_qsa_meia);
+                                   e.peso_int8, dst_qsa3, uint32_t(dimensoes_modelo::ATENCAO_DIM), f_qsa_meia,
+                                   0u, e.bytes_int8_p6b, e.passo_linha_int8);
                 verificar_orquestracao_HIP(hipGetLastError());
                 hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(64), dim3(256), 0, grafo.obter_fluxo(0),
                                    e.peso_mxfp4, e.escala_e8m0, dst_qsa3 + off_v_b,
                                    uint32_t(dimensoes_modelo::ATENCAO_DIM), f_qsa_meia);
                 verificar_orquestracao_HIP(hipGetLastError());
                 if constexpr (TEM_FATIA4_QSA_SELETIVO_E3) {
-                  uint8_t *dst_qsa4 = static_cast<uint8_t *>(C[3][idx_local].GPU);
+                  uint8_t *dst_qsa4 = static_cast<uint8_t *>(regs_b[idx_local][3].ptr_gpu());
                   hipLaunchKernelGGL(
                       preparar_B_denso_W8_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
                       e.peso_int8, dst_qsa4,
                       uint32_t(dimensoes_modelo::ATENCAO_DIM + dimensoes_modelo::ATENCAO_DIM_KV),
-                      artefato_qsa3->forma, uint32_t(dimensoes_modelo::INDEXADOR_LINHAS));
+                      artefato_qsa3->forma, uint32_t(dimensoes_modelo::INDEXADOR_LINHAS),
+                      e.bytes_int8_p6b, e.passo_linha_int8);
                   verificar_orquestracao_HIP(hipGetLastError());
                 }
               }
@@ -1149,30 +1226,50 @@ class SessaoE3 final : public ControleSessaoE3 {
             const Forma &f2 = e.eh_qsa ? artefato_qsa3->forma : artefato_gdn3->forma;
             if (e.eh_qsa) {
               const uint32_t col_qsa2 = uint32_t(int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) - 2 * N_FAIXA_NPU_E3);
-              hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                 e.peso_mxfp4, e.escala_e8m0, static_cast<uint8_t *>(C[0][idx_local].GPU), desl0, f);
-              verificar_orquestracao_HIP(hipGetLastError());
-              hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                 e.peso_mxfp4, e.escala_e8m0, static_cast<uint8_t *>(C[1][idx_local].GPU), desl1, f);
-              verificar_orquestracao_HIP(hipGetLastError());
-              hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                 e.peso_mxfp4, e.escala_e8m0, static_cast<uint8_t *>(C[2][idx_local].GPU), desl2, f2,
-                                 col_qsa2);
-              verificar_orquestracao_HIP(hipGetLastError());
+              if (e.peso_mxfp4) {
+                hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
+                                   e.peso_mxfp4, e.escala_e8m0,
+                                   static_cast<uint8_t *>(regs_b[idx_local][0].ptr_gpu()), desl0, f);
+                verificar_orquestracao_HIP(hipGetLastError());
+                hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
+                                   e.peso_mxfp4, e.escala_e8m0,
+                                   static_cast<uint8_t *>(regs_b[idx_local][1].ptr_gpu()), desl1, f);
+                verificar_orquestracao_HIP(hipGetLastError());
+                hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
+                                   e.peso_mxfp4, e.escala_e8m0,
+                                   static_cast<uint8_t *>(regs_b[idx_local][2].ptr_gpu()), desl2, f2,
+                                   col_qsa2);
+                verificar_orquestracao_HIP(hipGetLastError());
+              } else {
+                hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
+                                   e.peso_int8, static_cast<uint8_t *>(regs_b[idx_local][0].ptr_gpu()), desl0, f,
+                                   0u, e.bytes_int8_p6b, e.passo_linha_int8);
+                verificar_orquestracao_HIP(hipGetLastError());
+                hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
+                                   e.peso_int8, static_cast<uint8_t *>(regs_b[idx_local][1].ptr_gpu()), desl1, f,
+                                   0u, e.bytes_int8_p6b, e.passo_linha_int8);
+                verificar_orquestracao_HIP(hipGetLastError());
+                hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
+                                   e.peso_int8, static_cast<uint8_t *>(regs_b[idx_local][2].ptr_gpu()), desl2, f2,
+                                   col_qsa2, e.bytes_int8_p6b, e.passo_linha_int8);
+                verificar_orquestracao_HIP(hipGetLastError());
+              }
             } else {
               Forma f_qk = f2;
               f_qk.colunas = int(propriedades_modelo::GDN_LINHAS_QK_INT8);
               Forma f_ab = f2;
               f_ab.colunas = f2.colunas - f_qk.colunas;
-              uint8_t *dst_gdn3 = static_cast<uint8_t *>(C[2][idx_local].GPU);
+              uint8_t *dst_gdn3 = static_cast<uint8_t *>(regs_b[idx_local][2].ptr_gpu());
               uint8_t *dst_ab = dst_gdn3 + size_t(f_qk.colunas) * size_t(f2.reducao / 8) * 9u;
               const uint32_t col_ab = uint32_t(2 * dimensoes_modelo::GDN_CABECAS_V);
               if (e.peso_mxfp4) {
                 hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                   e.peso_mxfp4, e.escala_e8m0, static_cast<uint8_t *>(C[0][idx_local].GPU), desl0, f);
+                                   e.peso_mxfp4, e.escala_e8m0,
+                                   static_cast<uint8_t *>(regs_b[idx_local][0].ptr_gpu()), desl0, f);
                 verificar_orquestracao_HIP(hipGetLastError());
                 hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                   e.peso_mxfp4, e.escala_e8m0, static_cast<uint8_t *>(C[1][idx_local].GPU), desl1, f);
+                                   e.peso_mxfp4, e.escala_e8m0,
+                                   static_cast<uint8_t *>(regs_b[idx_local][1].ptr_gpu()), desl1, f);
                 verificar_orquestracao_HIP(hipGetLastError());
                 hipLaunchKernelGGL(preparar_B_denso_MXFP4_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
                                    e.peso_mxfp4, e.escala_e8m0, dst_gdn3, 0u, f_qk);
@@ -1181,17 +1278,22 @@ class SessaoE3 final : public ControleSessaoE3 {
                                    e.peso_ab_int8, dst_ab, 0u, f_ab, col_ab);
                 verificar_orquestracao_HIP(hipGetLastError());
               } else {
+                if (!e.peso_b_preformatado) {
+                  hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
+                                     e.peso_int8, static_cast<uint8_t *>(regs_b[idx_local][0].ptr_gpu()), desl0, f,
+                                     0u, e.bytes_int8_p6b, e.passo_linha_int8);
+                  verificar_orquestracao_HIP(hipGetLastError());
+                }
                 hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                   e.peso_int8, static_cast<uint8_t *>(C[0][idx_local].GPU), desl0, f);
+                                   e.peso_int8, static_cast<uint8_t *>(regs_b[idx_local][1].ptr_gpu()), desl1, f,
+                                   0u, e.bytes_int8_p6b, e.passo_linha_int8);
                 verificar_orquestracao_HIP(hipGetLastError());
                 hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                   e.peso_int8, static_cast<uint8_t *>(C[1][idx_local].GPU), desl1, f);
-                verificar_orquestracao_HIP(hipGetLastError());
-                hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                   e.peso_int8, dst_gdn3, 0u, f_qk);
+                                   e.peso_int8, dst_gdn3, 0u, f_qk, 0u, e.bytes_int8_p6b, e.passo_linha_int8);
                 verificar_orquestracao_HIP(hipGetLastError());
                 hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
-                                   e.peso_int8, dst_ab, uint32_t(dimensoes_modelo::GDN_LINHA_PORTAS), f_ab, col_ab);
+                                   e.peso_int8, dst_ab, uint32_t(dimensoes_modelo::GDN_LINHA_PORTAS), f_ab, col_ab,
+                                   e.bytes_int8_p6b, e.passo_linha_int8);
                 verificar_orquestracao_HIP(hipGetLastError());
               }
             }
@@ -1201,40 +1303,17 @@ class SessaoE3 final : public ControleSessaoE3 {
         for (size_t c = ini; c < fim; ++c) {
           const auto &e = entradas[c];
           const size_t idx_local = c - ini;
-          if (e.peso_b_preformatado) {
-            verificar_orquestracao_HIP(
-                hipMemcpy(B[c][0]->map<void *>(), e.peso_b_preformatado, bytes_B, hipMemcpyDeviceToHost));
-          } else {
-            std::memcpy(B[c][0]->map<void *>(), C[0][idx_local].buffer->map<const void *>(), bytes_B);
-          }
-          std::memcpy(B[c][1]->map<void *>(), C[1][idx_local].buffer->map<const void *>(), bytes_B);
-          if (fatias_disponiveis[c] >= 3u) {
-            size_t b2 = bytes_B;
-            if constexpr (propriedades_modelo::ENTRADAS_MXFP4) {
-              b2 = e.eh_qsa ? bytes_B_qsa3 : bytes_B_gdn3;
-            } else if constexpr (TEM_FATIA3_QSA_SELETIVO_E3) {
-              if (e.eh_qsa) b2 = bytes_B_qsa3;
+          const uint32_t n_fat = fatias_disponiveis[c];
+          for (uint32_t fat = 0; fat < n_fat; ++fat) {
+            if (B[c][fat].compartilhado) continue;
+            if (fat == 0u && e.peso_b_preformatado != nullptr) {
+              verificar_orquestracao_HIP(
+                  hipMemcpy(B[c][0].host, e.peso_b_preformatado, bytes_B, hipMemcpyDeviceToHost));
+            } else {
+              regs_b[idx_local][fat].desregistrar("ProgramaLookaheadDensoE3::B");
             }
-            std::memcpy(B[c][2]->map<void *>(), C[2][idx_local].buffer->map<const void *>(), b2);
+            B[c][fat].sincronizar_para_npu(grafo);
           }
-          if constexpr (TEM_FATIA4_QSA_SELETIVO_E3) {
-            if (fatias_disponiveis[c] >= 4u) {
-              std::memcpy(B[c][3]->map<void *>(), C[3][idx_local].buffer->map<const void *>(), bytes_B_qsa3);
-            }
-          }
-        }
-      }
-
-      for (size_t c = 0; c < num_cam; ++c) {
-        const uint32_t n_fat = fatias_disponiveis[c];
-        for (uint32_t fat = 0; fat < n_fat; ++fat) {
-          size_t b_sync = bytes_B;
-          if constexpr (propriedades_modelo::ENTRADAS_MXFP4) {
-            if (fat == 2u) b_sync = eh_qsa_camada[c] ? bytes_B_qsa3 : bytes_B_gdn3;
-          } else if constexpr (TEM_FATIA3_QSA_SELETIVO_E3) {
-            if ((fat == 2u || fat == 3u) && eh_qsa_camada[c]) b_sync = bytes_B_qsa3;
-          }
-          grafo.sincronizar(*B[c][fat], XCL_BO_SYNC_BO_TO_DEVICE, b_sync);
         }
       }
 
@@ -1254,6 +1333,9 @@ class SessaoE3 final : public ControleSessaoE3 {
         for (auto &c_buf : C[fat]) c_buf.fechar();
       }
       for (auto &a_buf : A) a_buf.fechar();
+      for (auto &cam_b : B) {
+        for (auto &fat_b : cam_b) fat_b.fechar();
+      }
       B.clear();
       fatias_disponiveis.clear();
       eh_qsa_camada.clear();
@@ -1288,8 +1370,8 @@ class SessaoE3 final : public ControleSessaoE3 {
     std::array<std::array<BufferCompartilhado, SLOTS_ANEL_SAIDA_DENSA_E3>, METADES_K_SAIDA_DENSA_E3> A;
     std::array<std::array<BufferCompartilhado, SLOTS_ANEL_SAIDA_DENSA_E3>, METADES_K_SAIDA_DENSA_E3> C;
     CaixaSinalLookaheadDensoE3 *caixas = nullptr;
-    uint32_t slots_ativos = SLOTS_ANEL_SAIDA_DENSA_E3;
-    std::vector<std::array<std::unique_ptr<xrt::bo>, METADES_K_SAIDA_DENSA_E3>> B;
+    uint32_t slots_ativos = TETO_SLOTS_ANEL_DENSO_E3;
+    std::vector<std::array<BufferPesoSomenteNPUE3, METADES_K_SAIDA_DENSA_E3>> B;
     std::array<std::unique_ptr<xrt::run>, 4> runs;
     size_t quantidade_argumentos = 0;
     size_t bytes_A = 0, bytes_B = 0, bytes_C_metade = 0, bytes_C_total = 0;
@@ -1300,7 +1382,7 @@ class SessaoE3 final : public ControleSessaoE3 {
     void montar(xrt::device &dispositivo, ProgramaCarregado &base_denso, SessaoE3 &grafo, int dev_hip,
                 const std::filesystem::path &dir, ModoSaidaDensaE3 modo_cfg,
                 const std::vector<EntradaCamadaSaidaDensaMontagemE3> &entradas,
-                uint32_t slots_saida_cfg = SLOTS_ANEL_SAIDA_DENSA_E3) {
+                uint32_t slots_saida_cfg = TETO_SLOTS_ANEL_DENSO_E3) {
       const auto *admissao = grafo.obter_admissao_normal();
       grafo.exigir_escopo();
       if constexpr (!MODELO_SUPORTA_SAIDA_DENSA_E3) {
@@ -1319,6 +1401,10 @@ class SessaoE3 final : public ControleSessaoE3 {
         const bool tem_i8 = (e.peso_int8 != nullptr);
         if (e.camada != uint32_t(c) || e.eh_qsa != qsa_esp || (tem_mx == tem_i8))
           throw std::invalid_argument("output dense E3 assembly received incomplete or ambiguous layer pointers");
+        if (tem_i8) {
+          validar_contrato_peso_int8_montagem_E3(
+              e.peso_int8, e.bytes_int8_p6b, e.passo_linha_int8, K_SAIDA_DENSA_E3, "ProgramaSaidaDensaE3");
+        }
       }
 
       artefato_metade = carregar_artefato_E3(dir / nome_metadados_saida_metade_urtp_E3());
@@ -1353,7 +1439,6 @@ class SessaoE3 final : public ControleSessaoE3 {
       bytes_B = static_cast<size_t>(f_tot.colunas) * f_tot.reducao / 8u * 9u;
       bytes_C_total = static_cast<size_t>(f_tot.linhas) * f_tot.colunas * 2u;
       bytes_C_metade = static_cast<size_t>(artefato_metade->forma.linhas) * artefato_metade->forma.colunas * 2u;
-      const size_t cap_B = ((bytes_B + 65535u) / 65536u) * 65536u;
 
       const int grp_A = krn.group_id(3);
       const int grp_B = krn.group_id(4);
@@ -1383,28 +1468,34 @@ class SessaoE3 final : public ControleSessaoE3 {
       B.resize(num_cam);
       for (size_t c = 0; c < num_cam; ++c) {
         for (uint32_t h = 0; h < METADES_K_SAIDA_DENSA_E3; ++h) {
-          B[c][h] = std::make_unique<xrt::bo>(dispositivo, cap_B, xrt::bo::flags::host_only, grp_B);
+          B[c][h].montar(dispositivo, grp_B, bytes_B, admissao);
         }
       }
 
-      if (bytes_C_total < bytes_B)
-        throw std::logic_error("output dense E3 C ring buffer smaller than B slice during zero-VRAM formatting");
-      const size_t lote_camadas_tmp = size_t(slots_ativos);
-      for (size_t ini = 0; ini < num_cam; ini += lote_camadas_tmp) {
-        const size_t fim = std::min(num_cam, ini + lote_camadas_tmp);
+      constexpr size_t LOTE_EFEMERO_SAIDA_B = 8u;
+      for (size_t ini = 0; ini < num_cam; ini += LOTE_EFEMERO_SAIDA_B) {
+        const size_t fim = std::min(num_cam, ini + LOTE_EFEMERO_SAIDA_B);
+        std::array<std::array<megakernel::host_win::RegistroEfemeroCoarseNPU, METADES_K_SAIDA_DENSA_E3>,
+                   LOTE_EFEMERO_SAIDA_B> regs_b{};
+        for (size_t c = ini; c < fim; ++c) {
+          for (uint32_t h = 0; h < METADES_K_SAIDA_DENSA_E3; ++h) {
+            regs_b[c - ini][h] = B[c][h].registrar_coarse_efemero_gpu("ProgramaSaidaDensaE3::B");
+          }
+        }
         grafo.iniciar_GPU(0);
         for (size_t c = ini; c < fim; ++c) {
           const auto &e = entradas[c];
           const size_t idx_local = c - ini;
           for (uint32_t h = 0; h < METADES_K_SAIDA_DENSA_E3; ++h) {
-            uint8_t *dst_b = static_cast<uint8_t *>(C[h][idx_local].GPU);
+            uint8_t *dst_b = static_cast<uint8_t *>(regs_b[idx_local][h].ptr_gpu());
             const uint32_t desl_k = h * uint32_t(K_METADE_SAIDA_DENSA_E3);
             if (e.peso_mxfp4) {
               hipLaunchKernelGGL(preparar_B_saida_MXFP4_metadeK_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
                                  e.peso_mxfp4, e.escala_e8m0, dst_b, desl_k, uint32_t(K_SAIDA_DENSA_E3), f_tot);
             } else {
               hipLaunchKernelGGL(preparar_B_saida_W8_metadeK_E3, dim3(256), dim3(256), 0, grafo.obter_fluxo(0),
-                                 e.peso_int8, dst_b, desl_k, uint32_t(K_SAIDA_DENSA_E3), f_tot);
+                                 e.peso_int8, dst_b, desl_k, uint32_t(K_SAIDA_DENSA_E3), f_tot,
+                                 e.bytes_int8_p6b, e.passo_linha_int8);
             }
             verificar_orquestracao_HIP(hipGetLastError());
           }
@@ -1413,19 +1504,9 @@ class SessaoE3 final : public ControleSessaoE3 {
         for (size_t c = ini; c < fim; ++c) {
           const size_t idx_local = c - ini;
           for (uint32_t h = 0; h < METADES_K_SAIDA_DENSA_E3; ++h) {
-            std::memcpy(B[c][h]->map<void *>(), C[h][idx_local].buffer->map<const void *>(), bytes_B);
+            regs_b[idx_local][h].desregistrar("ProgramaSaidaDensaE3::B");
+            B[c][h].sincronizar_para_npu(grafo);
           }
-        }
-      }
-      for (uint32_t h = 0; h < METADES_K_SAIDA_DENSA_E3; ++h) {
-        for (uint32_t s = 0; s < slots_ativos; ++s) {
-          std::memset(C[h][s].buffer->map<void *>(), 0, bytes_B);
-        }
-      }
-
-      for (size_t c = 0; c < num_cam; ++c) {
-        for (uint32_t h = 0; h < METADES_K_SAIDA_DENSA_E3; ++h) {
-          grafo.sincronizar(*B[c][h], XCL_BO_SYNC_BO_TO_DEVICE, bytes_B);
         }
       }
 
@@ -1444,6 +1525,9 @@ class SessaoE3 final : public ControleSessaoE3 {
       for (uint32_t h = 0; h < METADES_K_SAIDA_DENSA_E3; ++h) {
         for (auto &c_buf : C[h]) c_buf.fechar();
         for (auto &a_buf : A[h]) a_buf.fechar();
+      }
+      for (auto &cam_b : B) {
+        for (auto &h_b : cam_b) h_b.fechar();
       }
       B.clear();
       instrucoes_total.reset();
@@ -1472,7 +1556,7 @@ class SessaoE3 final : public ControleSessaoE3 {
     std::array<std::array<BufferCompartilhado, SLOTS_ANEL_HC_BAIXO_E3>, FATIAS_K_HC_BAIXO_E3> A;
     std::array<std::array<BufferCompartilhado, SLOTS_ANEL_HC_BAIXO_E3>, FATIAS_K_HC_BAIXO_E3> C;
     CaixaSinalLookaheadDensoE3 *caixas = nullptr;
-    std::vector<std::array<std::unique_ptr<xrt::bo>, FATIAS_K_HC_BAIXO_E3>> B;
+    std::vector<std::array<BufferPesoSomenteNPUE3, FATIAS_K_HC_BAIXO_E3>> B;
     std::array<std::unique_ptr<xrt::run>, 4> runs;
     size_t quantidade_argumentos = 0;
     size_t bytes_A = 0, bytes_B = 0, bytes_C = 0;
@@ -1495,6 +1579,12 @@ class SessaoE3 final : public ControleSessaoE3 {
         const auto &e = entradas[c];
         if (e.camada != uint32_t(c) || !e.peso_atn_int8 || !e.peso_moe_int8)
           throw std::invalid_argument("HC_baixo E3 assembly received incomplete or unsorted layer pointers");
+        validar_contrato_peso_int8_montagem_E3(
+            e.peso_atn_int8, e.bytes_atn_int8_p6b, e.passo_linha_int8,
+            int(dimensoes_modelo::HC_LARGURA), "ProgramaHCBaixoE3::atn");
+        validar_contrato_peso_int8_montagem_E3(
+            e.peso_moe_int8, e.bytes_moe_int8_p6b, e.passo_linha_int8,
+            int(dimensoes_modelo::HC_LARGURA), "ProgramaHCBaixoE3::moe");
       }
 
       artefato_1024 = carregar_artefato_E3(dir / nome_metadados_saida_metade_urtp_E3());
@@ -1516,9 +1606,6 @@ class SessaoE3 final : public ControleSessaoE3 {
       bytes_A = static_cast<size_t>(f1024.linhas) * f1024.reducao / 8u * 9u;
       bytes_B = static_cast<size_t>(f1024.colunas) * f1024.reducao / 8u * 9u;
       bytes_C = static_cast<size_t>(f1024.linhas) * f1024.colunas * 2u;
-      const size_t cap_B = ((bytes_B + 65535u) / 65536u) * 65536u;
-      if (bytes_C < bytes_B)
-        throw std::logic_error("HC_baixo E3 C ring buffer smaller than B slice during zero-VRAM formatting");
 
       const int grp_A = krn.group_id(3);
       const int grp_B = krn.group_id(4);
@@ -1550,23 +1637,33 @@ class SessaoE3 final : public ControleSessaoE3 {
       B.resize(num_bancos);
       for (size_t b = 0; b < num_bancos; ++b) {
         for (uint32_t fk = 0; fk < FATIAS_K_HC_BAIXO_E3; ++fk) {
-          B[b][fk] = std::make_unique<xrt::bo>(dispositivo, cap_B, xrt::bo::flags::host_only, grp_B);
+          B[b][fk].montar(dispositivo, grp_B, bytes_B, admissao);
         }
       }
 
-      constexpr size_t LOTE_BANCOS_TMP = SLOTS_ANEL_HC_BAIXO_E3;
-      for (size_t ini = 0; ini < num_bancos; ini += LOTE_BANCOS_TMP) {
-        const size_t fim = std::min(num_bancos, ini + LOTE_BANCOS_TMP);
+      constexpr size_t LOTE_EFEMERO_HC_B = 8u;
+      for (size_t ini = 0; ini < num_bancos; ini += LOTE_EFEMERO_HC_B) {
+        const size_t fim = std::min(num_bancos, ini + LOTE_EFEMERO_HC_B);
+        std::array<std::array<megakernel::host_win::RegistroEfemeroCoarseNPU, FATIAS_K_HC_BAIXO_E3>,
+                   LOTE_EFEMERO_HC_B> regs_b{};
+        for (size_t b = ini; b < fim; ++b) {
+          for (uint32_t fk = 0; fk < FATIAS_K_HC_BAIXO_E3; ++fk) {
+            regs_b[b - ini][fk] = B[b][fk].registrar_coarse_efemero_gpu("ProgramaHCBaixoE3::B");
+          }
+        }
         grafo.iniciar_GPU(0);
         for (size_t b = ini; b < fim; ++b) {
           const auto &e = entradas[b >> 1];
-          const int8_t *peso_src = ((b & 1u) != 0u) ? e.peso_moe_int8 : e.peso_atn_int8;
+          const bool eh_moe = ((b & 1u) != 0u);
+          const int8_t *peso_src = eh_moe ? e.peso_moe_int8 : e.peso_atn_int8;
+          const uint64_t bytes_p6b = eh_moe ? e.bytes_moe_int8_p6b : e.bytes_atn_int8_p6b;
           const size_t idx_local = b - ini;
           for (uint32_t fk = 0; fk < FATIAS_K_HC_BAIXO_E3; ++fk) {
-            uint8_t *dst_b = static_cast<uint8_t *>(C[fk][idx_local].GPU);
+            uint8_t *dst_b = static_cast<uint8_t *>(regs_b[idx_local][fk].ptr_gpu());
             const uint32_t desl_k = fk * uint32_t(K_FATIA_HC_BAIXO_E3);
             hipLaunchKernelGGL(preparar_B_hc_baixo_W8_fatiaK_E3, dim3(128), dim3(256), 0, grafo.obter_fluxo(0),
-                               peso_src, dst_b, desl_k, uint32_t(dimensoes_modelo::HC_LARGURA), f1024);
+                               peso_src, dst_b, desl_k, uint32_t(dimensoes_modelo::HC_LARGURA), f1024,
+                               bytes_p6b, e.passo_linha_int8);
             verificar_orquestracao_HIP(hipGetLastError());
           }
         }
@@ -1574,18 +1671,9 @@ class SessaoE3 final : public ControleSessaoE3 {
         for (size_t b = ini; b < fim; ++b) {
           const size_t idx_local = b - ini;
           for (uint32_t fk = 0; fk < FATIAS_K_HC_BAIXO_E3; ++fk) {
-            std::memcpy(B[b][fk]->map<void *>(), C[fk][idx_local].buffer->map<const void *>(), bytes_B);
+            regs_b[idx_local][fk].desregistrar("ProgramaHCBaixoE3::B");
+            B[b][fk].sincronizar_para_npu(grafo);
           }
-        }
-      }
-      for (uint32_t fk = 0; fk < FATIAS_K_HC_BAIXO_E3; ++fk) {
-        for (uint32_t s = 0; s < SLOTS_ANEL_HC_BAIXO_E3; ++s) {
-          std::memset(C[fk][s].buffer->map<void *>(), 0, bytes_B);
-        }
-      }
-      for (size_t b = 0; b < num_bancos; ++b) {
-        for (uint32_t fk = 0; fk < FATIAS_K_HC_BAIXO_E3; ++fk) {
-          grafo.sincronizar(*B[b][fk], XCL_BO_SYNC_BO_TO_DEVICE, bytes_B);
         }
       }
 
@@ -1603,6 +1691,9 @@ class SessaoE3 final : public ControleSessaoE3 {
       for (uint32_t fk = 0; fk < FATIAS_K_HC_BAIXO_E3; ++fk) {
         for (auto &c_buf : C[fk]) c_buf.fechar();
         for (auto &a_buf : A[fk]) a_buf.fechar();
+      }
+      for (auto &b_arr : B) {
+        for (auto &fk_b : b_arr) fk_b.fechar();
       }
       B.clear();
       instrucoes.reset();
@@ -2054,7 +2145,7 @@ class SessaoE3 final : public ControleSessaoE3 {
           cmd.set_arg(2, lookahead_denso.ninstr_base);
         }
         cmd.set_arg(3, bo_a_alvo);
-        cmd.set_arg(4, *lookahead_denso.B[alvo.camada][fat]);
+        cmd.set_arg(4, *lookahead_denso.B[alvo.camada][fat].buffer);
         cmd.set_arg(5, *lookahead_denso.C[fat][alvo.slot].buffer);
         if (lookahead_denso.quantidade_argumentos == 8u) {
           cmd.set_arg(6, bo_a_alvo);
@@ -2318,7 +2409,7 @@ class SessaoE3 final : public ControleSessaoE3 {
       cmd.set_arg(1, bo_inst);
       cmd.set_arg(2, ninstr);
       cmd.set_arg(3, bo_a_alvo);
-      cmd.set_arg(4, *saida_densa.B[alvo.camada][metade_k]);
+      cmd.set_arg(4, *saida_densa.B[alvo.camada][metade_k].buffer);
       cmd.set_arg(5, *saida_densa.C[metade_k][alvo.slot].buffer);
       if (saida_densa.quantidade_argumentos == 8u) {
         cmd.set_arg(6, bo_a_alvo);
@@ -2631,7 +2722,7 @@ class SessaoE3 final : public ControleSessaoE3 {
       cmd.set_arg(1, *hc_baixo.instrucoes);
       cmd.set_arg(2, hc_baixo.ninstr);
       cmd.set_arg(3, bo_a);
-      cmd.set_arg(4, *hc_baixo.B[item.banco][fk]);
+      cmd.set_arg(4, *hc_baixo.B[item.banco][fk].buffer);
       cmd.set_arg(5, *hc_baixo.C[fk][item.slot].buffer);
       if (hc_baixo.quantidade_argumentos == 8u) {
         cmd.set_arg(6, bo_a);
@@ -2851,7 +2942,7 @@ class SessaoE3 final : public ControleSessaoE3 {
         cmd.set_arg(1, *shared.inst_sh_gu[fi]);
         cmd.set_arg(2, shared.ninstr_sh_gu[fi]);
         cmd.set_arg(3, bo_a);
-        cmd.set_arg(4, *shared.B_gu[m.camada]);
+        cmd.set_arg(4, *shared.B_gu[m.camada].buffer);
         cmd.set_arg(5, *shared.C_gu[m.slot].buffer);
         if (shared.quantidade_argumentos == 8u) {
           cmd.set_arg(6, bo_a);
@@ -2921,7 +3012,7 @@ class SessaoE3 final : public ControleSessaoE3 {
         cmd.set_arg(1, *shared.inst_sh_dn[fi]);
         cmd.set_arg(2, shared.ninstr_sh_dn[fi]);
         cmd.set_arg(3, bo_a);
-        cmd.set_arg(4, *shared.B_dn[m.camada]);
+        cmd.set_arg(4, *shared.B_dn[m.camada].buffer);
         cmd.set_arg(5, *shared.C_dn[m.slot].buffer);
         if (shared.quantidade_argumentos == 8u) {
           cmd.set_arg(6, bo_a);
@@ -3115,7 +3206,7 @@ class SessaoE3 final : public ControleSessaoE3 {
         } else if (n_voos == 1u && (j_gu_prox < total_jobs || tem_dn_aguardando_ponte(j_gu_prox))) {
           const auto prazo_sp = (j_gu_prox < total_jobs)
               ? std::chrono::microseconds(450)
-              : std::chrono::microseconds(250);
+              : std::chrono::microseconds(320);
           const auto t_sp = std::chrono::steady_clock::now();
           while (n_voos < 2u && std::chrono::steady_clock::now() - t_sp < prazo_sp) {
             if (shared_abortado_.load(std::memory_order_acquire)) break;
@@ -3392,38 +3483,45 @@ public:
       denso.montar(*dispositivo, *this, camadas_B);
       const auto &forma = denso.base->artefato.forma;
       const size_t bytes_B = static_cast<size_t>(forma.colunas) * forma.reducao / 8 * 9;
-      size_t idx_fallback = 0;
-      bool usou_gpu_fallback = false;
-      for (size_t s = 0; s < camadas_B.size(); ++s) {
-        const auto &ent = camadas_B[s];
-        if (!ent.peso_b_preformatado) {
-          if (!usou_gpu_fallback) {
-            iniciar_GPU(0);
-            usou_gpu_fallback = true;
+      constexpr size_t LOTE_EFEMERO_DENSO_B = 8u;
+      for (size_t ini = 0; ini < camadas_B.size(); ini += LOTE_EFEMERO_DENSO_B) {
+        const size_t fim = std::min(camadas_B.size(), ini + LOTE_EFEMERO_DENSO_B);
+        std::array<megakernel::host_win::RegistroEfemeroCoarseNPU, LOTE_EFEMERO_DENSO_B> regs_b{};
+        bool lancou_gpu = false;
+        for (size_t s = ini; s < fim; ++s) {
+          const auto &ent = camadas_B[s];
+          if (!ent.peso_b_preformatado) {
+            regs_b[s - ini] = denso.B[s].registrar_coarse_efemero_gpu("ProgramaDensoE3::B");
+            if (!lancou_gpu) {
+              iniciar_GPU(0);
+              lancou_gpu = true;
+            }
+            hipLaunchKernelGGL(preparar_B_denso_W8_E3, dim3(256), dim3(256), 0, obter_fluxo(0),
+                               ent.peso_int8, static_cast<uint8_t *>(regs_b[s - ini].ptr_gpu()),
+                               uint32_t(DESL_CANAL_NPU_E3), forma, 0u,
+                               ent.bytes_int8_p6b, ent.passo_linha_int8);
+            verificar_orquestracao_HIP(hipGetLastError());
           }
-          auto &buf = *denso.B_fallback.at(idx_fallback++);
-          hipLaunchKernelGGL(preparar_B_W8_E3, dim3(256), dim3(256), 0, obter_fluxo(0),
-              ent.peso_int8, static_cast<uint8_t *>(buf.GPU), forma);
-          verificar_orquestracao_HIP(hipGetLastError());
         }
-      }
-      if (usou_gpu_fallback) {
-        comprovar_fluxo0_montagem();
-      }
-      for (size_t s = 0; s < camadas_B.size(); ++s) {
-        const auto &ent = camadas_B[s];
-        xrt::bo *bo_b = denso.B_por_slot.at(s);
-        if (ent.peso_b_preformatado) {
-          verificar_orquestracao_HIP(
-              hipMemcpy(bo_b->map<void *>(), ent.peso_b_preformatado, bytes_B, hipMemcpyDeviceToHost));
+        if (lancou_gpu) {
+          comprovar_fluxo0_montagem();
         }
-        sincronizar(*bo_b, XCL_BO_SYNC_BO_TO_DEVICE, bytes_B);
-        const bool emitir = (s == 0) || (s + 1 == camadas_B.size());
-        obter_controle_B_unico().registrar_camada(ent.camada, ent.peso_int8, bytes_B, emitir);
+        for (size_t s = ini; s < fim; ++s) {
+          const auto &ent = camadas_B[s];
+          if (ent.peso_b_preformatado) {
+            verificar_orquestracao_HIP(
+                hipMemcpy(denso.B[s].host, ent.peso_b_preformatado, bytes_B, hipMemcpyDeviceToHost));
+          } else {
+            regs_b[s - ini].desregistrar("ProgramaDensoE3::B");
+          }
+          denso.B[s].sincronizar_para_npu(*this);
+          const bool emitir = (s == 0) || (s + 1 == camadas_B.size());
+          obter_controle_B_unico().registrar_camada(ent.camada, ent.peso_int8, bytes_B, emitir);
+        }
       }
       if (!camadas_lookahead_B.empty() && modo_lookahead_cfg_ != ModoLookaheadDensoE3::DESLIGADO) {
         lookahead_denso.montar(*dispositivo, diretorio, *denso.base, *this, dispositivo_HIP, modo_lookahead_cfg_,
-                               camadas_lookahead_B, orcamento_bo_.slots_lookahead);
+                               camadas_lookahead_B, orcamento_bo_.slots_lookahead, &denso, &camadas_B);
       }
       if (!camadas_saida_B.empty() && modo_saida_cfg_ != ModoSaidaDensaE3::DESLIGADO) {
         saida_densa.montar(*dispositivo, *denso.base, *this, dispositivo_HIP, diretorio, modo_saida_cfg_,
@@ -3494,17 +3592,17 @@ public:
   const OrcamentoBOE3 &orcamento_bo() const noexcept { return orcamento_bo_; }
 
   /** Slots ativos do anel `shared_expert` nesta sessão.
-   * @return uint32_t quantidade de macro-slots montados (`5` ou `8`)
+   * @return uint32_t quantidade de macro-slots montados (`5` ou `6`)
    * @llmdoc Limita a partição de macro-chamadas e a indexação modular de `shared`. */
   uint32_t slots_anel_shared_ativos() const noexcept { return shared.slots_shared_ativos; }
 
   /** Slots ativos do anel `lookahead_denso` nesta sessão.
-   * @return uint32_t quantidade de slots montados (`8` ou `16`)
+   * @return uint32_t quantidade de slots montados (`4`, `8`, `12` ou `16`)
    * @llmdoc Define a janela máxima em voo de sub-blocos em `lookahead_denso`. */
   uint32_t slots_anel_lookahead_ativos() const noexcept { return lookahead_denso.slots_ativos; }
 
   /** Slots ativos do anel `saida_densa` nesta sessão.
-   * @return uint32_t quantidade de slots montados (`8` ou `16`)
+   * @return uint32_t quantidade de slots montados (`4`, `8`, `12` ou `16`)
    * @llmdoc Define a janela máxima em voo de sub-blocos em `saida_densa`. */
   uint32_t slots_anel_saida_ativos() const noexcept { return saida_densa.slots_ativos; }
 
@@ -3554,7 +3652,7 @@ public:
     }
     if constexpr (propriedades_modelo::FLASH_NEXT) {
       if (!eh_qsa) return {0u, 256u};
-      const uint32_t esc_fn = (subblocos_cheios == 1u) ? 1u : ((subblocos_cheios == 2u) ? 3u : 4u);
+      const uint32_t esc_fn = (subblocos_cheios <= 2u) ? 3u : 4u;
       return {std::min<uint32_t>(teto_s, esc_fn), 256u};
     }
     const uint32_t m_auto = (m_max_rt >= 512u) ? 512u : 256u;
@@ -3875,7 +3973,10 @@ public:
       const float *escala_ab = nullptr, bool sem_barreira = true,
       uint32_t b_m16_ini = 0u, uint32_t b_m16_lim = 0u, uint32_t ctas_gx = 40u,
       uint32_t ctas_esperados = 0u, bool fechar_camada_ev = true) {
-    const bool exige_escala = propriedades_modelo::ENTRADAS_MXFP4_SELETIVO || (!eh_qsa && camada == 0u);
+    const bool mono_i8_cam = (camada < lookahead_denso.monolitico_int8_camada.size()) &&
+                             (lookahead_denso.monolitico_int8_camada[camada] != 0u);
+    const bool exige_escala =
+        propriedades_modelo::ENTRADAS_MXFP4_SELETIVO || mono_i8_cam || (!eh_qsa && camada == 0u);
     const bool exige_escala_ab = (!eh_qsa && propriedades_modelo::ENTRADAS_MXFP4 && num_fatias >= 3u);
     if (!lookahead_denso.ativo || camada >= lookahead_denso.B.size() || !num_fatias ||
         num_fatias > lookahead_denso.fatias_disponiveis[camada] || m_real < 768u || m_real > 2048u ||

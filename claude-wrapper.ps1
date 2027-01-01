@@ -85,7 +85,7 @@ for ($indice = 0; $indice -lt $args.Count; $indice++) {
       $indice++
       $valorModelo = [string]$args[$indice]
     } else {
-      throw 'NAPKIN claude-wrapper.ps1: -Model requires a non-empty model ID (e.g. Qwen3.8-Flash-Next, Qwen4-35B-A3B, or Mistral-5-Nano).'
+      throw 'NAPKIN claude-wrapper.ps1: -Model requires a non-empty model ID (e.g. Qwen3.8-Flash-Next, Qwen4-35B-A3B, Mistral-5-Nano, or Muse-Glimmer-1.5-30B).'
     }
     if ([string]::IsNullOrWhiteSpace($valorModelo)) {
       throw 'NAPKIN claude-wrapper.ps1: -Model requires a non-empty model ID.'

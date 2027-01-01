@@ -64,7 +64,7 @@ while (( $# > 0 )); do
       break
       ;;
     --model|-Model)
-      (( $# > 0 )) || falhar "--model requires a non-empty model ID (e.g. Qwen3.8-Flash-Next, Qwen4-35B-A3B, or Mistral-5-Nano)."
+      (( $# > 0 )) || falhar "--model requires a non-empty model ID (e.g. Qwen3.8-Flash-Next, Qwen4-35B-A3B, Mistral-5-Nano, or Muse-Glimmer-1.5-30B)."
       [[ -n "${1// }" ]] || falhar "--model requires a non-empty model ID."
       modelo="$1"
       shift

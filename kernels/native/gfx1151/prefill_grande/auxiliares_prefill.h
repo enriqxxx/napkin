@@ -538,7 +538,8 @@ static __global__ void __launch_bounds__(256, 2) hc_normar_adiando_residuo_4ramo
     using f3_qsahc::HIDDEN;
     using f3_qsahc::HC;
     constexpr int POR = HIDDEN / 256;
-    constexpr uint32_t METADES_K_SAIDA = uint32_t(dimensoes_modelo::SAIDA_MISTURADOR) / 2048u;
+    constexpr uint32_t K_FATIA_SAIDA = propriedades_modelo::FLASH_NEXT ? 3072u : 2048u;
+    constexpr uint32_t METADES_K_SAIDA = uint32_t(dimensoes_modelo::SAIDA_MISTURADOR) / K_FATIA_SAIDA;
     constexpr uint32_t N_FISICO_C = (uint32_t(HIDDEN) + 1023u) & ~1023u;
     constexpr size_t GRUPOS_CANAIS_C = size_t(N_FISICO_C >> 3);
     constexpr uint32_t TILES8_HIDDEN = uint32_t(HIDDEN) >> 3;
@@ -771,8 +772,10 @@ inline void enfileirar_norma_adiando_residuo_com_saida_npu(
     conferir_quantidade_prefill(tokens);
     const uint64_t residuo = multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 4);
     const uint64_t injecao = multiplicar_bytes(tokens, dimensoes_modelo::HC_RAMOS * 4);
+    constexpr uint32_t K_FATIA_SAIDA = propriedades_modelo::FLASH_NEXT ? 3072u : 2048u;
+    constexpr uint32_t METADES_K_SAIDA = uint32_t(dimensoes_modelo::SAIDA_MISTURADOR) / K_FATIA_SAIDA;
     if (parametros.x_saida || !quantidadeContadores || !saidaNPU.c_src0 || !saidaNPU.c_src1 ||
-        (dimensoes_modelo::SAIDA_MISTURADOR > 4096 && !saidaNPU.c_src2) ||
+        (METADES_K_SAIDA >= 3u && !saidaNPU.c_src2) ||
         !saidaNPU.caixa || !saidaNPU.erro_moe || saidaNPU.seq == 0ull)
         throw std::runtime_error("fused NPU output + deferred prefill norm: invalid descriptor or counters");
     if (capacidades.residuo < residuo ||

@@ -625,54 +625,46 @@ __global__ void __launch_bounds__(256) qsa_pontuar_adaptativo_b1(BancoAdaptativo
     const bool arvore = (banco.ent->eh_arvore != 0);
     const int pos0 = banco.ent->pos0;
     const size_t passo_esc = size_t(banco.grupos_max_qsa);
+    const int v = int(blockIdx.y);
 
+    int grupos_v[4]{};
+    int grupos_lim = 0;
     if (!arvore) {
-        const int v = int(blockIdx.y);
-        int grupos[4];
-        int grupos_max_v = 0;
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            grupos[t] = (banco.ent->comprimentos[v * 4 + t] + 1) / q3::COMPRESSAO;
-            if (grupos[t] > grupos_max_v) grupos_max_v = grupos[t];
+            grupos_v[t] = (banco.ent->comprimentos[v * 4 + t] + 1) / q3::COMPRESSAO;
+            if (grupos_v[t] > grupos_lim) grupos_lim = grupos_v[t];
         }
-        if (grupos_max_v <= q3::GRUPOS_ORCAMENTO) return;
-        const float* iq_v = qsa_iq + size_t(v * 4) * (q3::CAB_IDX * q3::DIM_IDX);
-        float* esc_v = qsa_escores + size_t(v * 4) * passo_esc;
-        const int stride = int(gridDim.x) * 256;
-        for (int g = int(blockIdx.x) * 256 + int(threadIdx.x); g < grupos_max_v; g += stride) {
-            float escore[4];
-            qsa_escores_grupo_m16<4, false>(banco.vaga.qsa_tabela, banco.vaga.qsa_comp_cache[camada_qsa], iq_v, g, escore);
+        if (grupos_lim <= q3::GRUPOS_ORCAMENTO) return;
+    } else {
+        int grupos_max_all = 0;
 #pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                if (grupos[t] > q3::GRUPOS_ORCAMENTO && g < grupos[t]) esc_v[size_t(t) * passo_esc + g] = escore[t];
-            }
+        for (int m = 0; m < ADAPT_T8; ++m) {
+            const int gm = (pos0 + banco.ent->profundidade[m] + 1) / q3::COMPRESSAO;
+            if (gm > grupos_max_all) grupos_max_all = gm;
         }
-        return;
+        if (grupos_max_all <= q3::GRUPOS_ORCAMENTO) return;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            grupos_v[t] = (pos0 + banco.ent->profundidade[v * 4 + t] + 1) / q3::COMPRESSAO;
+        }
+        grupos_lim = pos0 / q3::COMPRESSAO;
     }
 
-    int grupos_m[ADAPT_T8];
-    int grupos_max_all = 0;
-#pragma unroll
-    for (int m = 0; m < ADAPT_T8; ++m) {
-        grupos_m[m] = (pos0 + banco.ent->profundidade[m] + 1) / q3::COMPRESSAO;
-        if (grupos_m[m] > grupos_max_all) grupos_max_all = grupos_m[m];
-    }
-    if (grupos_max_all <= q3::GRUPOS_ORCAMENTO) return;
-
-    const int g_hist = pos0 / q3::COMPRESSAO;
-    const int v = int(blockIdx.y);
     const float* iq_v = qsa_iq + size_t(v * 4) * (q3::CAB_IDX * q3::DIM_IDX);
     float* esc_v = qsa_escores + size_t(v * 4) * passo_esc;
     const int stride = int(gridDim.x) * 256;
-    for (int g = int(blockIdx.x) * 256 + int(threadIdx.x); g < g_hist; g += stride) {
+    for (int g = int(blockIdx.x) * 256 + int(threadIdx.x); g < grupos_lim; g += stride) {
         float escore[4];
         qsa_escores_grupo_m16<4, false>(banco.vaga.qsa_tabela, banco.vaga.qsa_comp_cache[camada_qsa], iq_v, g, escore);
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            const int m = v * 4 + t;
-            if (grupos_m[m] > q3::GRUPOS_ORCAMENTO && g < grupos_m[m]) esc_v[size_t(t) * passo_esc + g] = escore[t];
+            if (grupos_v[t] > q3::GRUPOS_ORCAMENTO && g < grupos_v[t]) esc_v[size_t(t) * passo_esc + g] = escore[t];
         }
     }
+    if (!arvore) return;
+
+    const int g_hist = grupos_lim;
 
     // Até 2 grupos intra-árvore `g in {g_hist, g_hist + 1}` por nó `m = 0..7` (16 pares -> 2 CTAs × 8 ondas).
     __shared__ uint16_t s_comp[8][q3::DIM_IDX];
@@ -683,7 +675,8 @@ __global__ void __launch_bounds__(256) qsa_pontuar_adaptativo_b1(BancoAdaptativo
         const int par = v * 8 + onda;  // 0..15 -> m = par >> 1, dg = par & 1
         const int m = par >> 1;
         const int g = g_hist + (par & 1);
-        if (m < ADAPT_T8 && grupos_m[m] > q3::GRUPOS_ORCAMENTO && g < grupos_m[m]) {
+        const int gm = (m < ADAPT_T8) ? ((pos0 + banco.ent->profundidade[m] + 1) / q3::COMPRESSAO) : 0;
+        if (m < ADAPT_T8 && gm > q3::GRUPOS_ORCAMENTO && g < gm) {
             const uint16_t* raw_ring = banco.vaga.qsa_raw_cache[camada_qsa];
             const uint16_t* raw_t8_cam = banco.qsa_raw_t8 + size_t(camada_qsa) * size_t(ADAPT_T8) * q3::DIM_IDX;
             float soma[4] = {0.0f, 0.0f, 0.0f, 0.0f};

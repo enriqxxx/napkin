@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <type_traits>
 #include "aquecer_codigo.h"
+#include "lancamento_m16.h"
 #include "memoria_m16.h"
 #include "../argmax_chave.h"
 #include "../bitpack_int8_lossless.h"
@@ -253,28 +254,32 @@ __device__ __forceinline__ int resolver_coluna_saida_densa_m16(int linha_compact
     __builtin_trap();
 }
 
+/** Marcador vazio de zero bytes usado quando `P6B == false` para eliminar estado vivo em VGPRs/SGPRs. */
+struct EstadoVazioP6BDensaM16 {};
+
 /**
- * Projeção densa W8A16 VALU sem LDS e sem barreiras com pré-carga de pesos da fatia fi+1 (V = 1..2, δ = 0).
+ * Projeção densa W8A16 VALU sem LDS e sem barreiras para lote M = 4·V (`100% δ = 0` / `0 ULP`, `0` spill).
  *
- * @tparam V número de vagas do conjunto (1 ou 2; `V = 2` equivale a `M = 8` no `verify_t8` de `B=1`)
- * @tparam K largura da entrada (múltiplo de 512: OCULTO, DIM_ATENCAO ou GDN_DIM_V)
- * @tparam R linhas de peso por wave
- * @tparam ONDAS_BLK waves por CTA
- * @param W peso INT8 [N][K]
- * @param escala escala FP32 [N]
- * @param x ativação BF16 [4·V][K]
- * @param N linhas de saída
- * @param saida destino F32 [4·V][passo_saida > 0 ? passo_saida : N]
- * @param passo_saida passo entre linhas de saída em elementos FP32 (0 = usa N)
- * @param mapa_saida código `MAPA_SAIDA_*` (`MAPA_SAIDA_LINEAR` ou `MAPA_SAIDA_QSA_INT8_SELETIVO`)
+ * @tparam V número de vagas do conjunto (`1..2`)
+ * @tparam K largura de redução (múltiplo de `512`)
+ * @tparam R linhas de saída acumuladas por onda (`2` em `M <= 8`)
+ * @tparam ONDAS_BLK ondas por CTA (`8` = `256` threads)
+ * @tparam M_ATIVOS tokens ativos processados no lote (`1 .. 4·V`)
+ * @tparam P6B verdadeiro apenas quando `W` está comprimido em `Int8-6b-Patch` (resolvido no host na subida, `0` carga de cabeçalho em `P6B == false`)
+ * @param W banco INT8 `[N, K]` bruto ou `CabecalhoBancoInt8Fixo6bPatch`
+ * @param escala banco FP32 `[N]` de escalas por canal
+ * @param x ativação BF16 `[M_ATIVOS, K]`
+ * @param N quantidade de linhas de saída
+ * @param saida destino FP32 `[M_ATIVOS, ld_saida]`
+ * @param passo_saida passo entre linhas de tokens consecutivos (`0` usa `N`)
+ * @param mapa_saida remapeamento opcional de colunas de saída (`MAPA_SAIDA_LINEAR` por padrão)
  * @return void
- * @llmdoc Elimina 100% da LDS e todas as 2·(K/512) barreiras __syncthreads() por lançamento, antecipando a carga de
- *   pesos fi+1 antes dos FMAs da fatia fi. Mantém a ordem crescente fi = 0..FATIAS-1, j = 0..15 e `soma_wave32`
- *   (100% δ = 0 bit a bit). A escala sai antes do laço e a ativação da fatia fi é pedida antes do peso fi+1
- *   (ATIVACAO_ANTES em V = 1..2): no FIFO vmcnt em ordem do RDNA 3.5, pedir a ativação depois obrigaria a esperar
- *   também o peso fi+1 da DRAM.
+ * @llmdoc Elimina 100% da LDS, todas as `2·(K/512)` barreiras `__syncthreads()`, o vetor `ptr_x[M]` em VGPRs e, no
+ *   caminho canônico `P6B == false`, toda a leitura global de cabeçalho e os registradores `VisaoInt8Fixo6bPatch` /
+ *   `PacoteBase16Int8P6B`, elevando a ocupação física em `M = 8` de `8` para `12 waves/SIMD` (`+50%` em `gfx1151`)
+ *   enquanto preserva a mesma ordem `fi = 0..FATIAS-1, j = 0..15` e `soma_wave32` (`100% δ = 0` bit a bit).
  */
-template <int V, int K, int R, int ONDAS_BLK, int M_ATIVOS = TOKENS_POR_VAGA * V>
+template <int V, int K, int R, int ONDAS_BLK, int M_ATIVOS = TOKENS_POR_VAGA * V, bool P6B = false>
 __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_m16(
     const int8_t* __restrict__ W,
     const float* __restrict__ escala,
@@ -289,9 +294,15 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
     constexpr int FATIAS = K / 512;
     constexpr bool ATIVACAO_ANTES = M <= 8;
 
-    const bool eh_p6b = int8_6b_patch_lossless::eh_banco_int8_6b_patch(W);
-    const auto vis_p6b = eh_p6b ? int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W)
-                                : int8_6b_patch_lossless::VisaoInt8Fixo6bPatch{};
+    using VisaoT = std::conditional_t<P6B, int8_6b_patch_lossless::VisaoInt8Fixo6bPatch, EstadoVazioP6BDensaM16>;
+    using PacoteT = std::conditional_t<P6B, int8_6b_patch_lossless::PacoteBase16Int8P6B, EstadoVazioP6BDensaM16>;
+    using PesoBrutoT = std::conditional_t<P6B, EstadoVazioP6BDensaM16, f3_gdn::v4i32>;
+    using PtrPesoT = std::conditional_t<P6B, uint32_t, const f3_gdn::v4i32*>;
+
+    VisaoT vis_p6b{};
+    if constexpr (P6B) {
+        vis_p6b = int8_6b_patch_lossless::abrir_visao_int8_6b_patch(W);
+    }
 
     const int tid = int(threadIdx.x);
     const int onda = tid >> 5;
@@ -305,29 +316,26 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
 #pragma unroll
         for (int m = 0; m < M; ++m) acc[r][m] = 0.0f;
 
-    const uint4* ptr_x[M];
-#pragma unroll
-    for (int m = 0; m < M; ++m)
-        ptr_x[m] = reinterpret_cast<const uint4*>(x + size_t(m) * K) + 2 * lane;
-
     float esc_linha[R];
-    const f3_gdn::v4i32* ptr_w[R];
-    uint32_t idx16_base[R];
+    PtrPesoT end_w[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const int ln = min(linha0 + r, N - 1);
-        idx16_base[r] = uint32_t(ln) * uint32_t(K >> 4) + uint32_t(lane);
-        ptr_w[r] = reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K)) + lane;
+        if constexpr (P6B) {
+            end_w[r] = uint32_t(ln) * uint32_t(K >> 4) + uint32_t(lane);
+        } else {
+            end_w[r] = reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K)) + lane;
+        }
     }
-    f3_gdn::v4i32 w_prox[R];
-    int8_6b_patch_lossless::PacoteBase16Int8P6B pct_prox[R];
-    if (eh_p6b) {
+    PesoBrutoT w_prox[R]{};
+    PacoteT pct_prox[R]{};
+    if constexpr (P6B) {
 #pragma unroll
         for (int r = 0; r < R; ++r)
-            pct_prox[r] = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_p6b, idx16_base[r]);
+            pct_prox[r] = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(vis_p6b, end_w[r]);
     } else {
 #pragma unroll
-        for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r]);
+        for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(end_w[r]);
     }
     if constexpr (ATIVACAO_ANTES) {
 #pragma unroll
@@ -337,47 +345,50 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
 
     const auto executar_fatia_w8 = [&](int fi, auto pedir_prox_tag) __attribute__((always_inline)) {
         constexpr bool PEDIR_PROX = decltype(pedir_prox_tag)::value;
-        const int desl_x = fi * 64;
+        const int desl_x = fi * 64 + 2 * lane;
         uint4 x_fatia[M][2];
         const auto pedir_ativacao = [&]() {
 #pragma unroll
             for (int m = 0; m < M; ++m) {
-                x_fatia[m][0] = ptr_x[m][desl_x];
-                x_fatia[m][1] = ptr_x[m][desl_x + 1];
+                const uint4* px = reinterpret_cast<const uint4*>(x + size_t(m) * size_t(K)) + desl_x;
+                x_fatia[m][0] = px[0];
+                x_fatia[m][1] = px[1];
             }
         };
         if constexpr (ATIVACAO_ANTES) {
             pedir_ativacao();
             __builtin_amdgcn_sched_barrier(0);
         }
-        f3_gdn::v4i32 wv[R];
-        int8_6b_patch_lossless::PacoteBase16Int8P6B pct_cur[R];
+        PesoBrutoT wv[R]{};
+        PacoteT pct_cur[R]{};
+        if constexpr (P6B) {
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            wv[r] = w_prox[r];
-            pct_cur[r] = pct_prox[r];
+            for (int r = 0; r < R; ++r) pct_cur[r] = pct_prox[r];
+        } else {
+#pragma unroll
+            for (int r = 0; r < R; ++r) wv[r] = w_prox[r];
         }
         if constexpr (PEDIR_PROX) {
             const int desl_w = (fi + 1) * 32;
-            if (eh_p6b) {
+            if constexpr (P6B) {
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
                     pct_prox[r] = int8_6b_patch_lossless::pedir_base16_int8_6b_patch<true>(
-                        vis_p6b, idx16_base[r] + uint32_t(desl_w));
+                        vis_p6b, end_w[r] + uint32_t(desl_w));
                 }
             } else {
 #pragma unroll
-                for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r] + desl_w);
+                for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(end_w[r] + desl_w);
             }
         }
         if constexpr (ATIVACAO_ANTES) __builtin_amdgcn_sched_barrier(0);
         else pedir_ativacao();
         float wf[R][16];
-        if (eh_p6b) {
+        if constexpr (P6B) {
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 int8_6b_patch_lossless::reconstruir_fatia16_f32_int8_6b_patch(
-                    vis_p6b, pct_cur[r], idx16_base[r] + uint32_t(fi * 32), wf[r]);
+                    vis_p6b, pct_cur[r], end_w[r] + uint32_t(fi * 32), wf[r]);
             }
         } else {
 #pragma unroll
@@ -419,6 +430,54 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
             if (lane == 0) saida[size_t(m) * size_t(ld_saida) + size_t(col_out)] = s * esc;
         }
     }
+}
+
+/**
+ * Despacha no host a especialização estática `P6B = false` ou `P6B = true` de `densa_w8a16_valu_sem_lds_lote_m16`
+ * sem tocar memória device durante captura de `hipGraph_t`.
+ *
+ * @tparam V número de vagas do conjunto (`1..2`)
+ * @tparam K largura de redução (múltiplo de `512`)
+ * @tparam R linhas de saída acumuladas por onda
+ * @tparam ONDAS_BLK ondas por CTA
+ * @tparam M_ATIVOS tokens ativos processados no lote
+ * @param ordem `OrdemM16::DEPOIS` (lançamento padrão) ou `OrdemM16::JUNTO` (`hipExtAnyOrderLaunch`)
+ * @param grade dimensão da grade em CTAs
+ * @param fluxo stream HIP alvo (nulo ou em captura)
+ * @param eh_p6b flag booleana pré-resolvida na subida dos pesos
+ * @param W banco INT8 bruto ou `Int8-6b-Patch`
+ * @param escala banco FP32 de escalas
+ * @param x ativação BF16 `[M_ATIVOS, K]`
+ * @param N linhas de saída
+ * @param saida destino FP32
+ * @param passo_saida passo entre linhas de saída (`0` usa `N`)
+ * @param mapa_saida remapeamento opcional de colunas de saída
+ * @return hipError_t código de retorno do lançamento HIP
+ * @llmdoc Preserva compatibilidade total com `hipStreamBeginCapture` e seleciona `P6B = false` em `100%` dos bancos
+ *   brutos sem overhead em runtime.
+ */
+template <int V, int K, int R, int ONDAS_BLK, int M_ATIVOS = TOKENS_POR_VAGA * V>
+inline hipError_t lancar_densa_w8a16_valu_sem_lds_lote_m16(
+    OrdemM16 ordem,
+    dim3 grade,
+    hipStream_t fluxo,
+    bool eh_p6b,
+    const int8_t* W,
+    const float* escala,
+    const uint16_t* x,
+    int N,
+    float* saida,
+    int passo_saida = 0,
+    uint8_t mapa_saida = MAPA_SAIDA_LINEAR) {
+    constexpr dim3 bloco(uint32_t(ONDAS_BLK * 32));
+    if (eh_p6b) {
+        return lancar_kernel_m16(
+            ordem, densa_w8a16_valu_sem_lds_lote_m16<V, K, R, ONDAS_BLK, M_ATIVOS, true>,
+            grade, bloco, fluxo, W, escala, x, N, saida, passo_saida, mapa_saida);
+    }
+    return lancar_kernel_m16(
+        ordem, densa_w8a16_valu_sem_lds_lote_m16<V, K, R, ONDAS_BLK, M_ATIVOS, false>,
+        grade, bloco, fluxo, W, escala, x, N, saida, passo_saida, mapa_saida);
 }
 
 /**

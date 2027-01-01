@@ -3,16 +3,18 @@
 Responsabilidades:
 - Validar a geometria híbrida `[Local SWA-2048 × 3, Global NoPE × 1]` (`52` camadas: `39` locais + `13` globais),
   contexto nativo de `1.048.576` (`1M`) tokens, `6.656 B/token` (`6,5 KiB/token`) no KV global `FP8`, decomposição
-  `K = 6656 = 3×2048 + 512` da NPU XDNA 2 e monotonicidade estrita do softcap `20 * tanh(z / sqrt(26) / 20)`;
-- Conferir `models/engines/muse-glimmer-1.5.json` via `napkin.pacote` e todos os `33` artefatos NPU XDNA 2 em
+  larga `K = 6656 = 2×3072 + 512` (`N = 16384 / 8192 / 4096`, e `3×2048 + 512` em `--eco-mode`) da NPU XDNA 2 e
+  monotonicidade estrita do softcap `20 * tanh(z / sqrt(26) / 20)`;
+- Conferir `models/engines/muse-glimmer-1.5.json` via `napkin.pacote` e todos os `29` artefatos NPU XDNA 2 em
   `kernels/muse-glimmer-1.5/npu/` (SHA-256, tamanhos, `.xclbin` universal único e `reescrever_e3`);
-- Auditar exaustivamente `classificar_tensor_glimmer15` e `validar_config_glimmer15` contra 100% das chaves reais dos
-  repositórios oficiais `BF16` (`1.436` tensores), `INT4` (`2.772` tensores) e `NVFP4` (`2.778` tensores);
+- Auditar exaustivamente as chaves reais do checkpoint oficial QAT `INT4` (`2.772` tensores: `1.463` texto + `1.309`
+  visão) e do drafter `Muse-Glimmer-1.5-30B-INT4-assistant`;
 - Testar `TokenizadorGlimmer15` sobre o `tokenizer.json` real (`202.048` tokens): roundtrip UTF-8 BPE, paridade exata
   caractere por caractere com `jinja2` + `chat_template.jinja` oficial, `<atem:function_calls>`, `<|patch|>`/`<|video|>`
   e blindagem contra injeção de `<|eot|>`, `<|start|>`, `<image>` e `<video>`;
-- Testar `conversor_glimmer15.py`: leitura streaming `BF16`, `QAT INT4 (gs=256)` e `ModelOpt NVFP4 (gs=16)`, extração e
-  validação de `torre_visao.safetensors` (`809` tensores BF16), trava de diretório e recibo tri-arch `0` spill.
+- Testar a validação nativa `cli.conferir_pesos`, `pacote.validar_shard_visao(..., formato="vit_g14")` /
+  `pacote.resolver_shard_visao` sobre o shard `model-00004-of-00004.safetensors` (`1.309` tensores visuais) e o recibo
+  tri-arch `0` spill.
 
 @package tests.test_glimmer15
 @llmdoc Roda em segundos sem tocar na GPU nem alterar arquivos rastreados do repositório.
@@ -31,8 +33,6 @@ import numpy as np
 import pytest
 
 from napkin import pacote
-from napkin.converters import conversor_glimmer15 as conv
-from napkin.converters.quantizacao_mx import bf16_para_f32, desquantizar_mxfp4_f32, f32_para_bf16_u16
 from napkin.tokenizer_glimmer15 import (
     ID_BOS,
     ID_DFLASH2_MASK,
@@ -74,19 +74,26 @@ def _montar_safetensors_sintetico(caminho: Path, tensores: dict[str, tuple[str, 
             f.write(p)
 
 
+CAMADAS_TEXTO_GLIMMER15 = 52
+OCULTO_TEXTO_GLIMMER15 = 6656
+INTERMEDIARIO_TEXTO_GLIMMER15 = 19968
+CONTEXTO_NATIVO_1M_GLIMMER15 = 1_048_576
+
+
 def test_geometria_1m_kv_hibrido_npu_e_softcap() -> None:
     """Verifica invariantes matemáticos do Muse Glimmer 1.5 (1M contexto, KV 6,5 KiB/tok, NPU XDNA 2 e softcap 20.0)."""
-    assert conv.CAMADAS_TEXTO == 52
+    assert CAMADAS_TEXTO_GLIMMER15 == 52
     locais = [c for c in range(52) if (c % 4) != 3]
     globais = [c for c in range(52) if (c % 4) == 3]
     assert len(locais) == 39
     assert len(globais) == 13
     assert globais == [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51]
 
-    # Decomposição exata nas fatias XDNA 2 existentes (K=2048 e K=512, zero padding em K!)
-    assert conv.OCULTO_TEXTO == 6656 == 3 * 2048 + 512
+    # Decomposição exata nas fatias XDNA 2 largas (K=3072 residente em MemTile + N=16384/8192/4096) e eco (K=2048/512)
+    assert OCULTO_TEXTO_GLIMMER15 == 6656 == 2 * 3072 + 512 == 3 * 2048 + 512
     assert 4096 == 2 * 2048
-    assert conv.INTERMEDIARIO_TEXTO == 19968 == 9 * 2048 + 3 * 512
+    assert INTERMEDIARIO_TEXTO_GLIMMER15 == 19968 == 4 * 3072 + 7680 == 9 * 2048 + 3 * 512
+    assert 2 * INTERMEDIARIO_TEXTO_GLIMMER15 == 39936 == 16384 + 23552
 
     # KV Cache ultra-enxuto para 1M (1.048.576) tokens:
     # Anel SWA-2048 fixo de 4096 slots (JANELA_SWA + BLOCO_PREFILL_MAX) nas 39 camadas locais (156,00 MiB)
@@ -98,7 +105,7 @@ def test_geometria_1m_kv_hibrido_npu_e_softcap() -> None:
     assert bytes_tok_fp8 == 6656
     assert bytes_tok_bf16 == 13312
     assert (131072 * bytes_tok_fp8) / (1024**2) == pytest.approx(832.0, abs=0.01)
-    assert (conv.CONTEXTO_NATIVO_1M * bytes_tok_fp8) / (1024**3) == pytest.approx(6.5, abs=0.01)
+    assert (CONTEXTO_NATIVO_1M_GLIMMER15 * bytes_tok_fp8) / (1024**3) == pytest.approx(6.5, abs=0.01)
 
     # Monotonicidade estrita de f(z) = 20 * tanh(z * (1/sqrt(26)) / 20) -> preserva argmax com delta = 0
     mult = 1.0 / math.sqrt(26.0)
@@ -109,7 +116,7 @@ def test_geometria_1m_kv_hibrido_npu_e_softcap() -> None:
 
 
 def test_molde_muse_glimmer_1_5_e_artefatos_npu_xdna2(tmp_path: Path) -> None:
-    """Confere `models/engines/muse-glimmer-1.5.json`, suporte a `1048576` tokens e integridade dos 33 artefatos NPU."""
+    """Confere `models/engines/muse-glimmer-1.5.json`, suporte a `1048576` tokens e integridade dos 29 artefatos NPU."""
     molde = pacote.carregar_molde("muse-glimmer-1.5")
     assert molde["motor_nativo"] == "glimmer15"
     assert molde["kv_cache_padrao"] == "fp8"
@@ -127,8 +134,8 @@ def test_molde_muse_glimmer_1_5_e_artefatos_npu_xdna2(tmp_path: Path) -> None:
     pasta_pacote = RAIZ / "kernels" / "muse-glimmer-1.5"
     if not (pasta_pacote / "npu").is_dir():
         pytest.skip("local NPU artifacts for muse-glimmer-1.5 not installed in this checkout")
-    assert len(molde["artefatos"]) == 33
-    assert len(molde["npu_e3"]) == 8
+    assert len(molde["artefatos"]) == 29
+    assert len(molde["npu_e3"]) == 7
 
     reescritos_e3 = {e.replace("\\", "/") for e in molde["npu_e3"]}
     xclbins_sha: set[str] = set()
@@ -145,8 +152,8 @@ def test_molde_muse_glimmer_1_5_e_artefatos_npu_xdna2(tmp_path: Path) -> None:
         if art["caminho"].endswith(".xclbin"):
             xclbins_sha.add(sha)
 
-    # Todos os 8 contratos _lr_urtp compartilham o único .xclbin universal de 8 colunas XDNA 2 (0,00 ms PDI swap!)
-    assert xclbins_sha == {"3c3b0241894eea99945c035613cc1e5bb13a2e77bca4a772350c98b2756bb47d"}
+    # Todos os 7 contratos _lr_urtp (M=2048) compartilham o único .xclbin universal de 8 colunas XDNA 2 (0,00 ms PDI swap!)
+    assert xclbins_sha == {"0b524e08ec19c69c87cbb51b632befa98d64ae04252adc00f04e0103a9acb28a"}
 
     # Verifica compatibilidade com `napkin.pacote.reescrever_e3` ao instalar em outra pasta
     copia_npu = tmp_path / "instalado" / "npu"
@@ -174,37 +181,32 @@ def test_molde_muse_glimmer_1_5_e_artefatos_npu_xdna2(tmp_path: Path) -> None:
 
 
 def test_auditoria_exaustiva_tensores_oficiais_hf() -> None:
-    """Garante que 100% dos tensores dos checkpoints oficiais BF16, INT4 e NVFP4 são reconhecidos sem sobra."""
+    """Garante que 100% dos tensores do checkpoint oficial QAT INT4 (`2.772`: `1.463` texto + `1.309` visão) batem com o catálogo."""
     if not PREP.is_dir():
         pytest.skip("local glimmer15_prep fixtures not present in this checkout")
-    arq_bf16 = PREP / "hf_meta-models__Muse-Glimmer-1.5-30B.json"
     arq_int4 = PREP / "hf_meta-models__Muse-Glimmer-1.5-30B-INT4.json"
-    arq_nvfp4 = PREP / "hf_meta-models__Muse-Glimmer-1.5-30B-NVFP4.json"
-    assert arq_bf16.is_file() and arq_int4.is_file() and arq_nvfp4.is_file()
+    arq_df2_int4 = PREP / "hf_meta-models__Muse-Glimmer-1.5-30B-INT4-assistant.json"
+    assert arq_int4.is_file() and arq_df2_int4.is_file()
 
-    dados_bf16 = json.loads(arq_bf16.read_text(encoding="utf-8"))
-    cfg_norm = conv.validar_config_glimmer15(dados_bf16["configs"]["config.json"], exigir_visao=True)
-    assert cfg_norm["text_config"]["max_position_embeddings"] == 1_048_576
+    dados_int4 = json.loads(arq_int4.read_text(encoding="utf-8"))
+    cfg_int4 = dados_int4["configs"]["config.json"]
+    assert cfg_int4["text_config"]["max_position_embeddings"] == 1_048_576
+    assert cfg_int4["text_config"]["num_hidden_layers"] == 52
+    assert cfg_int4["text_config"]["hidden_size"] == 6656
 
-    tens_bf16 = dados_bf16["tensores"]
-    assert len(tens_bf16) == 1436
-    n_vis = 0
-    n_txt = 0
-    for nome in tens_bf16:
-        grupo, _ = conv.classificar_tensor_glimmer15(nome)
-        if grupo == "visao":
-            n_vis += 1
-        else:
-            n_txt += 1
-    assert n_vis == 809
-    assert n_txt == 627
+    tens_int4 = dados_int4["tensores"]
+    assert len(tens_int4) == 2772
+    n_vis = sum(1 for k in tens_int4 if k.startswith(pacote.PREFIXOS_VISUAIS_VITG14))
+    n_txt = len(tens_int4) - n_vis
+    assert n_vis == 1309
+    assert n_txt == 1463
 
-    for caminho_q, total_esp in ((arq_int4, 2772), (arq_nvfp4, 2778)):
-        dq = json.loads(caminho_q.read_text(encoding="utf-8"))
-        assert len(dq["tensores"]) == total_esp
-        for nome in dq["tensores"]:
-            grupo, _ = conv.classificar_tensor_glimmer15(nome)
-            assert grupo in {"visao", "embed_tokens", "lm_head", "norm_final", "norm_camada", "atencao", "mlp"}
+    catalogo = json.loads((RAIZ / "models" / "catalog.json").read_text(encoding="utf-8"))["modelos"]
+    mod_g15 = next(m for m in catalogo if m["id"] == "muse-glimmer-1.5")
+    assert mod_g15["huggingface"] == "meta-models/Muse-Glimmer-1.5-30B-INT4"
+    assert mod_g15["drafter"]["huggingface"] == "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant"
+    assert "converter" not in mod_g15
+    assert not (RAIZ / "napkin/converters/conversor_glimmer15.py").exists()
 
 
 def test_tokenizador_glimmer15_bpe_paridade_jinja_e_anti_injecao() -> None:
@@ -320,127 +322,35 @@ def test_tokenizador_glimmer15_bpe_paridade_jinja_e_anti_injecao() -> None:
     assert ids_conv.count(ID_PATCH) == 4
 
 
-def test_conversor_streaming_bf16_int4_nvfp4_e_visao_809(tmp_path: Path) -> None:
-    """Testa reconstrução streaming BF16/INT4/NVFP4, quantização MXFP4, extração de visão 809 tensores e trava."""
+def test_shard_visao_vitg14_int4_1309_tensores_no_checkpoint(tmp_path: Path) -> None:
+    """Valida `pacote.validar_shard_visao` e `pacote.resolver_shard_visao` resolvendo `model-00004-of-00004.safetensors` (`1.309` tensores)."""
     if not PREP.is_dir():
         pytest.skip("local glimmer15_prep fixtures not present in this checkout")
-    rng = np.random.default_rng(20261229)
-    linhas, colunas = 16, 256
-    mat_ref = rng.normal(0.0, 0.25, size=(linhas, colunas)).astype(np.float32)
-    bf16_u16 = f32_para_bf16_u16(mat_ref)
-
-    # 1) BF16 shard
-    p_bf16 = tmp_path / "src_bf16"
-    _montar_safetensors_sintetico(
-        p_bf16 / "model.safetensors",
-        {"teste.weight": ("BF16", (linhas, colunas), bf16_u16.tobytes())},
+    dados_int4 = json.loads((PREP / "hf_meta-models__Muse-Glimmer-1.5-30B-INT4.json").read_text(encoding="utf-8"))
+    chaves_vis_int4 = sorted(
+        (k, info["dtype"]) for k, info in dados_int4["tensores"].items() if k.startswith(pacote.PREFIXOS_VISUAIS_VITG14)
     )
-    f_bf16 = conv.FonteCheckpointGlimmer15(pasta_local=p_bf16)
-    lido_bf16 = conv.ler_matriz_bf16_streaming_g15(f_bf16, f_bf16.indexar_safetensors(), "teste", linhas, colunas)
-    assert np.array_equal(lido_bf16, bf16_u16)
+    assert len(chaves_vis_int4) == 1309
 
-    # 2) QAT INT4 (fractional_q4, group_size=256) shard
-    q_nib = rng.integers(0, 16, size=(linhas, colunas), dtype=np.uint8)
-    pk_i4 = (q_nib[:, 0::2] | (q_nib[:, 1::2] << 4)).astype(np.uint8)
-    sc_f16 = np.full((linhas, 1), 0.125, dtype="<f2")
-    of_f16 = np.full((linhas, 1), -8.0, dtype="<f2")
-    p_i4 = tmp_path / "src_int4"
-    _montar_safetensors_sintetico(
-        p_i4 / "model.safetensors",
-        {
-            "teste.weight_packed": ("U8", (linhas, colunas // 2), pk_i4.tobytes()),
-            "teste.weight_scale": ("F16", (linhas, 1), sc_f16.tobytes()),
-            "teste.weight_offset": ("F16", (linhas, 1), of_f16.tobytes()),
-        },
-    )
-    f_i4 = conv.FonteCheckpointGlimmer15(pasta_local=p_i4)
-    lido_i4 = bf16_para_f32(conv.ler_matriz_bf16_streaming_g15(f_i4, f_i4.indexar_safetensors(), "teste", linhas, colunas))
-    esp_i4 = (q_nib.astype(np.float32) - 8.0) * 0.125
-    assert np.allclose(lido_i4, esp_i4, atol=1e-3)
-
-    # 3) ModelOpt NVFP4 (group_size=16, F8_E4M3 + F32 scale_2) shard
-    # Código E4M3 0x38 = (exp=7 -> 2^0) * 1.0 = 1.0f; nibbles código 2 = +1.0f, código 10 = -1.0f
-    pk_nv = np.full((linhas, colunas // 2), 0xA2, dtype=np.uint8)
-    sc_e4m3 = np.full((linhas, colunas // 16), 0x38, dtype=np.uint8)
-    sc2_f32 = np.array([0.5], dtype="<f4")
-    p_nv = tmp_path / "src_nvfp4"
-    _montar_safetensors_sintetico(
-        p_nv / "model.safetensors",
-        {
-            "teste.weight": ("U8", (linhas, colunas // 2), pk_nv.tobytes()),
-            "teste.weight_scale": ("F8_E4M3", (linhas, colunas // 16), sc_e4m3.tobytes()),
-            "teste.weight_scale_2": ("F32", (), sc2_f32.tobytes()),
-        },
-    )
-    f_nv = conv.FonteCheckpointGlimmer15(pasta_local=p_nv)
-    lido_nv = bf16_para_f32(conv.ler_matriz_bf16_streaming_g15(f_nv, f_nv.indexar_safetensors(), "teste", linhas, colunas))
-    assert np.allclose(lido_nv[:, 0::2], 0.5, atol=1e-4)
-    assert np.allclose(lido_nv[:, 1::2], -0.5, atol=1e-4)
-
-    # 4) Extração e validação de `torre_visao.safetensors` com todas as 809 chaves reais da auditoria HF
-    dados_bf16 = json.loads((PREP / "hf_meta-models__Muse-Glimmer-1.5-30B.json").read_text(encoding="utf-8"))
-    chaves_visao = sorted(k for k in dados_bf16["tensores"] if conv.eh_tensor_visao_glimmer15(k))
-    assert len(chaves_visao) == 809
-
-    p_ckpt_vis = tmp_path / "ckpt_vis"
-    p_ckpt_vis.mkdir(parents=True)
-    (p_ckpt_vis / "config.json").write_text(json.dumps(dados_bf16["configs"]["config.json"]), encoding="utf-8")
+    pesos_dir = tmp_path / "weights_g15_int4"
+    pesos_dir.mkdir(parents=True)
     tens_vis_sint = {
-        k: ("BF16", (2, 2), np.array([0x3F80, 0x4000, 0xBF80, 0x0000], dtype="<u2").tobytes())
-        for k in chaves_visao
+        k: (dtype, (2, 2), b"\x00" * (4 * pacote.BYTES_POR_ELEMENTO_SAFETENSORS[dtype]))
+        for k, dtype in chaves_vis_int4
     }
-    _montar_safetensors_sintetico(p_ckpt_vis / "model.safetensors", tens_vis_sint)
-
-    saida_vis = conv.extrair_torre_visao_glimmer15(tmp_path / "out_vision", origem_local=p_ckpt_vis)
-    ok_v, motivo_v = conv.validar_torre_visao_glimmer15(saida_vis)
-    assert ok_v, motivo_v
-    rec_vis = json.loads((tmp_path / "out_vision" / "torre_visao.json").read_text(encoding="utf-8"))
-    assert rec_vis["tensores"] == 809
-    assert rec_vis["formato"] == "vit_g14"
-
-    # 5) Flush imediato em disco de `_EscritorShardsSafetensorsG15` (memória constante, sem reter shards anteriores)
-    p_stream = tmp_path / "out_stream_shards"
-    esc_s = conv._EscritorShardsSafetensorsG15(
-        p_stream, limite_shard_bytes=16 * 1024 * 1024, metadados={"format": "pt"}
+    shard4 = pesos_dir / "model-00004-of-00004.safetensors"
+    _montar_safetensors_sintetico(shard4, tens_vis_sint)
+    (pesos_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: shard4.name for k, _ in chaves_vis_int4}}),
+        encoding="utf-8",
     )
-    bloco_10mb = b"\x01" * (10 * 1024 * 1024)
-    esc_s.adicionar("t0.weight", "U8", (10 * 1024 * 1024,), bloco_10mb)
-    esc_s.adicionar("t1.weight", "U8", (10 * 1024 * 1024,), bloco_10mb)
-    assert len(esc_s._shards_staging) == 1
-    assert esc_s._shards_staging[0][0].is_file()
-    assert len(esc_s._atual) == 1
-    wm_s = esc_s.finalizar()
-    assert wm_s == {
-        "t0.weight": "model-00001-of-00002.safetensors",
-        "t1.weight": "model-00002-of-00002.safetensors",
-    }
-    assert (p_stream / "model-00001-of-00002.safetensors").is_file()
-    assert (p_stream / "model-00002-of-00002.safetensors").is_file()
-    assert (p_stream / "model.safetensors.index.json").is_file()
 
-    # 6) `tentar_ler_opcional` ignora apenas ausência (FileNotFoundError / HTTP 404) e propaga falhas transitórias (5xx)
-    assert f_bf16.tentar_ler_opcional("inexistente.jinja") is None
-
-    import urllib.error
-
-    class _FonteFalha503(conv.FonteCheckpointGlimmer15):
-        def ler_bytes(self, nome_rel: str, inicio: int = 0, tamanho: int | None = None) -> bytes:
-            raise urllib.error.HTTPError("https://huggingface.co/x", 503, "Service Unavailable", {}, None)
-
-    f_503 = _FonteFalha503(repositorio="meta-models/Muse-Glimmer-1.5-30B")
-    with pytest.raises(urllib.error.HTTPError):
-        f_503.tentar_ler_opcional("chat_template.jinja")
-
-    # 7) Exceção entre chamadas a `adicionar()` remove todos os shards `.parcial` já despejados em disco (A46)
-    p_abort = tmp_path / "stream_abort"
-    bloco_16m = bytes(16 * 1024 * 1024)
-    with pytest.raises(RuntimeError, match="network abort"):
-        with conv._EscritorShardsSafetensorsG15(p_abort, limite_shard_bytes=16 * 1024 * 1024) as esc_ab:
-            esc_ab.adicionar("t0.weight", "U8", (len(bloco_16m),), bloco_16m)
-            esc_ab.adicionar("t1.weight", "U8", (len(bloco_16m),), bloco_16m)
-            assert list(p_abort.glob("*.parcial")) != []
-            raise RuntimeError("network abort")
-    assert list(p_abort.glob("*.parcial")) == []
+    ok_v, motivo_v = pacote.validar_shard_visao(shard4, formato="vit_g14")
+    assert ok_v, motivo_v
+    molde = pacote.carregar_molde("muse-glimmer-1.5")
+    cam_v, ok_res, mot_res = pacote.resolver_shard_visao(molde, tmp_path / "pacote_vazio", pasta_pesos=pesos_dir)
+    assert ok_res, mot_res
+    assert cam_v == shard4
 
 
 def test_recibo_compilacao_triarch_zero_spill_e_cabecalhos_isolados() -> None:
@@ -473,7 +383,6 @@ def test_recibo_compilacao_triarch_zero_spill_e_cabecalhos_isolados() -> None:
         RAIZ / "kernels/host_win/servir_glimmer15.h",
         RAIZ / "kernels/host_win/tu_glimmer15.hip",
         RAIZ / "models/engines/muse-glimmer-1.5.json",
-        RAIZ / "napkin/converters/conversor_glimmer15.py",
         RAIZ / "napkin/tokenizer_glimmer15.py",
     ]
     for arq in arquivos_obrigatorios:
@@ -602,79 +511,25 @@ def test_adaptador_servidor_eventos_atem_visao_vitg14_e_retomada(tmp_path: Path)
     chamadas_f = [e for e in ev_forcado if e["type"] == "tool_call"]
     assert len(chamadas_f) == 1 and chamadas_f[0]["arguments"] == {"coluna": 3}
 
-    # 3) Retomada em nível de shard de `_EscritorShardsSafetensorsG15` após falha de rede (20-10)
-    p_ret = tmp_path / "resume_shards"
-    bloco_a = b"\x2a" * (10 * 1024 * 1024)
-    bloco_b = b"\x7f" * (10 * 1024 * 1024)
-    meta_ret = {"modo": "mxfp4", "origem": "unit-test"}
-    with pytest.raises(RuntimeError, match="midway drop"):
-        with conv._EscritorShardsSafetensorsG15(
-            p_ret,
-            limite_shard_bytes=16 * 1024 * 1024,
-            metadados=meta_ret,
-            preservar_em_excecao=True,
-        ) as esc1:
-            esc1.adicionar("a.weight", "U8", (len(bloco_a),), bloco_a)
-            esc1.adicionar("b.weight", "U8", (len(bloco_b),), bloco_b)
-            assert esc1.ja_despejado("a.weight")
-            raise RuntimeError("midway drop")
-    # O shard 1 já fechado permanece salvo no estado `.napkin-glimmer15-staging.state.json`;
-    # a 2ª tentativa pula `a.weight` e grava apenas `b.weight`.
-    with conv._EscritorShardsSafetensorsG15(
-        p_ret,
-        limite_shard_bytes=16 * 1024 * 1024,
-        metadados=meta_ret,
-        preservar_em_excecao=True,
-    ) as esc2:
-        assert esc2.ja_despejado("a.weight")
-        assert not esc2.ja_despejado("b.weight")
-        esc2.adicionar("b.weight", "U8", (len(bloco_b),), bloco_b)
-        mapa_ret = esc2.finalizar()
-    assert mapa_ret == {
-        "a.weight": "model-00001-of-00002.safetensors",
-        "b.weight": "model-00002-of-00002.safetensors",
-    }
-    assert not (p_ret / ".napkin-glimmer15-staging.state.json").exists()
-
-    # Invalidação automática de `.parcial` quando a origem ou revisão muda na retomada (A56)
-    p_inv = tmp_path / "resume_invalid_source"
-    with pytest.raises(RuntimeError, match="drop revA"):
-        with conv._EscritorShardsSafetensorsG15(
-            p_inv,
-            limite_shard_bytes=16 * 1024 * 1024,
-            metadados={"modo": "mxfp4", "source": "repoA", "revision": "revA"},
-            preservar_em_excecao=True,
-        ) as esc_a:
-            esc_a.adicionar("a.weight", "U8", (len(bloco_a),), bloco_a)
-            esc_a.adicionar("b.weight", "U8", (len(bloco_b),), bloco_b)
-            raise RuntimeError("drop revA")
-    assert list(p_inv.glob("*.parcial")) != []
-    with conv._EscritorShardsSafetensorsG15(
-        p_inv,
-        limite_shard_bytes=16 * 1024 * 1024,
-        metadados={"modo": "mxfp4", "source": "repoA", "revision": "revB"},
-        preservar_em_excecao=True,
-    ) as esc_b:
-        assert not esc_b.ja_despejado("a.weight")
-        assert list(p_inv.glob("*.parcial")) == []
-
-    # 4) `cli.conferir_pesos` (21-01), `cli.argv_residente` 4-bit Normal guard (19-07) e `importar` sem KeyError (27-03)
+    # 3) `cli.conferir_pesos`, `cli._dflash2_pendente_no_pull`, `cli.argv_residente` (Normal e `--fast`) e `importar`
     import argparse
     from unittest import mock
-    from napkin import cli, importar
+    from napkin import cli, importar, seguranca_npu
 
-    pasta_g15 = tmp_path / "weights_g15_mxfp4"
+    pasta_g15 = tmp_path / "weights_g15_qat_int4"
     pasta_g15.mkdir()
-    dados_bf16 = json.loads((PREP / "hf_meta-models__Muse-Glimmer-1.5-30B.json").read_text(encoding="utf-8"))
-    cfg_g15 = conv.validar_config_glimmer15(dados_bf16["configs"]["config.json"], exigir_visao=False)
+    dados_int4 = json.loads((PREP / "hf_meta-models__Muse-Glimmer-1.5-30B-INT4.json").read_text(encoding="utf-8"))
+    cfg_g15 = dados_int4["configs"]["config.json"]
     (pasta_g15 / "config.json").write_text(json.dumps(cfg_g15), encoding="utf-8")
     shutil.copy2(PREP / "tokenizer.json", pasta_g15 / "tokenizer.json")
     tens_min: dict[str, tuple[str, tuple[int, ...], bytes]] = {
         "model.language_model.norm.weight": ("BF16", (2,), b"\x00" * 4),
-        "model.language_model.embed_tokens.weight": ("BF16", (2, 2), b"\x00" * 8),
-        "lm_head.weight": ("BF16", (2, 2), b"\x00" * 8),
     }
-    for c_i in range(conv.CAMADAS_TEXTO):
+    for mod_q4 in ("model.language_model.embed_tokens", "lm_head"):
+        tens_min[f"{mod_q4}.weight_packed"] = ("U8", (2, 1), b"\x00\x00")
+        tens_min[f"{mod_q4}.weight_scale"] = ("F16", (2, 1), b"\x00" * 4)
+        tens_min[f"{mod_q4}.weight_offset"] = ("F16", (2, 1), b"\x00" * 4)
+    for c_i in range(CAMADAS_TEXTO_GLIMMER15):
         p_c = f"model.language_model.layers.{c_i}."
         for nm in (
             "input_layernorm.weight",
@@ -683,34 +538,47 @@ def test_adaptador_servidor_eventos_atem_visao_vitg14_e_retomada(tmp_path: Path)
             "post_feedforward_layernorm.weight",
         ):
             tens_min[p_c + nm] = ("BF16", (2,), b"\x00" * 4)
-        for prj in ("self_attn.qkv_gate_proj", "self_attn.o_proj", "mlp.gate_up_proj", "mlp.down_proj"):
-            tens_min[f"{p_c}{prj}.weight"] = ("U8", (2,), b"\x00\x00")
-            tens_min[f"{p_c}{prj}.weight_scale"] = ("U8", (1,), b"\x7f")
+        for prj in (
+            "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.gate_proj", "self_attn.o_proj",
+            "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+        ):
+            tens_min[f"{p_c}{prj}.weight_packed"] = ("U8", (2, 1), b"\x00\x00")
+            tens_min[f"{p_c}{prj}.weight_scale"] = ("F16", (2, 1), b"\x00" * 4)
+            tens_min[f"{p_c}{prj}.weight_offset"] = ("F16", (2, 1), b"\x00" * 4)
     _montar_safetensors_sintetico(pasta_g15 / "model-00001-of-00001.safetensors", tens_min)
     (pasta_g15 / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {k: "model-00001-of-00001.safetensors" for k in tens_min}}),
         encoding="utf-8",
     )
-    (pasta_g15 / conv.NOME_RECIBO_CONVERSAO).write_text(
-        json.dumps({"modelo": "muse-glimmer-1.5", "modo_saida": "mxfp4", "tensores_texto_gravados": len(tens_min)}),
-        encoding="utf-8",
-    )
     achado_g15 = cli.conferir_pesos(pasta_g15, "test")
     assert achado_g15["id"] == "muse-glimmer-1.5"
+    assert cli._dflash2_pendente_no_pull(pasta_g15, achado_g15)
 
-    # Staging incompleto é recusado por `conferir_pesos`
-    est_tmp = pasta_g15 / ".napkin-glimmer15-staging.state.json"
-    est_tmp.write_text("{}", encoding="utf-8")
-    with pytest.raises(SystemExit, match="incomplete muse-glimmer-1.5 conversion"):
-        cli.conferir_pesos(pasta_g15, "test")
-    est_tmp.unlink()
+    # checkpoint antigo não-INT4 (`qkv_gate_proj` fundido) é recusado com orientação para `napkin pull muse-glimmer-1.5`
+    pasta_antiga = tmp_path / "weights_g15_old_mxfp4"
+    pasta_antiga.mkdir()
+    (pasta_antiga / "config.json").write_text(json.dumps(cfg_g15), encoding="utf-8")
+    shutil.copy2(PREP / "tokenizer.json", pasta_antiga / "tokenizer.json")
+    _montar_safetensors_sintetico(
+        pasta_antiga / "model-00001-of-00001.safetensors",
+        {"model.language_model.layers.0.self_attn.qkv_gate_proj.weight": ("U8", (2,), b"\x00\x00")},
+    )
+    (pasta_antiga / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"model.language_model.layers.0.self_attn.qkv_gate_proj.weight": "model-00001-of-00001.safetensors"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match="non-INT4 muse-glimmer-1.5 checkpoint"):
+        cli.conferir_pesos(pasta_antiga, "test")
 
-    # `argv_residente` recusa modo Normal sobre checkpoint MXFP4 4-bit e aceita `--fast` (`gdn_mxfp4=6`)
-    ns_norm = argparse.Namespace(model="muse-glimmer-1.5", weights=str(pasta_g15), kernels=None, fast=False, eco_mode=False)
-    with pytest.raises(SystemExit, match="holds 4-bit MXFP4 weights"):
-        cli.argv_residente(ns_norm)
-    ns_fast = argparse.Namespace(model="muse-glimmer-1.5", weights=str(pasta_g15), kernels=None, fast=True, eco_mode=False)
-    with mock.patch.object(cli, "resolver_kernels", return_value="/fake/napkin-resident"):
+    # `argv_residente` aceita tanto Normal (`modo_r == 0`) quanto `--fast` (`gdn_mxfp4=6`) sobre o checkpoint QAT INT4
+    with (
+        mock.patch.object(cli, "resolver_kernels", return_value="/fake/napkin-resident"),
+        mock.patch.object(seguranca_npu, "resolver_modo_sem_npu_subida", return_value=(False, None)),
+    ):
+        ns_norm = argparse.Namespace(model="muse-glimmer-1.5", weights=str(pasta_g15), kernels=None, fast=False, eco_mode=False)
+        argv_n, mod_n, modo_n = cli.argv_residente(ns_norm)
+        assert mod_n["id"] == "muse-glimmer-1.5" and modo_n == 0 and "gdn_mxfp4=6" not in argv_n
+        ns_fast = argparse.Namespace(model="muse-glimmer-1.5", weights=str(pasta_g15), kernels=None, fast=True, eco_mode=False)
         argv_r, mod_r, modo_r = cli.argv_residente(ns_fast)
     assert mod_r["id"] == "muse-glimmer-1.5" and modo_r == 6 and "gdn_mxfp4=6" in argv_r
 

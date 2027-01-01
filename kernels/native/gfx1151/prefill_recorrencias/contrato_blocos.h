@@ -23,7 +23,28 @@ constexpr uint32_t JANELA_MAXIMA_PARCIAIS = 128;
 constexpr uint32_t JANELA_QSA_PRODUCAO = JANELA_MAXIMA_BLOCO;
 /** Maior fim de bloco (posição + tokens) aceito pelos contratos GDN/QSA: o contexto de 1048576 tokens (1M). */
 constexpr uint32_t CONTEXTO_MAXIMO_BLOCOS = 1048576;
+/** Grupos completos por ladrilho da pontuação + seleção top-512 fundidas na LDS (8.192 tokens por ladrilho). */
+constexpr uint32_t GRUPOS_LADRILHO_FUSAO_QSA = 2048;
+/** Candidatos top-512 entregues por cada ladrilho à fusão multi-ladrilho quando `grupos > GRUPOS_LADRILHO_FUSAO_QSA`. */
+constexpr uint32_t CANDIDATOS_LADRILHO_FUSAO_QSA =
+    dimensoes_modelo::INDEXADOR_ORCAMENTO / dimensoes_modelo::INDEXADOR_COMPRESSAO;
+/** Palavras de 32 bits reservadas por ladrilho no banco de candidatos: 512 chaves seguidas de 512 índices de grupo. */
+constexpr uint32_t PALAVRAS_CANDIDATOS_LADRILHO_QSA = 2u * CANDIDATOS_LADRILHO_FUSAO_QSA;
 static_assert(JANELA_QSA_PRODUCAO <= JANELA_MAXIMA_BLOCO, "production QSA window within the block limit");
+
+/**
+ * Calcula o passo em palavras de 32 bits por linha no banco `escores` para os candidatos dos ladrilhos QSA.
+ * @param grupos total de grupos completos do contrato (`>= 1`)
+ * @return size_t palavras de 32 bits por linha (`1` quando um único ladrilho publica direto em `ids`; `1024 * ⌈grupos/2048⌉` acima)
+ * @throws Não lança.
+ * @llmdoc Até `GRUPOS_LADRILHO_FUSAO_QSA` (8.192 tokens) o kernel fundido grava `ids` e `contagem` direto sem tocar
+ *   `escores`; acima disso grava apenas os 512 melhores pares `(chave, grupo)` de cada ladrilho de 2.048 grupos.
+ */
+inline constexpr size_t passo_candidatos_linha_QSA(uint32_t grupos) noexcept {
+    if (grupos <= GRUPOS_LADRILHO_FUSAO_QSA) return 1u;
+    const size_t ladrilhos = (size_t(grupos) + GRUPOS_LADRILHO_FUSAO_QSA - 1u) / GRUPOS_LADRILHO_FUSAO_QSA;
+    return ladrilhos * size_t(PALAVRAS_CANDIDATOS_LADRILHO_QSA);
+}
 
 /** @llmdoc Contagens em elementos, não bytes; todos os buffers pertencem ao executor. */
 struct ContratoBloco {
@@ -57,7 +78,8 @@ struct ContratoBloco {
  * @return contagens de elementos dos buffers
  * @throws std::invalid_argument forma, contexto ou cobertura da atenção inválidos
  * @llmdoc A QSA suporta até CONTEXTO_MAXIMO_BLOCOS / 4 = 262144 grupos completos de quatro tokens, com a
- *   seleção em ladrilhos de selecao_QSA_ladrilhos.h. O consumidor deve preencher comprimentos[r]=posicao+r e usar uma tabela de páginas única.
+ *   pontuação e seleção top-512 fundidas em ladrilhos na LDS de selecao_QSA_ladrilhos.h. O consumidor deve preencher
+ *   comprimentos[r]=posicao+r e usar uma tabela de páginas única.
  *   Partes/tiles não são escolhidos aqui: alterá-los muda a ordem da atenção.
  *   A janela só agrupa linhas M independentes por lançamento e dimensiona os
  *   temporários por janela; não entra na ordem de nenhuma redução. Parciais
@@ -76,23 +98,26 @@ inline ContratoBloco montar_contrato_bloco(uint32_t tokens, uint32_t posicao,
     const size_t m = tokens;
     const size_t j_orig = tokens < janela ? tokens : janela;
     const uint32_t grupos = uint32_t(fim / 4);
-    // Uma coluna alocada mesmo sem grupo completo: a seleção ignora escores
-    // quando todos os tokens cabem no orçamento de atenção.
+    // Uma coluna mínima alocada mesmo sem escrita em DRAM: até 2.048 grupos o kernel fundido publica direto em `ids`.
     const size_t g = grupos ? grupos : 1;
-    // Acima do orçamento de 16M escores (64 MiB), fatia a janela interna QSA em múltiplos de 16 (>= 256)
-    // para evitar 2,00 GiB de banco temporário e 40+ GiB de spill DRAM por sub-bloco em 512k..1M (delta = 0),
-    // mantendo j_ids = m para monotonicidade e idempotência exatas de TEMP_RECORRENCIAS.
+    const size_t palavras_linha = passo_candidatos_linha_QSA(uint32_t(g));
+    // Orçamento alvo de 16M palavras (64 MiB) para o banco temporário de candidatos: no caminho FP32 (`NAPKIN_QSA_INDEXER_WMMA=0`)
+    // preserva `janela = 2048` inteira até 65.536 tokens (`8` ladrilhos × 1.024 palavras = 8.192 palavras/linha), reduz
+    // `janela` para 1.024 em 131.072 tokens, 512 em 262.144 tokens e piso 256 de > 524.288 até 1.048.576 tokens
+    // (`escores_elem = max(j * palavras_linha, 16M)`, até 33.554.432 palavras = 128 MiB em 1M); no caminho WMMA 4-fatias
+    // automático acima de 65.536 tokens (`8.192` palavras/linha fixas), `escores_elem >= 16M` e `j_ids = m` permitem que
+    // `executar_qsa_bloco` rode `janela_execucao = tokens` (2.048 linhas inteiras sem fatiar) até 1.048.576 tokens.
     constexpr size_t ORCAMENTO_ESCORES_JANELA = 16777216u;
     size_t j = j_orig;
-    size_t escores_elem = j * g;
-    const bool janela_reduzida = (j_orig >= 256u) &&
-        (std::max<size_t>(256u, (ORCAMENTO_ESCORES_JANELA / g) & ~size_t(15u)) <= j_orig);
-    if (janela_reduzida) {
-        j = std::max<size_t>(256u, (ORCAMENTO_ESCORES_JANELA / g) & ~size_t(15u));
-        escores_elem = std::max<size_t>(j * g, ORCAMENTO_ESCORES_JANELA);
+    if ((j_orig >= 256u) && ((ORCAMENTO_ESCORES_JANELA / palavras_linha) < j_orig)) {
+        j = std::max<size_t>(256u, (ORCAMENTO_ESCORES_JANELA / palavras_linha) & ~size_t(15u));
     }
+    const bool multi_janela_ou_4fatias = (j_orig >= 256u) && ((j < m) || (g > 16384u));
+    const size_t escores_elem = multi_janela_ou_4fatias
+        ? std::max<size_t>(j * palavras_linha, ORCAMENTO_ESCORES_JANELA)
+        : (j * palavras_linha);
     const size_t jp = j <= JANELA_MAXIMA_PARCIAIS ? j : 0;
-    const size_t j_ids = janela_reduzida ? m : j;
+    const size_t j_ids = multi_janela_ou_4fatias ? m : j;
     return {tokens, posicao, uint32_t(j), partes, tiles_por_parte, uint32_t(g),
             m * dimensoes_modelo::SAIDA_MISTURADOR,
             m * dimensoes_modelo::ATENCAO_DIM,

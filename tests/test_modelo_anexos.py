@@ -23,26 +23,25 @@ import threading
 import unittest
 from pathlib import Path
 
-from llm_http_server.contract import Capabilities, ModelSwitchInProgress, Engine
-from llm_http_server.core.queue import MultiplexedQueue
+from llm_http_server.contract import Capabilities, Engine
 from llm_http_server.metrics.registry import Registry
 from napkin.server.motor.real import identificar_modelo_ativo
 from napkin.server.catalogo_modelos import (
-    ControladorTrocaModelo,
+    ControladorCatalogo,
     id_modelo_ativo,
     modo_gdn_mxfp4_do_estado,
 )
 from apoio_servidor import montar_servidor
-from test_perfil_vagas import catalogo_publico
+from test_perfil_vagas import perfis_vivos
 
 PADROES_TESTE = {"Qwen3.8-Flash-Next": "B41439RMP17", "Qwen3.8-Flash-Next-fast": "B41439RMP17FAST",
                  "Qwen4-35B-A3B": "QWEN435BA3B", "Qwen4-35B-A3B-fast": "QWEN435BA3BFAST"}
-"""Produção padrão de cada modelo nos catálogos temporários (os `padroes` do catálogo público)."""
+"""Produção padrão de cada modelo do teste."""
 PRODUCOES_TESTE = {"B41439RMP17": ("Qwen3.8-Flash-Next", 4, 65536),
                    "B41439RMP17FAST": ("Qwen3.8-Flash-Next-fast", 4, 65536),
                    "QWEN435BA3B": ("Qwen4-35B-A3B", 4, 131072),
                    "QWEN435BA3BFAST": ("Qwen4-35B-A3B-fast", 4, 131072)}
-"""Modelo, vagas e contexto por vaga de cada produção dos catálogos temporários."""
+"""Modelo, vagas e contexto por vaga de cada produção do teste."""
 
 
 def _gerar_pdf_minimo(paginas_texto: list[str]) -> bytes:
@@ -267,31 +266,11 @@ class TestExtracaoAnexosHTTP(unittest.TestCase):
             "slots": 4,
             "max_context": 65536,
         })
-        self.catalogo_path = Path(self.tmp.name) / "catalogo-troca.json"
-        self.catalogo_path.write_text(json.dumps(self._catalogo(
-            ("B41439RMP17", "B41439RMP17FAST", "QWEN435BA3B", "QWEN435BA3BFAST"))), encoding="utf-8")
-        self.estado_troca_path = Path(self.tmp.name) / "troca-modelo-estado.json"
-        self.trocas_disparadas: list[tuple[str, str]] = []
-        self.controlador = ControladorTrocaModelo(
-            caminho_catalogo=self.catalogo_path,
-            caminho_estado=self.estado_troca_path,
-            executor=lambda entrada, rotulo: self.trocas_disparadas.append((entrada["production"], rotulo)),
-            habilitar_troca=True,
-        )
+        self.controlador = ControladorCatalogo(perfis_vivos(PRODUCOES_TESTE, PADROES_TESTE))
         self.servidor = montar_servidor(self.motor, self.registro, self.controlador)
         self.porta = self.servidor.server_address[1]
         self.thread = threading.Thread(target=self.servidor.serve_forever, daemon=True)
         self.thread.start()
-
-    def _catalogo(self, codigos: tuple[str, ...]) -> dict:
-        """Catálogo público da troca só com as produções pedidas, cada uma padrão do seu modelo.
-
-        @param codigos produções a cadastrar, entre as de PRODUCOES_TESTE.
-        @return dict no formato do catálogo público (`test_perfil_vagas.catalogo_publico`).
-        @llmdoc Modelo sem produção no catálogo fica indisponível e recusa a troca.
-        """
-        return catalogo_publico({codigo: PRODUCOES_TESTE[codigo] for codigo in codigos},
-                                {modelo: codigo for modelo, codigo in PADROES_TESTE.items() if codigo in codigos})
 
     def tearDown(self) -> None:
         """Encerra o servidor de teste e limpa o diretório temporário."""
@@ -325,33 +304,15 @@ class TestExtracaoAnexosHTTP(unittest.TestCase):
 
         status_m, modelos = self._requisitar("GET", "/v1/models")
         self.assertEqual(status_m, 200)
-        ids = [item["id"] for item in modelos["data"]]
-        self.assertEqual(
-            ids,
-            [
-                "Qwen4-35B-A3B",
-                "Qwen3.8-Flash-Next",
-                "Qwen3.8-Flash-Next-fast",
-                "Qwen4-35B-A3B-fast",
-                "Mistral-5-Nano",
-                "Mistral-5-Nano-fast",
-            ],
-        )
-        self.assertNotIn("mk395", ids)
+        self.assertEqual([item["id"] for item in modelos["data"]], ["Qwen4-35B-A3B"])
         self.assertTrue(modelos["data"][0]["active"])
         self.assertEqual(modelos["data"][0]["production"], "QWEN435BA3B")
         self.assertEqual(modelos["data"][0]["gdn_mxfp4_mode"], 0)
-        self.assertFalse(modelos["data"][1]["active"])
-        self.assertEqual(modelos["data"][1]["production"], "B41439RMP17")
-        self.assertEqual(modelos["data"][2]["production"], "B41439RMP17FAST")
-        self.assertEqual(modelos["data"][2]["gdn_mxfp4_mode"], 1)
-        self.assertEqual(modelos["data"][3]["production"], "QWEN435BA3BFAST")
-        self.assertEqual(modelos["data"][3]["gdn_mxfp4_mode"], 3)
 
         st_cat, cat = self._requisitar("GET", "/api/models")
         self.assertEqual(st_cat, 200)
         self.assertEqual(cat["active_model"], "Qwen4-35B-A3B")
-        self.assertTrue(cat["switch_enabled"])
+        self.assertFalse(cat["switch_enabled"])
         self.assertEqual(
             [m["id"] for m in cat["models"]],
             [
@@ -361,82 +322,10 @@ class TestExtracaoAnexosHTTP(unittest.TestCase):
                 "Qwen4-35B-A3B-fast",
                 "Mistral-5-Nano",
                 "Mistral-5-Nano-fast",
+                "Muse-Glimmer-1.5-30B",
+                "Muse-Glimmer-1.5-30B-fast",
             ],
         )
-
-    def test_troca_modelo_rotas_e_guardas(self) -> None:
-        """Valida `POST /api/model/switch` (anti-CSRF 403, 200 já ativo, 400 inválido, 409 ocupado/concorrente, 202 aceito)."""
-        cab_local = {"X-Local-Request": "1"}
-        st_csrf, _ = self._requisitar("POST", "/api/model/switch", {"model": "Qwen3.8-Flash-Next"})
-        self.assertEqual(st_csrf, 403)
-        st_origem, _ = self._requisitar("POST", "/api/model/switch", {"model": "Qwen3.8-Flash-Next"},
-                                        {"X-Local-Request": "1", "Origin": "https://exemplo.invalid"})
-        self.assertEqual(st_origem, 403)
-
-        st_inv, _ = self._requisitar("POST", "/api/model/switch", {"model": "mk395"}, cab_local)
-        self.assertEqual(st_inv, 400)
-
-        st_ja, corpo_ja = self._requisitar("POST", "/api/model/switch", {"model": "Qwen4-35B-A3B"}, cab_local)
-        self.assertEqual(st_ja, 200)
-        self.assertTrue(corpo_ja["already_active"])
-        self.assertEqual(self.trocas_disparadas, [])
-
-        self.motor.situacao = "generating"
-        st_oc, _ = self._requisitar("POST", "/api/model/switch", {"model": "Qwen3.8-Flash-Next"}, cab_local)
-        self.assertEqual(st_oc, 409)
-        self.motor.situacao = "idle"
-
-        st_ok, corpo_ok = self._requisitar("POST", "/api/model/switch", {"model": "Qwen3.8-Flash-Next"}, cab_local)
-        self.assertEqual(st_ok, 202)
-        self.assertTrue(corpo_ok["accepted"])
-        self.assertEqual(corpo_ok["production"], "B41439RMP17")
-        self.assertEqual(len(self.trocas_disparadas), 1)
-        self.assertEqual(self.trocas_disparadas[0][0], "B41439RMP17")
-
-        st_dup, _ = self._requisitar("POST", "/api/model/switch", {"model": "Qwen3.8-Flash-Next"}, cab_local)
-        self.assertEqual(st_dup, 409)
-
-        st_tr, tr = self._requisitar("GET", "/api/model/switch")
-        self.assertEqual(st_tr, 200)
-        self.assertTrue(tr["in_progress"])
-        self.assertEqual(tr["model"], "Qwen3.8-Flash-Next")
-
-        # Ao subir o novo modelo, o estado reconcilia automaticamente para concluído.
-        self.motor._modelo_ativo = {"id": "Qwen3.8-Flash-Next", "name": "Qwen3.8-Flash-Next", "gdn_mxfp4_mode": 0}
-        st_tr2, tr2 = self._requisitar("GET", "/api/model/switch")
-        self.assertEqual(st_tr2, 200)
-        self.assertFalse(tr2["in_progress"])
-        self.assertEqual(tr2["phase"], "done")
-
-        # Troca para a variante -fast do mesmo modelo (modo 0 -> modo 1) deve disparar B41439RMP17FAST.
-        st_fast, corpo_fast = self._requisitar("POST", "/api/model/switch", {"model": "Qwen3.8-Flash-Next-fast"}, cab_local)
-        self.assertEqual(st_fast, 202)
-        self.assertEqual(corpo_fast["production"], "B41439RMP17FAST")
-        self.assertEqual(corpo_fast["gdn_mxfp4_mode"], 1)
-
-        # Reconcilia ao subir o -fast (modo 1), depois troca para Qwen4-35B-A3B-fast (modo 3).
-        self.motor._modelo_ativo = {
-            "id": "Qwen3.8-Flash-Next-fast", "name": "Qwen3.8-Flash-Next-fast",
-            "gdn_mxfp4": True, "gdn_mxfp4_mode": 1,
-        }
-        st_q4f, corpo_q4f = self._requisitar("POST", "/api/model/switch", {"model": "Qwen4-35B-A3B-fast"}, cab_local)
-        self.assertEqual(st_q4f, 202)
-        self.assertEqual(corpo_q4f["production"], "QWEN435BA3BFAST")
-        self.assertEqual(corpo_q4f["gdn_mxfp4_mode"], 3)
-
-        # Sem produções -fast no catálogo da troca, elas ficam indisponíveis e recusam troca com 400.
-        self.estado_troca_path.unlink(missing_ok=True)
-        self.catalogo_path.write_text(json.dumps(self._catalogo(("B41439RMP17", "QWEN435BA3B"))), encoding="utf-8")
-        self.motor._modelo_ativo = {"id": "Qwen3.8-Flash-Next", "name": "Qwen3.8-Flash-Next", "gdn_mxfp4_mode": 0}
-        st_cat_sem_fast, cat_sem_fast = self._requisitar("GET", "/api/models")
-        self.assertEqual(st_cat_sem_fast, 200)
-        por_id = {m["id"]: m for m in cat_sem_fast["models"]}
-        self.assertTrue(por_id["Qwen3.8-Flash-Next"]["available"])
-        self.assertTrue(por_id["Qwen4-35B-A3B"]["available"])
-        self.assertFalse(por_id["Qwen3.8-Flash-Next-fast"]["available"])
-        self.assertFalse(por_id["Qwen4-35B-A3B-fast"]["available"])
-        st_indisp, _ = self._requisitar("POST", "/api/model/switch", {"model": "Qwen4-35B-A3B-fast"}, cab_local)
-        self.assertEqual(st_indisp, 400)
 
     def test_extrair_codigo_e_texto_utf8(self) -> None:
         """Extrai texto UTF-8 e código-fonte com classificação e linguagem corretas."""
@@ -502,9 +391,8 @@ class TestExtracaoAnexosHTTP(unittest.TestCase):
         })
         self.assertEqual(st_b64, 400)
 
-    def test_a2_nome_explicito_nao_quebra_catalogo_nem_reconciliacao(self) -> None:
-        """A2: `model_name` customizado preserva `active_model.id`, `ja_ativo` e reconciliação de troca."""
-        cab_local = {"X-Local-Request": "1"}
+    def test_a2_nome_explicito_nao_quebra_catalogo(self) -> None:
+        """A2: `model_name` customizado preserva `active_model.id` e a entrada ativa do catálogo."""
         self.motor._modelo_ativo = {
             "id": "Qwen3.8-Flash-Next-fast",
             "name": "Meu Qwen Custom",
@@ -522,13 +410,9 @@ class TestExtracaoAnexosHTTP(unittest.TestCase):
         st_cat, cat = self._requisitar("GET", "/api/models")
         self.assertEqual(st_cat, 200)
         self.assertEqual(cat["active_model"], "Qwen3.8-Flash-Next-fast")
-        self.assertEqual(len(cat["models"]), 6)
+        self.assertEqual(len(cat["models"]), 8)
         self.assertTrue(cat["models"][0]["active"])
         self.assertEqual(cat["models"][0]["id"], "Qwen3.8-Flash-Next-fast")
-
-        st_ja, corpo_ja = self._requisitar("POST", "/api/model/switch", {"model": "Qwen3.8-Flash-Next-fast"}, cab_local)
-        self.assertEqual(st_ja, 200)
-        self.assertTrue(corpo_ja["already_active"])
 
     def test_a3_modo_gdn_invalido_falha_alto_e_id_fast_sem_campo_nao_duplica(self) -> None:
         """A3: valor inválido de `gdn_mxfp4_modo` lança ValueError; ID `-fast` sem campo não duplica catálogo."""
@@ -543,35 +427,6 @@ class TestExtracaoAnexosHTTP(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
         self.assertEqual(cat["models"][0]["id"], "Qwen3.8-Flash-Next-fast")
         self.assertTrue(cat["models"][0]["active"])
-
-    def test_a4_troca_bloqueia_novas_geracoes_na_fila_e_libera_em_erro(self) -> None:
-        """A4: após 202 de troca, `MultiplexedQueue` recusa novas gerações até reconciliar ou falhar."""
-        cab_local = {"X-Local-Request": "1"}
-        fila: MultiplexedQueue = self.servidor.engine
-        st_ok, _ = self._requisitar("POST", "/api/model/switch", {"model": "Qwen3.8-Flash-Next"}, cab_local)
-        self.assertEqual(st_ok, 202)
-        with self.assertRaises(ModelSwitchInProgress):
-            fila.check_request({"id": "req_bloqueada", "messages": [{"role": "user", "content": "oi"}]})
-        eventos = list(fila.generate({"id": "req_bloqueada_gerar", "messages": [{"role": "user", "content": "oi"}]}))
-        self.assertEqual(len(eventos), 1)
-        self.assertEqual(eventos[0]["type"], "error")
-        self.assertIn("A model switch is in progress", eventos[0]["message"])
-
-        # Reconciliação libera a fila para novas gerações.
-        self.motor._modelo_ativo = {"id": "Qwen3.8-Flash-Next", "name": "Qwen3.8-Flash-Next", "gdn_mxfp4_mode": 0}
-        st_tr, tr = self._requisitar("GET", "/api/model/switch")
-        self.assertEqual(st_tr, 200)
-        self.assertFalse(tr["in_progress"])
-        self.assertFalse(fila._reserved)
-
-        # Falha no executor também libera a fila atomicamente.
-        def _falhar(*_args) -> None:
-            raise RuntimeError("simulated failure")
-
-        self.controlador._executor = _falhar
-        st_err, _ = self._requisitar("POST", "/api/model/switch", {"model": "Qwen4-35B-A3B"}, cab_local)
-        self.assertEqual(st_err, 500)
-        self.assertFalse(fila._reserved)
 
 
 if __name__ == "__main__":

@@ -119,15 +119,27 @@ void exigir_sem_lote(const Sessao& s) {
  * @param stream stream do lote
  * @return void
  * @throws std::runtime_error lote inativo, stream divergente ou erro HIP
- * @llmdoc Lote fechado espera a cerca `fim`, sem aguardar o que entrou na fila depois dela; lote ainda aberto espera o
- *   stream inteiro, que termina no próprio lote.
+ * @llmdoc Lote fechado sonda `hipEventQuery(s.fim)` em user-space antes de recorrer a `hipEventSynchronize(s.fim)`, sem
+ *   aguardar o que entrou na fila depois dela; lote ainda aberto espera o stream inteiro, que termina no próprio lote.
  */
 void concluir_lote(Sessao& s, uint64_t stream) {
     exigir(s.lote.ativo && s.lote.stream == stream, "Completion without an open batch in this stream");
     const bool fechado = s.lote.fechado;
     s.lote = Sessao::LoteReplays{};
     const auto fila = reinterpret_cast<hipStream_t>(stream);
-    hip(fechado ? hipEventSynchronize(s.fim) : hipStreamSynchronize(fila));
+    if (fechado) {
+        for (int tentativa = 0; tentativa < 64; ++tentativa) {
+            const hipError_t est = hipEventQuery(s.fim);
+            if (est == hipSuccess) return;
+            if (est != hipErrorNotReady) hip(est);
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#endif
+        }
+        hip(hipEventSynchronize(s.fim));
+        return;
+    }
+    hip(hipStreamSynchronize(fila));
 }
 
 }  // namespace
