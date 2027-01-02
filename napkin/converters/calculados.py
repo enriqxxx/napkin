@@ -150,6 +150,7 @@ class FonteCalculada:
 
         @param arquivo Arquivo virtual. @param inicio Byte inicial. @param tamanho Bytes.
         @return bytes Valores `float32`.
+        @llmdoc Coalesce leituras contíguas separadas por até `FOLGA_LEITURA` e decodifica `I8`/`U8`/`F8_E4M3` sem cópia extra.
         """
         pedidos = self._pedidos(arquivo, inicio, tamanho)
         faixas = self._faixas(pedidos)
@@ -171,7 +172,8 @@ class FonteCalculada:
                 bruto, (x, y) = parte.bruto, parte.linhas(a, z)
                 cru = pegar(*faixas[posicao])
                 posicao += 1
-                dados.append(np.frombuffer(cru, np.uint8).reshape(y - x, -1) if bruto.tipo in ("U8", "I32", "U32", "F8_E4M3")
+                dados.append(np.frombuffer(cru, np.int8 if bruto.tipo == "I8" else np.uint8).reshape(y - x, -1)
+                             if bruto.tipo in ("U8", "I8", "I32", "U32", "F8_E4M3")
                              else como_f32(decodificar(bruto, cru, y - x)))
             saida.append(np.ascontiguousarray(conta.calcular(a, z, dados), np.float32).tobytes())
         return b"".join(saida)
@@ -216,6 +218,21 @@ def _fp8_em_blocos(linhas: int, colunas: int) -> Callable:
         escalas = np.repeat(dados[1][np.arange(a, z) // linhas - a // linhas], colunas, axis=1)
         return VALORES_FP8[dados[0]] * escalas[:, :dados[0].shape[1]]
     return calcular
+
+
+def _mxfp8(a: int, z: int, dados: list[np.ndarray]) -> np.ndarray:
+    """Conta do MXFP8 (`F8_E4M3` + escala `E8M0` `U8` por grupo de 32 colunas, usado na torre visual de checkpoints ModelOpt).
+
+    @param a Primeira linha da fatia.
+    @param z Linha final exclusiva da fatia.
+    @param dados `[codigos_fp8_u8, escalas_e8m0_u8]`.
+    @return np.ndarray Pesos desquantizados em `float32`.
+    @llmdoc Reproduz `2^(e - 127)` com subnormal `2^-127` quando `e == 0`.
+    """
+    _ = a, z
+    exp = dados[1].astype(np.int32)
+    escalas = np.where(exp == 0, np.float32(2.0**-127), np.ldexp(np.float32(1.0), exp - 127))
+    return _grupos(VALORES_FP8[dados[0]], escalas) * escalas[..., None]
 
 
 def _int4_por_linha(a: int, z: int, dados: list[np.ndarray]) -> np.ndarray:
@@ -304,6 +321,8 @@ def desquantizar(fonte, brutos: dict[str, Bruto], config: dict) -> dict[str, Bru
     @param fonte Fonte dos tensores. @param brutos Tensores da origem. @param config `config.json` da origem.
     @return dict[str, Bruto] Os tensores comuns e os calculados.
     @throws ValueError Formato que o conversor não lê.
+    @llmdoc Preserva intocadas triplas `FractionalQ4G256`/`Int4AffineG32`, pares `Int8SymG32` e pares `MXFP4` nativos
+            do motor para cópia direta, desquantizando `NVFP4`, `FP8`/`MXFP8`, `INT4` `compressed-tensors`/`AWQ`/`Quark` e `MLX`.
     """
     quant = config.get("quantization_config") or config.get("quantization") or {}
     metodo = str(quant.get("quant_method") or "").lower()
@@ -356,6 +375,10 @@ def desquantizar(fonte, brutos: dict[str, Bruto], config: dict) -> dict[str, Bru
             incluir(modulo, "F8_E4M3", bruto.colunas, [parte(nome), escala], _fp8)
         elif peca == "weight" and bruto.tipo == "F8_E4M3" and tem("weight_scale_inv"):
             escala, bloco = comuns[f"{modulo}.weight_scale_inv"], quant.get("weight_block_size")
+            if escala.tipo == "U8" and not bloco:
+                _conferir_grupos(bruto, bruto.colunas, escala, 32)
+                incluir(modulo, "F8_E4M3", bruto.colunas, [parte(nome), parte(f"{modulo}.weight_scale_inv")], _mxfp8)
+                continue
             if not bloco:
                 raise ValueError(f"{nome} is FP8 with one scale per block, and the config.json has no weight_block_size")
             linhas, colunas = map(int, bloco)
@@ -443,6 +466,37 @@ def _soma_lora(a_matriz: np.ndarray, b_matriz: np.ndarray, escala: float, expert
     return calcular
 
 
+def _soma_lora_empacotado(
+    a_matriz: np.ndarray,
+    b_matriz: np.ndarray,
+    escala: float,
+    esquema: str,
+) -> Callable[[int, int, list[np.ndarray]], np.ndarray]:
+    """Desquantiza uma fatia oficial empacotada (`fq4`, `int4_min` ou `int8_sim`) e soma `escala · B · A`.
+
+    @param a_matriz Matriz `lora_A` `[posto, entradas]` em `float32`.
+    @param b_matriz Matriz `lora_B` `[saidas, posto]` em `float32`.
+    @param escala Fator `lora_alpha / divisor`.
+    @param esquema `"fq4"` (`(q + offset) * scale`), `"int4_min"` (`q * scale + min`) ou `"int8_sim"` (`w_i8 * scale`).
+    @return Callable[[int, int, list[np.ndarray]], np.ndarray] Função `(a, z, dados) -> float32`.
+    @llmdoc Permite aplicar adaptadores LoRA diretamente sobre `meta-models/Muse-Glimmer-1.5-30B-INT4`, mantendo os
+            demais módulos QAT INT4 intocados e copiados sem re-quantização.
+    """
+    def calcular(a: int, z: int, dados: list[np.ndarray]) -> np.ndarray:
+        if esquema == "fq4":
+            q = _grupos(_nibbles(dados[0]).astype(np.float32), dados[1])
+            base = ((q + dados[2][..., None]) * dados[1][..., None]).reshape(z - a, -1)
+        elif esquema == "int4_min":
+            q = _grupos(_nibbles(dados[0]).astype(np.float32), dados[1])
+            base = (q * dados[1][..., None] + dados[2][..., None]).reshape(z - a, -1)
+        else:
+            q = _grupos(dados[0].astype(np.float32), dados[1])
+            base = (q * dados[1][..., None]).reshape(z - a, -1)
+        return base + np.float32(escala) * (b_matriz[a:z] @ a_matriz)
+
+    return calcular
+
+
 def somar_lora(oficial: dict[str, Bruto], adaptador, lora: dict[str, Bruto], config: dict,
                normalizar: Callable[[str], str]) -> dict[str, Bruto]:
     """Soma um LoRA aos pesos oficiais.
@@ -451,6 +505,8 @@ def somar_lora(oficial: dict[str, Bruto], adaptador, lora: dict[str, Bruto], con
     @param config `adapter_config.json`. @param normalizar Leva o nome de um tensor ao do modelo oficial.
     @return dict[str, Bruto] Os tensores oficiais, com os alterados pelo LoRA calculados.
     @throws ValueError LoRA de um tipo que o conversor não soma, de outro modelo ou com um alvo desconhecido.
+    @llmdoc Suporta pesos oficiais tanto em `BF16`/`F16`/`F32` quanto empacotados em `FractionalQ4G256` (`gs = 256`) e
+            `Int4AffineG32`/`Int8SymG32` (`gs = 32`), substituindo apenas os módulos tocados pelo adaptador.
     """
     if str(config.get("peft_type") or "LORA").upper() != "LORA":
         raise ValueError(f"{config['peft_type']} adapters are not supported, only LoRA")
@@ -474,6 +530,7 @@ def somar_lora(oficial: dict[str, Bruto], adaptador, lora: dict[str, Bruto], con
         dados = memoryview(b"".join(grupo.map(lambda f: adaptador.ler(arquivo, *f), faixas)))
     matrizes = {n: como_f32(decodificar(x, dados[x.inicio - comeco:x.inicio - comeco + x.linhas * x.bytes_linha], x.linhas))
                 for n, x in lora.items()}
+    saida_oficial = dict(oficial)
     calculos: dict[str, Calculo] = {}
     fontes = set()
     for modulo, par in sorted(pares.items()):
@@ -482,7 +539,60 @@ def somar_lora(oficial: dict[str, Bruto], adaptador, lora: dict[str, Bruto], con
         a, b = matrizes[par["A"].nome], matrizes[par["B"].nome]
         entradas, saidas, junto = a.shape[1], b.shape[0], a.shape[0]
         limpo = normalizar(modulo.replace(".base_layer", "") + ".weight").removesuffix(".weight")
-        candidatos = [f"{limpo}.weight"] if f"{limpo}.weight" in nomes else [
+        alfa = _do_padrao(config.get("alpha_pattern"), modulo, config.get("lora_alpha"))
+        if alfa is None:
+            raise ValueError("the adapter_config.json has no lora_alpha")
+        chave_w = f"{limpo}.weight"
+        chave_pk = f"{limpo}.weight_packed"
+        chave_sc = f"{limpo}.weight_scale"
+        chave_of = f"{limpo}.weight_offset"
+        chave_mn = f"{limpo}.weight_min"
+        if chave_w not in nomes and chave_pk in nomes and chave_sc in nomes and (chave_of in nomes or chave_mn in nomes):
+            pk = oficial[nomes[chave_pk]]
+            sc = oficial[nomes[chave_sc]]
+            eh_fq4 = chave_of in nomes
+            aux = oficial[nomes[chave_of if eh_fq4 else chave_mn]]
+            gs_esp = 256 if eh_fq4 else 32
+            if (
+                pk.tipo != "U8" or sc.tipo != "F16" or aux.tipo != "F16"
+                or (pk.linhas, pk.colunas * 2) != (saidas, entradas)
+                or entradas % gs_esp != 0
+                or sc.forma != (saidas, entradas // gs_esp)
+                or aux.forma != sc.forma
+            ):
+                raise ValueError(f"the LoRA changes {modulo} ({saidas} x {entradas}), which does not fit {pk.nome}")
+            if b.shape[1] != junto:
+                raise ValueError(f"the LoRA of {modulo} has mismatched rank ({junto} vs {b.shape[1]})")
+            divisor = junto**0.5 if config.get("use_rslora") else junto
+            if chave_w in calculos:
+                raise ValueError(f"the LoRA changes {chave_w} twice")
+            for ch_rem in (chave_pk, chave_sc, chave_of if eh_fq4 else chave_mn):
+                saida_oficial.pop(nomes[ch_rem], None)
+            calculos[chave_w] = Calculo(
+                (saidas, entradas), "INT4", (Parte(pk), Parte(sc), Parte(aux)),
+                _soma_lora_empacotado(a, b, alfa / divisor, "fq4" if eh_fq4 else "int4_min"),
+            )
+            fontes.update((id(pk.fonte), id(sc.fonte), id(aux.fonte)))
+            continue
+        if chave_w in nomes and oficial[nomes[chave_w]].tipo == "I8" and chave_sc in nomes:
+            pw = oficial[nomes[chave_w]]
+            sc = oficial[nomes[chave_sc]]
+            if sc.tipo != "F16" or pw.forma != (saidas, entradas) or entradas % 32 != 0 or sc.forma != (saidas, entradas // 32):
+                raise ValueError(f"the LoRA changes {modulo} ({saidas} x {entradas}), which does not fit {pw.nome}")
+            if b.shape[1] != junto:
+                raise ValueError(f"the LoRA of {modulo} has mismatched rank ({junto} vs {b.shape[1]})")
+            divisor = junto**0.5 if config.get("use_rslora") else junto
+            if chave_w in calculos:
+                raise ValueError(f"the LoRA changes {chave_w} twice")
+            saida_oficial.pop(nomes[chave_w], None)
+            saida_oficial.pop(nomes[chave_sc], None)
+            calculos[chave_w] = Calculo(
+                (saidas, entradas), "I8", (Parte(pw), Parte(sc)),
+                _soma_lora_empacotado(a, b, alfa / divisor, "int8_sim"),
+            )
+            fontes.update((id(pw.fonte), id(sc.fonte)))
+            continue
+        candidatos = [chave_w] if chave_w in nomes else [
             n for n in nomes if n.startswith(limpo + ".") and len(oficial[nomes[n]].forma) == 3]
         alvos = [n for n in candidatos if oficial[nomes[n]].forma[-2:] == (saidas, entradas)]
         if len(alvos) != 1:
@@ -494,9 +604,6 @@ def somar_lora(oficial: dict[str, Bruto], adaptador, lora: dict[str, Bruto], con
         if junto % experts or b.shape[1] != junto:
             raise ValueError(f"the LoRA of {modulo} has rank {junto}, which does not fit {experts} experts")
         posto = junto // experts
-        alfa = _do_padrao(config.get("alpha_pattern"), modulo, config.get("lora_alpha"))
-        if alfa is None:
-            raise ValueError("the adapter_config.json has no lora_alpha")
         divisor = posto**0.5 if config.get("use_rslora") else posto
         if nomes[alvos[0]] in calculos:
             raise ValueError(f"the LoRA changes {alvos[0]} twice")
@@ -508,7 +615,7 @@ def somar_lora(oficial: dict[str, Bruto], adaptador, lora: dict[str, Bruto], con
         raise ValueError("the official weights come from more than one place")
     calculada = FonteCalculada(next(iter(calculos.values())).partes[0].bruto.fonte, calculos)
     calculada.rotulo += f"|{adaptador.rotulo}|{hashlib.sha256(dados).hexdigest()}|{json.dumps(config, sort_keys=True)}"
-    return {**oficial, **calculada.brutos}
+    return {**saida_oficial, **calculada.brutos}
 
 
 def _do_padrao(padroes: dict | None, modulo: str, comum):

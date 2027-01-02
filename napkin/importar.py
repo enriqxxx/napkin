@@ -33,7 +33,7 @@ GIB = 1024**3
 PISO_LIVRE = 6 * GIB
 """Espaço que sobra no disco depois da conversão."""
 PREFIXOS_VISAO = ("vision:", "model.visual.", "vision_encoder.", "vision_language_adapter.", "patch_merger.",
-                  "pre_mm_projector_norm.")
+                  "pre_mm_projector_norm.", "model.vision_tower.", "model.vision_adapter.", "model.vision_projection.")
 """Começo do nome dos tensores de visão, na saída e na origem; `vision:` é o do arquivo separado da torre."""
 RE_PARTE_SAFETENSORS = re.compile(r"\.safetensors$")
 RE_ACOMPANHANTE = re.compile(r"(^|[/_.-])(mmproj|dflash\d*)([/_.-]|$)|(^|/)(mtp|imatrix|draft|lora|patch)([/_.-]|$)", re.IGNORECASE)
@@ -47,9 +47,10 @@ MENOR_MODELO = 5 * 10**9
 BYTES_NO_GGUF = {b: 256 + i for i, b in enumerate([*range(33), *range(127, 161), 173])}
 """Bytes que o GGUF guarda no texto de um token com outro caractere, na tabela do GPT-2; os demais são os do Latin-1."""
 PARAMETROS_DO_MOTOR = ("num_experts_per_tok", "rope_theta", "partial_rotary_factor", "mrope_section", "rope_type", "rms_norm_eps",
-                       "norm_eps", "hidden_act", "routed_scale", "renorm_strategy", "output_gate_type", "indexer_budget",
-                       "indexer_compress_ratio", "topk", "router_bias_space", "lower_bound", "max_forget",
-                       "squared_relu_tanh_clamp_scale")
+                       "norm_eps", "post_norm_eps", "hidden_act", "hidden_activation", "routed_scale", "renorm_strategy",
+                       "output_gate_type", "indexer_budget", "indexer_compress_ratio", "topk", "router_bias_space", "lower_bound",
+                       "max_forget", "squared_relu_tanh_clamp_scale", "final_logit_softcapping", "output_multiplier",
+                       "qk_scale_factor", "sliding_window")
 """Parâmetros fixos no motor que um treino pode mudar sem mudar a forma dos pesos."""
 PARAMETROS_GGUF = {
     "nemochonk": {"expert_used_count": "moe.num_experts_per_tok", "rope.freq_base": "rope_theta",
@@ -57,6 +58,9 @@ PARAMETROS_GGUF = {
                   "router_bias_space": "moe.router_bias_space"},
     "qwen": {"expert_used_count": "num_experts_per_tok", "rope.freq_base": "rope_parameters.rope_theta",
              "attention.layer_norm_rms_epsilon": "rms_norm_eps"},
+    "muse-glimmer": {"rope.freq_base": "rope_parameters.rope_theta", "attention.layer_norm_rms_epsilon": "rms_norm_eps",
+                     "attention.sliding_window": "sliding_window", "final_logit_softcapping": "final_logit_softcapping",
+                     "logit_scale": "output_multiplier"},
 }
 """Metadado do GGUF, sem a arquitetura -> o mesmo parâmetro na configuração do modelo base."""
 PARAMETROS_CONFIG_MISTRAL = {"num_experts_per_tok": "moe.num_experts_per_tok", "rope_theta": "rope_theta", "rms_norm_eps": "norm_eps",
@@ -164,6 +168,7 @@ def ler_origem(texto: str, arquivo_pedido: str | None) -> Origem:
     @param texto Origem dada pela pessoa. @param arquivo_pedido `--file`, ou None.
     @return Origem Tensores e metadados.
     @throws SystemExit Origem ilegível, sem pesos ou com um arquivo pedido que não existe.
+    @llmdoc Lê apenas cabeçalhos (`safetensors`, `GGUF` ou `adapter_model.safetensors` de LoRA) sem baixar os pesos.
     """
     from .converters.calculados import desquantizar, ler_config
     from .converters.fontes import abrir_fonte, partes_do_gguf
@@ -172,7 +177,7 @@ def ler_origem(texto: str, arquivo_pedido: str | None) -> Origem:
     fonte, apontado = abrir_fonte(texto)
     nomes = list(fonte.arquivos)
     _recusar_formato(fonte, nomes)
-    if "adapter_config.json" in nomes:
+    if "adapter_config.json" in nomes and not (arquivo_pedido and arquivo_pedido.lower().endswith(".gguf")):
         return _ler_lora(fonte)
     grupos = grupos_gguf(fonte)
     escolhido = arquivo_pedido or apontado
@@ -239,15 +244,31 @@ def ler_origem(texto: str, arquivo_pedido: str | None) -> Origem:
     return origem
 
 
+def _nomes_oficiais_lora(modelo: dict) -> set[str]:
+    """Nomes aceitos em `base_model_name_or_path` de um `adapter_config.json` para `modelo`.
+
+    @param modelo Entrada de `models/catalog.json`.
+    @return set[str] Folhas minúsculas aceitas (ex.: `muse-glimmer-1.5-30b` e `muse-glimmer-1.5-30b-int4`).
+    @llmdoc Adaptadores PEFT do Muse Glimmer 1.5 referenciam o checkpoint BF16 (`Muse-Glimmer-1.5-30B`) ou o QAT INT4.
+    """
+    oficial = modelo["official"]["huggingface"].split("/")[1].lower()
+    nomes = {oficial, modelo["huggingface"].split("/")[1].lower()}
+    if modelo.get("model_type") == "muse_glimmer":
+        nomes.add(oficial.removesuffix("-int4"))
+    return nomes
+
+
 def _ler_lora(fonte) -> Origem:
     """Abre um LoRA e o soma aos pesos oficiais do modelo em que ele foi treinado.
 
     @param fonte Fonte do adaptador.
     @return Origem Os pesos oficiais, com os tensores do LoRA somados.
     @throws SystemExit LoRA de um modelo que não é do catálogo.
+    @llmdoc Reconhece todos os modelos do catálogo (MoE e densos), aplicando `normalizar_glimmer` em `muse_glimmer`.
     """
     from .converters.calculados import ler_config, somar_lora
     from .converters.fontes import FonteHuggingFace
+    from .converters.mapa_glimmer import normalizar_glimmer
     from .converters.mapa_qwen import _normalizar
     from .converters.tensores import tensores_safetensors
     if "adapter_model.safetensors" not in fonte.arquivos:
@@ -255,8 +276,8 @@ def _ler_lora(fonte) -> Origem:
     config = ler_config(fonte, "adapter_config.json")
     treinado = str(config.get("base_model_name_or_path") or "")
     folha = treinado.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
-    importaveis = [m for m in cli.carregar_catalogo() if "experts" in m.get("dimensions", {})]
-    modelo = next((m for m in importaveis if m["official"]["huggingface"].split("/")[1].lower() == folha), None)
+    importaveis = list(cli.carregar_catalogo())
+    modelo = next((m for m in importaveis if folha in _nomes_oficiais_lora(m)), None)
     if modelo is None:
         oficiais = ", ".join(m["official"]["huggingface"] for m in importaveis)
         raise SystemExit(f"this LoRA was trained on {treinado or 'an unnamed model'}. Only the ones trained on {oficiais} can be "
@@ -264,9 +285,14 @@ def _ler_lora(fonte) -> Origem:
     oficial = FonteHuggingFace(modelo["official"]["huggingface"], modelo["official"]["revision"])
     indice = next(n for n in ("consolidated.safetensors.index.json", "model.safetensors.index.json") if n in oficial.arquivos)
     mapa = json.loads(oficial.ler_arquivo(indice))["weight_map"]
+    normalizador = (
+        str if modelo["model_type"] == "nemochonk"
+        else normalizar_glimmer if modelo["model_type"] == "muse_glimmer"
+        else _normalizar
+    )
     brutos = somar_lora(tensores_safetensors(oficial, sorted(set(mapa.values())), mapa), fonte,
                         tensores_safetensors(fonte, ["adapter_model.safetensors"]), config,
-                        str if modelo["model_type"] == "nemochonk" else _normalizar)
+                        normalizador)
     return Origem(oficial, "safetensors", brutos, f"{fonte.rotulo} on {oficial.rotulo}", fonte.nome)
 
 
@@ -276,42 +302,74 @@ def reconhecer_modelo(origem: Origem) -> dict:
     @param origem Origem lida.
     @return dict Entrada do catálogo.
     @throws SystemExit Arquitetura ou tamanho que nenhum motor instalado atende, com as dimensões achadas.
+    @llmdoc Casa modelos MoE por `(layers, hidden, experts)` e modelos densos (`experts` ausente ou `0`) por
+            `(layers, hidden, intermediate)`.
     """
     from .converters.mapa_mistral import eh_mlx
     if origem.formato == "gguf":
         arquitetura = origem.metadados.get("general.architecture", "")
         ler = lambda chave: origem.metadados.get(f"{arquitetura}.{chave}")  # noqa: E731
         camadas = (ler("block_count") or 0) - (ler("nextn_predict_layers") or 0)
-        achado = {"layers": camadas, "hidden": ler("embedding_length"), "experts": ler("expert_count")}
+        achado = {
+            "layers": camadas,
+            "hidden": ler("embedding_length"),
+            "experts": ler("expert_count") or 0,
+            "intermediate": ler("feed_forward_length"),
+        }
     else:
-        numeros, experts, oculto = set(), 0, 0
+        numeros, experts, oculto, intermediario = set(), 0, 0, 0
         for nome, bruto in origem.brutos.items():
+            eh_visao = "visual" in nome or "vision" in nome
             camada = re.search(r"(?<!visual\.)(?<!mtp\.)\blayers\.(\d+)\.", nome)
-            if camada and "visual" not in nome and "vision" not in nome and not nome.startswith("mtp"):
+            if camada and not eh_visao and not nome.startswith("mtp"):
                 numeros.add(int(camada.group(1)))
             if re.search(r"\bmlp\.gate\.weight$|\bffn\.gate\.weight$|\.gate\.weight$", nome) and len(bruto.forma) == 2:
                 experts = max(experts, bruto.forma[0])
             if re.search(r"(embed_tokens|tok_embeddings)\.weight$", nome):
-                oculto = bruto.forma[-1]
-        achado = {"layers": len(numeros), "hidden": oculto, "experts": experts}
+                oculto = bruto.forma[-1] * (2 if bruto.tipo == "U8" else 1)
+            elif re.search(r"(embed_tokens|tok_embeddings)\.weight_packed$", nome) and bruto.tipo == "U8":
+                oculto = bruto.forma[-1] * 2
+            if not eh_visao and not nome.startswith("mtp") and len(bruto.forma) == 2:
+                if re.search(r"\bmlp\.(gate_proj|up_proj)\.(weight|weight_packed)$", nome):
+                    intermediario = max(intermediario, bruto.forma[0])
+                elif re.search(r"\bmlp\.gate_up_proj\.(weight|weight_packed)$", nome):
+                    intermediario = max(intermediario, bruto.forma[0] // 2)
+        achado = {"layers": len(numeros), "hidden": oculto, "experts": experts, "intermediate": intermediario or None}
     juntas = origem.formato == "gguf" or eh_mlx(origem.brutos)
-    importaveis = [m for m in cli.carregar_catalogo() if "experts" in m.get("dimensions", {})]
+    importaveis = list(cli.carregar_catalogo())
     for modelo in importaveis:
         d = modelo["dimensions"]
-        medidas = {"hidden": d["hidden"], "experts": d["experts"]}
-        if achado == {"layers": d.get("gguf_layers", d["layers"]) if juntas else d["layers"], **medidas}:
+        if d.get("experts"):
+            medidas = {"hidden": d["hidden"], "experts": d["experts"]}
+            achado_moe = {"layers": achado["layers"], "hidden": achado["hidden"], "experts": achado["experts"]}
+            if achado_moe == {"layers": d.get("gguf_layers", d["layers"]) if juntas else d["layers"], **medidas}:
+                return modelo
+            if achado_moe == {"layers": d.get("gguf_layers"), **medidas}:
+                raise SystemExit(f"this is {modelo['name']} with tensor names this import does not know. In MLX, it reads the ones "
+                                 "of mlx-vlm, used by mlx-community")
+        elif not achado["experts"] and (
+            achado["layers"] == d["layers"]
+            and achado["hidden"] == d["hidden"]
+            and achado.get("intermediate") == d.get("intermediate")
+        ):
             return modelo
-        if achado == {"layers": d.get("gguf_layers"), **medidas}:
-            raise SystemExit(f"this is {modelo['name']} with tensor names this import does not know. In MLX, it reads the ones "
-                             "of mlx-vlm, used by mlx-community")
     suportados = "\n  ".join(f"{m['name']}: {_dimensoes(m['dimensions'])}" for m in importaveis)
     raise SystemExit(f"this model has {_dimensoes(achado)}. The engines of NAPKIN are compiled for these sizes only:\n  "
                      f"{suportados}\nA model with another architecture, another size or pruned experts needs its own engine.")
 
 
 def _dimensoes(d: dict) -> str:
-    """Dimensões em texto. @param d `layers`, `hidden` e `experts`. @return str Em inglês."""
-    return f"{d['layers']} layers, hidden size {d['hidden']}, {d['experts']} experts"
+    """Dimensões em texto.
+
+    @param d Dicionário com `layers`, `hidden` e `experts` (MoE) ou `intermediate` (denso).
+    @return str Descrição legível em inglês.
+    @llmdoc Exibe `dense FFN <intermediate>` quando o modelo é denso (`experts` ausente ou zero).
+    """
+    if d.get("experts"):
+        return f"{d['layers']} layers, hidden size {d['hidden']}, {d['experts']} experts"
+    if d.get("intermediate"):
+        return f"{d['layers']} layers, hidden size {d['hidden']}, dense FFN {d['intermediate']}"
+    return f"{d['layers']} layers, hidden size {d['hidden']}, dense"
 
 
 def abrir_base(modelo: dict) -> Base:
@@ -333,15 +391,18 @@ def abrir_base(modelo: dict) -> Base:
     nome_indice = ("consolidated" if modelo["model_type"] == "nemochonk" else "model") + ".safetensors.index.json"
     plano, a_converter = None, {}
     conversor = modelo.get("converter") or {}
+    eh_glimmer = modelo["model_type"] == "muse_glimmer"
     if local:
         fonte = FontePasta(pasta)
-        arquivos = set(json.loads(fonte.ler_arquivo(nome_indice))["weight_map"].values())
+        mapa_idx = json.loads(fonte.ler_arquivo(nome_indice))["weight_map"]
+        arquivos = {a for n, a in mapa_idx.items() if not (eh_glimmer and n.startswith(pacote.PREFIXOS_VISUAIS_VITG14))}
     else:
         fonte = FonteHuggingFace(modelo["huggingface"], modelo.get("revision") or conversor.get("revision"))
         if conversor:
             plano = cq.planejar(cq.Fonte(fonte.repositorio, fonte.revisao))
         else:
-            arquivos = set(json.loads(fonte.ler_arquivo(nome_indice))["weight_map"].values())
+            mapa_idx = json.loads(fonte.ler_arquivo(nome_indice))["weight_map"]
+            arquivos = {a for n, a in mapa_idx.items() if not (eh_glimmer and n.startswith(pacote.PREFIXOS_VISUAIS_VITG14))}
     if plano is None:
         leiaute = leiaute_da_fonte(fonte, {a: fonte.arquivos[a].tamanho for a in arquivos})
         brutos = {n: Bruto(fonte, a.arquivo, a.inicio, n, a.dtype, a.forma) for n, a in leiaute.alvos.items()}
@@ -362,38 +423,123 @@ def abrir_base(modelo: dict) -> Base:
             a_converter[t.nome] = [Trecho(bruto, 0, bruto.linhas, t.nome)]
     molde = pacote.carregar_molde(modelo["id"])
     formato_visao = molde.get("formato_visao", "qwen")
-    torre = next((t for t in (cli.PASTA_KERNELS_PADRAO / modelo["id"] / pacote.SUBPASTA_VISAO_PESOS / pacote.NOME_SHARD_VISAO,
-                              pasta / pacote.SUBPASTA_VISAO_PESOS / pacote.NOME_SHARD_VISAO)
-                  if pacote.validar_shard_visao(t, formato=formato_visao)[0]), None)
+    candidatos_torre = [
+        cli.PASTA_KERNELS_PADRAO / modelo["id"] / pacote.SUBPASTA_VISAO_PESOS / pacote.NOME_SHARD_VISAO,
+        pasta / pacote.SUBPASTA_VISAO_PESOS / pacote.NOME_SHARD_VISAO,
+    ]
+    if local and eh_glimmer:
+        shard_vit = pacote._shard_visao_vitg14_no_checkpoint(pasta)
+        if shard_vit is not None:
+            candidatos_torre.append(shard_vit)
+    torre = next((t for t in candidatos_torre if pacote.validar_shard_visao(t, formato=formato_visao)[0]), None)
     if torre is not None:
         fonte_visao = FontePasta(torre)
         visao = leiaute_da_fonte(fonte_visao, {torre.name: torre.stat().st_size})
         cabecalho = visao.cabecalhos[torre.name]
-        lidos = [Bruto(fonte_visao, torre.name, a.inicio, n, a.dtype, a.forma) for n, a in visao.alvos.items()]
+        lidos = [
+            Bruto(fonte_visao, torre.name, a.inicio, n, a.dtype, a.forma)
+            for n, a in sorted(visao.alvos.items(), key=lambda item: item[1].inicio)
+        ]
     else:
         cabecalho, lidos = _torre_do_repositorio(modelo, fonte if isinstance(fonte, FonteHuggingFace) else FonteHuggingFace(
             modelo["huggingface"], modelo.get("revision") or conversor.get("revision")))
-    destino, posicao = f"{pacote.SUBPASTA_VISAO_PESOS}/{pacote.NOME_SHARD_VISAO}", len(cabecalho)
+    destino = f"{pacote.SUBPASTA_VISAO_PESOS}/{pacote.NOME_SHARD_VISAO}"
+    tensores_visao: list[tuple[str, str, tuple[int, ...], int]] = []
+    posicao = len(cabecalho)
     for b in lidos:
-        leiaute.alvos[VISAO + b.nome] = Alvo(VISAO + b.nome, b.tipo, b.forma, destino, posicao)
+        tensores_visao.append((VISAO + b.nome, b.tipo, b.forma, posicao))
         brutos[VISAO + b.nome] = b
         posicao += b.linhas * b.bytes_linha
+    leiaute_visao = montar_leiaute({destino: cabecalho}, {destino: tensores_visao}, {destino: posicao})
+    leiaute.alvos.update(leiaute_visao.alvos)
     leiaute.cabecalhos[destino], leiaute.tamanhos[destino] = cabecalho, posicao
     config = "params.json" if modelo["model_type"] == "nemochonk" else "config.json"
     texto = json.loads(fonte.ler_arquivo(config))
 
     def copiar_pequenos(saida: Path) -> None:
-        """Grava os arquivos que não são pesos: índice, configuração, tokenizador e licença."""
+        """Grava os arquivos que não são pesos: índice, configuração, tokenizador e licença.
+
+        @param saida Pasta da variante em conversão.
+        @return None
+        @llmdoc Em `muse_glimmer`, remove do `model.safetensors.index.json` os tensores visuais movidos para `vision/`.
+        """
         if plano is not None:
             cq.copiar_pequenos(cq.Fonte(fonte.repositorio, fonte.revisao), plano, saida)
             cq.gravar_indice(plano, saida)
             return
         for nome in fonte.arquivos:
-            if nome.endswith((".safetensors", ".lock")) or nome.startswith(("conversao-", f"{pacote.SUBPASTA_VISAO_PESOS}/")) \
-                    or nome in ("README.md", ".gitattributes", variantes.NOME_MANIFESTO):
+            if nome.endswith((".safetensors", ".lock")) or nome.startswith((
+                "conversao-",
+                f"{pacote.SUBPASTA_VISAO_PESOS}/",
+                "dflash2/",
+            )) or nome in ("README.md", ".gitattributes", variantes.NOME_MANIFESTO, "napkin-glimmer15-int4-receipt.json"):
                 continue
             (saida / nome).parent.mkdir(parents=True, exist_ok=True)
             (saida / nome).write_bytes(fonte.ler_arquivo(nome))
+        if eh_glimmer:
+            if (saida / nome_indice).is_file():
+                idx_json = json.loads((saida / nome_indice).read_text(encoding="utf-8"))
+                wm = {k: v for k, v in idx_json["weight_map"].items() if not k.startswith(pacote.PREFIXOS_VISUAIS_VITG14)}
+                idx_json["weight_map"] = wm
+                if isinstance(idx_json.get("metadata"), dict):
+                    idx_json["metadata"]["total_size"] = sum(
+                        a.linhas * a.bytes_linha for n, a in leiaute.alvos.items() if not n.startswith(VISAO)
+                    )
+                pacote.gravar_json(saida / nome_indice, idx_json)
+            molde_var = pacote.molde_do_modelo(
+                {"id": saida.name.removesuffix(variantes.SUFIXO_EM_ANDAMENTO), "base": modelo["id"]}
+            )
+            _, ok_df2, _ = pacote.resolver_pasta_dflash2(
+                molde_var, cli.PASTA_KERNELS_PADRAO / modelo["id"], pasta_pesos=saida
+            )
+            if not ok_df2:
+                def _gravar_arquivo_fonte_df2(src_df2, nome_arq: str, dst_df2: Path) -> None:
+                    tam_df2 = int(src_df2.arquivos[nome_arq].tamanho)
+                    dst_df2.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_df2 = dst_df2.with_name(dst_df2.name + ".parcial")
+                    try:
+                        with open(tmp_df2, "wb") as arq_out:
+                            pos_df2 = 0
+                            while pos_df2 < tam_df2:
+                                n_ler = min(16 << 20, tam_df2 - pos_df2)
+                                arq_out.write(src_df2.ler(nome_arq, pos_df2, n_ler))
+                                pos_df2 += n_ler
+                            arq_out.flush()
+                            os.fsync(arq_out.fileno())
+                        if tmp_df2.stat().st_size != tam_df2:
+                            raise OSError(
+                                f"{dst_df2}: downloaded {tmp_df2.stat().st_size} bytes, expected {tam_df2}"
+                            )
+                        os.replace(tmp_df2, dst_df2)
+                    except BaseException:
+                        tmp_df2.unlink(missing_ok=True)
+                        raise
+
+                arqs_df2 = sorted(n for n in fonte.arquivos if n.startswith("dflash2/") and not n.endswith(".lock"))
+                if arqs_df2:
+                    for nome_df2 in arqs_df2:
+                        _gravar_arquivo_fonte_df2(fonte, nome_df2, saida / nome_df2)
+                    _, ok_df2, _ = pacote.resolver_pasta_dflash2(
+                        molde_var, cli.PASTA_KERNELS_PADRAO / modelo["id"], pasta_pesos=saida
+                    )
+                if not ok_df2:
+                    drafter_cfg = modelo.get("drafter")
+                    if isinstance(drafter_cfg, dict) and drafter_cfg.get("huggingface"):
+                        fonte_df2 = FonteHuggingFace(drafter_cfg["huggingface"], drafter_cfg.get("revision"))
+                        arqs_remotos_df2 = sorted(
+                            n for n in fonte_df2.arquivos
+                            if not n.endswith(".lock") and n not in ("README.md", ".gitattributes")
+                        )
+                        for nome_df2 in arqs_remotos_df2:
+                            _gravar_arquivo_fonte_df2(fonte_df2, nome_df2, saida / "dflash2" / nome_df2)
+                _, ok_df2_final, motivo_df2 = pacote.resolver_pasta_dflash2(
+                    molde_var, cli.PASTA_KERNELS_PADRAO / modelo["id"], pasta_pesos=saida
+                )
+                if not ok_df2_final:
+                    raise RuntimeError(
+                        f"failed to provision DFlash2 drafter for {modelo['id']} ({motivo_df2}); "
+                        f"run 'napkin pull {modelo['id']}' to download the official drafter"
+                    )
 
     def ler_pequeno(nome: str) -> bytes:
         """Lê um arquivo do tokenizador como ele fica na pasta de pesos. @param nome Nome. @return bytes Conteúdo."""
@@ -412,6 +558,7 @@ def _torre_do_repositorio(modelo: dict, fonte) -> tuple[bytes, list]:
     @param modelo Entrada do catálogo. @param fonte Repositório dele.
     @return tuple `(cabeçalho do arquivo da torre, tensores no repositório, na ordem do arquivo)`.
     @throws ValueError Repositório sem a torre esperada.
+    @llmdoc Suporta `pixtral` (`nemochonk`), `vit_g14` (`muse_glimmer`, `1.309` ou `809` tensores) e `qwen` (`333` tensores).
     """
     from .converters import conversor_mistral5
     from .converters import conversor_qwen4 as cq
@@ -421,6 +568,19 @@ def _torre_do_repositorio(modelo: dict, fonte) -> tuple[bytes, list]:
         plano = conversor_mistral5.planejar_torre_visao_pixtral(conversor_mistral5.FonteMistral5(fonte.repositorio, fonte.revisao))
         cabecalho = len(plano.cabecalho_bytes).to_bytes(8, "little") + plano.cabecalho_bytes
         return cabecalho, [Bruto(fonte, t.shard, t.inicio_arquivo, t.nome, t.dtype, t.shape) for t in plano.tensores]
+    if modelo["model_type"] == "muse_glimmer":
+        mapa = json.loads(fonte.ler_arquivo("model.safetensors.index.json"))["weight_map"]
+        shards_vis = sorted({a for n, a in mapa.items() if n.startswith(pacote.PREFIXOS_VISUAIS_VITG14)})
+        tensores = sorted(
+            (t for a in shards_vis for t in cq.ler_cabecalho(fonte, a)[1] if t.nome.startswith(pacote.PREFIXOS_VISUAIS_VITG14)),
+            key=lambda t: (t.arquivo, t.inicio),
+        )
+        if len(tensores) not in pacote.TENSORES_TORRE_VISAO_VITG14_ACEITOS or any(
+            t.dtype not in pacote.BYTES_POR_ELEMENTO_SAFETENSORS for t in tensores
+        ):
+            raise ValueError(f"{fonte.rotulo} does not have the ViT-G/14 vision tower of {modelo['id']}")
+        cabecalho, _ = cq._montar_cabecalho_torre_visao(tensores, fonte.rotulo)
+        return cabecalho, [Bruto(fonte, t.arquivo, t.inicio, t.nome, t.dtype, t.forma) for t in tensores]
     mapa = json.loads(fonte.ler_arquivo("model.safetensors.index.json"))["weight_map"]
     tensores = sorted((t for a in sorted({a for n, a in mapa.items() if n.startswith(PREFIXO_VISUAL)})
                        for t in cq.ler_cabecalho(fonte, a)[1] if t.nome.startswith(PREFIXO_VISUAL)), key=lambda t: t.nome)
@@ -456,11 +616,22 @@ def _mtp_do_repositorio(mtp: dict, leiaute) -> dict[str, list]:
     return por_alvo
 
 
+def _acompanhantes_alvo(alvo) -> tuple[str, ...]:
+    """Nomes dos tensores auxiliares (`escala` e `deslocamento`) que andam junto com `alvo`.
+
+    @param alvo `Alvo` do leiaute de saída.
+    @return tuple[str, ...] Nomes dos tensores auxiliares associados (`0`, `1` ou `2` nomes).
+    @llmdoc Cobre pares `MXFP4`/`Int8SymG32` e triplas `FractionalQ4G256`/`Int4AffineG32`.
+    """
+    return tuple(aux.nome for aux in (alvo.escala, alvo.deslocamento) if aux is not None)
+
+
 def _da_base(base: Base, nomes) -> list:
     """Trechos que trazem tensores do modelo base.
 
-    @param base Modelo base. @param nomes Tensores da saída, sem as escalas que andam junto de um peso MXFP4.
+    @param base Modelo base. @param nomes Tensores principais da saída, sem escalas/offsets auxiliares.
     @return list[Trecho] Cópias diretas, ou a mesma conversão do `napkin pull` no que o repositório guarda em BF16.
+    @llmdoc Inclui automaticamente `escala` e `deslocamento` de cada tensor principal copiado do modelo base.
     """
     from .converters.conversor_qwen4 import PREFIXO_MTP
     from .converters.escritor import Trecho
@@ -472,8 +643,7 @@ def _da_base(base: Base, nomes) -> list:
         elif nome in base.a_converter:
             trechos += base.a_converter[nome]
         else:
-            trechos += [Trecho(base.brutos[n], 0, base.brutos[n].linhas, n)
-                        for n in ((nome, alvo.escala.nome) if alvo.escala is not None else (nome,))]
+            trechos += [Trecho(base.brutos[n], 0, base.brutos[n].linhas, n) for n in (nome, *_acompanhantes_alvo(alvo))]
     return trechos
 
 
@@ -491,10 +661,10 @@ def _arquivos_oficiais(origem: Origem, base: Base) -> set[str]:
     return {n for n, a in origem.fonte.arquivos.items() if a.sha256 in publicados}
 
 
-def _normas_somadas(trechos: list, base: Base) -> bool:
+def _normas_somadas(trechos: list, base: Base, padrao=None) -> bool:
     """Diz se a origem guarda as normas somadas de 1, como o GGUF.
 
-    @param trechos Plano. @param base Modelo base.
+    @param trechos Plano. @param base Modelo base. @param padrao Regex opcional das normas centradas do modelo.
     @return bool Verdadeiro quando uma norma da origem fica mais perto da do modelo base depois de tirar 1.
     @llmdoc O `mlx-lm` soma, quantizando ou não, e o `mlx-vlm` não, sem nada no arquivo que diga qual foi usado. O treino de uma
             variante muda uma norma muito menos que 1.
@@ -503,7 +673,8 @@ def _normas_somadas(trechos: list, base: Base) -> bool:
 
     from .converters.mapa_qwen import RE_NORMA_SOMADA
     from .converters.tensores import como_f32, decodificar
-    norma = next((t for t in trechos if RE_NORMA_SOMADA.search(t.alvo) and t.alvo in base.brutos), None)
+    re_norma = padrao if padrao is not None else RE_NORMA_SOMADA
+    norma = next((t for t in trechos if re_norma.search(t.alvo) and t.alvo in base.brutos), None)
     if norma is None:
         return False
     da_origem, do_base = (como_f32(decodificar(b, b.fonte.ler(b.arquivo, b.inicio, b.linhas * b.bytes_linha), b.linhas))
@@ -545,9 +716,10 @@ def planejar(origem: Origem, base: Base) -> tuple[list, dict]:
     """Decide de onde vem cada tensor da saída.
 
     @param origem Origem lida. @param base Modelo base.
-    @return tuple[list, dict] Trechos conferidos e o resumo: `mtp`, `visao`, `ngram` (`source` ou `base`) e `copiados`, bytes da
-            saída que vêm do modelo base por serem idênticos ao oficial.
+    @return tuple[list, dict] Trechos conferidos e o resumo: `mtp`, `visao`, `ngram` (`source`, `base` ou `none`) e `copiados`,
+            bytes da saída que vêm do modelo base por serem idênticos ao oficial.
     @throws SystemExit Tensor que falta, que sobra ou de outro tamanho.
+    @llmdoc Roteia `muse_glimmer`, `nemochonk` e os modelos Qwen para seus mapeadores dedicados e valida `conferir_cobertura`.
     """
     from .converters.escritor import conferir_cobertura
     from .converters.mapa_mistral import eh_mlx, mapear_gguf_mistral, mapear_mlx_mistral
@@ -555,7 +727,21 @@ def planejar(origem: Origem, base: Base) -> tuple[list, dict]:
     from .converters.tensores import FORMATOS_NGRAM
     alvos = base.leiaute.alvos
     try:
-        if base.modelo["model_type"] == "nemochonk" and eh_mlx(origem.brutos):
+        if base.modelo["model_type"] == "muse_glimmer":
+            from .converters.mapa_glimmer import (
+                RE_NORMA_CENTRADA_GLIMMER,
+                mapear_gguf_glimmer,
+                mapear_safetensors_glimmer,
+            )
+            if origem.formato == "gguf":
+                trechos, faltam, sobram = mapear_gguf_glimmer(origem.brutos, base.leiaute, base.texto)
+            else:
+                trechos, faltam, sobram = mapear_safetensors_glimmer(origem.brutos, base.leiaute)
+                if _normas_somadas(trechos, base, RE_NORMA_CENTRADA_GLIMMER):
+                    trechos = [
+                        replace(t, ajuste=_menos_um) if RE_NORMA_CENTRADA_GLIMMER.search(t.alvo) else t for t in trechos
+                    ]
+        elif base.modelo["model_type"] == "nemochonk" and eh_mlx(origem.brutos):
             trechos, faltam, sobram = mapear_mlx_mistral(origem.brutos, base.leiaute)
         elif origem.formato != "gguf":
             trechos, faltam, sobram = mapear_safetensors(origem.brutos, base.leiaute)
@@ -571,13 +757,15 @@ def planejar(origem: Origem, base: Base) -> tuple[list, dict]:
                       or n.endswith(("ngram_embedding.weight_scale", ".qscale_weight"))}
         trechos += _da_base(base, sorted(constantes))
         faltam -= constantes | calculados
-        resumo = {"mtp": "source", "visao": "source", "ngram": "source", "copiados": 0}
+        tem_mtp = any(n.startswith(("mtp.", "mtp_")) for n in alvos)
+        resumo = {"mtp": "source" if tem_mtp else "none", "visao": "source", "ngram": "source", "copiados": 0}
         d = base.modelo["dimensions"]
         ngram = {n for n in alvos if ".ngram_embedding." in n}
         grupos = {"mtp": {n for n in alvos if n.startswith(("mtp.", "mtp_"))},
                   "visao": {n for n in alvos if n.startswith(PREFIXOS_VISAO)}, "ngram": ngram}
         na_origem = {"mtp": re.compile(rf"(language_model\.)?mtp[._]|blk\.{d.get('gguf_layers', d['layers'])}\."),
-                     "visao": re.compile("|".join(map(re.escape, (*PREFIXOS_VISAO, "vision_tower.", "multi_modal_projector.")))),
+                     "visao": re.compile("|".join(map(re.escape, (*PREFIXOS_VISAO, "vision_tower.", "vision_adapter.",
+                                                                  "vision_projection.", "multi_modal_projector.")))),
                      "ngram": re.compile(r".*\.ngram_embedding\.|per_layer_token_embd\.")}
         for chave, grupo in grupos.items():
             # A tabela n-gram só passa por treino em variantes raras: a original vale mais que uma cópia dela em 4 bits.
@@ -602,15 +790,18 @@ def planejar(origem: Origem, base: Base) -> tuple[list, dict]:
             por_alvo.setdefault(t.alvo, []).append(t)
         copiar = {n for n, ts in por_alvo.items() if all(t.bruto.fonte is origem.fonte and t.bruto.arquivo in iguais
                                                          for t in ts)}
-        copiar = {n for n in copiar if not _escala_de_outro(n, alvos) and (
-            alvos[n].escala is None or alvos[n].escala.nome not in por_alvo or alvos[n].escala.nome in copiar)}
+        copiar = {
+            n for n in copiar
+            if not _escala_de_outro(n, alvos)
+            and all(aux not in por_alvo or aux in copiar for aux in _acompanhantes_alvo(alvos[n]))
+        }
         shards = {n for n in alvos if RE_NGRAM.match(n)}
         if not shards <= copiar:
             copiar -= shards
         if copiar:
-            prontos = copiar | {alvos[n].escala.nome for n in copiar if alvos[n].escala is not None}
+            prontos = copiar | {aux for n in copiar for aux in _acompanhantes_alvo(alvos[n])}
             trechos = [t for t in trechos if t.alvo not in prontos] + _da_base(base, sorted(copiar))
-            resumo["copiados"] = sum(alvos[n].linhas * alvos[n].bytes_linha for n in copiar)
+            resumo["copiados"] = sum(alvos[n].linhas * alvos[n].bytes_linha for n in prontos)
         conferir_cobertura(base.leiaute, trechos, calculados)
     except ValueError as erro:
         raise SystemExit(f"cannot import this model: {erro}") from None
@@ -618,9 +809,21 @@ def planejar(origem: Origem, base: Base) -> tuple[list, dict]:
 
 
 def _escala_de_outro(nome: str, alvos: dict) -> bool:
-    """Diz se um tensor é a escala que anda junto de um peso MXFP4. @param nome Tensor. @param alvos Saída. @return bool"""
-    peso = nome.removesuffix("_scale")
-    return peso != nome and peso in alvos and alvos[peso].escala is not None
+    """Diz se `nome` é um tensor auxiliar (`_scale`, `_offset` ou `_min`) que anda junto de um peso quantizado.
+
+    @param nome Nome do tensor no leiaute de saída.
+    @param alvos Mapa `nome -> Alvo` da saída.
+    @return bool Verdadeiro quando outro `Alvo` traz `nome` em `escala` ou `deslocamento`.
+    @llmdoc Reconhece `MXFP4` (`<m>.weight`), `Int8SymG32` (`<m>.weight`) e `FractionalQ4G256`/`Int4AffineG32` (`<m>.weight_packed`).
+    """
+    if not nome.endswith(("_scale", "_offset", "_min")):
+        return False
+    base = re.sub(r"_(scale|offset|min)$", "", nome)
+    return any(
+        cand in alvos and nome in _acompanhantes_alvo(alvos[cand])
+        for cand in (base, f"{base}_packed")
+        if cand != nome
+    )
 
 
 def conferir_tokenizador(origem: Origem, base: Base) -> list[str]:
@@ -679,6 +882,7 @@ def conferir_parametros(origem: Origem, base: Base) -> list[str]:
 
     @param origem Origem lida. @param base Modelo base.
     @return list[str] Um aviso com os diferentes, ou nada.
+    @llmdoc Consulta `PARAMETROS_GGUF` pela arquitetura do GGUF (`muse-glimmer`, `nemochonk` ou `qwen`).
     """
     def achatar(valor, caminho: str = "") -> dict:
         if not isinstance(valor, dict):
@@ -694,8 +898,8 @@ def conferir_parametros(origem: Origem, base: Base) -> list[str]:
     mistral = base.modelo["model_type"] == "nemochonk"
     if origem.formato == "gguf":
         arquitetura = origem.metadados.get("general.architecture", "")
-        outro = {nome: origem.metadados.get(f"{arquitetura}.{chave}")
-                 for chave, nome in PARAMETROS_GGUF["nemochonk" if mistral else "qwen"].items()}
+        tabela_gguf = PARAMETROS_GGUF.get(arquitetura) or PARAMETROS_GGUF["nemochonk" if mistral else "qwen"]
+        outro = {nome: origem.metadados.get(f"{arquitetura}.{chave}") for chave, nome in tabela_gguf.items()}
     else:
         nome = "params.json" if mistral and "params.json" in origem.fonte.arquivos else "config.json"
         config = json.loads(origem.fonte.ler_arquivo(nome)) if nome in origem.fonte.arquivos else {}
@@ -776,6 +980,7 @@ def importar(argumentos: argparse.Namespace) -> int:
     @param argumentos `source`, `name`, `file`, `allow_lossy`, `dry_run` e `yes`.
     @return int 0 com a variante pronta, o plano mostrado (`--dry-run`) ou a pessoa desistindo.
     @throws SystemExit Qualquer recusa ou falha, com o motivo; a conversão interrompida continua na próxima vez.
+    @llmdoc Inclui em `avisos_de_perda` tensores derivados da origem via `FonteCalculada`.
     """
     try:
         origem = ler_origem(argumentos.source, argumentos.file)
@@ -784,9 +989,17 @@ def importar(argumentos: argparse.Namespace) -> int:
         base = abrir_base(modelo)
         trechos, resumo = planejar(origem, base)
         avisos = origem.avisos + conferir_tokenizador(origem, base) + conferir_parametros(origem, base)
-        proprias = {id(b.fonte) for b in origem.brutos.values()}
-        perda, partes = avisos_de_perda([t for t in trechos if id(t.bruto.fonte) in proprias], base.leiaute.alvos,
-                                        argumentos.allow_lossy)
+        proprias = {id(b.fonte) for b in origem.brutos.values()} | {
+            id(getattr(b.fonte, "fonte", b.fonte)) for b in origem.brutos.values()
+        }
+        perda, partes = avisos_de_perda(
+            [
+                t for t in trechos
+                if id(t.bruto.fonte) in proprias or id(getattr(t.bruto.fonte, "fonte", None)) in proprias
+            ],
+            base.leiaute.alvos,
+            argumentos.allow_lossy,
+        )
         return _converter(argumentos, origem, base, nome, trechos, resumo, avisos + perda, partes)
     except (RuntimeError, ValueError, OSError) as erro:
         raise SystemExit(f"import failed: {erro}") from None
@@ -802,6 +1015,7 @@ def _converter(argumentos: argparse.Namespace, origem: Origem, base: Base, nome:
     @param trechos Plano. @param resumo De `planejar`. @param avisos Avisos. @param partes Formatos da origem.
     @return int 0.
     @throws SystemExit Disco insuficiente ou outra importação da mesma variante em andamento.
+    @llmdoc Omite a linha `MTP:` no resumo quando o modelo base não possui tensores MTP (`resumo['mtp'] == 'none'`).
     """
     from .converters.conversor_qwen4 import NOME_TRAVA, _trava_pasta
     from .converters.escritor import NOME_ESTADO, Escritor
@@ -819,7 +1033,8 @@ def _converter(argumentos: argparse.Namespace, origem: Origem, base: Base, nome:
     falta_motor = bool(pacote.conferir_pacote({**pacote.carregar_molde(motor_id), "visao": None}, cli.PASTA_KERNELS_PADRAO / motor_id))
     print(f"Engine:   {motor_id}" + (f", {release.situacao_do_motor(motor_id)}" if falta_motor else ", installed"))
     print(f"Model id: {nome}\nFolder:   {destino}")
-    print(f"MTP:      {'from the source' if resumo['mtp'] == 'source' else 'from ' + base.modelo['id']}")
+    if resumo["mtp"] != "none":
+        print(f"MTP:      {'from the source' if resumo['mtp'] == 'source' else 'from ' + base.modelo['id']}")
     print(f"Vision:   {'from the source' if resumo['visao'] == 'source' else 'from ' + base.modelo['id']}")
     if resumo["ngram"] == "base":
         print(f"N-gram:   from {base.modelo['id']}, because the source has it with fewer bits or in another layout")

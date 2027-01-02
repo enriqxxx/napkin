@@ -1150,14 +1150,29 @@ def resolver_pasta_dflash2(molde: dict, pasta_pacote: Path,
             return bool(shards) and all((p / sh).is_file() for sh in shards)
         return (p / "model.safetensors").is_file()
 
+    from .cli import pasta_pesos_raiz
+    raiz_padrao = pasta_pesos_raiz()
     if pasta_pesos is None:
-        from .cli import pasta_pesos_raiz
-        base_pesos = pasta_pesos_raiz() / molde["modelo"]
+        raiz_pesos = raiz_padrao
+        base_pesos = raiz_pesos / molde["modelo"]
     else:
         base_pesos = pasta_pesos
+        raiz_pesos = pasta_pesos.parent
     cand_pacote = _caminho_relativo(pasta_pacote, rel)
     cand_pesos = _caminho_relativo(base_pesos, rel)
-    candidatos = (cand_pesos, cand_pacote) if molde.get("variante") else (cand_pacote, cand_pesos)
+    if molde.get("variante"):
+        modelo_base_id = molde.get("modelo_base")
+        if isinstance(modelo_base_id, str) and modelo_base_id:
+            cand_pesos_base = _caminho_relativo(raiz_pesos / modelo_base_id, rel)
+            cand_pesos_raiz = _caminho_relativo(raiz_padrao / modelo_base_id, rel)
+            if cand_pesos_raiz != cand_pesos_base:
+                candidatos: tuple[Path, ...] = (cand_pesos, cand_pacote, cand_pesos_base, cand_pesos_raiz)
+            else:
+                candidatos = (cand_pesos, cand_pacote, cand_pesos_base)
+        else:
+            candidatos = (cand_pesos, cand_pacote)
+    else:
+        candidatos = (cand_pacote, cand_pesos)
     for candidato in candidatos:
         if _pasta_df2_valida(candidato):
             return candidato, True, "ok"

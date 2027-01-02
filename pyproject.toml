@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "napkin-engine"
-version = "3.0.0"
+version = "3.2.0"
 description = "NAPKIN: NPU + APU Persistent Kernel INference for AMD Ryzen AI RDNA 3.5 + XDNA 2 APUs (gfx1150, gfx1151, gfx1152)"
 readme = "README.md"
 license = "Apache-2.0"

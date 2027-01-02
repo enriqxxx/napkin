@@ -130,7 +130,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 
 - [Claude Code](docs/GUIDE.md#claude-code): use `claude-wrapper.ps1` or `claude-wrapper.sh` with the context size of your slot.
 - [Lemonade Server](integrations/lemonade/README.md): register the models with `napkin lemonade install-user-models` on a compatible Lemonade build.
-- [Import a fine-tune, merge or LoRA](docs/GUIDE.md#importing-other-versions-of-the-models) for either Qwen model or Nano. Preview with `napkin import <owner>/<model> --dry-run`.
+- [Import a fine-tune, merge or LoRA](docs/GUIDE.md#importing-other-versions-of-the-models) for any of the four catalog models. Preview with `napkin import <owner>/<model> --dry-run`.
 
 ## Speed
 

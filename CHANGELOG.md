@@ -7,6 +7,10 @@ Versions up to 2.2.0 are described in the [releases page](https://github.com/mav
 - **Evidence and documentation.** Separated [published measurements](BENCHMARKS.md), [supplemental Windows results](benchmarks/results/windows/supplemental-93w/README.md), [historical campaigns](benchmarks/history/HISTORY.md) and [quality evidence](docs/QUALITY.md). Rendering now checks workload coverage and completion before updating official outputs. Clarified the Apache 2.0 engine license and per-model RAM requirements, including 64 GB Strix Halo systems.
 - **Benchmark collection.** Reject empty model selections, incompatible context selections and unexpected prefix reuse. Preserve per-slot cache counts and identify the original Glimmer sample independently of mode order.
 
+## 3.2.0 (2027-01-01)
+
+- **`Muse Glimmer 1.5` (`30B`) support in `napkin import`:** added `napkin/converters/mapa_glimmer.py` and extended `napkin import` to convert `Muse Glimmer 1.5` fine-tunes, merges, and LoRA adapters from GGUF (with optional `mmproj` `ViT-G/14` vision companion), Hugging Face `safetensors` (`BF16`, `F16`, `FractionalQ4G256`, `NVFP4`, `FP8`/`MXFP8`), and `mlx-vlm` (`MLX`) into the exact `FractionalQ4G256` (`gs = 256`) + `ViT-G/14` (`Int4AffineG32` / `Int8SymG32`) layout consumed by the `v3.0.0` `engine-muse-glimmer-1.5-v1` native binary without engine recompilation, sharing or provisioning the official `DFlash2` (`T = 16`) drafter automatically.
+
 ## 3.0.0 (2027-01-01)
 
 Unified Host Memory Mode (`2 GB <= UMA <= 4 GB`, target **`2 GB`** + **`90%`** WDDM / Linux `GTT` shared pool across all four models,

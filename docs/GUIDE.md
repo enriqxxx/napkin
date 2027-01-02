@@ -127,7 +127,7 @@ The environment variable `NAPKIN_WEIGHTS_DIR` comes before this setting.
 
 ## Importing other versions of the models
 
-`napkin import` takes another version of Qwen3.8-Flash-Next, Qwen4-35B-A3B or Mistral 5 Nano, such as a fine-tune, a merge or a LoRA, and converts it to the exact
+`napkin import` takes another version of Qwen3.8-Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano or Muse Glimmer 1.5, such as a fine-tune, a merge or a LoRA, and converts it to the exact
 format of the engine. The variant runs on the engine of its base model, with the same speed features.
 
 ```powershell
@@ -157,11 +157,11 @@ The source can be:
 | EXL3, PyTorch `.bin`, GPTQ, bitsandbytes, LoRA in GGUF, DoRA | Refused, with the reason |
 
 A variant takes the same disk space and the same GPU memory as its base model, whatever the size of the source. The number of layers, the
-hidden size and the number of experts must be the ones of the base model, so a pruned model does not work. Neither does a changed vocabulary.
+hidden size and, on MoE models, the number of experts (or the dense FFN size on Muse Glimmer 1.5) must be the ones of the base model, so a pruned model does not work. Neither does a changed vocabulary.
 Settings such as the RoPE base or the number of active experts are fixed in the engine: the import warns when the source has other ones.
-In MLX, Mistral 5 Nano is read with the tensor names of `mlx-vlm`, which `mlx-community` uses.
+In MLX, Mistral 5 Nano and Muse Glimmer 1.5 are read with the tensor names of `mlx-vlm`, which `mlx-community` uses.
 
-The plan says where three parts come from. The MTP weights, the vision tower and the n-gram table come from the source when it has them in good
+The plan says where shared parts come from. The MTP weights (or the DFlash2 drafter on Muse Glimmer 1.5), the vision tower and the n-gram table come from the source when it has them in good
 condition, and from the base model when it does not. The chat template is always the one of the base model, because the server knows it.
 
 An interrupted import continues when you run the same command again. The result is the folder `<weights folder>\<variant id>`, and the variant

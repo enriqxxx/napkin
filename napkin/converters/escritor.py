@@ -32,6 +32,17 @@ from .quantizacao_mx import (FP8_E4M3_MAXIMO, bf16_para_f32, bf16_tem_nao_finito
                              escala_fp8_por_tensor_u16, f32_para_bf16_u16, quantizar_mxfp4_f32)
 from .tensores import Bruto, como_f32, decodificar
 
+FORMATO_FQ4_G256 = "FQ4_G256"
+"""Tripla `FractionalQ4G256` (`gs = 256`: `.weight_packed` U8 + `.weight_scale` F16 + `.weight_offset` F16) do Muse Glimmer 1.5."""
+FORMATO_INT4_MIN_G32 = "INT4_MIN_G32"
+"""Tripla `Int4AffineG32` (`gs = 32`: `.weight_packed` U8 + `.weight_scale` F16 + `.weight_min` F16) da torre `ViT-G/14`."""
+FORMATO_INT8_G32 = "INT8_G32"
+"""Par `Int8SymG32` (`gs = 32`: `.weight` I8 + `.weight_scale` F16) da torre `ViT-G/14`."""
+BLOCO_LINHAS_FQ4 = 512
+"""Máximo de linhas quantizadas por fatia em `FractionalQ4G256`, mantendo temporários NumPy abaixo de 64 MiB."""
+CLIP_RATIOS_FQ4_G256 = (1.0, 0.94, 0.88, 0.82, 0.76, 0.70)
+"""Razões de ceifamento avaliadas por MSE em `FractionalQ4G256` (`1.0` primeiro preserva 100% dos códigos QAT)."""
+
 ELEMENTOS_JANELA = 32 * 1024**2
 """Elementos de um pedaço decodificado de uma vez (128 MiB em `float32`)."""
 BYTES_JANELA = 64 * 1024**2
@@ -53,21 +64,29 @@ class Alvo:
     arquivo: str
     inicio: int
     escala: "Alvo | None" = None
+    formato_bloco: str | None = None
+    deslocamento: "Alvo | None" = None
 
     @property
     def linhas(self) -> int:
-        """Linhas da matriz. @return int Produto das dimensões menos a última."""
+        """Linhas da matriz. @return int Produto das dimensões menos a última. @llmdoc Vale `1` para vetores 1D."""
         return math.prod(self.forma[:-1])
 
     @property
     def colunas(self) -> int:
-        """Pesos por linha. @return int Última dimensão, ou o dobro dela no MXFP4, que guarda dois por byte."""
+        """Pesos por linha.
+
+        @return int Última dimensão multiplicada pelos pesos por byte (`2` em 4-bit, `1` em `INT8_G32` e demais).
+        @llmdoc Em `FQ4_G256`, `INT4_MIN_G32` e `MXFP4`, `forma[-1] == K // 2` e `colunas == K`.
+        """
+        if self.formato_bloco == FORMATO_INT8_G32:
+            return self.forma[-1]
         return self.forma[-1] * (2 if self.escala is not None else 1)
 
     @property
     def bytes_linha(self) -> int:
-        """Bytes de uma linha gravada. @return int Conforme o tipo."""
-        return self.forma[-1] * {"BF16": 2, "F32": 4, "I64": 8}.get(self.dtype, 1)
+        """Bytes de uma linha gravada. @return int Conforme o tipo. @llmdoc Inclui `2` B/elemento para `BF16` e `F16`."""
+        return self.forma[-1] * {"BF16": 2, "F16": 2, "F32": 4, "I64": 8}.get(self.dtype, 1)
 
 
 @dataclass(frozen=True)
@@ -104,11 +123,30 @@ def montar_leiaute(cabecalhos: dict[str, bytes], tensores: dict[str, list[tuple[
     @param cabecalhos Cabeçalho completo de cada arquivo.
     @param tensores `(nome, dtype, forma, início absoluto)` dos tensores de cada arquivo.
     @param tamanhos Bytes de cada arquivo.
-    @return Leiaute O tensor `U8` com um par `<nome>_scale` é MXFP4 e leva a escala consigo.
+    @return Leiaute Leiaute com `MXFP4`, `FractionalQ4G256`, `Int4AffineG32` e `Int8SymG32` ligados aos seus tensores auxiliares.
+    @llmdoc Liga pares `<nome>_scale` (`MXFP4` em `U8` ou `Int8SymG32` em `I8` + `F16`) e triplas `<pfx>.weight_packed`
+            acompanhadas de `<pfx>.weight_scale` e `<pfx>.weight_offset` (`FQ4_G256`) ou `<pfx>.weight_min` (`INT4_MIN_G32`).
     """
     planos = {n: Alvo(n, d, f, arquivo, i) for arquivo, lista in tensores.items() for n, d, f, i in lista}
-    alvos = {n: Alvo(a.nome, a.dtype, a.forma, a.arquivo, a.inicio, planos[n + "_scale"])
-             if a.dtype == "U8" and n + "_scale" in planos else a for n, a in planos.items()}
+    alvos: dict[str, Alvo] = {}
+    for n, a in planos.items():
+        if a.dtype == "U8" and n + "_scale" in planos:
+            alvos[n] = Alvo(a.nome, a.dtype, a.forma, a.arquivo, a.inicio, planos[n + "_scale"])
+        elif a.dtype == "U8" and n.endswith(".weight_packed"):
+            pfx = n.removesuffix("_packed")
+            esc = planos.get(pfx + "_scale")
+            off = planos.get(pfx + "_offset")
+            mn = planos.get(pfx + "_min")
+            if esc is not None and off is not None and esc.dtype == "F16" and off.dtype == "F16":
+                alvos[n] = Alvo(a.nome, a.dtype, a.forma, a.arquivo, a.inicio, esc, FORMATO_FQ4_G256, off)
+            elif esc is not None and mn is not None and esc.dtype == "F16" and mn.dtype == "F16":
+                alvos[n] = Alvo(a.nome, a.dtype, a.forma, a.arquivo, a.inicio, esc, FORMATO_INT4_MIN_G32, mn)
+            else:
+                alvos[n] = a
+        elif a.dtype == "I8" and n.endswith(".weight") and n + "_scale" in planos and planos[n + "_scale"].dtype == "F16":
+            alvos[n] = Alvo(a.nome, a.dtype, a.forma, a.arquivo, a.inicio, planos[n + "_scale"], FORMATO_INT8_G32)
+        else:
+            alvos[n] = a
     return Leiaute(cabecalhos, tamanhos, alvos)
 
 
@@ -153,6 +191,8 @@ def conferir_cobertura(leiaute: Leiaute, trechos: list[Trecho], calculados: set[
         por_alvo.setdefault(t.alvo, []).append((t.alvo_linha, t.linhas))
         if alvo.escala is not None and not copia:
             por_alvo.setdefault(alvo.escala.nome, []).append((t.alvo_linha, t.linhas))
+        if alvo.deslocamento is not None and not copia:
+            por_alvo.setdefault(alvo.deslocamento.nome, []).append((t.alvo_linha, t.linhas))
     for nome, alvo in leiaute.alvos.items():
         if nome in calculados:
             continue
@@ -218,6 +258,183 @@ def _desempacotar_mxfp4(dados: bytes, linhas: int, colunas: int) -> tuple[np.nda
     return (codigos[..., 0::2] | (codigos[..., 1::2] << 4)).reshape(linhas, colunas // 2), blocos[..., 0].copy()
 
 
+def _fp16_tem_nao_finito(bits_u16: np.ndarray) -> bool:
+    """Verifica se um array de padrões de bits `FP16` (`uint16`) contém `NaN` ou `±Inf`.
+
+    @param bits_u16 Array `np.uint16` com palavras IEEE-754 binary16.
+    @return bool Verdadeiro quando algum elemento tem expoente `0x1F` (`(bits & 0x7C00) == 0x7C00`).
+    @llmdoc Reproduz exatamente a guarda `(h & 0x7C00u) == 0x7C00u` de `carregador_pesos_glimmer15.h`.
+    """
+    return bool(np.any((bits_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)))
+
+
+def quantizar_fq4_g256_f32(valores: np.ndarray, nome: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Quantiza uma fatia 2D `float32 [linhas, K]` em `FractionalQ4G256` (`gs = 256`, `(q + offset) * scale`).
+
+    @param valores Matriz `np.float32 [linhas, K]` com `K % 256 == 0`.
+    @param nome Nome do tensor de origem para diagnóstico em caso de erro.
+    @return tuple[np.ndarray, np.ndarray, np.ndarray] `(packed_u8 [linhas, K/2], scale_f16 [linhas, K/256], offset_f16 [linhas, K/256])`.
+    @throws ValueError Se `valores` contiver `NaN`/`Inf`, geometria incompatível com `gs = 256` ou `FP16` não finito.
+    @llmdoc Segue a convenção exata de `carregador_pesos_glimmer15.h` e `gemm_denso_g15.h`: `q ∈ [0..15]` sem sinal,
+            `low4` na coluna par (`2*b`), `high4` na coluna ímpar (`2*b + 1`), reconstrução `(float(q) + offset) * scale`.
+            Testa tanto divisores inteiros `15..1` sobre a amplitude `[min, max]` (recuperando o passo exato `scale` com
+            erro de reconstrução zero mesmo em grupos QAT que usam um subconjunto de códigos `< 15`) quanto as razões de
+            ceifamento `CLIP_RATIOS_FQ4_G256` por menor MSE em pesos contínuos.
+    """
+    if valores.ndim != 2 or valores.shape[1] == 0 or valores.shape[1] % 256 != 0:
+        raise ValueError(f"{nome}: FractionalQ4G256 requires 2D matrix with columns divisible by 256, got {valores.shape}")
+    linhas, k = valores.shape
+    ng = k // 256
+    empacotado = np.empty((linhas, k // 2), dtype=np.uint8)
+    escalas_out = np.empty((linhas, ng), dtype=np.float16)
+    offsets_out = np.empty((linhas, ng), dtype=np.float16)
+
+    for ini in range(0, linhas, BLOCO_LINHAS_FQ4):
+        fim = min(linhas, ini + BLOCO_LINHAS_FQ4)
+        fatia = valores[ini:fim]
+        if not np.isfinite(fatia).all():
+            raise ValueError(f"{nome} has a value that is not finite")
+        m = fim - ini
+        grupos = fatia.reshape(m, ng, 256)
+        low0 = grupos.min(axis=-1)
+        high0 = grupos.max(axis=-1)
+        meio = np.float32(0.5) * (low0 + high0)
+        meia_amp = np.float32(0.5) * (high0 - low0)
+
+        melhor_mse = np.full((m, ng), np.inf, dtype=np.float32)
+        melhor_q = np.zeros((m, ng, 256), dtype=np.uint8)
+        melhor_sc = np.zeros((m, ng), dtype=np.float16)
+        melhor_of = np.zeros((m, ng), dtype=np.float16)
+
+        def _avaliar(low_c: np.ndarray, high_c: np.ndarray, denom: float) -> None:
+            nonlocal melhor_mse, melhor_sc, melhor_of, melhor_q
+            span = np.where(high_c - low_c > np.float32(0.0), high_c - low_c, np.abs(high_c))
+            piso = np.maximum(np.float32(2.0**-24), np.maximum(np.abs(low_c), np.abs(high_c)) / np.float32(65000.0))
+            with np.errstate(over="ignore"):
+                sc_f16 = np.maximum(span / np.float32(denom), piso).astype(np.float16)
+            sc_f32 = sc_f16.astype(np.float32)
+            sc_pos = np.isfinite(sc_f16) & (sc_f32 > np.float32(0.0))
+            if not np.any(sc_pos):
+                return
+            sc_seguro = np.where(sc_pos, sc_f32, np.float32(1.0))
+            max_shift = np.float32(max(0.0, 15.0 - denom))
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                razao_low = low_c / sc_seguro
+                k_shift = np.clip(np.rint(razao_low), np.float32(0.0), max_shift) if max_shift > 0.0 else np.float32(0.0)
+                of_f16 = (razao_low - k_shift).astype(np.float16)
+            finitos = sc_pos & np.isfinite(of_f16)
+            if not np.any(finitos):
+                return
+            of_f32 = np.where(finitos, of_f16.astype(np.float32), np.float32(0.0))
+            qf = np.clip(np.rint(grupos / sc_seguro[..., None] - of_f32[..., None]), 0.0, 15.0)
+            deq = (qf + of_f32[..., None]) * sc_seguro[..., None]
+            mse = np.mean((grupos - deq) ** 2, axis=-1)
+            ganhou = finitos & (mse < melhor_mse)
+            if np.any(ganhou):
+                melhor_mse = np.where(ganhou, mse, melhor_mse)
+                melhor_sc = np.where(ganhou, sc_f16, melhor_sc)
+                melhor_of = np.where(ganhou, of_f16, melhor_of)
+                melhor_q = np.where(ganhou[..., None], qf.astype(np.uint8), melhor_q)
+
+        for k_span in range(15, 0, -1):
+            _avaliar(low0, high0, float(k_span))
+            if not np.any(melhor_mse > np.float32(0.0)):
+                break
+
+        if np.any(melhor_mse > np.float32(0.0)):
+            for r in CLIP_RATIOS_FQ4_G256:
+                if r >= 1.0:
+                    continue
+                rf = np.float32(r)
+                _avaliar(meio - rf * meia_amp, meio + rf * meia_amp, 15.0)
+
+        if _fp16_tem_nao_finito(melhor_sc.view(np.uint16)) or _fp16_tem_nao_finito(melhor_of.view(np.uint16)):
+            raise ValueError(f"{nome} has weights too large for FP16 FractionalQ4G256 scale/offset")
+        q_lin = melhor_q.reshape(m, k)
+        empacotado[ini:fim] = q_lin[:, 0::2] | (q_lin[:, 1::2] << np.uint8(4))
+        escalas_out[ini:fim] = melhor_sc
+        offsets_out[ini:fim] = melhor_of
+
+    return empacotado, escalas_out, offsets_out
+
+
+def quantizar_int4_afim_g32_f32(valores: np.ndarray, nome: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Quantiza uma fatia 2D `float32 [linhas, K]` em `Int4AffineG32` (`gs = 32`, `q * scale + min`) da torre `ViT-G/14`.
+
+    @param valores Matriz `np.float32 [linhas, K]` com `K % 32 == 0`.
+    @param nome Nome do tensor de origem para diagnóstico.
+    @return tuple[np.ndarray, np.ndarray, np.ndarray] `(packed_u8 [linhas, K/2], scale_f16 [linhas, K/32], min_f16 [linhas, K/32])`.
+    @throws ValueError Se houver valor não finito ou estouro de `FP16`.
+    @llmdoc Reproduz o contrato `FormatoPesoViTG15::Int4AffineG32` de `visao_vitg14_g15.h` (`low4` na coluna par).
+    """
+    if valores.ndim != 2 or valores.shape[1] == 0 or valores.shape[1] % 32 != 0:
+        raise ValueError(f"{nome}: Int4AffineG32 requires 2D matrix with columns divisible by 32, got {valores.shape}")
+    linhas, k = valores.shape
+    ng = k // 32
+    empacotado = np.empty((linhas, k // 2), dtype=np.uint8)
+    escalas_out = np.empty((linhas, ng), dtype=np.float16)
+    mins_out = np.empty((linhas, ng), dtype=np.float16)
+
+    for ini in range(0, linhas, BLOCO_LINHAS_FQ4):
+        fim = min(linhas, ini + BLOCO_LINHAS_FQ4)
+        fatia = valores[ini:fim]
+        if not np.isfinite(fatia).all():
+            raise ValueError(f"{nome} has a value that is not finite")
+        m = fim - ini
+        grupos = fatia.reshape(m, ng, 32)
+        with np.errstate(over="ignore"):
+            mn_f16 = grupos.min(axis=-1).astype(np.float16)
+            mn_f32 = mn_f16.astype(np.float32)
+            sc_f16 = np.maximum((grupos.max(axis=-1) - mn_f32) / np.float32(15.0), np.float32(0.0)).astype(np.float16)
+        if _fp16_tem_nao_finito(sc_f16.view(np.uint16)) or _fp16_tem_nao_finito(mn_f16.view(np.uint16)):
+            raise ValueError(f"{nome} has weights too large for FP16 Int4AffineG32 scale/min")
+        sc_f32 = sc_f16.astype(np.float32)
+        denom = np.where(sc_f32 > np.float32(0.0), sc_f32, np.float32(1.0))
+        qf = np.where(sc_f32[..., None] > np.float32(0.0), np.rint((grupos - mn_f32[..., None]) / denom[..., None]), 0.0)
+        q_lin = np.clip(qf, 0.0, 15.0).astype(np.uint8).reshape(m, k)
+        empacotado[ini:fim] = q_lin[:, 0::2] | (q_lin[:, 1::2] << np.uint8(4))
+        escalas_out[ini:fim] = sc_f16
+        mins_out[ini:fim] = mn_f16
+
+    return empacotado, escalas_out, mins_out
+
+
+def quantizar_int8_sim_g32_f32(valores: np.ndarray, nome: str) -> tuple[np.ndarray, np.ndarray]:
+    """Quantiza uma fatia 2D `float32 [linhas, K]` em `Int8SymG32` (`gs = 32`, `int8 * scale`) da torre `ViT-G/14`.
+
+    @param valores Matriz `np.float32 [linhas, K]` com `K % 32 == 0`.
+    @param nome Nome do tensor de origem para diagnóstico.
+    @return tuple[np.ndarray, np.ndarray] `(peso_i8 [linhas, K], scale_f16 [linhas, K/32])`.
+    @throws ValueError Se houver valor não finito ou estouro de `FP16`.
+    @llmdoc Reproduz o contrato `FormatoPesoViTG15::Int8SymG32` de `visao_vitg14_g15.h` (`[-127, 127]`, `gs = 32`).
+    """
+    if valores.ndim != 2 or valores.shape[1] == 0 or valores.shape[1] % 32 != 0:
+        raise ValueError(f"{nome}: Int8SymG32 requires 2D matrix with columns divisible by 32, got {valores.shape}")
+    linhas, k = valores.shape
+    ng = k // 32
+    pesos_out = np.empty((linhas, k), dtype=np.int8)
+    escalas_out = np.empty((linhas, ng), dtype=np.float16)
+
+    for ini in range(0, linhas, BLOCO_LINHAS_FQ4):
+        fim = min(linhas, ini + BLOCO_LINHAS_FQ4)
+        fatia = valores[ini:fim]
+        if not np.isfinite(fatia).all():
+            raise ValueError(f"{nome} has a value that is not finite")
+        m = fim - ini
+        grupos = fatia.reshape(m, ng, 32)
+        with np.errstate(over="ignore"):
+            sc_f16 = (np.abs(grupos).max(axis=-1) / np.float32(127.0)).astype(np.float16)
+        if _fp16_tem_nao_finito(sc_f16.view(np.uint16)):
+            raise ValueError(f"{nome} has weights too large for FP16 Int8SymG32 scale")
+        sc_f32 = sc_f16.astype(np.float32)
+        denom = np.where(sc_f32 > np.float32(0.0), sc_f32, np.float32(1.0))
+        qf = np.where(sc_f32[..., None] > np.float32(0.0), np.rint(grupos / denom[..., None]), 0.0)
+        pesos_out[ini:fim] = np.clip(qf, -127.0, 127.0).astype(np.int8).reshape(m, k)
+        escalas_out[ini:fim] = sc_f16
+
+    return pesos_out, escalas_out
+
+
 class Escritor:
     """Executa um plano numa pasta, com retomada."""
 
@@ -242,7 +459,8 @@ class Escritor:
         resumo = hashlib.sha256(identidade.encode())
         for janela in self.janelas:
             resumo.update(repr([(b.fonte.rotulo, b.arquivo, b.fonte.arquivos[b.arquivo].conteudo, b.inicio, b.tipo, a, z, [
-                (t.linha, t.linhas, t.alvo, t.alvo_linha) for t in self._por_bruto[id(b)]]) for b, a, z in janela]).encode())
+                (t.linha, t.linhas, t.alvo, t.alvo_linha, self.leiaute.alvos[t.alvo].forma,
+                 self.leiaute.alvos[t.alvo].formato_bloco) for t in self._por_bruto[id(b)]]) for b, a, z in janela]).encode())
         self.assinatura = resumo.hexdigest()
         self._caminho_estado = pasta / NOME_ESTADO
         self._escala_inicial = escala_ngram
@@ -361,6 +579,8 @@ class Escritor:
         @param janela Janela. @param lut Tabela BF16 -> FP8 da escala atual.
         @return float Maior módulo da tabela n-gram visto, ou 0.
         @throws ValueError Peso não finito, ou escala fora do que o motor aceita.
+        @llmdoc Despacha cópia direta (`BF16`/`F16`/`U8`/`I8`), `MXFP4`,
+                `FractionalQ4G256`, `Int4AffineG32`, `Int8SymG32` e `FP8` n-gram.
         """
         inicio, tamanho = self._faixa(janela)
         dados = memoryview(janela[0][0].fonte.ler(janela[0][0].arquivo, inicio, tamanho))
@@ -381,6 +601,8 @@ class Escritor:
                 if simples and bruto.tipo == alvo.dtype:
                     if alvo.dtype == "BF16" and bf16_tem_nao_finito(np.frombuffer(cru, np.uint16)):
                         raise ValueError(f"{bruto.nome} has a value that is not finite")
+                    if alvo.dtype == "F16" and _fp16_tem_nao_finito(np.frombuffer(cru, "<u2")):
+                        raise ValueError(f"{bruto.nome} has a value that is not finite")
                     if alvo.dtype == "U8" and alvo.nome.endswith("_scale") and max(cru) > E8M0_MAXIMO_KERNEL:
                         raise ValueError(f"{bruto.nome} has scales the engine does not accept")
                     self._gravar(alvo.arquivo, posicao, cru)
@@ -396,7 +618,15 @@ class Escritor:
                 if t.ajuste is not None:
                     parte = t.ajuste(como_f32(parte))
                 if alvo.escala is not None:
-                    self._gravar_mxfp4(alvo, linha, *quantizar_mxfp4_f32(np.ascontiguousarray(como_f32(parte))), bruto.nome)
+                    parte_f32 = np.ascontiguousarray(como_f32(parte))
+                    if alvo.formato_bloco == FORMATO_FQ4_G256:
+                        self._gravar_grupo_quantizado(alvo, linha, *quantizar_fq4_g256_f32(parte_f32, bruto.nome))
+                    elif alvo.formato_bloco == FORMATO_INT4_MIN_G32:
+                        self._gravar_grupo_quantizado(alvo, linha, *quantizar_int4_afim_g32_f32(parte_f32, bruto.nome))
+                    elif alvo.formato_bloco == FORMATO_INT8_G32:
+                        self._gravar_grupo_quantizado(alvo, linha, *quantizar_int8_sim_g32_f32(parte_f32, bruto.nome))
+                    else:
+                        self._gravar_mxfp4(alvo, linha, *quantizar_mxfp4_f32(parte_f32), bruto.nome)
                     continue
                 bits = np.ascontiguousarray(parte if parte.dtype == np.uint16 else f32_para_bf16_u16(parte))
                 if bf16_tem_nao_finito(bits):
@@ -410,6 +640,33 @@ class Escritor:
                 else:
                     raise ValueError(f"{bruto.nome} ({bruto.tipo}) cannot become {alvo.nome} ({alvo.dtype})")
         return amax
+
+    def _gravar_grupo_quantizado(
+        self,
+        alvo: Alvo,
+        linha: int,
+        peso: np.ndarray,
+        escala: np.ndarray,
+        deslocamento: np.ndarray | None = None,
+    ) -> None:
+        """Grava uma fatia de linhas de um grupo quantizado (`FractionalQ4G256`, `Int4AffineG32` ou `Int8SymG32`).
+
+        @param alvo Tensor principal (`weight_packed` ou `weight`) com `alvo.escala` (e `alvo.deslocamento` opcional).
+        @param linha Primeira linha no tensor de destino.
+        @param peso Matriz contígua dos códigos empacotados (`uint8` ou `int8`).
+        @param escala Matriz `float16` de escalas por grupo.
+        @param deslocamento Matriz `float16` opcional de offsets fracionários ou mínimos afins.
+        @return None
+        @llmdoc Grava cada tensor nos seus offsets exatos dentro do shard de saída correspondente.
+        """
+        self._gravar(alvo.arquivo, alvo.inicio + linha * alvo.bytes_linha, np.ascontiguousarray(peso))
+        self._gravar(alvo.escala.arquivo, alvo.escala.inicio + linha * alvo.escala.bytes_linha, np.ascontiguousarray(escala))
+        if deslocamento is not None and alvo.deslocamento is not None:
+            self._gravar(
+                alvo.deslocamento.arquivo,
+                alvo.deslocamento.inicio + linha * alvo.deslocamento.bytes_linha,
+                np.ascontiguousarray(deslocamento),
+            )
 
     def _gravar_mxfp4(self, alvo: Alvo, linha: int, peso: np.ndarray, escala: np.ndarray, nome: str) -> None:
         """Grava linhas MXFP4 e a escala delas.
@@ -560,7 +817,11 @@ class Escritor:
                 for t in self._por_bruto[id(bruto)]:
                     alvo, linhas = self.leiaute.alvos[t.alvo], max(0, min(z, t.linha + t.linhas) - max(a, t.linha))
                     junto = alvo.escala is not None and bruto.tipo != alvo.dtype
-                    gravados += linhas * (alvo.bytes_linha + (alvo.escala.bytes_linha if junto else 0))
+                    gravados += linhas * (
+                        alvo.bytes_linha
+                        + (alvo.escala.bytes_linha if junto else 0)
+                        + (alvo.deslocamento.bytes_linha if junto and alvo.deslocamento is not None else 0)
+                    )
         return self.leiaute.total - gravados
 
     @property

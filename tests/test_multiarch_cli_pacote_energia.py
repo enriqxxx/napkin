@@ -3198,7 +3198,7 @@ class TestSuiteBenchmarkUnificadaEPotenciaMaxima(unittest.TestCase):
         spec_rb.loader.exec_module(rb)
         args_padrao = rb.criar_parser_cli().parse_args([])
         self.assertIsNone(args_padrao.version)
-        self.assertEqual(rb.ler_versao_padrao_napkin(), "v3.0.0")
+        self.assertEqual(rb.ler_versao_padrao_napkin(), "v3.2.0")
         self.assertEqual(args_padrao.modes, "fast,normal")
         with tempfile.TemporaryDirectory() as tmp_sem_toml:
             with self.assertRaises(SystemExit):
