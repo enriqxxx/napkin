@@ -2178,7 +2178,7 @@ class CoordenadorMultimodelo:
         @throws ModelLoadError 503 se a memória do residente não puder ser lida no Windows.
         @llmdoc No Windows é medido: o quanto o residente cresceu desde que terminou de carregar os pesos. Com a memória
                 unificada, a GPU, os buffers da NPU e o resto da sessão saem da mesma RAM e contam nele. Nas sessões medidas em
-                `benchmarks/results_v3.0.0_win_93w.json`, isso dá de 0,1 a 0,6 GiB menos do que a RAM livre caiu. No Linux, a
+                `benchmarks/results/windows/results_v3.0.0_win_93w.json`, isso dá de 0,1 a 0,6 GiB menos do que a RAM livre caiu. No Linux, a
                 memória da GPU não aparece no processo, e vale a estimativa do plano.
         """
         if not modulo_plataforma.eh_windows():

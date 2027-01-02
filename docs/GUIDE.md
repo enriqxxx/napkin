@@ -18,11 +18,28 @@ instead of `.\napkin`.
 
 ## Requirements
 
-`napkin doctor` checks every item of this table and says what to fix. It works before you install anything.
+NAPKIN is [open source under Apache 2.0](../LICENSE). The [native code](../kernels/) can be [built locally](BUILDING.md); prebuilt engine packages are a convenience, not a separate edition. Model checkpoints and third-party software have their own license terms.
+
+### Which models fit my APU?
+
+**A 64 GB Strix Halo (`gfx1151`) supports Qwen4 and Glimmer individually.** 128 GB is not a platform requirement. The same per-model limits apply on Windows and native Linux.
+
+| Model | GPU target | Installed RAM minimum | Required allocatable GPU pool | Model download |
+|---|---|---:|---:|---:|
+| Qwen4-35B-A3B | `gfx1150`, `gfx1151`, `gfx1152` | 48 GB | 28 GB | 42 GB |
+| Muse Glimmer 1.5 | `gfx1150`, `gfx1151`, `gfx1152` | 48 GB | 28 GB | 18 GB |
+| Mistral 5 Nano | `gfx1151` | 128 GB | 80 GB | 65 GB |
+| Qwen3.8-Flash-Next | `gfx1151` | 128 GB | 96 GB | 123 GB |
+
+The [catalog](../models/catalog.json) checks installed RAM and the allocatable pool separately. **Do not add the two columns**: the integrated GPU shares system memory. The 2 GB UMA reservation is a firmware setting, not the size of this pool. Downloads consume disk space. Available RAM after other applications, KV cache, session buffers and NPU allocations determines whether a particular profile or combination fits. Start with one model and automatic slots on a 48 or 64 GB machine. The 128 GB benchmark configuration is not a minimum for the engine.
+
+### Windows checklist
+
+Run `napkin doctor` for hardware and setup diagnostics before loading weights.
 
 | Component | Windows 11 |
 | :--- | :--- |
-| **Processor** | **128 GB models (`all 4`):** AMD Ryzen AI Max+ 395 / 390 / 385 (`gfx1151` GPU + XDNA 2 NPU, 128 GB RAM).<br>**48–64 GB models (`qwen4-35b-a3b`, `muse-glimmer-1.5`):** AMD Ryzen AI 9 / 7 / 5 Strix Point (`gfx1150`, Radeon 890M/880M) or Krackan Point (`gfx1152`, Radeon 860M/840M) + XDNA 2 NPU with 48 GB or 64 GB RAM |
+| **Processor** | AMD Ryzen AI with RDNA 3.5: Strix Halo (`gfx1151`, e.g. Max+ 395), Strix Point (`gfx1150`, Radeon 890M/880M) or Krackan Point (`gfx1152`, Radeon 860M/840M). See [model eligibility](#which-models-fit-my-apu) above. |
 | **Windows** | Windows 11, build 22000 or later |
 | **Unified memory mode & HAGS** | **Required (`napkin resident` / `serve` / `doctor` gate, `2 GB <= UMA <= 4 GB` + `HwSchMode = 1`):** **`installer\install.ps1`** (or **`installer\install.ps1 -ConfigureMemoryOnly`**) configures **both** `installer\windows-unified-memory.reg` (`90%` WDDM commit limit, `8 GiB` CPU reserve, and **`HwSchMode = 1`** under `GraphicsDrivers` disabling Windows **Hardware-Accelerated GPU Scheduling / HAGS** for concurrent RDNA 3.5 GPU + XDNA 2 NPU submission stability) **and** switches AMD **Variable Graphics Memory / UMA Carveout** to **`2 GB`** automatically from Windows via `atiadlxx.dll` (`ADL2_Adapter_GPUUMACarveoutX2_Set`) before a single Windows reboot (manual BIOS `UMA Frame Buffer Size = 2 GB` is only needed as a fallback if firmware lacks VGM). `< 2 GB` (`512 MB` / `1 GB`) is rejected because RDNA 3.5 allocates `4 MiB` of non-evictable GPUVM page tables per mapped GiB in dedicated `Segment 0`; `2 GB` fits `> 300 GiB` of multi-process mappings while exposing `~115 GB` on `128 GB`, `~58 GB` on `64 GB`, and `~43 GB` on `48 GB` and reserving only `~1.6%` of RAM for static UMA (`~105–108 GiB` of host RAM free on `128 GB` Windows 11 when idle) |
 | **Page file** | 64 GB or more recommended on 128 GB systems |
@@ -51,7 +68,7 @@ In a container, the host must expose this device as well as the GPU (otherwise p
 | **ROCm & Unified GTT** | 10.3: `amdrocm-core-sdk10.3` (`gfx1150` / `gfx1151` / `gfx1152`) in `/opt/rocm`, from the AMD [release-candidate repository](https://rc.repo.amd.com/rocm/core/packages/), or the wheels of `./installer/install.sh --install-rocm-wheel`. **Unified Host Memory Mode is required:** set BIOS `UMA Frame Buffer Size` to `2 GB` (`2 GB <= UMA <= 4 GB`) and run `./installer/install.sh --configure-unified-memory` (without leading `sudo` — the script invokes `sudo` internally only for `90%` `amdgpu.gttsize` + `ttm.pages_limit`, `RLIMIT_MEMLOCK=unlimited`, and `/etc/udev/rules.d/99-napkin-fclk.rules` `render`-group FCLK permissions, keeping `.venv` owned by your user) followed by 1 reboot. Do not use 10.2 on WSL2: it hangs with several kernels queued ([TheRock#10097](https://github.com/ROCm/TheRock/issues/10097)) |
 | **System libraries** | glibc 2.38 and the libstdc++ of GCC 13.2, or later (Ubuntu 24.04 has both). On an older system, [compile the engine](BUILDING.md) |
 | **Kernel** | 7.0 or later on native Linux: older ones do not load the current NPU firmware |
-| **NPU firmware** | `1.1.2.64` or later (`1.1.2.65` recommended), on native Linux (`17f0_10`/`17f0_11`/`17f0_20`; [how to install it](#npu-firmware-on-linux)) |
+| **NPU firmware** | Minimum tested version on native Linux: `1.1.2.64` (`17f0_10`/`17f0_11`/`17f0_20`). See [compatibility check](#npu-firmware-on-linux). |
 | **Python** | 3.12 or later |
 
 `napkin pull` installs the engine of the system it runs on. When the published engine cannot run on your machine, it says why, installs
@@ -64,27 +81,9 @@ For file access and development on WSL2 (not a substitute for NPU access):
 
 ### NPU firmware on Linux
 
-The `linux-firmware` package of Ubuntu 24.04 only has version `1.0.0.166`. With it the engine starts, but the first NPU batch fails and the
-request returns HTTP 500. Check the version that is loaded:
+`./napkin.sh doctor` reads the version reported by the `amdxdna` driver and compares it with the minimum tested version, `1.1.2.64`. If the version is older or cannot be determined, consult your hardware manufacturer or Linux distribution for compatibility information.
 
-```bash
-cat /sys/class/accel/accel0/device/fw_version
-```
-
-If it is older than `1.1.2.64`, install the current one (`1.1.2.65` recommended) from the official
-[linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/main/amdnpu/17f0_11) repository, with the engine stopped:
-
-```bash
-d=/lib/firmware/updates/amdnpu/17f0_11
-sudo mkdir -p $d
-sudo curl -fL -o $d/npu.sbin.1.1.2.65 https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/amdnpu/17f0_11/npu.sbin.1.1.2.65
-echo "3e3c996ef1e562e96ee4c4d90faa9faf1132c72da3af1bcf35d592cc34903fed  $d/npu.sbin.1.1.2.65" | sha256sum -c
-sudo ln -sfn npu.sbin.1.1.2.65 $d/npu_7.sbin
-sudo modprobe -r amdxdna && sudo modprobe amdxdna
-```
-
-Then check the version again. The driver loads this file at every boot; nothing is written to the chip. Keep the name `npu_7.sbin`: kernels
-before 7.0 only look for `npu.sbin` and cannot use this firmware. `./napkin.sh doctor` warns when the version is too old.
+NAPKIN does not download, install or update NPU firmware. The engine packages contain inference kernels, not device firmware.
 
 ## Which ROCm NAPKIN uses
 
@@ -198,7 +197,7 @@ Or in two steps, without questions:
   - **Windows 11:** if SMBIOS reports `AGESA StrixHaloPI-FP11 <= 1.0.0.2` (before `1.0.0.2b`, `PMFW < 10.100.8.0`, e.g. GEEKOM A9 Mega
     BIOS `0.13`), NAPKIN displays a prominent warning banner and automatically starts in `--no-npu` mode so concurrent GPU + NPU traffic
     cannot hard-reset the PC. (If the AGESA version cannot be read from SMBIOS, NAPKIN prints a warning and starts with the NPU enabled.)
-    Update your BIOS to `PMFW >= 10.100.8.0` (`AGESA >= 1.0.0.2b`) to re-enable the NPU automatically, or pass `--force-npu` to override.
+    The compatibility threshold is `PMFW >= 10.100.8.0` (`AGESA >= 1.0.0.2b`). Consult your system manufacturer about BIOS compatibility.
   - **Native Linux:** NAPKIN reads `fw_version/smc_fw_version` (`PMFW`) directly from `sysfs`. When `smc_fw_version` is not exposed by the kernel,
     the fallback reads the `AGESA` (`StrixHaloPI-FP11`) version via Linux DMI (`/sys/class/dmi/id` and `/sys/firmware/dmi/tables/DMI`; note that
     `/sys/firmware/dmi/tables/DMI` has `0400 root:root` permissions). Machines confirmed on fixed firmware (`PMFW >= 10.100.8.0` or
@@ -217,10 +216,10 @@ Or in two steps, without questions:
 ### Eco mode (`--eco-mode` and `--apply-system-power`)
 
 `--eco-mode` shifts additional prefill work of any of the four models (`qwen4-35b-a3b`, `qwen3.8-flash-next`, `mistral-5-nano`, `muse-glimmer-1.5`) onto the
-~0.5 W XDNA 2 NPU (incompatible with `--no-npu`).
+XDNA 2 NPU (incompatible with `--no-npu`). The reported SoC power is not a measurement of the NPU alone.
 
-- **Default (100% read-only verification):** without `--apply-system-power`, NAPKIN **never modifies your system power settings** on Windows or
-  Linux — startup verifies in read-only mode that your machine is already configured at **`<= 40 W`** (or in an OS power-saving plan) and
+- **Default Eco check:** without `--apply-system-power`, the Eco check does not change the OS power plan or package limits. The independent NPU safety mechanism on affected native Linux Strix Halo systems can still set DPM to manual and pin FCLK, including via `sudo tee`, then restore DPM on unload (see [loading and serving](#loading-and-serving)).
+  Eco startup checks that the machine is already configured at **`<= 40 W`** (or in an OS power-saving plan) and
   **cancels startup if power is `> 40 W`**, asking you to lower your system power limit or pass `--apply-system-power`:
 
   ```powershell
@@ -257,29 +256,29 @@ A slot is one request in progress. `--slots` is 1, 2 or 4 (4 by default on the Q
 number of tokens of each slot. Without `--context`, NAPKIN takes the largest that fits the free memory. A combination that does not fit is
 refused, with the numbers.
 
-Memory of each combination, with the weights already loaded and the default KV cache. Before it starts, `serve` asks for this much free
-memory **plus 1 GiB of GPU memory and 1 GiB of RAM**. On Qwen3.8-Flash-Next the table includes a safety margin, so the engine uses less
-than this:
+These are **session budgets** from the [engine manifests](../models/engines/), with weights already loaded and the default KV type. They are neither total system requirements nor observed process memory. Flash Next includes a safety allowance. For measured resident memory see the [Windows snapshots](../BENCHMARKS.md#windows-11-memory-footprint--startup-latency-normal-vs---fast).
+
+The [individual profile check](../napkin/pacote.py) uses 1 GiB margins for GPU and host RAM. The [multi-model planner](../napkin/coordenador_multimodelo.py) instead reserves 1.5 GiB of GPU capacity and 4 GiB of host RAM globally and accounts for host-backed GPU allocations and XRT buffers. Do not sum individual margins to predict multi-model capacity.
 
 | Slots × context | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano | Muse Glimmer 1.5 |
 | :--- | ---: | ---: | ---: | ---: |
-| `1 × 65,536` | 17.6 GiB GPU, 10.7 GiB RAM | 6.1 GiB GPU, 0.7 GiB RAM | 6.1 GiB GPU, 6.4 GiB RAM | 6.6 GiB GPU, 1.1 GiB RAM |
-| `1 × 131,072` | 22.0 GiB GPU, 12.7 GiB RAM | 7.9 GiB GPU, 0.6 GiB RAM | 6.1 GiB GPU, 6.4 GiB RAM | 7.0 GiB GPU, 1.1 GiB RAM |
-| `1 × 262,144` | 28.3 GiB GPU, 16.7 GiB RAM | 11.5 GiB GPU, 0.5 GiB RAM | 6.9 GiB GPU, 6.4 GiB RAM | 7.8 GiB GPU, 1.1 GiB RAM |
-| `1 × 524,288` | see *Longer contexts* | see *Longer contexts* | 8.3 GiB GPU, 6.4 GiB RAM | 9.5 GiB GPU, 1.1 GiB RAM |
-| `1 × 1,048,576` | see *Longer contexts* | see *Longer contexts* | 11.2 GiB GPU, 6.4 GiB RAM | 13.0 GiB GPU, 1.1 GiB RAM |
-| `2 × 131,072` | 29.6 GiB GPU, 16.9 GiB RAM | 11.5 GiB GPU, 0.7 GiB RAM | 7.0 GiB GPU, 6.4 GiB RAM | 8.1 GiB GPU, 1.2 GiB RAM |
-| `4 × 65,536` | 29.4 GiB GPU, 16.9 GiB RAM | 12.1 GiB GPU, 0.9 GiB RAM | 7.3 GiB GPU, 6.4 GiB RAM | 8.5 GiB GPU, 1.3 GiB RAM |
-| `4 × 131,072` | needs `fp8` | 18.6 GiB GPU, 0.7 GiB RAM | 9.1 GiB GPU, 6.4 GiB RAM | 10.2 GiB GPU, 1.3 GiB RAM |
-| `4 × 262,144` | needs `fp8` | 31.7 GiB GPU, 0.7 GiB RAM | 12.0 GiB GPU, 6.4 GiB RAM | 13.6 GiB GPU, 1.3 GiB RAM |
+| `1 × 65,536` | 17.6 GiB GPU, 10.7 GiB RAM | 6.1 GiB GPU, 0.7 GiB RAM | 6.1 GiB GPU, 3.23 GiB RAM | 6.6 GiB GPU, 1.1 GiB RAM |
+| `1 × 131,072` | 22.0 GiB GPU, 12.7 GiB RAM | 7.9 GiB GPU, 0.6 GiB RAM | 6.1 GiB GPU, 3.23 GiB RAM | 7.0 GiB GPU, 1.1 GiB RAM |
+| `1 × 262,144` | 28.3 GiB GPU, 16.7 GiB RAM | 11.5 GiB GPU, 0.5 GiB RAM | 6.9 GiB GPU, 3.23 GiB RAM | 7.8 GiB GPU, 1.1 GiB RAM |
+| `1 × 524,288` | see *Longer contexts* | see *Longer contexts* | 8.3 GiB GPU, 3.23 GiB RAM | 9.5 GiB GPU, 1.1 GiB RAM |
+| `1 × 1,048,576` | see *Longer contexts* | see *Longer contexts* | 11.2 GiB GPU, 3.23 GiB RAM | 13.0 GiB GPU, 1.1 GiB RAM |
+| `2 × 131,072` | 29.6 GiB GPU, 16.9 GiB RAM | 11.5 GiB GPU, 0.7 GiB RAM | 7.0 GiB GPU, 3.63 GiB RAM | 8.1 GiB GPU, 1.2 GiB RAM |
+| `4 × 65,536` | 29.4 GiB GPU, 16.9 GiB RAM | 12.1 GiB GPU, 0.9 GiB RAM | 7.3 GiB GPU, 3.63 GiB RAM | 8.5 GiB GPU, 1.3 GiB RAM |
+| `4 × 131,072` | `fp8` recommended; `bf16` subject to memory budget | 18.6 GiB GPU, 0.7 GiB RAM | 9.1 GiB GPU, 3.63 GiB RAM | 10.2 GiB GPU, 1.3 GiB RAM |
+| `4 × 262,144` | `fp8` recommended; `bf16` subject to memory budget | 31.7 GiB GPU, 0.7 GiB RAM | 12.0 GiB GPU, 3.63 GiB RAM | 13.6 GiB GPU, 1.3 GiB RAM |
 
 **XDNA 2 NPU host buffers and background Engram warmup.** While an engine session with NPU acceleration is open, XRT/amdxdna buffers live in host RAM (immutable `B` weight slabs use zero-pin `host_only` buffers formatted at session startup without consuming `Segment 0` VRAM or permanent `DXCore` commit, while small activation/output rings are shared coherently):
-- All **four engines** (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Mistral 5 Nano`, and `Muse Glimmer 1.5`) automatically adapt their XRT ring budgets to installed physical RAM (`48 GB`, `64 GB`, `128 GB`), multi-model co-residency, and live free host RAM measured after loading the weights (`GlobalMemoryStatusEx` on Windows / `MemAvailable` on Linux), stepping down cleanly when other applications or WSL2 VMs hold system RAM. Pass `--no-npu` to skip all NPU host buffers.
+- Qwen and Glimmer adapt NPU buffer budgets to available memory. **Mistral 5 Nano has fixed eight-slot XRT rings**, independent of the HTTP slot count. Its planner reserves the maximum host budget from the manifest with the NPU enabled; the engine rejects an explicit budget that cannot cover the session instead of shrinking those rings. `--no-npu` skips the NPU buffers.
 - On `128 GB` / `96 GB` machines where at least `table_bytes + 12 GiB` of RAM remains free after session startup, NAPKIN also warms the Qwen Engram table sequentially into the OS standby file cache in a low-priority background thread (pausing automatically whenever a request is active; disable with `NAPKIN_PREAQUECER_TABELA_ENGRAM=0`).
 
 **KV cache & automatic 48/64 GB fallback.** `--kv-cache bf16` is the default of the Qwen models when it fits, and `napkin serve` automatically falls back `4 → 2 → 1` slots and `bf16 → fp8` KV cache on 48 GB and 64 GB machines when `--slots` / `--kv-cache` are not fixed. Mistral 5 Nano (`5.09 KiB/token`) and Muse Glimmer 1.5 (`6.50 KiB/token` across its 13 global layers) default to `fp8`. On the Qwen models, the QSA prefill indexer runs exact `FP32` up to `65,536` tokens and switches automatically to `WMMA BF16` above `65,536` tokens (`NAPKIN_QSA_INDEXER_WMMA=0` forces `FP32` up to `1M`; `=1` forces `WMMA BF16` at all lengths).
 
-**Longer contexts (up to `1,048,576` tokens).** `--kv-pool` sets how many tokens all the slots share. `Qwen4-35B-A3B`, `Mistral 5 Nano` and `Muse Glimmer 1.5` support **`1,048,576` (`1M`) tokens natively**; `Qwen3.8-Flash-Next` reaches `524,288` or `1,048,576` with `--yarn`:
+**Longer contexts (up to `1,048,576` tokens).** On engines with a shared KV pool, `--kv-pool` sets the total tokens shared across slots. **Mistral 5 Nano rejects `--kv-pool`**: each slot has its own dedicated FP8 DSA cache. For Flash Next at four slots of 131,072 or 262,144 tokens, the planner can calculate a BF16 budget even without a fixed manifest entry. That does not guarantee the profile fits. `Qwen4-35B-A3B`, `Mistral 5 Nano` and `Muse Glimmer 1.5` support **`1,048,576` (`1M`) tokens natively**; `Qwen3.8-Flash-Next` reaches `524,288` or `1,048,576` with `--yarn`:
 
 ```powershell
 .\napkin serve --model qwen4-35b-a3b --slots 4 --context 1048576 --kv-cache fp8 --kv-pool 2097152
@@ -374,7 +373,7 @@ do not trust, put a TLS proxy in front.
 
 - **Give it the context of your slots.** Claude Code compacts the conversation at 80% of `-ContextTokens`. With the default of 262,144, start
   the server with `--slots 1`; with `4 × 65,536`, pass `-ContextTokens 65536`.
-- Thinking is off by default, which is faster. `-Thinking` turns it on.
+- The wrapper requests thinking off by default. `-Thinking` requests it on.
 - Every other option goes to Claude Code as you typed it.
 - The wrapper sets its variables only for the program it starts. Your Claude account and your other sessions do not change.
 
@@ -396,17 +395,11 @@ NAPKIN integrates with [Lemonade Server (`lemonade-sdk/lemonade`)](https://githu
   .\napkin serve Qwen4-35B-A3B-NAPKIN --lemonade --host 127.0.0.1 --port 8080 --context 131072
   ```
 
-  `--lemonade` automatically turns on `--stop-resident-on-exit`, binds to `127.0.0.1` by default, accepts Lemonade catalog aliases (`Qwen4-35B-A3B-NAPKIN`, `Qwen3.8-Flash-Next-NAPKIN`, `Mistral-5-Nano-NAPKIN`, `Muse-Glimmer-1.5-30B-INT4-NAPKIN`, and `user.NAPKIN-*`), and accepts optional `--auto-pull` to download missing weights and engine binaries on first load. When `lemond` unloads the model (`SIGTERM`, `SIGINT`, or normal shutdown), `napkin serve` unloads all active models and stops every `napkin-resident` daemon (`napkin resident --stop`), freeing 100% of unified RAM/VRAM and the XDNA 2 NPU hardware context immediately for other backends (`llamacpp`, `flm`, `ryzenai-llm`). `napkin update` preserves `--lemonade`, `--auto-pull`, and `--stop-resident-on-exit` across automatic restarts without unloading live weights during the HTTP swap. If a model cannot be unloaded, `napkin serve` still unloads the others, prints the error, and exits with code `1`. If the server never starts serving (the port is in use, for example), only the models that this command loaded are unloaded: the ones already in memory stay there.
+  `--lemonade` automatically turns on `--stop-resident-on-exit`, binds to `127.0.0.1` by default, accepts Lemonade catalog aliases (`Qwen4-35B-A3B-NAPKIN`, `Qwen3.8-Flash-Next-NAPKIN`, `Mistral-5-Nano-NAPKIN`, `Muse-Glimmer-1.5-30B-INT4-NAPKIN`, and `user.NAPKIN-*`), and accepts optional `--auto-pull` to download missing weights and engine binaries on first load. When `lemond` unloads the model, `napkin serve` closes its sessions and attempts to stop managed residents. This is not a system-wide stop or a guarantee of immediate memory reclamation. The connector's explicit `napkin pull` download operation is separate from `--auto-pull`. `napkin update` preserves `--lemonade`, `--auto-pull`, and `--stop-resident-on-exit` across automatic restarts without unloading live weights during the HTTP swap. If a model cannot be unloaded, `napkin serve` still unloads the others, prints the error, and exits with code `1`. If the server never starts serving (the port is in use, for example), only the models that this command loaded are unloaded: the ones already in memory stay there.
 - **Upstream C++ connector.** [`integrations/lemonade/`](../integrations/lemonade/README.md) holds `napkin.h`, `napkin_server.h`, `napkin_server.cpp`, `server_models.napkin.json`, and `lemonade.patch` ready for a pull request to `lemonade-sdk/lemonade`.
 
 ## Updating from an old clone
 
-A clone made before December 20, 2026 answers `git pull` with "refusing to merge unrelated histories". Fix it once, and save your own changes
-first, because the second command discards them:
-
-```powershell
-git fetch origin
-git reset --hard origin/main
-```
+If an old clone reports “refusing to merge unrelated histories”, preserve the old directory and its local changes. Follow the [installation instructions](../README.md#install) in a new, empty directory, then migrate only the local settings and weights you need. Do not overwrite an existing checkout.
 
 If `napkin serve` says that `llm-http-server` is not installed, run the installer again.

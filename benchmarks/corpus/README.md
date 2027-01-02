@@ -14,5 +14,11 @@ redistribution under Apache License 2.0:
 
 - **Total Corpus Size:** `1,359` paragraphs · `244,734` words · `1,431,978` bytes
 - **SHA-256:** `6fe20035d766cd4184ec8359bf83f5fd2ce8fb4c27ea434f23fb1b5466d2a719`
-- **Zero Task Overlap:** Verified zero occurrences of `SQL`, `B-Tree`, `Write-Ahead Logging`, `ACID`, `Java`, or any benchmark class identifier so `Prompt Lookup` never matches background context.
-- **Slicing Discipline:** In `cold` mode, each `(mode, temperature, batch, context, workload, trial, slot)` request selects a distinct deterministic paragraph offset and prepends a unique opening session header (`cached_tokens = 0` asserted on engine completion). In `warm` Radix mode, slots within a cell share the same contiguous passage so `2,048`-token Radix checkpoints are genuinely exercised.
+
+## How the current runner selects text
+
+The [runner](../run_benchmarks.py) tokenizes the corpus with each model's tokenizer. It walks forward by token offsets, taking `max(64, target - 70)` tokens per size. If the next slice would exceed the corpus, it uses the last slice of that length. It decodes the slice, adds a `Document benchmark-<size>.` header and asks for a continuation. The chat template and tokenizer determine the actual `prompt_tokens`; sizes such as 8K are nominal.
+
+For the two Qwen models a one-token preview reads the same passage before measurement to warm Engram file pages. Both requests set `cache_prompt=false`. Warming the file cache does not reuse a KV prefix. Check `cached_tokens` separately. Short Java, JSON, math and prose prompts are separate workloads.
+
+Earlier cold and warm Radix sweeps used paragraph offsets or shared passages across slots. Those historical rules do not describe the current runner. See [benchmark history](../history/HISTORY.md).

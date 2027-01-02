@@ -1,21 +1,14 @@
-"""Gera os 4 gráficos oficiais de performance do NAPKIN em `assets/charts/` a partir do JSON medido.
+"""Reproduz os quatro gráficos históricos da campanha de 85 W.
 
-Responsabilidades:
-- Ler diretamente os dados brutos medidos em `benchmarks/results_ryzen_ai_max_395_85w.json` (sem valores inventados);
-- Produzir 4 visualizações de alta resolução em tema escuro GitHub (`#0d1117`) para `benchmarks/HISTORY.md`:
-  1. `01_decode_scaling_b1_to_b4.png`: escalabilidade de decode (`B=1, 2, 4`) `avg` + picos `max tok/s` (`--fast` vs Normal);
-  2. `02_context_scaling_0_to_32k.png`: estabilidade de decode de `0` até `32,768` tokens de contexto (`B=1` e `B=4`);
-  3. `03_cold_prefill_85w.png`: cold prefill `100%` frio (`cached_tokens = 0`) a 85 W (`Qwen3.8-Flash-Next` + `Qwen4-35B-A3B`);
-  4. `04_unified_memory_and_kernels.png`: uso real de memória unificada (`DXCore`) nos 128 GB + atestação de `0 B/lane` nos kernels `gfx1151`.
-
-@package benchmarks
-@llmdoc Executa apenas em CPU com `matplotlib` e `numpy` (`Agg`), sem tocar GPU ou rede. Identificadores internos e
-        docblocks em pt-BR; títulos, legendas e rótulos dos gráficos em inglês conforme a superfície pública do NAPKIN.
+A fonte padrão fica em `benchmarks/history/results/` e os PNGs históricos em
+`assets/charts/history/`. Use `--output-dir` para reproduzi-los sem sobrescrever o acervo.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
+import math
 from pathlib import Path
 
 import matplotlib
@@ -24,9 +17,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-RAIZ_REPO = Path(__file__).resolve().parent.parent
-CAMINHO_JSON = RAIZ_REPO / "benchmarks" / "results_ryzen_ai_max_395_85w.json"
-PASTA_GRAFICOS = RAIZ_REPO / "assets" / "charts"
+PASTA_HISTORICO = Path(__file__).resolve().parent
+RAIZ_REPO = PASTA_HISTORICO.parents[1]
+CAMINHO_JSON = PASTA_HISTORICO / "results" / "results_ryzen_ai_max_395_85w.json"
+PASTA_GRAFICOS = RAIZ_REPO / "assets" / "charts" / "history"
 
 COR_FUNDO = "#0d1117"
 COR_PAINEL = "#131924"
@@ -92,35 +86,65 @@ def estilizar_eixo(ax: plt.Axes, *, grade_x: bool = False, grade_y: bool = True)
         ax.xaxis.grid(True, alpha=0.45)
 
 
-def carregar_dados() -> dict:
-    """Lê o arquivo JSON oficial de resultados medidos em 85 W.
-
-    @return dict Estrutura completa do JSON de benchmark.
-    @throws FileNotFoundError Se o JSON oficial não existir.
-    @llmdoc Falha alto se o JSON não estiver presente.
-    """
-    if not CAMINHO_JSON.is_file():
-        raise FileNotFoundError(f"official JSON not found: {CAMINHO_JSON}")
-    return json.loads(CAMINHO_JSON.read_text(encoding="utf-8"))
-
-
 def indexar_celulas(dados: dict) -> dict[tuple[str, int, int, str], dict]:
-    """Indexa as células `cold` por `(modo, batch_size, target_context, workload_key)`.
-
-    @param dados Estrutura JSON carregada.
-    @return dict Índice direto para consulta nas funções de gráfico.
-    @llmdoc Considera apenas células `cache_mode == 'cold'`.
-    """
+    """Indexa as células frias por modo, lote, contexto e carga, sem aceitar duplicatas."""
     indice: dict[tuple[str, int, int, str], dict] = {}
-    for c in dados["results"]:
-        if c.get("cache_mode", "cold") != "cold":
+    for celula in dados["results"]:
+        if celula["cache_mode"] != "cold":
             continue
-        chave = (str(c["mode"]), int(c["batch_size"]), int(c["target_context"]), str(c["workload_key"]))
-        indice[chave] = c
+        chave = (celula["mode"], celula["batch_size"], celula["target_context"], celula["workload_key"])
+        if chave in indice:
+            raise ValueError(f"duplicate historical benchmark cell: {chave}")
+        indice[chave] = celula
     return indice
 
 
-def gerar_grafico_01_decode_scaling(indice: dict) -> Path:
+def validar_cobertura(dados: dict, indice: dict) -> None:
+    """Valida a matriz e todas as métricas lidas pelos quatro gráficos antes de gravar."""
+    if 'run_complete' in dados and dados['run_complete'] is not True:
+        raise ValueError('incomplete historical benchmark campaign')
+    if 'power_control' in dados and (not isinstance(dados['power_control'], dict)
+                                     or dados['power_control'].get('estado') != 'restored'):
+        raise ValueError('historical power restoration is not confirmed')
+    modos = ("fast", "normal")
+    lotes = (1, 2, 4)
+    contextos = (0, 4096, 8192, 32768)
+    esperadas = {(modo, lote, contexto, carga) for modo in modos for lote in lotes
+                 for contexto in contextos for carga in ORDEM_CARGAS}
+    faltantes = esperadas - indice.keys()
+    if faltantes:
+        raise ValueError(f"missing {len(faltantes)} historical benchmark cells (first: {min(faltantes)})")
+
+    def numero(valor, local):
+        if type(valor) not in (int, float) or not math.isfinite(valor) or valor <= 0:
+            raise ValueError(f"{local}: expected a finite positive measurement, got {valor!r}")
+
+    for chave in sorted(esperadas):
+        celula = indice[chave]
+        if celula["cached_tokens_per_slot"] != 0:
+            raise ValueError(f"{chave}: cold benchmark cell contains cached tokens")
+        for metrica in ("prefill_tok_s", "decode_tok_s"):
+            for estatistica in ("avg", "max"):
+                numero(celula[metrica][estatistica], f"{chave} {metrica}.{estatistica}")
+
+    verificacao = dados["metadata"]
+    if verificacao["hardware_verification"]["verified_85w"] is not True:
+        raise ValueError("historical 85 W measurement was not verified")
+    if verificacao["http_8080_restored"]["health"] != 200:
+        raise ValueError("historical HTTP restoration was not confirmed")
+    for modo in modos:
+        for lote in lotes:
+            memoria = dados["memory_by_mode_and_batch"][modo][str(lote)]
+            pesos = memoria["resident_weights_gib"]
+            total = memoria["total_kernel_gpu_memory_gib"]
+            local = f"{modo} B={lote}"
+            numero(pesos, f"{local} resident weights")
+            numero(total, f"{local} total GPU memory")
+            if not pesos <= total <= 128:
+                raise ValueError(f"{local}: inconsistent historical GPU memory measurements")
+
+
+def gerar_grafico_01_decode_scaling(indice: dict, destino: Path) -> Path:
     """Gera `01_decode_scaling_b1_to_b4.png` com decode médio (`avg`) e picos (`max tok/s`) em `B=1, 2, 4`.
 
     @param indice Índice de células `cold`.
@@ -238,7 +262,6 @@ def gerar_grafico_01_decode_scaling(indice: dict) -> Path:
         color=COR_SUBTEXTO,
     )
 
-    destino = PASTA_GRAFICOS / "01_decode_scaling_b1_to_b4.png"
     fig.savefig(destino)
     plt.close(fig)
     return destino
@@ -267,7 +290,7 @@ def _distribuir_posicoes_y(valores: list[float], passo_minimo: float) -> list[fl
     return resultado
 
 
-def gerar_grafico_02_context_scaling(indice: dict) -> Path:
+def gerar_grafico_02_context_scaling(indice: dict, destino: Path) -> Path:
     """Gera `02_context_scaling_0_to_32k.png` mostrando estabilidade de decode de `0` até `32k` tokens.
 
     @param indice Índice de células `cold`.
@@ -357,19 +380,18 @@ def gerar_grafico_02_context_scaling(indice: dict) -> Path:
         color=COR_SUBTEXTO,
     )
 
-    destino = PASTA_GRAFICOS / "02_context_scaling_0_to_32k.png"
     fig.savefig(destino)
     plt.close(fig)
     return destino
 
 
-def gerar_grafico_03_cold_prefill(indice: dict) -> Path:
+def gerar_grafico_03_cold_prefill(indice: dict, destino: Path) -> Path:
     """Gera `03_cold_prefill_85w.png` com cold prefill `100%` frio (`cached_tokens = 0`) a 85 W.
 
     @param indice Índice de células `cold`.
     @return Path Caminho do PNG gravado.
     @llmdoc Painel esquerdo: Qwen3.8-Flash-Next (`4k, 8k, 32k`, `--fast` vs Normal, avg e max); painel direito:
-            comparação com `Qwen4-35B-A3B` (`3,009 tok/s` @ `4k`, `2,731 tok/s` @ `8k`).
+            somente prosa do mesmo modelo e perfil em todos os tamanhos.
     """
     fig, axes = plt.subplots(1, 2, figsize=(16.5, 6.4), dpi=180, gridspec_kw={"width_ratios": [1.25, 1.0]})
     fig.subplots_adjust(top=0.80, bottom=0.14, left=0.06, right=0.985, wspace=0.15)
@@ -378,7 +400,7 @@ def gerar_grafico_03_cold_prefill(indice: dict) -> Path:
     ax0 = axes[0]
     estilizar_eixo(ax0)
     ax0.set_title(
-        "Qwen3.8-Flash-Next — 100% Cold Prefill (B=1, XDNA 2 NPU Active)\nAverage Across 6 Workloads & Measured Peak Burst",
+        "Qwen3.8-Flash-Next — Prefill without KV prefix reuse (B=1, XDNA 2 NPU Active)\nAverage Across 6 Workloads & Measured Peak Burst",
         fontsize=11.0,
         fontweight="bold",
         pad=12,
@@ -409,42 +431,20 @@ def gerar_grafico_03_cold_prefill(indice: dict) -> Path:
     ax0.set_ylim(0, 1920)
     ax0.legend(loc="upper center", ncol=2, frameon=True, facecolor="#161e2b", edgecolor=COR_BORDA, fontsize=9.0)
 
-    # Painel direito: ambos os modelos do catálogo em 85 W (Qwen3.8-Flash-Next vs Qwen4-35B-A3B)
     ax1 = axes[1]
     estilizar_eixo(ax1)
-    ax1.set_title(
-        "Dual-Model Cold Prefill at 85 W (Windows 11)\nQwen3.8-Flash-Next (~63 GiB) vs Qwen4-35B-A3B (~19.7 GiB)",
-        fontsize=11.0,
-        fontweight="bold",
-        pad=12,
-    )
-
-    cats = ["4k Cold\n(Peak / Measured)", "8k Cold\n(Code / Peak)", "8k Cold\n(Prose)"]
-    x1 = np.arange(len(cats))
-    w1 = 0.32
-    fn_vals = [
-        max(float(indice[("normal", 1, 4096, k)]["prefill_tok_s"]["max"]) for k in ORDEM_CARGAS),
-        max(float(indice[("normal", 1, 8192, k)]["prefill_tok_s"]["max"]) for k in ORDEM_CARGAS),
-        float(indice[("normal", 1, 8192, "prose")]["prefill_tok_s"]["avg"]),
-    ]
-    # Valores exatos da validação A-B-B-A 85 W, em benchmarks/HISTORY.md
-    q4_vals = [3009.0, 2731.0, 2551.0]
-
-    bars_fn = ax1.bar(x1 - w1 / 2 - 0.02, fn_vals, width=w1, color="#ef4444", alpha=0.92, label="Qwen3.8-Flash-Next (48L · 512E)", zorder=3)
-    bars_q4 = ax1.bar(x1 + w1 / 2 + 0.02, q4_vals, width=w1, color="#22c55e", alpha=0.92, label="Qwen4-35B-A3B (40L · 256E)", zorder=3)
-
-    for bar, val in zip(bars_fn, fn_vals):
-        ax1.text(bar.get_x() + bar.get_width() / 2, val + 45, f"{val:,.0f}", ha="center", va="bottom", fontsize=9.0, fontweight="bold", color=COR_TEXTO)
-    for bar, val in zip(bars_q4, q4_vals):
-        ax1.text(bar.get_x() + bar.get_width() / 2, val + 45, f"{val:,.0f}", ha="center", va="bottom", fontsize=9.0, fontweight="bold", color="#86efac")
-
-    ax1.set_xticks(x1)
-    ax1.set_xticklabels(cats, fontsize=9.6, color=COR_TEXTO)
-    ax1.set_ylim(0, 3450)
-    ax1.legend(loc="upper right", frameon=True, facecolor="#161e2b", edgecolor=COR_BORDA, fontsize=9.0)
+    ax1.set_title("Qwen3.8-Flash-Next · B=1\nProse only · Mean prefill rate", fontsize=11, pad=12)
+    for modo, desloc, cor in (("fast", -0.17, "#ef4444"), ("normal", 0.17, "#06b6d4")):
+        valores = [indice[modo, 1, c, "prose"]["prefill_tok_s"]["avg"] for c in ctxs]
+        barras = ax1.bar(x0 + desloc, valores, width=0.32, color=cor, label=modo.title(), zorder=3)
+        ax1.bar_label(barras, fmt="%.1f", padding=4, color=COR_TEXTO)
+    ax1.set_xticks(x0, [f"{c:,} tokens" for c in ctxs])
+    ax1.set_ylabel("Prefill (tok/s)")
+    ax1.set_ylim(0, 1920)
+    ax1.legend(loc="upper center", ncol=2, frameon=True, facecolor="#161e2b", edgecolor=COR_BORDA)
 
     fig.suptitle(
-        "NAPKIN — 100% Cold Prefill Throughput on Windows 11 (Zero Linux / Zero amd_iommu=off · Verified 85 W)",
+        "NAPKIN — Prefill without KV prefix reuse Throughput on Windows 11 (Zero Linux / Zero amd_iommu=off · Verified 85 W)",
         fontsize=14.0,
         fontweight="bold",
         y=0.965,
@@ -453,25 +453,19 @@ def gerar_grafico_03_cold_prefill(indice: dict) -> Path:
     fig.text(
         0.5,
         0.025,
-        "100% cold prefill (cached_tokens = 0 enforced) · Chunked M8B 2,048-token GPU tiles overlapped with XDNA 2 NPU Layer-0 dense prefill & async CPU Engram gather",
+        "No KV prefix reuse (cached_tokens = 0); file cache state not established · Chunked M8B 2,048-token GPU tiles overlapped with XDNA 2 NPU Layer-0 dense prefill & async CPU Engram gather",
         ha="center",
         fontsize=8.8,
         color=COR_SUBTEXTO,
     )
 
-    destino = PASTA_GRAFICOS / "03_cold_prefill_85w.png"
     fig.savefig(destino)
     plt.close(fig)
     return destino
 
 
-def gerar_grafico_04_memoria_e_kernels(dados: dict) -> Path:
-    """Gera `04_unified_memory_and_kernels.png` com memória `DXCore` nos 128 GB e atestação de `0 B/lane` spill.
-
-    @param dados Estrutura JSON oficial.
-    @return Path Caminho do PNG gravado.
-    @llmdoc Destaca os ~50 GiB livres para Windows 11 + navegador + Claude Code e os 716/712 kernels nativos com 0 spill.
-    """
+def gerar_grafico_04_memoria_e_kernels(dados: dict, destino: Path) -> Path:
+    """Mostra a alocação DXCore e as contagens transcritas da ilustração histórica, sem inferir RAM livre."""
     fig, axes = plt.subplots(1, 2, figsize=(16.5, 6.8), dpi=180, gridspec_kw={"width_ratios": [1.22, 1.05]})
     fig.subplots_adjust(top=0.80, bottom=0.19, left=0.11, right=0.985, wspace=0.28)
 
@@ -479,7 +473,7 @@ def gerar_grafico_04_memoria_e_kernels(dados: dict) -> Path:
     ax0 = axes[0]
     estilizar_eixo(ax0, grade_x=True, grade_y=False)
     ax0.set_title(
-        "Live Unified Memory Footprint (Windows 11 DXCore · 128 GiB System)\nQwen3.8-Flash-Next Leaves ~50 GiB Free for OS, Browser & Claude Code",
+        "Flash Next · Windows 11 · 128 GB host\nGPU allocations only, not available system RAM",
         fontsize=10.8,
         fontweight="bold",
         pad=12,
@@ -500,28 +494,22 @@ def gerar_grafico_04_memoria_e_kernels(dados: dict) -> Path:
     pesos = [float(item[1]["resident_weights_gib"]) for item in linhas_mem]
     sessao = [float(item[1]["total_kernel_gpu_memory_gib"]) - float(item[1]["resident_weights_gib"]) for item in linhas_mem]
     totais = [float(item[1]["total_kernel_gpu_memory_gib"]) for item in linhas_mem]
-    livres = [128.0 - t for t in totais]
-
-    ax0.barh(y, pesos, height=h, color="#3b82f6", alpha=0.92, label="Resident Weights (Delta-E8M0 lossless)", zorder=3)
-    ax0.barh(y, sessao, left=pesos, height=h, color="#f59e0b", alpha=0.92, label="KV Cache + Arenas + Engram + Radix + Vision", zorder=3)
-    ax0.barh(y, livres, left=totais, height=h, color="#166534", alpha=0.42, edgecolor="#22c55e", linewidth=0.9, label="Free RAM for Windows 11 + Apps + Claude Code", zorder=2)
-
-    for yi, p_v, t_v, l_v in zip(y, pesos, totais, livres):
-        ax0.text(p_v / 2, yi, f"{p_v:.2f} GiB", ha="center", va="center", fontsize=8.4, fontweight="bold", color=COR_TEXTO)
-        ax0.text(t_v + 1.4, yi, f"Total: {t_v:.2f} GiB  |  ~{l_v:.1f} GiB free", ha="left", va="center", fontsize=8.4, fontweight="bold", color="#86efac")
-
-    ax0.axvline(128.0, color="#64748b", linestyle=":", linewidth=1.2)
+    ax0.barh(y, pesos, height=h, color="#3b82f6", alpha=0.92, label="Resident weights", zorder=3)
+    ax0.barh(y, sessao, left=pesos, height=h, color="#f59e0b", alpha=0.92, label="Other GPU allocations", zorder=3)
+    for yi, p_v, t_v in zip(y, pesos, totais):
+        ax0.text(p_v / 2, yi, f"{p_v:.2f} GiB", ha="center", va="center", fontsize=8.4, color=COR_TEXTO)
+        ax0.text(t_v + 1.4, yi, f"{t_v:.2f} GiB total", ha="left", va="center", fontsize=8.4, color="#86efac")
     ax0.set_yticks(y)
     ax0.set_yticklabels([item[0] for item in linhas_mem], fontsize=9.0, color=COR_TEXTO)
-    ax0.set_xlim(0, 134)
-    ax0.set_xlabel("Unified System Memory (GiB)", fontsize=10.5, fontweight="bold")
+    ax0.set_xlim(0, 110)
+    ax0.set_xlabel("DXCore GPU memory (GiB)", fontsize=10.5, fontweight="bold")
     ax0.legend(loc="upper center", bbox_to_anchor=(0.48, -0.15), ncol=2, frameon=True, facecolor="#161e2b", edgecolor=COR_BORDA, fontsize=8.4)
 
     # Painel direito: Atestação de kernels nativos & otimizações lossless
     ax1 = axes[1]
     estilizar_eixo(ax1, grade_x=True, grade_y=False)
     ax1.set_title(
-        "Native gfx1151 Kernel & Memory Engineering Attestation\nCompiled with ROCm 10.2 (-O3 -flto=full · 0 B/lane Spill)",
+        "Kernel counts quoted by the original figure\nBuild attribution unverified · not a release inventory",
         fontsize=10.8,
         fontweight="bold",
         pad=12,
@@ -534,8 +522,8 @@ def gerar_grafico_04_memoria_e_kernels(dados: dict) -> Path:
     ]
     y1 = np.arange(len(blocos))[::-1] + 1.2
     for yi, (_, qtd, cor, desc) in zip(y1, blocos):
-        ax1.barh([yi], [max(qtd, 28)], height=0.52, color=cor, alpha=0.92, zorder=3)
-        ax1.text(max(qtd, 28) + 18, yi, desc, ha="left", va="center", fontsize=8.7, fontweight="bold", color=COR_TEXTO)
+        ax1.barh([yi], [qtd], height=0.52, color=cor, alpha=0.92, zorder=3)
+        ax1.text(qtd + 18, yi, desc, ha="left", va="center", fontsize=8.7, fontweight="bold", color=COR_TEXTO)
 
     ax1.set_yticks(y1)
     ax1.set_yticklabels([b[0] for b in blocos], fontsize=9.2, color=COR_TEXTO)
@@ -544,11 +532,10 @@ def gerar_grafico_04_memoria_e_kernels(dados: dict) -> Path:
     ax1.set_xlabel("Compiled Native HIP Kernels (gfx1151)", fontsize=10.5, fontweight="bold")
 
     caixa_txt = (
-        "Verified Memory & ISA Savings (Zero Quality Loss):\n"
-        "• Lossless Delta-E8M0 SMEM MoE scales: -2.88 GiB VRAM (δ = 0 bit-exact)\n"
-        "• Inactive .mkg1 scratch recycling: -250 to -866 MiB across B=1..4\n"
-        "• Register spill gate: 0 B/lane across all 1,432 compiled kernels\n"
-        "• Zero PyTorch · Static HIP Graphs · XDNA 2 NPU E3 · 2,048-tok Radix"
+        "Source: archived chart 04, not the measurement JSON.\n"
+        "The historical text lists 644 / 589 for the two engines.\n"
+        "The builds and counting methods could not be reconciled.\n"
+        "These figures are not verified totals for v1 or v3."
     )
     ax1.text(
         30,
@@ -562,37 +549,45 @@ def gerar_grafico_04_memoria_e_kernels(dados: dict) -> Path:
     )
 
     fig.suptitle(
-        "NAPKIN — 128 GB Unified Memory Efficiency & Native gfx1151 Compiler Attestation",
+        "NAPKIN — Historical GPU memory measurements and archived kernel labels",
         fontsize=14.3,
         fontweight="bold",
         y=0.965,
         color=COR_TEXTO,
     )
 
-    destino = PASTA_GRAFICOS / "04_unified_memory_and_kernels.png"
     fig.savefig(destino)
     plt.close(fig)
     return destino
 
 
 def principal() -> None:
-    """Executa a geração de todos os 4 gráficos oficiais em `assets/charts/`.
+    analisador = argparse.ArgumentParser(description="Reproduce the four historical 85 W benchmark charts without overwriting existing PNGs.")
+    analisador.add_argument("--json", type=Path, default=CAMINHO_JSON, help="historical benchmark JSON")
+    analisador.add_argument("--output-dir", type=Path, default=PASTA_GRAFICOS, help="chart directory (use an empty directory to reproduce the archive)")
+    args = analisador.parse_args()
+    graficos = (
+        (gerar_grafico_01_decode_scaling, "01_decode_scaling_b1_to_b4.png"),
+        (gerar_grafico_02_context_scaling, "02_context_scaling_0_to_32k.png"),
+        (gerar_grafico_03_cold_prefill, "03_cold_prefill_85w.png"),
+        (gerar_grafico_04_memoria_e_kernels, "04_unified_memory_and_kernels.png"),
+    )
+    try:
+        dados = json.loads(args.json.read_text(encoding="utf-8"))
+        indice = indexar_celulas(dados)
+        validar_cobertura(dados, indice)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError) as erro:
+        raise SystemExit(f"{args.json}: invalid historical benchmark data: {erro}") from None
 
-    @return None.
-    @llmdoc Cria `assets/charts/` se ausente e grava os 4 arquivos PNG em 180 DPI.
-    """
-    PASTA_GRAFICOS.mkdir(parents=True, exist_ok=True)
+    destinos = [args.output_dir / nome for _, nome in graficos]
+    for destino in destinos:
+        if destino.exists() or destino.is_symlink():
+            raise SystemExit(f"{destino}: refusing to overwrite a historical chart; use a fresh --output-dir")
+    args.output_dir.mkdir(parents=True, exist_ok=True)
     configurar_estilo_base()
-    dados = carregar_dados()
-    indice = indexar_celulas(dados)
-    saidas = [
-        gerar_grafico_01_decode_scaling(indice),
-        gerar_grafico_02_context_scaling(indice),
-        gerar_grafico_03_cold_prefill(indice),
-        gerar_grafico_04_memoria_e_kernels(dados),
-    ]
-    for s in saidas:
-        print(f"[CHART] {s} ({s.stat().st_size:,} bytes)")
+    for (gerar, _), fonte, destino in zip(graficos, (indice, indice, indice, dados), destinos):
+        saida = gerar(fonte, destino)
+        print(f"[CHART] {saida} ({saida.stat().st_size:,} bytes)")
 
 
 if __name__ == "__main__":

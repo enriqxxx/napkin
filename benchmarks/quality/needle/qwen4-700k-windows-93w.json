@@ -1,0 +1,46 @@
+{
+  "model": "Qwen4-35B-A3B",
+  "platform": "Windows",
+  "power_profile_w": 93,
+  "kv_cache": "BF16",
+  "temperature": 0,
+  "document_prefix_tokens": 704512,
+  "needle_insert_at_or_after_prefix_tokens": 350000,
+  "final_request_new_tokens": 16433,
+  "variants": [
+    {
+      "variant": "v2.10.0 reference",
+      "literal_match": true
+    },
+    {
+      "variant": "F2 FP32 prototype",
+      "literal_match": true,
+      "numerical_comparison": {
+        "reference": "v2.10.0 reference",
+        "compared_output_tokens": 11,
+        "same_text": true,
+        "token_differences": 0,
+        "max_absolute_logprob_delta_on_shared_tokens": 0.3724921,
+        "first_token_absolute_delta_nll_nats": 0.00351,
+        "first_token_renormalized_top5_kl_nats": 0.000161
+      }
+    },
+    {
+      "variant": "F3 BF16 WMMA prototype",
+      "literal_match": true,
+      "numerical_comparison": {
+        "reference": "F2 FP32 prototype",
+        "compared_output_tokens": 11,
+        "same_text": true,
+        "token_differences": 0,
+        "max_absolute_logprob_delta_on_shared_tokens": 1.1810702,
+        "first_token_absolute_delta_nll_nats": 0.017361,
+        "first_token_renormalized_top5_kl_nats": 0.004556
+      }
+    },
+    {
+      "variant": "Automatic four-slice hybrid candidate",
+      "literal_match": true
+    }
+  ]
+}

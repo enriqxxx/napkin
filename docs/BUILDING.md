@@ -1,13 +1,13 @@
 # Building NAPKIN
 
-The engine that `napkin pull` installs is all you need to run NAPKIN. This page is for compiling it yourself.
+NAPKIN is [open source under the Apache License 2.0](../LICENSE). The [HIP/C++ engine](../kernels/host_win/), [device kernels](../kernels/native/), [NPU tooling](../tools/README.md) and [Python CLI and adapters](../napkin/) are in this repository. `napkin pull` supplies prebuilt components so you do not need to compile to run a model. Building the engine does not grant rights to redistribute third-party model weights, drivers or SDKs. See [hardware and memory](../README.md#hardware-and-memory) before choosing a model.
 
 ## Compile the engine
 
 ```powershell
-.\napkin pull qwen3.8-flash-next                     # 1. the weights and the files that are not compiled here
-.\napkin build qwen3.8-flash-next                    # 2. replaces the two engine binaries with your build
-.\napkin resident --fast --model qwen3.8-flash-next  # 3. loads the weights with your build
+.\napkin pull qwen4-35b-a3b                     # 1. the weights and the files that are not compiled here
+.\napkin build qwen4-35b-a3b                    # 2. replaces the two engine binaries with your build
+.\napkin resident --fast --model qwen4-35b-a3b  # 3. loads the weights with your build
 ```
 
 `napkin build <model> --dry-run` prints the compiler commands without running them. The binaries go to `kernels\<model id>`, with
@@ -37,7 +37,7 @@ A later `napkin pull` keeps your build and says so. To go back to the published 
 ## Compare your build with the release
 
 The same sources give the same binaries in any folder, if the tools are the same: the ROCm version (and its folder, on Linux), MSVC and the
-Windows SDK. Compare the SHA-256 lines of `build-receipt.tsv` with `release` → `binarios` in `models\engines\<model id>.json`.
+Windows SDK. Compare the SHA-256 lines of `build-receipt.tsv` with `release` → `windows` or `linux` → `binarios` in `models\engines\<model id>.json`.
 
 ## Tests
 
@@ -65,13 +65,28 @@ PYTHONPATH=. pytest -q tests/
 
 ## Run the unified benchmark suite and render tables/charts
 
-```powershell
-$out = "dados\benchmarks\$(Get-Date -Format 'yyyy-MM-dd_HH-mm')"
-python benchmarks\run_benchmarks.py --out-dir $out                                               # unified Windows 11 & Linux HTTP benchmark (auto max system power + restore)
-pip install matplotlib
-python benchmarks\grafico_readme.py --json "$out\results_v3.0.0_linux_93w.json"                  # Linux 93 W --fast chart (assets/charts/00_tok_s.png)
-python benchmarks\grafico_readme.py --json "$out\results_v3.0.0_win_93w.json" --output assets\charts\00_tok_s_win.png  # Windows 93 W --fast chart
-python benchmarks\grafico_readme.py --json "$out\results_v3.0.0_linux_93w.json" --tabelas        # updates Native Linux speed tables in README.md & BENCHMARKS.md
-python benchmarks\grafico_readme.py --json "$out\results_v3.0.0_win_93w.json" --tabelas          # updates Windows 11 speed_win tables in README.md & BENCHMARKS.md
-python benchmarks\gerar_graficos.py                                                              # the v1.0.0 charts of benchmarks\HISTORY.md
+**Measurement and rendering are separate.** See [running the suite](../benchmarks/README.md#running-the-suite) for Windows and Linux commands. The runner attempts to select maximum performance unless `--no-system-power` is specified. Rendering the archived data below does not change power settings.
+
+### Render the published data without loading a model
+
+Use the repository root and an environment with Matplotlib. Both platforms' archived measurements can be rendered on the same host. The Windows performance chart requires an explicit output path. The memory chart reads the combined Windows reference, not the supplemental campaign.
+
+```sh
+python -m pip install matplotlib
+python benchmarks/grafico_readme.py
+python benchmarks/grafico_readme.py --json benchmarks/results/windows/results_v3.0.0_win_93w.json --output assets/charts/performance/00_tok_s_win.png
+python benchmarks/grafico_readme.py --memoria-windows
+```
+
+The next two commands **rewrite the marked Fast tables** in the root README and benchmark report. They do not update manual rows, other modes, chart captions or methodology. Review those separately before publication.
+
+```sh
+python benchmarks/grafico_readme.py --json benchmarks/results/linux/results_v3.0.0_linux_93w.json --tabelas
+python benchmarks/grafico_readme.py --json benchmarks/results/windows/results_v3.0.0_win_93w.json --tabelas
+```
+
+To render the historical 85 W measurements, use a **new output directory**. Existing files are never replaced. Charts 03 and 04 reproduce the corrected panels, not the misleading original labels. See [archive notes](../benchmarks/history/HISTORY.md).
+
+```sh
+python benchmarks/history/gerar_graficos.py --output-dir dados/history-render-01
 ```

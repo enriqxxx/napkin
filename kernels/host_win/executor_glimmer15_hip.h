@@ -11,13 +11,12 @@
  *   fallback para checkpoints não-QAT, enquanto no checkpoint oficial QAT `FractionalQ4G256` executa `lm_head` via WMMA
  *   direto (`lancar_cabeca_argmax_wmma_m16_g15` em `M >= 1` com paridade `0 ULP` e `lancar_seletor_caminhada_wmma_fq4_t16_g15`
  *   no `DFlash2` em `~4,1 ms`), preservando `argmax` com `δ = 0` exato sob `final_logit_softcapping = 20.0f`;
- * - orquestrar o co-processamento 100% paralelo NPU XDNA 2 + GPU RDNA 3.5 em `executar_prefill_bloco` (contratos largos
- *   `FORMA_M2048_K2048_N4096` com fila ERT 4-profunda e anel coerente assimétrico de `8` slots `A` e `16` slots `C` no
- *   ponto iso-latência: overlap `100%` paralelo de `attn_gate [4096..8192)` na NPU com `Q + KV + RoPE + FlashAttention`
- *   na GPU seguido de `o_proj` `100%` GPU fora de `--eco-mode` ou `100%` NPU em `--eco-mode` `< 40 W`, `gate_up` com
- *   `5 × 4.096 = 20.480` canais NPU fora de eco (`3` faixas em eco) em `1` quantização `A`, `down_proj` com
- *   `K = 6.144 × N = 4.096` na NPU + GPU fora de eco (`K = 12.288` em eco na NPU + GPU sem RMW, com `SwiGLU` BF16 parcial
- *   `[M, 6144]` = `24 MiB` contíguo no MALL), fusão `lancar_rmsnorm_quantizar_qat_int8_g15` +
+ * - orquestrar GPU e NPU em `executar_prefill_bloco`, em ondas de até `2.048` tokens. O orçamento efetivo
+ *   de `npu_glimmer15_e3.hip.h` define camadas, faixas e fatias. No perfil completo de 128 GB fora de eco,
+ *   a NPU sobrepõe `attn_gate` a Q/KV, RoPE e atenção na GPU; usa `K = 3.072`, `N = 16.384` em `gate_up`
+ *   e quatro fatias (`K = 12.288`, `N = 4.096`) em `down_proj`. A GPU executa `o_proj` fora de eco;
+ *   o perfil eco completo desloca `o_proj` para a NPU e usa fatias de `K = 2.048`. A GPU combina
+ *   `lancar_rmsnorm_quantizar_qat_int8_g15` +
  *   `lancar_gemm_fq4_x_ja_quantizado_g15` sem releitura de `X_norm` nem re-quantização em `M = 1`, `M = 2..16` e `M > 16`,
  *   atenção `lancar_atencao_gqa16_wmma_g15` e poda `δ = 0` dos taps `DFlash2` fora da janela `SWA-2048`);
  * - executar `DFlash2 T = 16` com projeções fundidas `qkv_proj [6144, 6656]` e `gate_up_proj [39936, 6656]` (`[1, 13,
@@ -596,7 +595,7 @@ public:
     bool tem_dflash2() const noexcept { return dflash2_ != nullptr; }
 
     /**
-     * Monta a sessão Zero-Drain Zero-Pin da NPU XDNA 2 (`8` contratos `_lr_urtp`, `0,00 ms` PDI, `0 B` de BOs `B` fixados).
+     * Monta a sessão Zero-Drain Zero-Pin da NPU XDNA 2 (`7` contratos `_lr_urtp`, `0,00 ms` PDI, `0 B` de BOs `B` fixados).
      *
      * @param pasta_npu diretório dos artefatos `.e3`
      * @param mascara_camadas máscara das `52` camadas habilitadas na NPU
@@ -1698,7 +1697,7 @@ private:
      * @param stream_override stream HIP explícita opcional (`nullptr` usa `vaga.stream_exec`)
      * @return void
      * @throws std::runtime_error em falha HIP ou XRT
-     * @llmdoc Todas as operações lineares por token (Embedding, RMSNorm, QAT INT8, GEMMs GPU e os 8 contratos XDNA 2 NPU)
+     * @llmdoc Todas as operações lineares por token (Embedding, RMSNorm, QAT INT8, GEMMs GPU e os 7 contratos XDNA 2 NPU)
      *   rodam sobre `[0 .. m_tokens)` sem depender de fronteira de vaga (`0 ULP`).
      */
     void executar_tronco_52_camadas_(

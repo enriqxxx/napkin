@@ -1,0 +1,85 @@
+{
+  "platform": "Windows",
+  "glimmer_model": "Muse Glimmer 1.5 30B",
+  "glimmer_baseline": {
+    "long_prompt_tokens": 5651,
+    "completed": true,
+    "arithmetic_expected_value_in_output": true,
+    "passphrase_in_output": true,
+    "cached_tokens": 5635,
+    "followup_expected_digits_in_output": true,
+    "vision_both_colors_in_output": true
+  },
+  "glimmer_followup_run_gpu_npu": {
+    "arithmetic_expected_value_in_output": true,
+    "passphrase_in_output": true,
+    "cached_tokens": 5635,
+    "followup_expected_digits_in_output": true,
+    "vision_both_colors_in_output": true
+  },
+  "one_pass_power_profile_w": 93,
+  "one_pass_points": [
+    {
+      "model": "muse-glimmer-1.5",
+      "mode": "gpu_npu",
+      "prompt_tokens": 8522,
+      "harness_reported_hit": true,
+      "needle_type": "passphrase",
+      "needle_visible_in_saved_answer_excerpt": true
+    },
+    {
+      "model": "muse-glimmer-1.5",
+      "mode": "no_npu",
+      "prompt_tokens": 8522,
+      "harness_reported_hit": true,
+      "needle_type": "passphrase",
+      "needle_visible_in_saved_answer_excerpt": true
+    },
+    {
+      "model": "qwen4-35b-a3b",
+      "mode": "gpu_npu",
+      "prompt_tokens": 9072,
+      "harness_reported_hit": true,
+      "needle_type": "pressure",
+      "needle_visible_in_saved_answer_excerpt": true
+    },
+    {
+      "model": "qwen4-35b-a3b",
+      "mode": "no_npu",
+      "prompt_tokens": 9072,
+      "harness_reported_hit": true,
+      "needle_type": "pressure",
+      "needle_visible_in_saved_answer_excerpt": true
+    },
+    {
+      "model": "mistral-5-nano",
+      "mode": "gpu_npu",
+      "prompt_tokens": 9052,
+      "harness_reported_hit": true,
+      "needle_type": "pressure",
+      "needle_visible_in_saved_answer_excerpt": true
+    },
+    {
+      "model": "mistral-5-nano",
+      "mode": "no_npu",
+      "prompt_tokens": 9052,
+      "harness_reported_hit": true,
+      "needle_type": "pressure",
+      "needle_visible_in_saved_answer_excerpt": true
+    },
+    {
+      "model": "qwen3.8-flash-next",
+      "mode": "gpu_npu",
+      "status": "skipped_by_ram_guard",
+      "free_ram_gib": 32.97,
+      "required_free_ram_gib": 36.0
+    }
+  ],
+  "missing_points": [
+    {
+      "model": "qwen3.8-flash-next",
+      "mode": "no_npu",
+      "status": "not_recorded"
+    }
+  ]
+}

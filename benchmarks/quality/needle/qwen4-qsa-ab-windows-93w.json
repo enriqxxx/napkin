@@ -1,0 +1,278 @@
+{
+  "model": "Qwen4-35B-A3B",
+  "platform": "Windows",
+  "power_profile_w": 93,
+  "reference_release": "2.10.0",
+  "candidate_stage": "Pre-release QSA prototypes",
+  "temperature": 0,
+  "retrieval_output_token_limit": 24,
+  "parity_output_token_limit": 16,
+  "top_logprobs_requested": 5,
+  "retrieval": {
+    "fp32_f2": [
+      {
+        "case_id": "36k_p08",
+        "prompt_tokens": 36321,
+        "nominal_block_depth": 0.08,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "36k_p22",
+        "prompt_tokens": 36315,
+        "nominal_block_depth": 0.22,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "36k_p38",
+        "prompt_tokens": 36319,
+        "nominal_block_depth": 0.38,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "36k_p55",
+        "prompt_tokens": 36319,
+        "nominal_block_depth": 0.55,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "36k_p73",
+        "prompt_tokens": 36321,
+        "nominal_block_depth": 0.73,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "36k_p91",
+        "prompt_tokens": 36319,
+        "nominal_block_depth": 0.91,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "64k_p08",
+        "prompt_tokens": 65759,
+        "nominal_block_depth": 0.08,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "64k_p22",
+        "prompt_tokens": 65759,
+        "nominal_block_depth": 0.22,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "64k_p38",
+        "prompt_tokens": 65763,
+        "nominal_block_depth": 0.38,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "64k_p55",
+        "prompt_tokens": 65765,
+        "nominal_block_depth": 0.55,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "64k_p73",
+        "prompt_tokens": 65766,
+        "nominal_block_depth": 0.73,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "64k_p91",
+        "prompt_tokens": 65768,
+        "nominal_block_depth": 0.91,
+        "literal_match": true,
+        "normalized_match": true
+      }
+    ],
+    "bf16_wmma_f3": [
+      {
+        "case_id": "36k_p08",
+        "prompt_tokens": 36321,
+        "nominal_block_depth": 0.08,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "36k_p22",
+        "prompt_tokens": 36315,
+        "nominal_block_depth": 0.22,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "36k_p38",
+        "prompt_tokens": 36319,
+        "nominal_block_depth": 0.38,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "36k_p55",
+        "prompt_tokens": 36319,
+        "nominal_block_depth": 0.55,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "36k_p73",
+        "prompt_tokens": 36321,
+        "nominal_block_depth": 0.73,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "36k_p91",
+        "prompt_tokens": 36319,
+        "nominal_block_depth": 0.91,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "64k_p08",
+        "prompt_tokens": 65759,
+        "nominal_block_depth": 0.08,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "64k_p22",
+        "prompt_tokens": 65759,
+        "nominal_block_depth": 0.22,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "64k_p38",
+        "prompt_tokens": 65763,
+        "nominal_block_depth": 0.38,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "64k_p55",
+        "prompt_tokens": 65765,
+        "nominal_block_depth": 0.55,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "64k_p73",
+        "prompt_tokens": 65766,
+        "nominal_block_depth": 0.73,
+        "literal_match": true,
+        "normalized_match": true
+      },
+      {
+        "case_id": "64k_p91",
+        "prompt_tokens": 65768,
+        "nominal_block_depth": 0.91,
+        "literal_match": true,
+        "normalized_match": true
+      }
+    ]
+  },
+  "numerical_comparison": {
+    "reference": "F2 FP32 scoring",
+    "candidate": "F3 BF16 WMMA scoring",
+    "first_token": {
+      "prompts": 16,
+      "top1_matches": 16,
+      "top1_match_percent": 100.0,
+      "mean_absolute_delta_nll_nats": 0.012262,
+      "max_absolute_delta_nll_nats": 0.11471,
+      "mean_renormalized_top5_kl_nats": 0.004095,
+      "max_renormalized_top5_kl_nats": 0.029134
+    },
+    "aligned_positions": {
+      "positions": 190,
+      "top1_match_percent": 99.47,
+      "mean_absolute_delta_nll_nats": 0.005349,
+      "mean_renormalized_top5_kl_nats": 0.001397
+    }
+  },
+  "parity": {
+    "v2_10_0_vs_f2_bf16_kv": [
+      {
+        "context_label": "16k",
+        "compared_output_tokens": 16,
+        "same_text": true,
+        "token_differences": 0,
+        "max_absolute_logprob_delta": 0.0,
+        "chat_prompt_tokens": 16455
+      },
+      {
+        "context_label": "32k",
+        "compared_output_tokens": 16,
+        "same_text": true,
+        "token_differences": 0,
+        "max_absolute_logprob_delta": 0.0,
+        "chat_prompt_tokens": 32856
+      },
+      {
+        "context_label": "64k",
+        "compared_output_tokens": 16,
+        "same_text": true,
+        "token_differences": 0,
+        "max_absolute_logprob_delta": 0.0,
+        "chat_prompt_tokens": 65691
+      },
+      {
+        "context_label": "128k",
+        "compared_output_tokens": 16,
+        "same_text": true,
+        "token_differences": 0,
+        "max_absolute_logprob_delta": 0.0,
+        "chat_prompt_tokens": 129131
+      }
+    ],
+    "v2_10_0_vs_f4a_fp8_kv": [
+      {
+        "context_label": "16k",
+        "compared_output_tokens": 16,
+        "same_text": true,
+        "token_differences": 0,
+        "max_absolute_logprob_delta": 0.0,
+        "chat_prompt_tokens": 16455
+      },
+      {
+        "context_label": "32k",
+        "compared_output_tokens": 16,
+        "same_text": true,
+        "token_differences": 0,
+        "max_absolute_logprob_delta": 0.0,
+        "chat_prompt_tokens": 32856
+      },
+      {
+        "context_label": "64k",
+        "compared_output_tokens": 16,
+        "same_text": true,
+        "token_differences": 0,
+        "max_absolute_logprob_delta": 0.0,
+        "chat_prompt_tokens": 65691
+      },
+      {
+        "context_label": "128k",
+        "compared_output_tokens": 16,
+        "same_text": true,
+        "token_differences": 0,
+        "max_absolute_logprob_delta": 0.0,
+        "chat_prompt_tokens": 129131
+      }
+    ]
+  },
+  "f4a_fp8_multiplication_smoke": {
+    "passed": 32,
+    "total": 32
+  }
+}

@@ -717,8 +717,8 @@ def avaliar_seguranca_npu_windows(dados_coletados: dict | None = None) -> Diagno
     """
     dados = _coletar_dados_bios_smbios_windows() if dados_coletados is None else dados_coletados
     correcao_inconclusiva = (
-        "Ensure your BIOS includes AMD PMFW >= 10.100.8.0 (AGESA StrixHaloPI-FP11 >= 1.0.0.2b), "
-        "or pass --no-npu if your BIOS is older."
+        "Consult your system manufacturer about BIOS compatibility with AMD PMFW >= 10.100.8.0 "
+        "(AGESA StrixHaloPI-FP11 >= 1.0.0.2b)."
     )
     if dados.get("ColetaOk") is False or (dados_coletados is None and not dados):
         erro_coleta = str(dados.get("ErroColeta") or "unable to read SMBIOS BIOS tables").strip()
@@ -774,8 +774,8 @@ def avaliar_seguranca_npu_windows(dados_coletados: dict | None = None) -> Diagno
 
     motivo = f"AGESA StrixHaloPI-FP11 {agesa} < 1.0.0.2b (BIOS {bios_ver})"
     correcao = (
-        "Update your system BIOS to a release containing AMD PMFW >= 10.100.8.0 (AGESA StrixHaloPI-FP11 >= 1.0.0.2b) "
-        "to re-enable XDNA 2 NPU acceleration safely (or pass --force-npu to override at your own risk)."
+        "Consult your system manufacturer about GPU + NPU compatibility. The compatibility threshold is "
+        "AMD PMFW >= 10.100.8.0 (AGESA StrixHaloPI-FP11 >= 1.0.0.2b)."
     )
     bios_resumo = f"{produto} | BIOS {bios_ver}" + (f" ({bios_data})" if bios_data else "")
     bios_resumo += f" | AGESA StrixHaloPI-FP11 {agesa}"
@@ -1171,11 +1171,9 @@ def avaliar_seguranca_npu_linux(
             f"while Data Fabric clock is unlocked ({fclk_resumo})"
         )
         correcao_indet = (
-            f"Verify your BIOS version (for example 'sudo dmidecode -t bios' reading {caminho_dmi_tabela}): if this "
-            f"machine runs older AGESA StrixHaloPI-FP11 <= 1.0.0.2 (PMFW < 10.100.8.0), update BIOS to "
-            f"AGESA >= 1.0.0.2b (PMFW >= 10.100.8.0), or run 'sudo ./installer/install.sh --configure-unified-memory' "
-            f"(installs /etc/udev/rules.d/99-napkin-fclk.rules) and pin FCLK = {mhz_alvo} MHz with `{cmd_fixar}`, "
-            f"or pass --no-npu."
+            "Consult your system manufacturer or Linux distribution about Strix Halo compatibility. "
+            "The threshold is AGESA >= 1.0.0.2b (PMFW >= 10.100.8.0). On affected systems, "
+            f"GPU + NPU execution requires FCLK pinned at {mhz_alvo} MHz."
         )
         return DiagnosticoSegurancaNPU(
             eh_strix_halo=True,
@@ -1223,7 +1221,8 @@ def avaliar_seguranca_npu_linux(
         f"NAPKIN automatically forces FCLK to manual top level{alvo_mhz_txt} via sysfs or sudo tee on load, warns on "
         f"stderr, and restores it on unload ('./installer/install.sh --configure-unified-memory' installs "
         f"/etc/udev/rules.d/99-napkin-fclk.rules for passwordless 'render' group write access); you can also pre-pin "
-        f"FCLK manually with `{cmd_fixar}`, update BIOS to PMFW >= 10.100.8.0 (AGESA >= 1.0.0.2b), or pass --no-npu."
+        f"FCLK manually with `{cmd_fixar}` or pass --no-npu. Consult your system manufacturer or Linux distribution "
+        "about compatibility with PMFW >= 10.100.8.0 (AGESA >= 1.0.0.2b)."
     )
     return DiagnosticoSegurancaNPU(
         eh_strix_halo=True,
@@ -1501,15 +1500,6 @@ def garantir_fclk_npu_subida_linux(
                         break
             if not fclk_travado:
                 mhz_indet = max_mhz or 2000
-                idx_cmd_indet = (
-                    str(max_idx)
-                    if max_idx is not None
-                    else f"$(tail -n1 {caminho_dev_txt}/pp_dpm_fclk | cut -d: -f1)"
-                )
-                cmd_fixar_indet = (
-                    f"echo manual | sudo tee {caminho_dev_txt}/power_dpm_force_performance_level && "
-                    f"echo {idx_cmd_indet} | sudo tee {caminho_dev_txt}/pp_dpm_fclk"
-                )
                 aviso_indet = _montar_banner_aviso(
                     "WARNING: COULD NOT READ STRIX HALO PMFW / AGESA VERSION ON LINUX — STARTING WITH NPU ENABLED",
                     [
@@ -1517,11 +1507,10 @@ def garantir_fclk_npu_subida_linux(
                         f"Current Data Fabric clock state: {fclk_resumo} (not pinned at {mhz_indet} MHz).",
                         f"PMFW/AGESA version could not be read without root privileges ({caminho_dmi_tabela}).",
                         "NAPKIN is proceeding with XDNA 2 NPU acceleration enabled without forcing FCLK.",
-                        "Action: check your BIOS version with 'sudo dmidecode -t bios'. If this machine runs older",
-                        "AGESA StrixHaloPI-FP11 <= 1.0.0.2 (PMFW < 10.100.8.0, ROCm/TheRock #8709), update BIOS to",
-                        "AGESA >= 1.0.0.2b (PMFW >= 10.100.8.0), or run 'sudo ./installer/install.sh --configure-unified-memory'",
-                        f"(installs /etc/udev/rules.d/99-napkin-fclk.rules) and pin FCLK = {mhz_indet} MHz (`{cmd_fixar_indet}`),",
-                        "or pass --no-npu.",
+                        "Consult your system manufacturer or Linux distribution about GPU + NPU compatibility.",
+                        "Affected versions: AGESA StrixHaloPI-FP11 <= 1.0.0.2 (PMFW < 10.100.8.0, ROCm/TheRock #8709).",
+                        f"GPU + NPU execution on affected systems requires FCLK pinned at {mhz_indet} MHz.",
+                        "The 99-napkin-fclk.rules file controls clock access, not firmware. GPU-only mode: --no-npu.",
                     ],
                 )
                 with contextlib.suppress(OSError, ValueError):
@@ -1540,8 +1529,7 @@ def garantir_fclk_npu_subida_linux(
                     "Concurrent GPU + XDNA 2 NPU traffic on older Strix Halo firmware (ROCm/TheRock #8709)",
                     f"requires Data Fabric clock (FCLK) locked at {mhz_exibido} MHz (manual index {max_idx}).",
                     modo_restauracao,
-                    "Tip: update your BIOS to PMFW >= 10.100.8.0 (AGESA StrixHaloPI-FP11 >= 1.0.0.2b) to",
-                    "remove the need for FCLK pinning.",
+                    "Consult your system manufacturer or Linux distribution about PMFW and FCLK compatibility.",
                 ],
             )
             with contextlib.suppress(OSError, ValueError):
@@ -1645,7 +1633,7 @@ def garantir_fclk_npu_subida_linux(
                     f"NAPKIN tried to lock Data Fabric clock (FCLK){alvo_txt} via sysfs and sudo tee, which is required",
                     "before starting concurrent GPU + XDNA 2 NPU execution on older Strix Halo firmware (ROCm/TheRock #8709).",
                     "Fix: run './installer/install.sh --configure-unified-memory' once (installs /etc/udev/rules.d/99-napkin-fclk.rules),",
-                    f"pre-pin with `{cmd_fixar}`, update BIOS to PMFW >= 10.100.8.0 (AGESA >= 1.0.0.2b), or pass --no-npu.",
+                    f"pre-pin with `{cmd_fixar}` or pass --no-npu. Consult your system manufacturer or Linux distribution for compatibility information.",
                 ],
             )
             raise SystemExit(aviso_recusa)

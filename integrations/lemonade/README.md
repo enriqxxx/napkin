@@ -2,7 +2,9 @@
 
 This folder contains the ready-to-upstream C++ backend wrapper and catalog fragments for integrating **NAPKIN** (`recipe: "napkin"`) into [**Lemonade Server (`lemond`)**](https://github.com/lemonade-sdk/lemonade).
 
-NAPKIN drives both the **RDNA 3.5 iGPU** (`gfx1150` Strix Point, `gfx1151` Strix Halo, `gfx1152` Krackan Point) and the **XDNA 2 NPU** concurrently on the same prompt across four production multimodal models (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Mistral 5 Nano`, and `Muse Glimmer 1.5 30B INT4`), supporting up to `1,048,576` (`1M`) context tokens, vision, thinking levels, tool-calling schema validation, and `< 40 W` `--eco-mode`.
+NAPKIN is an [Apache-2.0 open-source engine](../../LICENSE) for RDNA 3.5 GPUs and XDNA 2 NPUs. [Source builds](../../docs/BUILDING.md) and prebuilt engine packages use the same model catalog. Model weights have separate licenses.
+
+**64 GB Strix Halo works with Qwen4 or Glimmer.** The 128 GB minimum applies to Flash Next and Nano only. The table below lists installed RAM for one model; simultaneous loads and session sizes depend on free memory. The connector's `min_resident_gb` represents the required allocatable GPU pool, not minimum installed RAM or disk space. See [hardware requirements](../../docs/GUIDE.md#which-models-fit-my-apu).
 
 ---
 
@@ -51,7 +53,7 @@ lemonade run user.NAPKIN-Qwen4-35B-A3B
 
 ### Step 3 — Subprocess Lifecycle (`--lemonade` & `--stop-resident-on-exit`)
 
-By default, standalone `napkin serve` leaves `napkin-resident` running in the background after `Ctrl+C` so subsequent restarts do not reload 18–64 GiB of weights.
+By default, standalone `napkin serve` leaves `napkin-resident` running in the background after `Ctrl+C` so a restart can reuse the weights. See [measured resident allocations](../../README.md#models); the download column above is disk space, not GPU memory.
 
 When managed by `lemond`, `NapkinServer` launches:
 
@@ -61,10 +63,10 @@ napkin serve amd/Qwen4-35B-A3B-Quark-MXFP4 --lemonade --host 127.0.0.1 --port <P
 
 `--lemonade` automatically:
 
-1. Enables **`--stop-resident-on-exit`**: when `lemond` calls `WrappedServer::unload()` (`SIGTERM`, `SIGINT`, or normal exit), `napkin serve` shuts down all engine sessions **and stops every `napkin-resident` daemon (`napkin resident --stop`)**, releasing **100% of unified RAM/VRAM and the XDNA 2 NPU hardware context** immediately so `lemond` can switch cleanly to `llamacpp`, `flm`, or `ryzenai-llm`.
-2. Stops any stale background resident from another model before booting.
+1. Enables **`--stop-resident-on-exit`**. On normal managed shutdown the coordinator closes its sessions and attempts to stop the residents under its control. A failed startup preserves pre-existing residents. An update handoff or unload failure can leave processes alive. Check shutdown errors before starting another backend.
+2. Checks for conflicting residents before loading. An active HTTP server can prevent unloading a different model.
 3. Resolves Lemonade catalog aliases (`Qwen4-35B-A3B-NAPKIN`, `user.NAPKIN-Qwen4-35B-A3B`, Hugging Face repo names, and NAPKIN catalog slugs) both on the CLI and on proxied `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` calls.
-4. Supports **`--auto-pull`** so first-time loads in Lemonade automatically download missing weights and engine binaries via `napkin pull --yes`.
+4. Accepts optional `--auto-pull` to fetch missing files on startup. The C++ connector also has a separate download operation that calls `napkin pull <checkpoint> --yes`; `--lemonade` alone does not enable `--auto-pull`.
 
 ---
 

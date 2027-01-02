@@ -2,6 +2,11 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
+## Unreleased
+
+- **Evidence and documentation.** Separated [published measurements](BENCHMARKS.md), [supplemental Windows results](benchmarks/results/windows/supplemental-93w/README.md), [historical campaigns](benchmarks/history/HISTORY.md) and [quality evidence](docs/QUALITY.md). Rendering now checks workload coverage and completion before updating official outputs. Clarified the Apache 2.0 engine license and per-model RAM requirements, including 64 GB Strix Halo systems.
+- **Benchmark collection.** Reject empty model selections, incompatible context selections and unexpected prefix reuse. Preserve per-slot cache counts and identify the original Glimmer sample independently of mode order.
+
 ## 3.0.0 (2027-01-01)
 
 Unified Host Memory Mode (`2 GB <= UMA <= 4 GB`, target **`2 GB`** + **`90%`** WDDM / Linux `GTT` shared pool across all four models,
@@ -40,8 +45,8 @@ multi-model co-residency in every `napkin serve`, **Lemonade Server** integratio
   - Added `kernels/host_win/pool_host_unificado.h` across all four engines: `512 MiB` `SuperSlabPoolHostUnificado` slabs aligned to `2 MiB`
     huge-page boundaries in `Segment 3`, deterministic `Segment 0` pre-reservation (`<= 64 MiB` WDDM local-heap chunks) for hot per-token
     norms, routers, `Int8-6b-Patch` projections, MTP dense layers, and small KV/attention banks, zero-pin NPU `B` weight formatting via
-    `RegistroEfemeroCoarseNPU` (`0 B` permanently committed in `DXCore` / `Segment 0`), and automatic post-weights free-RAM step-down for
-    XRT NPU buffer rings across all four engines (`0 B/lane` scratch and `0` VGPR spills across every Windows COFF and Linux ELF
+    `RegistroEfemeroCoarseNPU` (`0 B` permanently committed in `DXCore` / `Segment 0`), and post-weights free-RAM budgeting for
+    XRT buffers (adaptive on Qwen and Glimmer; fixed eight-slot rings on Nano) (`0 B/lane` scratch and `0` VGPR spills across every Windows COFF and Linux ELF
     embedded kernel instance).
 
 - **Unified `B = 4` concurrent multi-slot speculative execution & `bloco_lote` batched short prefill (`Muse Glimmer 1.5` & `Mistral 5 Nano`):**
@@ -93,7 +98,8 @@ multi-model co-residency in every `napkin serve`, **Lemonade Server** integratio
   - Adopted a hybrid precision policy framed around bounded perplexity: exact `FP32` VOPD scoring (`δ = 0`) up to `65,536` tokens
     (`grupos_contrato <= 16,384`) and automatic 4-slice `WMMA BF16` scoring above `65,536` tokens (`+57.4%` prefill throughput at `700k` tokens:
     `1,553 → 2,445 tok/s` instantaneous, `3,086 tok/s` at `256k`, and `318.8 s → 244.8 s` = `2,878 tok/s` cumulative `0 → 700k` at `93 W`,
-    `KL ≈ 0.0041–0.0046` nats, `100%` needle retrieval at `36k`, `64k`, and `700k`; strict `NAPKIN_QSA_INDEXER_WMMA=0|1` override).
+    strict `NAPKIN_QSA_INDEXER_WMMA=0|1` override). The 704,512-token document was populated incrementally with prefix reuse. The hybrid candidate recovered one code near the middle of that document.
+  - **Measurement clarification:** the forced FP32 and BF16 WMMA prototypes each returned 12/12 exact codes at nominal 36k and 64k combined. The first-token KL values compare those prototypes on renormalized top-5 support: `0.004095` nats averaged over 16 prompts and `0.004556` on a separate 704,512-token case. They are not a KL range for the final hybrid implementation. See [methods and scope](docs/QUALITY.md).
   - Extended `atender_QSA_par_prefill<true>` (`LINHAS = 2` ordered top-512 union) to `--kv-cache fp8` above `2,048` tokens on `Qwen4-35B-A3B`
     and batched `Delta-E8M0` SMEM outlier loads in MoE decode (`mxfp4_delta_e8m0.h`).
 
@@ -163,7 +169,7 @@ multi-model co-residency in every `napkin serve`, **Lemonade Server** integratio
 | **`B = 4` Total 4×JSON / 4×Code (`93 W`)** | `153.4 / 123.4` · **`182.6 / 140.3`** | `338.8 / 304.1` · **`359.4 / 314.6`** | `134.8 / 129.8` · **`168.2 / 165.9`** | `92.0 / 42.3` · **`92.1 / 42.3`** |
 | **Eco `36 W` (`8k` Prefill / `B=1` Code, `--fast`)** | `969` / `63.2` (`54 °C`) | **`2,000` / `137.6`** (`53 °C`) | `1,403` / `73.8` (`54 °C`) | `315` / `30.2` (`55 °C`) |
 
-**Windows 11** (`ROCm 10.3`, XRT `32.0.20102.4480`, `HwSchMode = 1` HAGS disabled, `93 W`, single pass per point, `tok/s`; **Pure code** uses natural algorithmic code generation without requesting or forbidding documentation):
+**Windows 11** (`ROCm 10.3`, XRT `32.0.20102.4480`, `HwSchMode = 1` HAGS disabled, `93 W`, one sample per point, collected in stages, `tok/s`; **Pure code** requests only a Java class implementing quicksort and mergesort; see the [release protocol](BENCHMARKS.md#published-windows-results)):
 
 | Windows 11 (`Normal` / **`--fast`**) | Qwen3.8-Flash-Next | Qwen4-35B-A3B (`v2`) | Mistral 5 Nano | Muse Glimmer 1.5 |
 | :--- | :---: | :---: | :---: | :---: |
@@ -315,7 +321,7 @@ to convert fine-tunes, merges and LoRAs of the three models. The three engine pa
   Python package, `gguf`. The weights are not downloaded again. See [Install](README.md#install).
 - **Every model requires the XDNA 2 NPU**, including imported variants. Windows needs the AMD NPU driver (tested with `32.0.20102.4480`).
   Native Linux needs kernel `7.0+`, `amdxdna`, access to `/dev/accel/accel0`, IOMMU enabled, and **NPU firmware `1.1.2.65` or later**
-  ([installation steps](docs/GUIDE.md#npu-firmware-on-linux)). Run `napkin doctor` before loading a model. There is no GPU-only mode.
+  for this release. Run `napkin doctor` before loading a model. There is no GPU-only mode in this release.
 - **Qwen4-35B-A3B with `--fast` writes a different text than 2.8.0**, because more dense layers moved from INT8 to a 4-bit format.
   The list is under [Engine](#engine). We have not measured the accuracy of the model with this change. The normal mode keeps these
   layers in INT8.
@@ -326,7 +332,7 @@ to convert fine-tunes, merges and LoRAs of the three models. The three engine pa
 Tokens per second at **93 W**, `--fast`, `temperature 0`, thinking off, measured end-to-end through the HTTP server against the
 published **v2.8.0** HTTP `93 W` baseline, which ran on Windows 11 with the GPU only (`--no-npu`) and the Engram table out of the file
 cache. The first rows compare the Qwen models in that same cold state. The warm rows have no 2.8.0 value: a warm Engram cache alone makes the
-prefill faster. Mistral 5 Nano has no Engram table. The conditions and the `+100`-token follow-ups are in [BENCHMARKS.md](BENCHMARKS.md):
+prefill faster. Mistral 5 Nano has no Engram table. The conditions and the historical `+100` follow-ups are in the [v2.9.0 Windows archive](benchmarks/history/results/results_v2.9.0_93w.json):
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
 |---|---|---|---|
@@ -423,7 +429,7 @@ slot of 262,144 tokens, and the last row has four slots of 65,536:
 A second test, with four slots, 85 W and alternated runs, also gives more speed in every row: 146.0 → 174.4 in JSON and 91.0 → 94.3 in
 prose. The engine accepts 1.51 drafted tokens per step instead of 1.24, and the 112 answers with one request had the same text
 with both weights. The prefill does not change. Both tests are in the
-[benchmark history](benchmarks/HISTORY.md#v280-the-new-mtp-weights-of-qwen4-35b-a3b).
+[benchmark history](benchmarks/history/HISTORY.md#v280-the-new-mtp-weights-of-qwen4-35b-a3b).
 
 The table of the README is now measured at 93 W, the limit of the machine of the tests. The table of 2.7.0 was at 85 W, so part
 of the difference between the two comes from the power and from the variation between runs.
@@ -461,7 +467,7 @@ Each number is the median of two runs:
 | Decode, text that repeats the prompt | 124.1 → 133.8 | 226.4 → 280.9 |
 
 With `logprobs`, Qwen4-35B-A3B decodes at 43.3 tokens per second, and 2.6.1 at 29.6. Every case, with its conditions, is in
-the [benchmark history](benchmarks/HISTORY.md#v270-compared-with-v261-the-two-qwen-models-at-85-w).
+the [benchmark history](benchmarks/history/HISTORY.md#v270-compared-with-v261-the-two-qwen-models-at-85-w).
 
 In the tests, both models wrote the same text as 2.6.1, at `temperature 0` and at `temperature 0.7` with four seeds. The
 exception is Qwen4-35B-A3B with `logprobs`: 2.6.1 could write a text different from the one without `logprobs`. Now the two
@@ -527,7 +533,7 @@ Tokens per second on Windows 11, `--fast`, 4 slots, `temperature 0.7`, 85 W, aga
 | Four requests together, total | no proven change | 98.1 → 112.8 | 81.3 → 110.3 |
 
 In a conversation, each turn also reads fewer old tokens again, on the three models. Every case, with its interval and
-conditions, is in the [benchmark history](benchmarks/HISTORY.md#v260-compared-with-v250-the-three-models-at-85-w).
+conditions, is in the [benchmark history](benchmarks/history/HISTORY.md#v260-compared-with-v250-the-three-models-at-85-w).
 
 ### HTTP server
 

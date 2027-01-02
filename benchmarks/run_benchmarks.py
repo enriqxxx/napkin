@@ -18,7 +18,7 @@ Responsabilidades:
   4. em todos os 4 motores, mede `B = 1` (`1 × 65,536`) e `B = 4` (`4 × 65,536`, reaproveitando o mesmo
      `napkin-resident` carregado) nos 4 domínios (`json`, `pure code` Java, `math`, `prose`, `max_tokens = 256`) mais o
      lote concorrente `Mixed` (`1` de cada domínio simultaneamente);
-- gravar os JSONs compatíveis com `benchmarks/grafico_readme.py` (`results_<versao>_<win|linux>_<watts>w.json`) e o CSV
+- gravar os JSONs da campanha e o CSV
   de telemetria `2 Hz` de potência e temperatura do SoC.
 
 @package napkin.benchmarks
@@ -755,8 +755,13 @@ def enviar_pedido_http(
     primeiro = primeiro or t_fim
     ultimo = ultimo or primeiro
     n = int(uso["completion_tokens"])
-    p = int(uso["prompt_tokens"])
-    cached = int((uso.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+    p = uso['prompt_tokens']
+    detalhes = uso.get('prompt_tokens_details')
+    cached = detalhes.get('cached_tokens') if isinstance(detalhes, dict) else None
+    if type(p) is not int or p <= 0 or type(cached) is not int or not 0 <= cached < p:
+        raise RuntimeError(f'Invalid prefill count: prompt_tokens={p!r}, cached_tokens={cached!r}')
+    if not cache_prompt and cached:
+        raise RuntimeError(f'Uncached benchmark request reused {cached} prompt tokens')
     ttft = max(1e-6, primeiro - t0)
     dec_t = max(1e-6, ultimo - primeiro)
     return {
@@ -764,7 +769,7 @@ def enviar_pedido_http(
         "cached_tokens": cached,
         "output_tokens": n,
         "ttft_s": round(ttft, 4),
-        "prefill_tok_s": round((p - cached) / ttft, 1) if p > cached else round(p / ttft, 1),
+        "prefill_tok_s": round((p - cached) / ttft, 1),
         "decode_tok_s": round((n - 1) / dec_t, 1) if n > 1 and ultimo > primeiro else 0.0,
         "start": t0,
         "end": t_fim,
@@ -802,6 +807,8 @@ def executar_lote_b4(base_url: str, api_model: str, textos: list[str], *, max_to
     total = sum(int(r["output_tokens"]) for r in validos)
     return {
         "output_tokens": total,
+        "prompt_tokens_per_slot": [r['prompt_tokens'] for r in validos],
+        "cached_tokens_per_slot": [r['cached_tokens'] for r in validos],
         "seconds": round(dur, 3),
         "total_tok_s": round(total / max(1e-6, dur), 1),
         "per_slot_tok_s": round((total / max(1e-6, dur)) / max(1, len(validos)), 1),
@@ -1145,6 +1152,8 @@ def planejar_cargas_execucao(
     if not modos_limpos:
         raise SystemExit("--modes requires at least one mode ('fast' or 'normal')")
 
+    if not modelos:
+        raise SystemExit('--models requires at least one model')
     agenda: list[tuple[str, str, list[str]]] = []
     for mid in modelos:
         if mid not in NOMES_PUBLICOS:
@@ -1170,6 +1179,15 @@ def kv_cache_para_sessao(modelo_id: str, vagas: int) -> str | None:
     if vagas >= 4 and modelo_id == "qwen3.8-flash-next":
         return "fp8"
     return None
+
+
+def contextos_para_modelo(modelo_id: str, pedidos: tuple[int, ...] | None) -> tuple[int, ...]:
+    if pedidos is None:
+        return CONTEXTOS_POR_MODELO[modelo_id]
+    aceitos = tuple(c for c in pedidos if modelo_id != 'muse-glimmer-1.5' or c <= 8192)
+    if not aceitos:
+        raise SystemExit(f'No compatible --contexts for {modelo_id}: {pedidos} (Glimmer maximum: 8192)')
+    return aceitos
 
 
 def medir_carga_modelo(
@@ -1203,13 +1221,7 @@ def medir_carga_modelo(
     enc, dec = carregar_tokenizador_modelo(raiz_napkin, modelo_id, pasta_pesos)
     ids_corpus = list(enc(corpus_arq.read_text(encoding="utf-8")))
 
-    contextos_modelo = (
-        tuple(c for c in contextos_override if (modelo_id != "muse-glimmer-1.5" or c <= 8192))
-        if contextos_override is not None
-        else CONTEXTOS_POR_MODELO[modelo_id]
-    )
-    if not contextos_modelo:
-        contextos_modelo = CONTEXTOS_POR_MODELO[modelo_id]
+    contextos_modelo = contextos_para_modelo(modelo_id, contextos_override)
     recortes_longos = construir_recortes_contextos_longos(ids_corpus, dec, contextos_modelo)
 
     parar_residente(raiz_napkin, pesos_raiz)
@@ -1442,10 +1454,24 @@ def principal(argv: list[str] | None = None) -> int:
     @param argv Lista opcional de argumentos de CLI (`None` usa `sys.argv[1:]`).
     @return int Código de saída (`0` em sucesso).
     """
-    elevar_memlock_se_posix()
     args = criar_parser_cli().parse_args(argv)
     if args.no_system_power and args.max_watts is not None:
         raise SystemExit("--max-watts cannot be combined with --no-system-power")
+    modos = [m.strip().lower() for m in args.modes.split(',') if m.strip()]
+    modelos = [m.strip() for m in args.models.split(',') if m.strip()]
+    agenda = planejar_cargas_execucao(modos, modelos, forcar_duplicar_glimmer=bool(args.force_duplicate_glimmer))
+    contextos_override = None
+    if args.contexts is not None:
+        try:
+            contextos_override = tuple(int(x.strip()) for x in args.contexts.split(','))
+        except ValueError:
+            raise SystemExit('--contexts requires comma-separated positive integers') from None
+        if any(c <= 0 for c in contextos_override):
+            raise SystemExit('--contexts requires positive sizes')
+        for modelo in modelos:
+            contextos_para_modelo(modelo, contextos_override)
+    elevar_memlock_se_posix()
+
 
     raiz = Path(args.napkin_root).expanduser().resolve()
     versao_alvo = str(args.version).strip() if args.version else ler_versao_padrao_napkin(raiz)
@@ -1466,15 +1492,6 @@ def principal(argv: list[str] | None = None) -> int:
     saida_dir.mkdir(parents=True, exist_ok=True)
     pasta_logs = saida_dir / "logs"
     pasta_logs.mkdir(parents=True, exist_ok=True)
-
-    modos = [m.strip().lower() for m in args.modes.split(",") if m.strip()]
-    modelos = [m.strip() for m in args.models.split(",") if m.strip()]
-    agenda = planejar_cargas_execucao(modos, modelos, forcar_duplicar_glimmer=bool(args.force_duplicate_glimmer))
-    contextos_override = (
-        tuple(int(x.strip()) for x in args.contexts.split(",") if x.strip())
-        if args.contexts
-        else None
-    )
 
     relatorio_doctor: dict[str, Any] | None = None
     if not args.skip_doctor:
@@ -1568,10 +1585,10 @@ def principal(argv: list[str] | None = None) -> int:
                 telemetria=telemetria,
             )
             nome_pub = NOMES_PUBLICOS[mid]
-            for pos_d, modo_d in enumerate(modos_destino):
+            for modo_d in modos_destino:
                 arq_d, doc_d = documentos[modo_d]
                 copia_res = copy.deepcopy(resultado_m)
-                if pos_d > 0 or (mid in PESOS_UNICOS_ENTRE_MODOS and modo_d != modo_exec):
+                if modo_d != modo_exec:
                     copia_res["reused_identical_qat_int4"] = True
                 doc_d["models"][nome_pub] = copia_res
                 doc_d["models"] = ordenar_modelos_documento(doc_d["models"])

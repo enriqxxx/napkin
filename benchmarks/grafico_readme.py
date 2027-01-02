@@ -1,35 +1,38 @@
-"""Gera o gráfico e as tabelas de velocidade da versão atual a partir da medição oficial `--fast` a `93 W`.
+"""Gera os gráficos e as tabelas oficiais de 93 W a partir dos JSONs de referência.
 
-Responsabilidades:
-- Ler e validar as medições `--fast` a `93 W` de `benchmarks/results_v3.0.0_linux_93w.json` (ou `--json <caminho>`, com suporte opcional
-  a `four_requests_by_text` quando existir), recusando JSONs `eco_mode`, `mode != --fast` ou potência diferente de `93 W`;
-- Gravar `assets/charts/00_tok_s.png` (ou `--output <caminho>`, obrigatório ao desenhar a partir de JSON Windows para não sobrescrever o
-  gráfico Linux padrão), com três painéis: leitura por tamanho de prompt (`4k` a `256k`), escrita com um pedido por tipo de texto
-  (`JSON`, `Code`, `Math`, `Prose`) e escrita com quatro pedidos ao mesmo tempo;
-- Com `--tabelas`, regravar as tabelas entre as marcas `<!-- speed:... -->` (quando o JSON é de Linux nativo) ou
-  `<!-- speed_win:... -->` (quando o JSON é de Windows 11) do README e do BENCHMARKS, recusando JSONs sem SO reconhecido.
-
-@package benchmarks
-@llmdoc Executa apenas em CPU com `matplotlib`, no mesmo tema escuro de `gerar_graficos.py`. Rótulos e erros em inglês (`en-US`). O nome
-        padrão do gráfico não leva a versão: cada release troca o JSON Linux `93 W` e regrava `assets/charts/00_tok_s.png`.
+O gráfico de desempenho padrão é o de Linux. A geração de desempenho Windows
+exige um destino próprio; `--memoria-windows` compara o residente em Fast e Normal.
+`--tabelas` atualiza apenas as marcas Markdown da plataforma identificada.
 """
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import importlib.util
 import json
+import math
 import re
 import statistics
-import sys
 from pathlib import Path
 
-RAIZ_REPO = Path(__file__).resolve().parent.parent
-CAMINHO_MEDICOES = Path(__file__).resolve().parent / "results_v3.0.0_linux_93w.json"
-"""Medição oficial v3.0.0 em Linux nativo (`93 W`, HTTP server, NPU ativa nos quatro modelos, `UMA = 2 GB`)."""
+PASTA_BENCHMARKS = Path(__file__).resolve().parent
+RAIZ_REPO = PASTA_BENCHMARKS.parent
+CAMINHO_MEDICOES = PASTA_BENCHMARKS / "results" / "linux" / "results_v3.0.0_linux_93w.json"
+REFERENCIA_WINDOWS = PASTA_BENCHMARKS / "results" / "windows" / "results_v3.0.0_win_93w.json"
+GRAFICO_LINUX = RAIZ_REPO / "assets" / "charts" / "performance" / "00_tok_s.png"
+GRAFICO_MEMORIA_WINDOWS = RAIZ_REPO / "assets" / "charts" / "memory" / "windows_resident.png"
+GRAFICO_WINDOWS = GRAFICO_LINUX.with_name("00_tok_s_win.png")
+# Os textos e as legendas da release só valem para estas duas medições (UTF-8 com LF).
+SHA256_REFERENCIAS = {
+    "speed": "fc5f54133a5ff601a27a71ead9d9be66046eab151d1062827cd98e69c41bda5e",
+    "speed_win": "a536b2333ae8d6cc2338c2360d40fadfef9b38a617809e51302092b09a6212b9",
+}
 CORES = {
-    "Qwen3.8-Flash-Next": "#38bdf8",
-    "Qwen4-35B-A3B": "#f59e0b",
-    "Mistral 5 Nano": "#a78bfa",
-    "Muse Glimmer 1.5": "#34d399",
+    "Qwen3.8-Flash-Next": "#338ced",
+    "Qwen4-35B-A3B": "#e76624",
+    "Mistral 5 Nano": "#9887ef",
+    "Muse Glimmer 1.5": "#00a888",
 }
 """Modelos na ordem do README e a cor de cada um."""
 TEXTOS = (("json", "JSON"), ("code", "Code"), ("math", "Math"), ("prose", "Prose"))
@@ -197,6 +200,142 @@ def extrair_resumos_medicoes(dados: dict, caminho_json: Path) -> dict[str, dict]
     raise SystemExit(f"{caminho_json}: expected 'models' or 'execucoes' top-level key")
 
 
+def validar_campanha(dados: dict) -> bool:
+    """Distingue a referência v3.0.0 do coletor atual, que registra a restauração."""
+    if "run_complete" not in dados and "power_control" not in dados:
+        if str(dados.get("version")).lower() in {"v3.0.0", "3.0.0"}:
+            return False
+        raise ValueError("missing campaign completion and power restoration records")
+    energia = dados.get("power_control")
+    if not isinstance(energia, dict):
+        energia = {}
+    estado = energia.get("estado")
+    falhas = []
+    if dados.get("run_complete") is not True:
+        falhas.append("campaign is incomplete (expected run_complete=true)")
+    if (estado != "restored" or any(chave in energia for chave in
+                                    ("erro", "erro_confirmacao_final", "erro_registro"))
+            or ("limites_finais" in energia and energia["limites_finais"] != energia.get("limites_anteriores"))):
+        falhas.append(f"power restoration is not confirmed (state={estado!r})")
+    tentados = energia.get('escritas_tentadas')
+    anteriores = energia.get('limites_anteriores')
+    finais = energia.get('limites_finais')
+    detalhes = energia.get('restauracao')
+    restaurados = energia.get('limites_restaurados')
+    limites = {'stapm', 'fast_ppt', 'slow_ppt'}
+    if not isinstance(tentados, list) or not all(isinstance(k, str) and k in limites for k in tentados):
+        falhas.append('missing or invalid power write history')
+    elif tentados:
+        if (not isinstance(anteriores, dict) or set(anteriores) != limites or finais != anteriores
+                or not isinstance(detalhes, dict) or not isinstance(restaurados, dict)
+                or set(detalhes) != set(tentados) or set(restaurados) != set(tentados)):
+            falhas.append('missing or inconsistent final power readback')
+        else:
+            for chave in limites:
+                for leitura in (anteriores, finais):
+                    validar_metrica(leitura[chave], chave)
+            for chave in tentados:
+                if (detalhes[chave] not in ('restored', 'already_original', 'original_on_final_read')
+                        or restaurados[chave] != anteriores[chave]):
+                    falhas.append(f'unconfirmed restoration of {chave}')
+    elif detalhes or restaurados:
+        falhas.append('restoration records without attempted writes')
+    if falhas:
+        raise ValueError("; ".join(falhas))
+    return True
+
+
+def validar_metrica(valor, local: str) -> None:
+    """Recusa medidas ausentes, não positivas ou não finitas antes de agregar."""
+    if type(valor) not in (int, float) or not math.isfinite(valor) or valor <= 0:
+        raise ValueError(f"{local}: expected a finite positive measurement, got {valor!r}")
+
+
+def validar_amostras(amostras, minimo: int, campos: tuple[str, ...], local: str) -> None:
+    if not isinstance(amostras, list) or len(amostras) < minimo:
+        raise ValueError(f"{local}: expected at least {minimo} samples")
+    for indice, amostra in enumerate(amostras, 1):
+        for campo in campos:
+            validar_metrica(amostra[campo], f"{local} sample {indice} {campo}")
+
+
+def validar_modelo_agregado(modelo: dict, nome: str, campanha_atual: bool) -> None:
+    if campanha_atual:
+        esperados = {4096, 8192} if nome == "Muse Glimmer 1.5" else {4096, 8192, 16384, 32768}
+        rodadas = 1
+    else:
+        esperados = {4096, 8192, 32768}
+        rodadas = 3
+    contextos: dict[int, list[dict]] = {}
+    for amostra in modelo["contexts"]:
+        contexto = amostra["context"]
+        if type(contexto) is not int:
+            raise ValueError(f"invalid context size: {contexto!r}")
+        contextos.setdefault(contexto, []).append(amostra)
+    if set(contextos) != esperados:
+        raise ValueError(f"expected context sizes {sorted(esperados)}, got {sorted(contextos)}")
+    for contexto, amostras in contextos.items():
+        validar_amostras(amostras, rodadas, ("prefill_tok_s", "decode_tok_s"), f"context {contexto}")
+    for texto, _ in TEXTOS:
+        validar_amostras(modelo["short_prompts"][texto], rodadas, ("decode_tok_s",), f"B=1 {texto}")
+        validar_amostras(modelo["four_requests_by_text"][texto], rodadas, ("total_tok_s",), f"B=4 {texto}")
+    validar_amostras(modelo["four_requests"], rodadas, ("total_tok_s",), "B=4 mixed")
+
+
+def validar_referencia_windows(execucoes: list) -> dict[str, dict[str, dict]]:
+    por_modo: dict[str, dict[str, dict]] = {"fast": {}, "normal": {}}
+    for item in execucoes:
+        nome, modo = item["nome_publico"], item["modo"]
+        if nome not in CORES or modo not in por_modo or item["fast"] is not (modo == "fast"):
+            raise ValueError(f"unexpected Windows model or mode: {nome!r} ({modo!r})")
+        if nome in por_modo[modo]:
+            raise ValueError(f"duplicate Windows run: {nome} ({modo})")
+        por_modo[modo][nome] = item
+    for modo, modelos in por_modo.items():
+        faltantes = CORES.keys() - modelos.keys()
+        if faltantes:
+            raise ValueError(f"missing Windows {modo} models: {', '.join(sorted(faltantes))}")
+        for nome, item in modelos.items():
+            try:
+                prefill = item["prefill_hot"]
+                if set(prefill) != {"4096", "8192", "16384", "32768"}:
+                    raise ValueError("expected prefill contexts 4096, 8192, 16384 and 32768")
+                for contexto, ponto in prefill.items():
+                    for campo in ("prefill_tok_s", "decode_tok_s"):
+                        validar_metrica(ponto[campo], f"context {contexto} {campo}")
+                    if (type(ponto["output_tokens"]) is not int or ponto["output_tokens"] <= 0
+                            or not isinstance(ponto["preview"], str)):
+                        raise ValueError(f"context {contexto}: invalid output token count or preview")
+                for texto, _ in TEXTOS:
+                    validar_metrica(item["short_decode_b1"][texto]["decode_tok_s"], f"B=1 {texto}")
+                    validar_metrica(item["b4_concorrente"]["by_domain"][texto]["total_tok_s"], f"B=4 {texto}")
+                validar_metrica(item["b4_concorrente"]["mixed"]["total_tok_s"], "B=4 mixed")
+            except (KeyError, TypeError, ValueError, OverflowError) as erro:
+                raise ValueError(f"{nome} ({modo}): missing or invalid measurement: {erro}") from None
+    return por_modo
+
+
+def validar_publicacao(dados: dict, plataforma: str) -> dict[str, dict[str, dict]] | None:
+    """Valida a matriz inteira antes que a CLI grave tabelas ou gráficos."""
+    campanha_atual = validar_campanha(dados)
+    if plataforma == "speed_win" and not campanha_atual:
+        if "models" in dados or not isinstance(dados.get("execucoes"), list):
+            raise ValueError("expected Windows release runs in 'execucoes'")
+        return validar_referencia_windows(dados["execucoes"])
+    modelos = dados.get("models")
+    if "execucoes" in dados or not isinstance(modelos, dict):
+        raise ValueError("expected benchmark results in 'models'")
+    faltantes = CORES.keys() - modelos.keys()
+    if faltantes:
+        raise ValueError(f"missing Fast models: {', '.join(sorted(faltantes))}")
+    for nome in CORES:
+        try:
+            validar_modelo_agregado(modelos[nome], nome, campanha_atual)
+        except (KeyError, TypeError, ValueError, OverflowError) as erro:
+            raise ValueError(f"{nome}: missing or invalid measurement: {erro}") from None
+    return None
+
+
 def rotulo_contexto(tokens: int) -> str:
     """Tamanho do prompt em milhares.
 
@@ -352,14 +491,54 @@ def gravar_tabelas(tabelas: dict[str, str], arquivos: list[Path], *, prefixo_mar
     @throws SystemExit Arquivo sem marca correspondente, ou marca com nome desconhecido.
     @llmdoc Regrava in-place apenas o trecho delimitado pelas marcas da plataforma correspondente ao JSON.
     """
-    padrao = rf"(<!-- {re.escape(prefixo_marca)}:(\w+) -->\n).*?(<!-- /{re.escape(prefixo_marca)} -->)"
+    padrao = re.compile(r'<!-- (speed(?:_win)?):(\w+) -->')
+    atualizacoes = []
     for arquivo in arquivos:
-        texto, trocas = re.subn(padrao, lambda m: m[1] + tabelas[m[2]] + m[3],
-                                arquivo.read_text(encoding="utf-8"), flags=re.S)
-        if not trocas:
-            raise SystemExit(f"{arquivo}: no {prefixo_marca} table")
+        if arquivo.suffix.lower() != '.md' or arquivo.is_symlink() or arquivo.stat().st_nlink != 1:
+            raise ValueError(f'{arquivo}: expected an unlinked Markdown file')
+        linhas = arquivo.read_text(encoding='utf-8').splitlines(keepends=True)
+        aberto = None
+        vistos = set()
+        blocos = []
+        for indice, linha in enumerate(linhas):
+            marca = linha.rstrip('\r\n')
+            inicio = padrao.fullmatch(marca)
+            if inicio:
+                plataforma, chave = inicio.groups()
+                if aberto or (plataforma, chave) in vistos or chave not in tabelas:
+                    raise ValueError(f'{arquivo}:{indice + 1}: nested, duplicate or unknown table marker')
+                vistos.add((plataforma, chave))
+                aberto = (plataforma, chave, indice)
+            elif re.fullmatch(r'<!-- /speed(?:_win)? -->', marca):
+                if not aberto or marca != f'<!-- /{aberto[0]} -->':
+                    raise ValueError(f'{arquivo}:{indice + 1}: unmatched table closing marker')
+                plataforma, chave, primeira = aberto
+                if primeira + 1 == indice or any(not l.startswith('|') for l in linhas[primeira + 1:indice]):
+                    raise ValueError(f'{arquivo}:{primeira + 1}: expected only table rows inside markers')
+                if plataforma == prefixo_marca:
+                    blocos.append((primeira + 1, indice, tabelas[chave]))
+                aberto = None
+            elif re.search(r'<!--\s*/?speed', marca):
+                raise ValueError(f'{arquivo}:{indice + 1}: malformed table marker')
+        if aberto or not blocos:
+            raise ValueError(f'{arquivo}: missing or unclosed {prefixo_marca} table')
+        for inicio_linha, fim_linha, tabela in reversed(blocos):
+            linhas[inicio_linha:fim_linha] = [tabela]
+        atualizacoes.append((arquivo, ''.join(linhas), len(blocos)))
+    for arquivo, texto, trocas in atualizacoes:
         arquivo.write_text(texto, encoding="utf-8")
         print(f"{arquivo.name}: {trocas} {prefixo_marca} tables")
+
+
+def carregar_estilo():
+    """Carrega o estilo do arquivo local mesmo sob Python isolado, sem importar pacotes homônimos."""
+    caminho = PASTA_BENCHMARKS / "history" / "gerar_graficos.py"
+    spec = importlib.util.spec_from_file_location("_napkin_estilo_graficos", caminho)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"cannot load chart style from {caminho}")
+    estilo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(estilo)
+    return estilo
 
 
 def desenhar(
@@ -374,24 +553,20 @@ def desenhar(
     @param versao Versão medida (com sufixo de plataforma), para o título.
     @param resumos Resultado de `resumir` por modelo.
     @param textos Pares `(chave, rotulo)` dos quatro domínios de escrita.
-    @param saida Caminho explícito do PNG de saída, ou `None` para `assets/charts/00_tok_s.png`.
+    @param saida Caminho explícito do PNG de saída, ou `None` para o gráfico padrão de Linux.
     @return Path | None Caminho da imagem gerada, ou `None` quando `matplotlib` está ausente.
     @llmdoc Só propaga `ModuleNotFoundError` quando o módulo ausente não for `matplotlib`.
     """
+    oficial = GRAFICO_WINDOWS if 'windows' in versao.lower() else GRAFICO_LINUX
+    destino = proteger_saida(saida or oficial, oficial)
     try:
-        from gerar_graficos import COR_SUBTEXTO, COR_TEXTO, PASTA_GRAFICOS, configurar_estilo_base, estilizar_eixo, plt
+        estilo = carregar_estilo()
     except ModuleNotFoundError as erro:
-        if erro.name and "matplotlib" in erro.name:
-            nome_alvo = saida.name if saida is not None else "00_tok_s.png"
-            print(
-                f"grafico_readme: matplotlib is not installed; skipping {nome_alvo} chart generation "
-                "(install with 'pip install matplotlib' to regenerate charts).",
-                file=sys.stderr,
-                flush=True,
-            )
+        if erro.name == "matplotlib":
             return None
         raise
-    configurar_estilo_base()
+    plt, COR_TEXTO, COR_SUBTEXTO = estilo.plt, estilo.COR_TEXTO, estilo.COR_SUBTEXTO
+    estilo.configurar_estilo_base()
     tem_quatro_por_texto = bool(next(iter(resumos.values()))["quatro"])
     razoes = (1.2, 1.2, 1.15) if tem_quatro_por_texto else (1.35, 1.25, 0.85)
     figura, (leitura, um, quatro) = plt.subplots(1, 3, figsize=(16.5, 5.6), dpi=160, width_ratios=razoes)
@@ -401,16 +576,14 @@ def desenhar(
     passo_barra = largura + (0.015 if n_mod >= 4 else 0.02)
     fonte_barra = 8.5 if n_mod >= 4 else 10
     contextos = sorted({c for r in resumos.values() for c in r["prefill"]})
+    finais = []
     for i, (nome, resumo) in enumerate(resumos.items()):
         desloc = (i - (n_mod - 1) / 2.0) * passo_barra
         xs_mod = [idx_c for idx_c, c in enumerate(contextos) if c in resumo["prefill"]]
         valores = [resumo["prefill"][contextos[idx_c]] for idx_c in xs_mod]
-        leitura.plot(xs_mod, valores, color=CORES[nome], marker="o", linewidth=2.4, markersize=6, label=nome, zorder=3)
-        for idx_c, v in zip(xs_mod, valores):
-            c_atual = contextos[idx_c]
-            embaixo = v == min(r["prefill"][c_atual] for r in resumos.values() if c_atual in r["prefill"])
-            leitura.annotate(f"{v:,.0f}", (idx_c, v), textcoords="offset points", xytext=(0, -17 if embaixo else 8), ha="center",
-                             fontsize=9.0 if n_mod >= 4 else 9.5, fontweight="bold" if nome == "Qwen4-35B-A3B" else "normal", color=COR_TEXTO)
+        leitura.plot(xs_mod, valores, color=CORES[nome], marker=("o", "s", "^", "D")[list(CORES).index(nome)],
+                     linewidth=2, markersize=6, label=nome, zorder=3)
+        finais.append((xs_mod[-1], valores[-1]))
         barras_um = um.bar([x + desloc for x in range(len(textos))], [resumo["decode"][t] for t, _ in textos], width=largura,
                            color=CORES[nome], zorder=3)
         um.bar_label(barras_um, fmt="{:.0f}", padding=3, fontsize=fonte_barra, fontweight="bold", color=COR_TEXTO)
@@ -442,9 +615,14 @@ def desenhar(
         quatro.set_xlabel("kind of answer", fontsize=10.5)
         teto = max(max(r["quatro"].values()) for r in resumos.values()) * 1.12
 
+    maximo_prefill = max(max(r["prefill"].values()) for r in resumos.values())
+    alturas = estilo._distribuir_posicoes_y([valor for _, valor in finais], maximo_prefill * 0.065)
+    for (x, valor), altura in zip(finais, alturas):
+        leitura.annotate(f"{valor:,.0f}", (x, valor), xytext=(x + 0.10, altura),
+                         va="center", fontsize=9, color=COR_TEXTO)
     leitura.set_xticks(range(len(contextos)), [rotulo_contexto(c) for c in contextos])
-    leitura.set_xlim(-0.45, len(contextos) - 0.55)
-    leitura.set_ylim(0, max(max(r["prefill"].values()) for r in resumos.values()) * 1.16)
+    leitura.set_xlim(-0.25, len(contextos) - 0.50)
+    leitura.set_ylim(0, maximo_prefill * 1.14)
     leitura.set_xlabel("tokens in the prompt", fontsize=10.5)
     leitura.set_ylabel("tokens per second", fontsize=11)
     um.set_xticks(range(len(textos)), [r for _, r in textos], fontsize=11, color=COR_TEXTO)
@@ -452,7 +630,7 @@ def desenhar(
     for eixo in (um, quatro):
         eixo.set_ylim(0, teto)
     for eixo, titulo in ((leitura, "Reading the prompt"), (um, "Writing, one request"), (quatro, "Writing, four requests at once, added")):
-        estilizar_eixo(eixo)
+        estilo.estilizar_eixo(eixo)
         eixo.set_title(titulo, fontsize=12.5, fontweight="bold", pad=10)
         eixo.tick_params(axis="x", length=0)
     figura.suptitle(f"NAPKIN {versao}", fontsize=15, fontweight="bold", x=0.055, y=0.965, ha="left")
@@ -470,83 +648,121 @@ def desenhar(
         fontsize=10,
         color=COR_SUBTEXTO,
     )
-    destino = saida if saida is not None else (PASTA_GRAFICOS / "00_tok_s.png")
     destino.parent.mkdir(parents=True, exist_ok=True)
     figura.savefig(destino)
     plt.close(figura)
     return destino
 
 
+def proteger_saida(destino: Path, oficial: Path) -> Path:
+    """Só a própria figura oficial pode ser substituída; exportações usam nomes novos."""
+    if destino.suffix.lower() != '.png' or destino.is_symlink():
+        raise ValueError(f'{destino}: expected a PNG path without a symbolic link')
+    real = destino.resolve()
+    if real != oficial:
+        if real.is_relative_to(RAIZ_REPO / 'assets' / 'charts') or real.exists():
+            raise ValueError(f'{destino}: use {oficial.name} at its official path or a fresh export outside assets/charts')
+    elif real.exists() and (not real.is_file() or real.stat().st_nlink != 1):
+        raise ValueError(f'{destino}: refusing to overwrite a linked or non-regular file')
+    return real
+
+
+def desenhar_memoria_windows(versao: str, execucoes: dict[str, dict], destino: Path) -> Path:
+    """Compara os pesos residentes na memória compartilhada WDDM, em GiB."""
+    medidas = {}
+    for modo, modelos in execucoes.items():
+        for nome in CORES:
+            try:
+                residente = modelos[nome]["mem_residente_pronto"]
+                if residente["vivo"] is not True:
+                    raise ValueError("resident process was not alive")
+                valor = residente["gpu_shared_gib"]
+                validar_metrica(valor, "shared resident memory (GiB)")
+                medidas[modo, nome] = valor
+            except (KeyError, TypeError, ValueError, OverflowError) as erro:
+                raise ValueError(f"{nome} ({modo}): missing or invalid resident memory: {erro}") from None
+
+    estilo = carregar_estilo()
+    estilo.configurar_estilo_base()
+    figura, eixo = estilo.plt.subplots(figsize=(10.4, 4.7), dpi=160)
+    figura.subplots_adjust(left=0.23, right=0.96, bottom=0.20, top=0.78)
+    estilo.estilizar_eixo(eixo, grade_x=True, grade_y=False)
+    for modo, rotulo, cor, desloc, textura in (
+        ("fast", "Fast", CORES["Qwen3.8-Flash-Next"], -0.16, ""),
+        ("normal", "Normal", CORES["Qwen4-35B-A3B"], 0.16, "///"),
+    ):
+        barras = eixo.barh([i + desloc for i in range(len(CORES))], [medidas[modo, nome] for nome in CORES],
+                           height=0.27, color=cor, edgecolor=estilo.COR_PAINEL, hatch=textura, label=rotulo, zorder=3)
+        eixo.bar_label(barras, fmt="%.3f", color=estilo.COR_TEXTO, padding=5, fontsize=10)
+    eixo.set_yticks(range(len(CORES)), list(CORES))
+    eixo.invert_yaxis()
+    eixo.set_xlim(0, max(medidas.values()) * 1.16)
+    eixo.set_xlabel("Shared GPU memory (GiB)")
+    eixo.tick_params(axis="y", length=0)
+    figura.suptitle(f"NAPKIN {versao} — Shared GPU memory after model load", x=0.04, y=0.95,
+                    ha="left", fontsize=15, fontweight="bold")
+    figura.legend(*eixo.get_legend_handles_labels(), loc="upper right", bbox_to_anchor=(0.96, 0.89),
+                  ncol=2, frameon=False)
+    figura.text(0.5, 0.05, "Windows 11 · 93 W release reference · WDDM shared memory (Segment 3) before HTTP sessions",
+                ha="center", fontsize=9, color=estilo.COR_SUBTEXTO)
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    figura.savefig(destino)
+    estilo.plt.close(figura)
+    return destino
+
+
 def principal() -> None:
-    """Desenha o gráfico (`--output <png>`) ou, com `--tabelas [arquivo...]`, regrava as tabelas Markdown.
+    analisador = argparse.ArgumentParser(description="Generate NAPKIN's official 93 W benchmark charts or tables.")
+    analisador.add_argument("--json", type=Path, help="benchmark JSON (defaults to the relevant release reference)")
+    analisador.add_argument("--output", type=Path, help="output PNG path (required for Windows performance charts)")
+    acoes = analisador.add_mutually_exclusive_group()
+    acoes.add_argument("--tabelas", type=Path, metavar="MARKDOWN", nargs="*", help="update Markdown benchmark tables")
+    acoes.add_argument("--memoria-windows", action="store_true", help="chart Fast and Normal Windows shared resident memory")
+    args = analisador.parse_args()
+    if args.tabelas is not None and args.output is not None:
+        analisador.error("--output cannot be used with --tabelas")
 
-    @return None
-    @throws SystemExit Se faltarem argumentos de `--json`/`--output`, se o JSON violar `93 W --fast`, ou se um JSON Windows for usado
-            sem `--tabelas` nem `--output` explícito.
-    @llmdoc Protege `assets/charts/00_tok_s.png` (gráfico Native Linux referenciado no README/BENCHMARKS) contra sobrescrita acidental
-            por um JSON de Windows, e rotula a plataforma a partir de `classificar_plataforma_json`.
-    """
-    brutos = list(sys.argv[1:])
-    caminho_json = CAMINHO_MEDICOES
-    saida_explicita: Path | None = None
-    restantes: list[str] = []
-    i = 0
-    while i < len(brutos):
-        arg = brutos[i]
-        if arg == "--json":
-            if i + 1 >= len(brutos):
-                raise SystemExit("--json requires a file path")
-            caminho_json = Path(brutos[i + 1])
-            i += 2
-        elif arg.startswith("--json="):
-            valor_j = arg.split("=", 1)[1].strip()
-            if not valor_j:
-                raise SystemExit("--json requires a file path")
-            caminho_json = Path(valor_j)
-            i += 1
-        elif arg == "--output":
-            if i + 1 >= len(brutos):
-                raise SystemExit("--output requires a file path")
-            saida_explicita = Path(brutos[i + 1])
-            i += 2
-        elif arg.startswith("--output="):
-            valor_o = arg.split("=", 1)[1].strip()
-            if not valor_o:
-                raise SystemExit("--output requires a file path")
-            saida_explicita = Path(valor_o)
-            i += 1
-        else:
-            restantes.append(arg)
-            i += 1
+    caminho = args.json or (REFERENCIA_WINDOWS if args.memoria_windows else CAMINHO_MEDICOES)
+    try:
+        texto_json = caminho.read_text(encoding="utf-8")
+        dados = json.loads(texto_json)
+        if not isinstance(dados, dict):
+            raise ValueError("expected a benchmark JSON object")
+        plataforma = classificar_plataforma_json(dados, caminho)
+        validar_medicoes_fast_93w(dados, caminho)
+        referencia_windows = validar_publicacao(dados, plataforma)
+        if hashlib.sha256(texto_json.encode('utf-8')).hexdigest() != SHA256_REFERENCIAS[plataforma]:
+            raise ValueError('official charts and tables require the exact published v3.0.0 reference; '
+                             'a completed development run is not a release reference')
+        if args.memoria_windows:
+            if referencia_windows is None:
+                raise ValueError("resident memory requires the Windows release format with Fast and Normal runs")
+            destino = proteger_saida(args.output or GRAFICO_MEMORIA_WINDOWS, GRAFICO_MEMORIA_WINDOWS)
+            print(desenhar_memoria_windows(str(dados["version"]), referencia_windows, destino))
+            return
 
-    dados = json.loads(caminho_json.read_text(encoding="utf-8"))
-    prefixo_marca = classificar_plataforma_json(dados, caminho_json)
-    resumos = extrair_resumos_medicoes(dados, caminho_json)
-    textos_ativos = rotulos_textos(dados)
-    if "--tabelas" in restantes:
-        arquivos = [Path(a) for a in restantes if a != "--tabelas"]
-        tabelas = montar_tabelas(resumos, textos=textos_ativos)
-        gravar_tabelas(
-            tabelas,
-            arquivos or [RAIZ_REPO / "README.md", RAIZ_REPO / "BENCHMARKS.md"],
-            prefixo_marca=prefixo_marca,
-        )
-    else:
-        if restantes:
-            raise SystemExit(f"unrecognized arguments: {' '.join(restantes)}")
-        if prefixo_marca == "speed_win" and saida_explicita is None:
-            raise SystemExit(
-                f"{caminho_json}: Windows benchmark JSON requires an explicit --output <path.png> "
-                "to avoid overwriting the default Native Linux chart (assets/charts/00_tok_s.png)"
-            )
-        rotulo_v = str(dados["version"])
-        if prefixo_marca == "speed_win" and "windows" not in rotulo_v.lower():
-            rotulo_v = f"{rotulo_v} (Windows 11)"
-        elif prefixo_marca == "speed" and "linux" not in rotulo_v.lower():
-            rotulo_v = f"{rotulo_v} (Native Linux)"
-        gerado = desenhar(rotulo_v, resumos, textos=textos_ativos, saida=saida_explicita)
-        if gerado is not None:
-            print(gerado)
+        resumos = extrair_resumos_medicoes(dados, caminho)
+        textos = rotulos_textos(dados)
+        if args.tabelas is not None:
+            gravar_tabelas(montar_tabelas(resumos, textos=textos),
+                          args.tabelas or [RAIZ_REPO / "README.md", RAIZ_REPO / "BENCHMARKS.md"],
+                          prefixo_marca=plataforma)
+            return
+
+        windows = plataforma == "speed_win"
+        if windows and args.output is None:
+            raise ValueError("Windows performance requires an explicit --output path (e.g. assets/charts/performance/00_tok_s_win.png)")
+        rotulo = f"{dados['version']} ({'Windows 11' if windows else 'Native Linux'})"
+        gerado = desenhar(rotulo, resumos, textos=textos, saida=args.output)
+        if gerado is None:
+            raise ModuleNotFoundError(name="matplotlib")
+        print(gerado)
+    except (KeyError, TypeError, ValueError, OSError) as erro:
+        raise SystemExit(f"{caminho}: {erro}") from None
+    except ModuleNotFoundError as erro:
+        if erro.name != "matplotlib":
+            raise
+        raise SystemExit("matplotlib is required to generate charts (install it with 'pip install matplotlib').") from None
 
 
 if __name__ == "__main__":

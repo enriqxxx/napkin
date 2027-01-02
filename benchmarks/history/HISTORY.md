@@ -1,6 +1,10 @@
 # Benchmark history
 
-Measurements of the earlier versions of NAPKIN, from the newest to the oldest. The current version is in [BENCHMARKS.md](../BENCHMARKS.md).
+These are release-specific records, not current setup instructions. For current results see [BENCHMARKS](../../BENCHMARKS.md). In particular, older UMA reservations, version-specific flags, paths, kernel counts and power policies do not describe the current engine.
+
+- [v2.10.0: Qwen4 v2 evaluation](#v2100-qwen4-v2-evaluation)
+- [v2.9.1: context admission](#v291-context-admission)
+- [v2.9.0: Windows and Linux](#v290-windows-and-linux)
 
 Each section has its own test and its own power limit, so do not compare numbers between sections. The section numbers inside the texts are the ones of the page where they were published.
 
@@ -12,6 +16,18 @@ Each section has its own test and its own power limit, so do not compare numbers
 - [v2.5.0, Linux and the shared KV pool](#v250-linux-and-the-shared-kv-pool)
 - [v1.0.0, Qwen4-35B-A3B at 85 W](#v100-qwen4-35b-a3b-at-85-w)
 - [v1.0.0, Qwen3.8-Flash-Next in 144 combinations at 85 W](#v100-qwen38-flash-next-in-144-combinations-at-85-w)
+
+## v2.10.0: Qwen4 v2 evaluation
+
+The final Windows HumanEval runs passed **156/164** in Normal and **153/164** in Fast. See [quality evidence](../../docs/QUALITY.md) for the method and per-task verdicts, and the [release notes](../../CHANGELOG.md#2100-2026-12-30) for the engine changes. The two v2.9.0 throughput archives shipped unchanged in the v2.10.0 tree; they are not v2.10.0 reruns.
+
+## v2.9.1: context admission
+
+The [patch](../../CHANGELOG.md#291-2026-12-29) addressed session admission beyond 262,144 tokens. A configured 1M slot is not a 1M retrieval result. The v2.9.1 tag contains the same two v2.9.0 result files as v2.9.0.
+
+## v2.9.0: Windows and Linux
+
+[Windows Fast, 93 W and 36 W Eco](results/results_v2.9.0_93w.json) and [Linux Fast, 93 W](results/results_v2.9.0_linux.json) were recovered unchanged from tag `v2.9.0`. Both used a 128 GB Ryzen AI Max+ 395 with a **64 GB UMA reservation**, before the move to a 2 GB target. Linux used a USB SSD for the cold sweep, with different Engram residency between models in the warm sweep. See the [original notes](../../CHANGELOG.md#290-2026-12-28). These are not matched comparisons to v3.
 
 ## v2.8.0, the three models at 93 W
 
@@ -117,7 +133,7 @@ On both models, the answers at `temperature 0` and at `temperature 0.7` with fou
 
 Both versions ran on the same machine, in alternated pairs (`A, B, B, A, ...`), with a new engine process for each run. Conditions: `--fast`, `4` slots of `131,072` tokens (`65,536` on Qwen3.8-Flash-Next), `temperature 0.7`, `128` output tokens, one seed per pair, the same on both sides. The number of pairs was fixed before the first run. A measurement is not counted when other programs use more than `4` CPU cores; extra pairs ran only to reach the minimum number of valid pairs.
 
-All the numbers are in **tokens per second**. The two versions show the median of the valid pairs. The difference is the mean of the pairs with its `95%` interval, so it is not exactly the difference of the medians; it is "not proven" when the interval contains zero. The raw measurements are in [benchmarks/results_v2.6.0_vs_v2.5.0_85w.json](results_v2.6.0_vs_v2.5.0_85w.json).
+All the numbers are in **tokens per second**. The two versions show the median of the valid pairs. The difference is the mean of the pairs with its `95%` interval, so it is not exactly the difference of the medians; it is "not proven" when the interval contains zero. The raw measurements are in [results_v2.6.0_vs_v2.5.0_85w.json](results/results_v2.6.0_vs_v2.5.0_85w.json).
 
 - **New prompt:** nothing in the prefix cache.
 - **Conversation:** three turns after a `32k` prompt, each with about `3,000` new tokens. The prefill speed counts only the tokens that the engine computes.
@@ -438,7 +454,7 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 
 ## v2.5.0, Linux and the shared KV pool
 
-This section records the validation of v2.5.0. Today the Linux engines use ROCm 10.3, and the kernel counts are in [ARCHITECTURE.md](../ARCHITECTURE.md#1-design-philosophy).
+This section records the validation of v2.5.0. Today the Linux engines use ROCm 10.3, and the kernel counts are in [ARCHITECTURE.md](../../ARCHITECTURE.md#1-design-philosophy).
 
 - **Native Linux (Phase 1A GPU-only, zero `.hsaco`, zero `.mkg1`):** **`1,603` Linux ELF `gfx1151` kernels** (`715+4` `qwen3.8-flash-next`, `711+4` `qwen4-35b-a3b`, and `165+4` `mistral-5-nano`) and **`1,643` Windows COFF kernels** (`735+4` + `731+4` + `165+4`) compiled natively and audited at **`0 B/lane` spill** (`0` spills across all 3 catalog models). Validated end-to-end on WSL2 ROCm 10.2 running both `Qwen4-35B-A3B` (text + vision) and `Mistral 5 Nano` (`--fast`, `331.1 s` parallel load) without PyTorch, plus POSIX `AF_UNIX`/`flock`/`SO_PEERCRED`/`/dev/shm`/`sysfs` harness.
 - **Zero-`.mkg1` In-Memory Synthesis (`−2.50 GB` Release Savings) & Dynamic Shared QSA KV Pool (`--kv-pool` / `--yarn`):**
@@ -480,6 +496,8 @@ This section records the validation of v2.5.0. Today the Linux engines use ROCm 
 | **Qwen4-35B-A3B-fast** (`--fast`, `gdn_mxfp4=3`) | `4 × 131,072` | **`52.5–71.2`** (`verify −10.7%`) | **`65.4`** (`verify −7.0%`) | **`82.9`** (`verify −4.2%`) | `4/4 δ=0` |
 
 ## v1.0.0, Qwen3.8-Flash-Next in 144 combinations at 85 W
+
+[Original 85 W measurements](results/results_ryzen_ai_max_395_85w.json) · [Historical chart generator](gerar_graficos.py). Charts 03 and 04 below are corrected renderings. Their archived originals are linked separately for provenance.
 
 > **Models & Modes Tested:** `Qwen3.8-Flash-Next` in **Normal Mode** (`INT8` GDN/QSA/MTP dense) and **Opt-in `--fast` Mode** (`MK395_GDN_MXFP4=6` W4A16 GDN/QSA/MTP dense), both with lossless `Delta-E8M0` SMEM MoE scale compression (`δ = 0`) and `0 B/lane` register spill  
 > **Hardware:** AMD Ryzen AI Max+ 395 (Strix Halo, gfx1151 Radeon 8060S 40 RDNA 3.5 CUs + XDNA 2 NPU, 128 GB unified LPDDR5X-8000, 64 GB assigned to iGPU)  
@@ -564,13 +582,17 @@ Average aggregate decode throughput (`tok/s`) after inference start (Non-thinkin
 <details>
 <summary>Decode by slots, decode by context, cold prefill and memory</summary>
 
-![Decode throughput of Qwen3.8-Flash-Next with 1, 2 and 4 slots](../assets/charts/01_decode_scaling_b1_to_b4.png)
+![Decode throughput of Qwen3.8-Flash-Next with 1, 2 and 4 slots](../../assets/charts/history/01_decode_scaling_b1_to_b4.png)
 
-![Decode throughput from 0 to 32k tokens of context](../assets/charts/02_context_scaling_0_to_32k.png)
+![Decode throughput from 0 to 32k tokens of context](../../assets/charts/history/02_context_scaling_0_to_32k.png)
 
-![Cold prefill throughput](../assets/charts/03_cold_prefill_85w.png)
+![Flash Next B=1 without KV prefix reuse](../../assets/charts/history/corrected/03_cold_prefill_85w.png)
 
-![Unified memory in use, and the kernel count of v1.0.0](../assets/charts/04_unified_memory_and_kernels.png)
+![Measured GPU allocations and unverified historical kernel labels](../../assets/charts/history/corrected/04_unified_memory_and_kernels.png)
+
+**Archive notes.** The [original 03](../../assets/charts/history/03_cold_prefill_85w.png) compared Flash Next Normal B=1 peaks and averages with Qwen4 Fast 4×131K at 4K and Normal 4×65K at 8K. Its code peak was not restricted to code. The corrected panel uses only Flash Next B=1 prose averages, with each mode labeled. Qwen4's separate measurements remain in the table above.
+
+The [original 04](../../assets/charts/history/04_unified_memory_and_kernels.png) subtracted GPU usage from installed memory. That difference is **not measured free RAM**. The corrected plot shows GPU allocations only and draws the four-kernel bar at its true length. The figure quoted 716 Flash Next and 712 Qwen4 kernels; the historical prose quoted 644 and 589. Neither inventory can be attributed to a specific build from the raw data. Keep the two counts separate; neither is a verified v1.0.0 inventory.
 
 </details>
 
@@ -994,12 +1016,12 @@ Aggregate throughput across **4 concurrent requests** running simultaneously (`t
 | **Quantization & Scale Compression** | **Normal `INT8` Dense** & **Opt-in `MK395_GDN_MXFP4=6` (`--fast`)** + **Lossless `Delta-E8M0` v2.2** SMEM MoE scale compression | Cuts dense & MoE DRAM reads while shrinking 144 MoE scale banks by **−2.88 GiB** (`δ = 0` bit-exact) via `address_space(4)` scalar K$ prefetch in SGPRs. |
 | **Heterogeneous NPU + iGPU Prefill** | **XDNA 2 NPU E3 Bridge (`NPU_entrada`)** + **`128×256×64` WMMA (`Occ=8`)** + **`f4_moe_grande` VOPD (`Occ=8..10`)** + **`hipExtAnyOrderLaunch` GDN overlap** | Runs NPU prefill projections concurrently with RDNA 3.5 CUs; `pularCabeca` skips `finalHC + lm_head` on intermediate chunks; adaptive `2,048`-token slicing protects concurrent decode latency. |
 | **3-Tier Speculative Decoding (`B=1`)** | **Counter-Aware `Prompt Lookup`** (`n`-gram suffix disambiguation) + **`DFlash2 T=8` (`γ=7`)** 5-layer MXFP4 Split-K4 block-diffusion drafter + **`MTP k=3`** | Fills `8`-token WMMA verification tiles (`verify_t8`) in a single target forward pass; fused 5-tap target capture inside `densa_hc_cima` feeds `DFlash2` with zero extra launches. |
-| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **1-Bit and 2-Bit `lm_head` Triage with Exact Refinement (`cabeca_triagem_m16.h`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead across `644` Flash-Next, `589` Qwen4, and `109` Mistral 5 Nano compiled `gfx1151` engine kernels on Windows (**`0 B/lane` spill**), computing exact logits only for the vocabulary rows that survive a statistical triage (greedy, or sampling without `top_p` and `top_k`) and amortizing MoE expert reads across concurrent slots. |
+| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **1-Bit and 2-Bit `lm_head` Triage with Exact Refinement (`cabeca_triagem_m16.h`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead for captured operations on Windows, computing exact logits only for the vocabulary rows that survive a statistical triage (greedy, or sampling without `top_p` and `top_k`) and amortizing MoE expert reads across concurrent slots. |
 | **Memory & Prefix Reuse** | **Shared Unified-Memory `Radix Prefix Cache`** (checkpoints at `2,048`-token boundaries and near the end of each prompt) + **16M/10.5M-row `Engram/PLE` GPU Hot Tier** with async CPU prewarm | Restores recurrent DeltaNet + QSA KV states in `O(1)` D2D copies (`δ = 0`) on multi-turn chats while keeping host-RAM `n`-gram lookups off the critical GPU path. |
 
 ### Rendering this report
 
-`benchmarks/run_benchmarks.py` holds the exact prompts of the 6 workloads and renders the core 144-cell `Qwen3.8-Flash-Next` + `Qwen4` sections (Sections 1–12.2) from the recorded JSON. Write to a separate file, so Sections 12.3–12.8 and the header scope notes in `BENCHMARKS.md` are preserved. The live runner of the published campaign needed the pre-packaging `C:\mk395` harness and is in the v2.5.0 tag.
+The [v2.10.0 report renderer](https://github.com/mavizao/napkin/blob/v2.10.0/benchmarks/run_benchmarks.py) reads the recorded 144-cell JSON. **Only in a separate v2.10.0 source tree**, from that tree's root, render to a new file. The development suite in the current tree is a different program; it does not accept `--output-markdown`. The original live run used a separate harness, not this renderer.
 
 ```powershell
 python benchmarks\run_benchmarks.py --output-markdown benchmarks\BENCHMARKS_144.md

@@ -977,7 +977,7 @@ def argv_residente(argumentos: argparse.Namespace) -> tuple[list[str], dict, int
     exige_fast_no_eco = usa_eco and not eco_aceita_modo_normal(modelo)
     if argumentos.fast or exige_fast_no_eco:
         if exige_fast_no_eco and not argumentos.fast and not getattr(argumentos, "dry_run", False):
-            print("Eco mode implies --fast (selective MXFP4) on this model to enable full-layer 1 W NPU prefill offload.",
+            print("Eco mode implies --fast (selective MXFP4) on this model to enable full-layer NPU prefill offload.",
                   file=sys.stderr, flush=True)
         modo_fast = modelo.get("fast_mode")
         if not isinstance(modo_fast, int) or isinstance(modo_fast, bool) or modo_fast not in (1, 2, 3, 4, 5, 6):
@@ -2468,10 +2468,10 @@ def conferir_npu() -> Resultado:
         diag_lnx = seguranca_npu.avaliar_seguranca_npu_plataforma(
             aguardar_estabilizacao_s=seguranca_npu.PRAZO_ESTABILIZACAO_FCLK_DOCTOR_S
         )
+        suporte_npu = "Consult your hardware manufacturer or Linux distribution for NPU compatibility information."
         if disponivel:
             testado = ".".join(map(str, FIRMWARE_NPU_LINUX_TESTADO))
-            dica = (f"Install the current NPU firmware (tested: {testado}): "
-                    "see \"NPU firmware on Linux\" in docs/GUIDE.md.")
+            dica = f"Minimum tested NPU firmware: {testado}. {suporte_npu}"
             try:
                 texto_fw = fw_npu_lnx.read_text(encoding="ascii").strip()
                 antigo = versao(texto_fw) < FIRMWARE_NPU_LINUX_TESTADO
@@ -2479,7 +2479,7 @@ def conferir_npu() -> Resultado:
                 return Resultado("NPU", "warn", f"{dev_npu_lnx}, unknown firmware version", dica)
             if antigo:
                 return Resultado("NPU", "warn",
-                                 f"{dev_npu_lnx}, firmware {texto_fw} is too old: NPU batches fail", dica)
+                                 f"{dev_npu_lnx}, firmware {texto_fw} is below the minimum tested version", dica)
             if diag_lnx.precisa_fixar_fclk_linux:
                 mhz_txt = f"{diag_lnx.fclk_mhz_topo} MHz" if diag_lnx.fclk_mhz_topo else "top level"
                 if diag_lnx.fclk_gravavel_linux:
@@ -2492,8 +2492,8 @@ def conferir_npu() -> Resultado:
                     "NPU",
                     "warn",
                     f"{dev_npu_lnx}, firmware {texto_fw}; {diag_lnx.motivo_curto} "
-                    f"(sysfs not writable by current user — install udev FCLK rule, pre-pin FCLK, or pass --no-npu)",
-                    diag_lnx.correcao_recomendada,
+                    f"(FCLK requires {mhz_txt}; sysfs not writable by current user)",
+                    suporte_npu,
                 )
             if diag_lnx.motivo_curto:
                 return Resultado(
@@ -2503,21 +2503,11 @@ def conferir_npu() -> Resultado:
                     diag_lnx.correcao_recomendada,
                 )
             return Resultado("NPU", "ok", f"{dev_npu_lnx}, firmware {texto_fw}")
-        if diag_lnx.precisa_fixar_fclk_linux:
-            return Resultado(
-                "NPU",
-                "fail",
-                f"NPU unavailable ({motivo}); {diag_lnx.motivo_curto}",
-                diag_lnx.correcao_recomendada,
-            )
-        sem_permissao = dev_npu_lnx.exists()
         return Resultado(
             "NPU",
             "fail",
-            f"NPU unavailable: {motivo}",
-            "Add your user to the group of the device and log in again: sudo usermod -aG render $USER (or pass --no-npu)"
-            if sem_permissao
-            else "Run a kernel with the amdxdna driver (7.0 or later), or pass --no-npu for 100% GPU mode.",
+            f"NPU unavailable: {motivo}" + (f"; {diag_lnx.motivo_curto}" if diag_lnx.precisa_fixar_fclk_linux else ""),
+            suporte_npu,
         )
 
     drivers = como_lista(powershell_json(
@@ -2535,6 +2525,8 @@ def conferir_npu() -> Resultado:
             drivers[0] if drivers else None,
         )
     diag_win = seguranca_npu.avaliar_seguranca_npu_plataforma()
+    dica_driver = (f"Tested AMD NPU driver: {'.'.join(map(str, DRIVER_NPU_TESTADO))}. "
+                   "Consult your hardware manufacturer for NPU driver and XRT compatibility information.")
     if escolhido_npu is None:
         if diag_win.desativar_npu_automatico:
             return Resultado(
@@ -2548,13 +2540,12 @@ def conferir_npu() -> Resultado:
             "NPU",
             "fail",
             "AMD XDNA 2 NPU (VEN_1022&DEV_17F0 / NPU Compute Accelerator Device) not found",
-            "Install or enable the AMD NPU driver for Ryzen AI (or pass --no-npu for GPU-only mode).",
+            dica_driver,
         )
     driver = escolhido_npu.get("DriverVersion")
     xrt = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "AMD" / "xrt-smi.exe"
     if not xrt.exists():
-        return Resultado("NPU", "fail", f"driver {driver}, but {xrt} is missing",
-                         "Reinstall the AMD NPU driver (XRT), or pass --no-npu for GPU-only mode.")
+        return Resultado("NPU", "fail", f"driver {driver}, but {xrt} is missing", dica_driver)
     if diag_win.desativar_npu_automatico:
         return Resultado(
             "NPU",
@@ -2572,11 +2563,9 @@ def conferir_npu() -> Resultado:
     try:
         versao_driver = versao(driver)
     except (ValueError, TypeError, AttributeError):
-        return Resultado("NPU", "warn", f"driver {driver!r} (unrecognized version), XRT present",
-                         "Update the AMD NPU driver (tested: " + ".".join(map(str, DRIVER_NPU_TESTADO)) + ").")
+        return Resultado("NPU", "warn", f"driver {driver!r} (unrecognized version), XRT present", dica_driver)
     if versao_driver < DRIVER_NPU_TESTADO:
-        return Resultado("NPU", "warn", f"driver {driver}",
-                         "Update the AMD NPU driver (tested: " + ".".join(map(str, DRIVER_NPU_TESTADO)) + ").")
+        return Resultado("NPU", "warn", f"driver {driver} is below the tested version", dica_driver)
     return Resultado("NPU", "ok", f"driver {driver}, XRT present")
 
 
@@ -2940,7 +2929,7 @@ def _dica_gtt_linux(exigencia: dict, gpu: float, fisica: float) -> str:
 
 
 def _formatar_uma_minima_windows(aloc_min: float, fisica: float) -> str:
-    """Formata o carveout UMA mínimo real `max(0.5, 2 * aloc_min - fisica)` exigido pelo WDDM no Windows.
+    """Formata o resultado da fórmula para o WDDM com limite de 50%, não aplicável ao pool unificado de 90%.
 
     @param aloc_min Memória GPU alocável mínima exigida pelo modelo (`gpu_allocatable_gb`, ex.: `28`).
     @param fisica RAM física instalada em GB (ex.: `48`).
@@ -3244,7 +3233,7 @@ def conferir_disco(pasta: Path) -> Resultado:
 
     @param pasta Raiz dos pesos.
     @return Resultado Aviso quando não cabe o menor modelo compatível com a memória da máquina ainda não baixado.
-    @llmdoc Evita exigir 123 GB do Flash-Next em máquinas de 48/64 GB onde apenas o Qwen4-35B-A3B (42 GB) cabe. Se algum
+    @llmdoc Em máquinas de 48/64 GB, considera Glimmer e Qwen4 conforme o catálogo e a memória alocável. Se algum
             dos modelos compatíveis já estiver baixado em `<pasta>/<id>` (`pesos_prontos`), o disco conta como ok.
     """
     alvo = pasta
