@@ -2127,6 +2127,7 @@ def _servir_modelos(argumentos: argparse.Namespace, modelos: list[str]) -> int:
                     aplicar_potencia_sistema=bool(getattr(argumentos, "apply_system_power", False)),
                     kv_cache=argumentos.kv_cache, vagas=argumentos.vagas,
                     contexto=argumentos.contexto, usar_yarn=bool(argumentos.yarn), kv_pool=argumentos.kv_pool,
+                    kv_preguicoso=bool(getattr(argumentos, "kv_lazy", False)),
                     conferir_memoria=not argumentos.no_memory_check, no_npu=bool(argumentos.no_npu),
                     force_npu=bool(argumentos.force_npu))
             except (ValueError, RuntimeError) as erro:
